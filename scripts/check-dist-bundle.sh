@@ -86,6 +86,10 @@ python3 scripts/validate-spdx.py "$share_dir/SBOM.spdx.json"
 archive_dir="$(dirname "$archive")"
 checksum_count="$(find "$archive_dir" -maxdepth 1 -type f -name 'SHA256SUMS-*' | wc -l | tr -d ' ')"
 test "$checksum_count" = "1"
+checksum_file="$(find "$archive_dir" -maxdepth 1 -type f -name 'SHA256SUMS-*' -print -quit)"
+# A count alone does not establish integrity: verify the manifest names this
+# archive and records the digest of its actual bytes before it is published.
+node scripts/verify-checksum.mjs "$archive" "$checksum_file"
 if find "$archive_dir" -mindepth 1 -maxdepth 1 -type d | grep -q .; then
   echo "distribution staging directory was not removed" >&2
   exit 1
