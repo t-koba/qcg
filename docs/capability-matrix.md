@@ -47,6 +47,7 @@ behind (ADR 0001: no inert promises).
 | F06a | Concurrent same-file patches fail closed on base drift | `concurrent_same_file_patches_fail_closed_on_base_drift` |
 | F06b | Commit-time recheck refuses a foreign writer | `commit_time_recheck_refuses_a_foreign_writer` |
 | H03 | Conditional snapshots use exact-body ETags; matching If-None-Match (including `*` and weak comma-separated lists) returns 304 and malformed validators fail closed with 400 | `body_etag_is_the_exact_body_digest` `conditional_json_handles_lists_and_weak_comparison` `conditional_json_star_matches_any_existing_snapshot` |
+| H04 | HTTP run-view and artifact responses share a byte budget released with their bodies; dedicated per-request bounds reject before conditional 304 | `buffered_run_views_share_budget_until_response_bytes_drop` `dedicated_list_and_single_bounds_reject_before_conditionals` |
 | G01-01 | Forced cancel settles without self-conflict (no 409 without a peer) | `g01_forced_cancel_settles_without_self_conflict` |
 | G01-02 | Peer execution lease blocks false local settlement | `g01_peer_execution_lease_blocks_false_settlement` |
 | G01-03 | Natural completion racing cancel commits exactly one terminal | `completion_racing_with_cancel_commits_exactly_one_terminal_state` |
