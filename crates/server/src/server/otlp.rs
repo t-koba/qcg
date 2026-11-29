@@ -633,16 +633,33 @@ mod tests {
     #[test]
     fn cancel_and_interrupt_export_as_error_with_cause() {
         // F11-02: cancel/interrupted/undetermined events follow an explicit
-        // convention instead of OK.
+        // convention instead of OK, and carry the durable cause so monitoring
+        // can tell why the run ended.
         for status in ["canceled", "interrupted"] {
-            let events = vec![json!({
-                "t": "run_finished", "seq": 1, "ts": "2026-01-01T00:00:00Z",
-                "run_id": "run-1", "trace_id": "ab".repeat(16),
-                "span_id": "cd".repeat(8), "status": status,
-            })];
-            let payload = trace_payload("run-1", &events).expect("records should map");
-            let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
-            assert_eq!(span["status"]["code"], 2, "{status} must not be OK");
+            let cases = [
+                (None, status),
+                (
+                    Some(json!({"code": "user_cancel", "message": "operator stopped it"})),
+                    "user_cancel: operator stopped it",
+                ),
+            ];
+            for (reason, expected_cause) in cases {
+                let mut event = json!({
+                    "t": "run_finished", "seq": 1, "ts": "2026-01-01T00:00:00Z",
+                    "run_id": "run-1", "trace_id": "ab".repeat(16),
+                    "span_id": "cd".repeat(8), "status": status,
+                });
+                if let Some(reason) = reason {
+                    event["reason"] = reason;
+                }
+                let payload = trace_payload("run-1", &[event]).expect("records should map");
+                let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+                assert_eq!(span["status"]["code"], 2, "{status} must not be OK");
+                assert_eq!(
+                    span["status"]["message"], expected_cause,
+                    "{status} must carry its durable cause"
+                );
+            }
         }
     }
 
