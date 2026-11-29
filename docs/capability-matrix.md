@@ -7,7 +7,7 @@ behind (ADR 0001: no inert promises).
 
 | ID | Guarantee | Test |
 |----|-----------|------|
-| F01 | Graceful drain keeps abort handles and releases the store lock | `abort_handles_survive_graceful_drain` |
+| F01 | Graceful drain keeps abort handles and releases the store lock | `abort_handles_survive_graceful_drain` `h04_graceful_join_keeps_guard_until_both_sides_done` |
 | F02a | Approved POST sends the original body once | `approved_post_sends_original_body_once` |
 | F02b | Approved fs.write executes the original content once | `approved_fs_write_executes_original_content_once` |
 | F02c | Pending sidecar restores the non-secret payload with digest binding | `pending_sidecar_restores_nonsecret_payload_with_digest_binding` |

@@ -1908,6 +1908,9 @@ command = ["sh", "-c", "sleep 30"]"#,
             );
         }
         drop(service);
+        // Graceful drain (join + disarm + dropping the last service clone)
+        // must leave the run-store lock reacquirable for a later boot (F01).
+        acquire_store_after_release(&generators, &runs).await;
     }
 
     #[tokio::test]
