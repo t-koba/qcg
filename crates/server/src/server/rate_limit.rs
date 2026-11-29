@@ -35,6 +35,19 @@ pub enum RateLimitOverflow {
     RejectNew,
 }
 
+/// Why a request was denied by the rate limiter.
+///
+/// [`RateLimitDenial::Refill`] is ordinary token exhaustion: the bucket
+/// refills with time, so a `Retry-After` delay is actionable.
+/// [`RateLimitDenial::Capacity`] is a `RejectNew` denial when the identity
+/// map is full: occupied buckets are never freed by time, so waiting cannot
+/// gain admission and no retry delay may be advertised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitDenial {
+    Refill(Duration),
+    Capacity,
+}
+
 /// Boot-frozen rate limit policy. Every value is validated in
 /// [`resolve_rate_limit_policy`]: a rejected knob refuses boot instead of
 /// silently degrading to an unthrottled or mis-throttled server.
@@ -219,8 +232,9 @@ impl RateLimiter {
     }
 
     /// Takes one token for `key` (`None` is the anonymous bucket). `Err`
-    /// carries the wait until the next token becomes available.
-    fn try_acquire(&self, key: Option<[u8; 32]>, now: Instant) -> Result<(), Duration> {
+    /// distinguishes refillable token exhaustion from a capacity denial
+    /// that no amount of waiting can clear.
+    fn try_acquire(&self, key: Option<[u8; 32]>, now: Instant) -> Result<(), RateLimitDenial> {
         // A poisoned lock only means a previous holder panicked mid-fold;
         // the bucket arithmetic is independent per entry, so recovering the
         // guard keeps serving instead of failing every later request.
@@ -239,15 +253,14 @@ impl RateLimiter {
                 RateLimitOverflow::RejectNew => {
                     // Explicit pressure signal: the newcomer is denied
                     // without minting a bucket and without touching
-                    // established buckets. The wait covers one token so the
-                    // 429 carries a meaningful `Retry-After`.
-                    let rps = f64::from(self.policy.rps);
+                    // established buckets. Occupied buckets never free up
+                    // with time, so there is no retry delay to report.
                     tracing::warn!(
                         capacity = self.policy.max_identities,
                         tracked = buckets.len(),
                         "rate limit identity budget exhausted; rejecting new identity"
                     );
-                    return Err(Duration::from_secs_f64((1.0 / rps).max(0.001)));
+                    return Err(RateLimitDenial::Capacity);
                 }
                 RateLimitOverflow::FoldAnonymous => {
                     if key.is_some() {
@@ -289,13 +302,17 @@ impl RateLimiter {
             bucket.tokens -= 1.0;
             Ok(())
         } else {
-            Err(Duration::from_secs_f64((1.0 - bucket.tokens) / rps))
+            Err(RateLimitDenial::Refill(Duration::from_secs_f64(
+                (1.0 - bucket.tokens) / rps,
+            )))
         }
     }
 }
 
-/// Axum middleware: admits the request when a token is available and answers
-/// 429 with an integer `Retry-After` otherwise. `/healthz` is exempt so a
+/// Axum middleware: admits the request when a token is available. Refillable
+/// exhaustion answers 429 with an integer `Retry-After`; a capacity denial
+/// answers 429 without one because occupied buckets never free with time.
+/// `/healthz` is exempt so a
 /// saturated limiter can never make the process look unhealthy. A configured
 /// trusted identity header, else a verified bearer, splits buckets (F10);
 /// unverified bearers share the anonymous budget.
@@ -310,7 +327,10 @@ pub(crate) async fn enforce_rate_limit(
     let key = limiter.rate_key(&request);
     match limiter.try_acquire(key, Instant::now()) {
         Ok(()) => next.run(request).await,
-        Err(wait) => {
+        Err(RateLimitDenial::Capacity) => {
+            ApiHttpError::too_many_requests("request rate limit exceeded").into_response()
+        }
+        Err(RateLimitDenial::Refill(wait)) => {
             let mut response =
                 ApiHttpError::too_many_requests("request rate limit exceeded").into_response();
             response.headers_mut().insert(
@@ -374,9 +394,12 @@ mod tests {
                 .try_acquire(None, start)
                 .expect("the burst must be admitted");
         }
-        let wait = limiter
+        let RateLimitDenial::Refill(wait) = limiter
             .try_acquire(None, start)
-            .expect_err("the burst must be exhausted");
+            .expect_err("the burst must be exhausted")
+        else {
+            panic!("token exhaustion must report a refill delay");
+        };
         assert!(wait > Duration::ZERO, "a denial must report a retry delay");
         // At 2 rps, 500 ms refill exactly one token.
         limiter
@@ -787,10 +810,11 @@ mod tests {
         // At capacity: newcomers are rejected without minting buckets.
         for fresh in ["mallory", "churn-1", "churn-2"] {
             let key = Some(sha256_bytes(fresh));
-            let wait = limiter
-                .try_acquire(key, now)
-                .expect_err("newcomer must be rejected at capacity");
-            assert!(wait > Duration::ZERO, "rejection must report a retry delay");
+            assert_eq!(
+                limiter.try_acquire(key, now),
+                Err(RateLimitDenial::Capacity),
+                "capacity denial must not report a retry delay"
+            );
         }
         assert_eq!(
             tracked_len(&limiter),
@@ -860,6 +884,59 @@ mod tests {
             anonymous.rate_key(&attempt(None, Some("anything"))),
             None,
             "without a header or verified bearer the bucket is anonymous"
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_denial_has_no_retry_after_but_exhaustion_does() {
+        // A `reject` capacity denial cannot be waited out: occupied identity
+        // buckets persist for the process lifetime. Token exhaustion refills,
+        // so only the latter advertises Retry-After at the HTTP boundary.
+        let app = test_router(Arc::new(RateLimiter::with_expected_digest(
+            RateLimitPolicy {
+                rps: 1,
+                burst: 1,
+                trusted_identity_header: Some("x-client-id".into()),
+                max_identities: 1,
+                overflow: RateLimitOverflow::RejectNew,
+            },
+            None,
+        )));
+        let request = |client: &str| {
+            HttpRequest::builder()
+                .uri("/work")
+                .header("x-client-id", client)
+                .body(Body::empty())
+                .expect("request should build")
+        };
+        let alice = app
+            .clone()
+            .oneshot(request("alice"))
+            .await
+            .expect("alice request should respond");
+        assert_eq!(alice.status(), axum::http::StatusCode::OK);
+        let bob = app
+            .clone()
+            .oneshot(request("bob"))
+            .await
+            .expect("bob request should respond");
+        assert_eq!(bob.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            bob.headers().get(header::RETRY_AFTER).is_none(),
+            "capacity denial must not promise a retry time that cannot refill"
+        );
+        let alice_again = app
+            .oneshot(request("alice"))
+            .await
+            .expect("second alice request should respond");
+        assert_eq!(
+            alice_again.status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            alice_again.headers().get(header::RETRY_AFTER),
+            Some(&HeaderValue::from(1_u64)),
+            "token exhaustion must carry an integer Retry-After"
         );
     }
 }

@@ -459,8 +459,10 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   identity budget plus one shared overflow bucket; at capacity `fold`
   shares that overflow bucket without evicting an established identity,
   while `reject` denies newcomers with `429` and keeps established budgets
-  independent. Neither mode refills an exhausted bucket via rotation.
-  Invalid values refuse boot.
+  independent. `reject` capacity denials have no `Retry-After`: occupied
+  identity buckets persist for the process lifetime, so waiting cannot free
+  a slot, while ordinary token exhaustion still carries `Retry-After`.
+  Neither mode refills an exhausted bucket via rotation. Invalid values refuse boot.
 - `RATE_LIMIT_IDENTITY_HEADER`: optional trusted header whose value keys the
   bucket, for deployments whose outer proxy strips or overwrites that header
   (otherwise callers can assert their own identity). `authorization` and any
