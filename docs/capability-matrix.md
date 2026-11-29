@@ -19,6 +19,8 @@ behind (ADR 0001: no inert promises).
 | F09b | Cache entries from other sources are ignored | `cache_from_other_sources_is_ignored` |
 | F09c | Cache save failures are reported, not silent | `cache_save_failures_are_reported_not_silent` |
 | F09d | View matches the runtime overlay for partial explicit config | `view_matches_runtime_overlay_for_partial_explicit` |
+| F10 | Rate limits bucket by trusted identity or verified bearer; unverified bearers share the anonymous budget | `verified_identity_is_isolated_but_unverified_shares_anonymous` `trusted_identity_header_keys_before_the_bearer` `rotating_fake_bearers_share_the_anonymous_budget` `verified_identity_keeps_its_own_bucket` |
+| F11 | OTLP spans export durable failures, cancels and interrupts as ERROR with cause; partial_success is reported, not full success | `failed_outcomes_export_as_error_not_ok` `cancel_and_interrupt_export_as_error_with_cause` `partial_success_is_observed_not_full_success` `collector_outcomes_follow_the_defined_policy` |
 | F12 | Parallel HITL interruption resumes siblings | `parallel_hitl_interruption_resumes_siblings` |
 | F13a | Budget charges match attempts live and after fold | `budget_charges_match_attempts_live_and_after_fold` |
 | F13b | Foreach single charge matches live and fold | `foreach_single_charge_matches_live_and_fold` |
