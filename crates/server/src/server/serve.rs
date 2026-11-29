@@ -1853,9 +1853,12 @@ command = ["sh", "-c", "sleep 30"]"#,
 
     #[tokio::test]
     async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
-        // H04-01/H04-02: the abort guard must live across the
-        // `join!(resident, runs)` in both orders and disarm only after both
-        // complete. Borrowed shutdown (not consuming) is what keeps it alive.
+        // H04-01/H04-02: oneshot gates make each side finish in the named
+        // order; between the two completions the coordinator probes the run
+        // store and requires the guard to still hold its lock. `shutdown`
+        // mutably borrows `tasks` across the join, so the coordinator cannot
+        // inspect the guard directly -- the refused boot is the observable
+        // proof. Disarm follows only after both sides complete.
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
             .join(format!("h04-graceful-{}", uuid::Uuid::now_v7()));
@@ -1863,38 +1866,87 @@ command = ["sh", "-c", "sleep 30"]"#,
         let generators = root.join("generators");
         let runs = root.join("runs");
         std::fs::create_dir_all(&generators).expect("generators dir");
-        let service = single_run_service(&generators, &runs);
         for order in ["resident-first", "run-first"] {
+            // Fresh service per iteration: once cloned into the guard, the
+            // local is dropped so the guard is the only store-lock holder.
+            let service = single_run_service(&generators, &runs);
+            let (resident_release_tx, resident_release_rx) = tokio::sync::oneshot::channel::<()>();
+            let (run_release_tx, run_release_rx) = tokio::sync::oneshot::channel::<()>();
+            let (resident_done_tx, resident_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let (run_done_tx, run_done_rx) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                resident_release_rx
+                    .await
+                    .expect("resident release gate must not be dropped");
+                Ok::<(), service::ServiceError>(())
+            });
+            let abort = handle.abort_handle();
             let mut tasks = ResidentTasks {
-                handles: vec![],
-                abort_handles: vec![],
+                handles: vec![handle],
+                abort_handles: vec![abort],
                 waiters: tokio::task::JoinSet::new(),
                 service: Some(service.clone()),
                 otlp_handle: None,
                 otlp_abort: None,
             };
-            // Resident side is immediate; run side needs its grace period.
-            // Both orders must complete without the guard firing mid-join:
-            // the guard is still owned here after shutdown returns.
+            drop(service);
+
+            let resident_join = async {
+                tasks
+                    .shutdown(std::time::Duration::from_secs(5))
+                    .await
+                    .expect("resident join should succeed");
+                resident_done_tx
+                    .send(())
+                    .expect("resident completion must be observed");
+            };
             let fake_run_settlement = async {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                run_release_rx
+                    .await
+                    .expect("run release gate must not be dropped");
+                run_done_tx
+                    .send(())
+                    .expect("run completion must be observed");
                 Ok::<(), anyhow::Error>(())
             };
-            if order == "resident-first" {
-                let (tasks_result, runs_result) = tokio::join!(
-                    tasks.shutdown(std::time::Duration::from_secs(5)),
-                    fake_run_settlement
-                );
-                tasks_result.expect("resident join should succeed");
-                runs_result.expect("run settlement should succeed");
-            } else {
-                let (runs_result, tasks_result) = tokio::join!(
-                    fake_run_settlement,
-                    tasks.shutdown(std::time::Duration::from_secs(5)),
-                );
-                runs_result.expect("run settlement should succeed");
-                tasks_result.expect("resident join should succeed");
-            }
+            let coordinator = async {
+                if order == "resident-first" {
+                    resident_release_tx
+                        .send(())
+                        .expect("resident task must be waiting for release");
+                    resident_done_rx
+                        .await
+                        .expect("resident side must finish first");
+                    assert!(
+                        try_single_run_service(&generators, &runs).is_err(),
+                        "H04 ({order}): the guard must still hold the run-store lock between completions"
+                    );
+                    run_release_tx
+                        .send(())
+                        .expect("run settlement must be waiting for release");
+                    run_done_rx
+                        .await
+                        .expect("run side must finish after the guard release");
+                } else {
+                    run_release_tx
+                        .send(())
+                        .expect("run settlement must be waiting for release");
+                    run_done_rx.await.expect("run side must finish first");
+                    assert!(
+                        try_single_run_service(&generators, &runs).is_err(),
+                        "H04 ({order}): the guard must still hold the run-store lock between completions"
+                    );
+                    resident_release_tx
+                        .send(())
+                        .expect("resident task must be waiting for release");
+                    resident_done_rx
+                        .await
+                        .expect("resident side must finish after the guard release");
+                }
+            };
+            let ((), runs_result, ()) =
+                tokio::join!(resident_join, fake_run_settlement, coordinator);
+            runs_result.expect("run settlement should succeed");
             // Still owned after the join: disarm exactly once, then drop
             // must not abort (service cleared).
             assert!(
@@ -1906,8 +1958,11 @@ command = ["sh", "-c", "sleep 30"]"#,
                 tasks.service.is_none(),
                 "H04 ({order}): disarm must release engine cleanup"
             );
+            drop(tasks);
+            // The first reacquirable boot proves the last guard clone is
+            // gone; release it before the next iteration boots a fresh one.
+            drop(acquire_store_after_release(&generators, &runs).await);
         }
-        drop(service);
         // Graceful drain (join + disarm + dropping the last service clone)
         // must leave the run-store lock reacquirable for a later boot (F01).
         acquire_store_after_release(&generators, &runs).await;
