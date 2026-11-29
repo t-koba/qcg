@@ -18,21 +18,29 @@ if (!archivePath || !manifestPath) {
   process.exit(2);
 }
 
+// Read records the way the documented `sha256sum -c` consumer does: a line is
+// `<64 hex><two-char separator><filename>`, where the separator is two spaces
+// or a space and an asterisk. Strip only the line terminator (LF by the split,
+// one trailing CR for CRLF); every other byte of the filename is significant.
+// Trimming the whole record would accept a name the consumer cannot open.
 let lines;
 try {
-  lines = readFileSync(manifestPath, "utf8").split("\n").filter((line) => line.trim().length > 0);
+  lines = readFileSync(manifestPath, "utf8")
+    .split("\n")
+    .map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
+    .filter((line) => line.length > 0);
 } catch {
   fail(`cannot read manifest ${manifestPath}`);
 }
 if (lines.length !== 1) {
   fail(`expected exactly one checksum entry, found ${lines.length}`);
 }
-const entry = /^([0-9a-fA-F]{64})[ \t]+(?:\*)?(.*)$/.exec(lines[0].trim());
+const entry = /^([0-9a-fA-F]{64})(  | \*)(.*)$/.exec(lines[0]);
 if (!entry) {
   fail("manifest entry is not a SHA-256 record");
 }
 const recorded = entry[1].toLowerCase();
-const named = entry[2];
+const named = entry[3];
 const expected = basename(archivePath);
 if (named !== expected) {
   fail(`manifest names ${JSON.stringify(named)}, expected ${JSON.stringify(expected)}`);

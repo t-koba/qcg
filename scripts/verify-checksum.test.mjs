@@ -83,3 +83,39 @@ test("rejects a manifest with two entries", () => {
     rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+test("rejects trailing whitespace after the archive name", () => {
+  const f = fixture();
+  try {
+    writeFileSync(f.manifest, `${f.digest}  ${archiveName} \n`);
+    const result = run(f.archive, f.manifest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /checksum verification failed: manifest names/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects extra leading whitespace before the archive name", () => {
+  const f = fixture();
+  try {
+    writeFileSync(f.manifest, `${f.digest}   ${archiveName}\n`);
+    const result = run(f.archive, f.manifest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /checksum verification failed: manifest names/);
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("accepts a CRLF-terminated canonical record", () => {
+  const f = fixture();
+  try {
+    writeFileSync(f.manifest, `${f.digest}  ${archiveName}\r\n`);
+    const result = run(f.archive, f.manifest);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`checksum ok: ${archiveName}`));
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
