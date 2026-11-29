@@ -703,51 +703,30 @@ pub(crate) async fn serve_with_resolved_policy_and_deadline(
     // the other's settlement budget (E05). Failures and deadline
     // overruns are returned to the embedding host instead of being logged
     // and swallowed (E05).
-    let outcome = tokio::time::timeout(shutdown_deadline, async move {
-        let mut tasks = tasks;
-        let (tasks_result, runs_result) = tokio::join!(
-            tasks.shutdown(shutdown_task_grace),
-            service.shutdown_active_runs()
-        );
-        // H04: both sides are done here (join! completed), so the abort
-        // guard is disarmed exactly once. The timeout path drops `tasks`
-        // without reaching this line, preserving forced recovery.
-        tasks.disarm_engine_cleanup();
-        tasks_result?;
-        runs_result.map_err(anyhow::Error::from)
-    })
+    let outcome = settle_shutdown_with_deadline(
+        tasks,
+        shutdown_task_grace,
+        shutdown_deadline,
+        service.shutdown_active_runs(),
+    )
     .await;
     // Report both failures when serving and shutdown both fail: returning
     // early on the serve error would silently drop the shutdown error
-    // (E05).
-    let serve_error = serve_result.err();
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            if let Some(serve_error) = serve_error {
-                anyhow::bail!("server failed: {serve_error}; shutdown also failed: {error}");
-            }
-            return Err(error);
-        }
-        Err(_) => {
-            // The timed-out future is dropped here, which drops
-            // ResidentTasks: its Drop aborts resident handles and every
-            // engine task, so nothing is left detached after the deadline
-            // (E05).
-            if let Some(serve_error) = serve_error {
+    // (E05). Helper failures keep their original host-facing text,
+    // including the distinct deadline combination.
+    match (outcome, serve_result.err()) {
+        (Ok(()), None) => {}
+        (Ok(()), Some(serve_error)) => return Err(serve_error.into()),
+        (Err(error), None) => return Err(error),
+        (Err(error), Some(serve_error)) => {
+            if error.downcast_ref::<ShutdownDeadline>().is_some() {
                 anyhow::bail!(
                     "server failed: {serve_error}; graceful shutdown exceeded its {}s deadline",
                     shutdown_deadline.as_secs()
                 );
             }
-            anyhow::bail!(
-                "graceful shutdown exceeded its {}s deadline",
-                shutdown_deadline.as_secs()
-            )
+            anyhow::bail!("server failed: {serve_error}; shutdown also failed: {error}");
         }
-    }
-    if let Some(serve_error) = serve_error {
-        return Err(serve_error.into());
     }
     Ok(actual_addr)
 }
@@ -817,7 +796,8 @@ impl ResidentTasks {
         self.otlp_handle = Some(handle);
     }
     /// Borrow so the abort guard survives until both resident joins and run
-    /// settlement finish; the caller disarms engine cleanup after their join (H04).
+    /// settlement finish; the shared helper disarms engine cleanup only after
+    /// both sides complete (H04).
     async fn shutdown(&mut self, grace: std::time::Duration) -> Result<()> {
         // The shared token is already cancelled. Join every task concurrently
         // under its configured grace, bounded by the outer settlement deadline.
@@ -896,8 +876,8 @@ impl ResidentTasks {
         }
     }
     /// H04: disarms the abort-path engine cleanup after BOTH resident join
-    /// and run settlement complete. Called once by the shutdown owner after
-    /// the `join!`; the abort path (outer deadline, serve abort) never calls
+    /// and run settlement complete. Called once by the shared shutdown helper
+    /// after the `join!`; the abort path (outer deadline, serve abort) never calls
     /// it, so forced recovery still fires there.
     fn disarm_engine_cleanup(&mut self) {
         self.service = None;
@@ -934,6 +914,55 @@ impl Drop for ResidentTasks {
         if let Some(handle) = &self.otlp_handle {
             handle.abort();
         }
+    }
+}
+/// Deadline failure from the shared shutdown orchestration (H04/E05). A
+/// typed error preserves the exact embedding-host message whether or not
+/// serving also failed, without matching on formatted error text.
+#[derive(Debug)]
+struct ShutdownDeadline(std::time::Duration);
+impl std::fmt::Display for ShutdownDeadline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "graceful shutdown exceeded its {}s deadline",
+            self.0.as_secs()
+        )
+    }
+}
+impl std::error::Error for ShutdownDeadline {}
+
+/// Single owner of the production shutdown order (H04/E05): under one outer
+/// deadline, join resident shutdown and run settlement concurrently, disarm
+/// engine cleanup only after BOTH sides complete, and return task/run
+/// failures to the caller. If the deadline wins, `tasks` is dropped without
+/// disarming so `Drop` aborts residents and engine tasks instead of leaving
+/// them detached. `tasks` is owned here so production and the shutdown tests
+/// exercise this exact sequence; the settlement future is generic so tests
+/// can gate or wedge it deterministically.
+async fn settle_shutdown_with_deadline<F, E>(
+    mut tasks: ResidentTasks,
+    grace: std::time::Duration,
+    deadline: std::time::Duration,
+    run_settlement: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = std::result::Result<(), E>>,
+    E: Into<anyhow::Error>,
+{
+    match tokio::time::timeout(deadline, async {
+        let (tasks_result, runs_result) = tokio::join!(tasks.shutdown(grace), run_settlement);
+        // H04: both sides are done here (join! completed), so the abort
+        // guard is disarmed exactly once. The timeout path drops `tasks`
+        // without reaching this line, preserving forced recovery.
+        tasks.disarm_engine_cleanup();
+        tasks_result?;
+        runs_result.map_err(Into::into)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::Error::new(ShutdownDeadline(deadline))),
     }
 }
 pub(crate) fn build_router(
@@ -1855,10 +1884,10 @@ command = ["sh", "-c", "sleep 30"]"#,
     async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
         // H04-01/H04-02: oneshot gates make each side finish in the named
         // order; between the two completions the coordinator probes the run
-        // store and requires the guard to still hold its lock. `shutdown`
-        // mutably borrows `tasks` across the join, so the coordinator cannot
-        // inspect the guard directly -- the refused boot is the observable
-        // proof. Disarm follows only after both sides complete.
+        // store and requires the guard to still hold its lock. Both orders
+        // go through the production `settle_shutdown_with_deadline` helper,
+        // which owns `tasks` and its disarm, so a regression in the
+        // production ordering fails this test.
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
             .join(format!("h04-graceful-{}", uuid::Uuid::now_v7()));
@@ -1878,10 +1907,11 @@ command = ["sh", "-c", "sleep 30"]"#,
                 resident_release_rx
                     .await
                     .expect("resident release gate must not be dropped");
+                let _ = resident_done_tx.send(());
                 Ok::<(), service::ServiceError>(())
             });
             let abort = handle.abort_handle();
-            let mut tasks = ResidentTasks {
+            let tasks = ResidentTasks {
                 handles: vec![handle],
                 abort_handles: vec![abort],
                 waiters: tokio::task::JoinSet::new(),
@@ -1891,15 +1921,6 @@ command = ["sh", "-c", "sleep 30"]"#,
             };
             drop(service);
 
-            let resident_join = async {
-                tasks
-                    .shutdown(std::time::Duration::from_secs(5))
-                    .await
-                    .expect("resident join should succeed");
-                resident_done_tx
-                    .send(())
-                    .expect("resident completion must be observed");
-            };
             let fake_run_settlement = async {
                 run_release_rx
                     .await
@@ -1944,23 +1965,18 @@ command = ["sh", "-c", "sleep 30"]"#,
                         .expect("resident side must finish after the guard release");
                 }
             };
-            let ((), runs_result, ()) =
-                tokio::join!(resident_join, fake_run_settlement, coordinator);
-            runs_result.expect("run settlement should succeed");
-            // Still owned after the join: disarm exactly once, then drop
-            // must not abort (service cleared).
-            assert!(
-                tasks.service.is_some(),
-                "H04 ({order}): guard must survive the join"
+            let (result, ()) = tokio::join!(
+                settle_shutdown_with_deadline(
+                    tasks,
+                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(5),
+                    fake_run_settlement,
+                ),
+                coordinator
             );
-            tasks.disarm_engine_cleanup();
-            assert!(
-                tasks.service.is_none(),
-                "H04 ({order}): disarm must release engine cleanup"
-            );
-            drop(tasks);
-            // The first reacquirable boot proves the last guard clone is
-            // gone; release it before the next iteration boots a fresh one.
+            result.expect("the shared helper must finish before its deadline");
+            // The helper disarmed and dropped its `tasks`, so the guard can
+            // no longer hold the run-store lock: a later boot reacquires it.
             drop(acquire_store_after_release(&generators, &runs).await);
         }
         // Graceful drain (join + disarm + dropping the last service clone)
@@ -2008,10 +2024,10 @@ command = ["sh", "-c", "sleep 30"]"#,
 
     #[tokio::test]
     async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
-        // E05: a wedged resident task plus a live run must surface an error
-        // through the outer deadline instead of reporting clean success.
-        // Uses the real service, real resident tasks, and the real
-        // shutdown_active_runs settlement (no mocks).
+        // E05: a wedged resident task plus a never-settling run future must
+        // surface an error through the shared helper's outer deadline instead
+        // of reporting clean success. Production and this test run the same
+        // join/disarm/timeout sequence; only the run future is replaced.
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
             .join(format!("e05-deadline-{}", uuid::Uuid::now_v7()));
@@ -2074,9 +2090,10 @@ command = ["sh", "-c", "sleep 30"]"#,
             std::future::pending::<()>().await;
             Ok::<(), service::ServiceError>(())
         });
+        let wedged_abort = wedged.abort_handle();
         let tasks = ResidentTasks {
             handles: vec![wedged],
-            abort_handles: vec![],
+            abort_handles: vec![wedged_abort.clone()],
             waiters: tokio::task::JoinSet::new(),
             service: Some(service.clone()),
             otlp_handle: None,
@@ -2084,28 +2101,31 @@ command = ["sh", "-c", "sleep 30"]"#,
         };
         service.mark_shutting_down();
         // The outer deadline from serve (short for the test) covers both
-        // resident join time and run convergence: a wedged task plus a live
-        // run cannot fit in 200 ms, so the timeout path must surface an
-        // error instead of clean success (E05). Uses the same `join!`
-        // composition as production (`tasks.shutdown` + `shutdown_active_runs`
-        // concurrently under one deadline), never serial awaits that would
-        // let one phase consume the other's budget.
-        let outcome = tokio::time::timeout(std::time::Duration::from_millis(200), async move {
-            let mut tasks = tasks;
-            let (tasks_result, runs_result) = tokio::join!(
-                tasks.shutdown(std::time::Duration::from_secs(5)),
-                service.shutdown_active_runs()
-            );
-            tasks.disarm_engine_cleanup();
-            tasks_result?;
-            runs_result.map_err(anyhow::Error::from)
-        })
+        // resident join time and run convergence: a wedged task plus a
+        // never-settling run cannot fit in 200 ms, so the timeout path must
+        // surface an error instead of clean success (E05).
+        let outcome = settle_shutdown_with_deadline(
+            tasks,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(200),
+            std::future::pending::<Result<()>>(),
+        )
         .await;
-        match outcome {
-            Err(_) => {}
-            Ok(Err(_)) => {}
-            Ok(Ok(())) => panic!("a wedged shutdown must surface an error, not clean success"),
-        }
+        let error =
+            outcome.expect_err("a wedged shutdown must surface an error, not clean success");
+        assert!(
+            error.downcast_ref::<ShutdownDeadline>().is_some(),
+            "the shared helper must report a deadline failure: {error}"
+        );
+        assert!(
+            error.to_string().contains("deadline"),
+            "the error must name the deadline: {error}"
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            wedged_abort.is_finished(),
+            "the deadline path must abort residents, not detach them"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
