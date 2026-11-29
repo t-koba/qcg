@@ -20,6 +20,16 @@ ignore = [
   { id = "RUSTSEC-2026-0387", reason = "Affected crypto-bigint operations leak secret integers through timing. qcg's only crypto-bigint consumer is CLI openidconnect EC ID-token verification using public issuer keys and signatures; qcg has no EC private key or secret-integer arithmetic. Reassess if this use changes or a compatible fixed chain becomes available." },
   # This is an informational maintenance notice, not a vulnerability. No chrono version is patched; qcg uses chrono directly across the workspace, so migration is separate work.
   { id = "RUSTSEC-2026-0543", reason = "RustSec classifies chrono as unmaintained (INFO), with no patched versions; the upstream maintainer recommends jiff. qcg has broad direct chrono use across the workspace, which still justifies this exception; zip 9.0.5 no longer depends on chrono (it uses jiff). Track migration separately; this exact maintenance-only exception does not suppress vulnerability advisories." },
+  # Vulnerability with a build-dependent use site, not a patched dependency.
+  # curve25519-dalek 4.1.3 can only select its AVX-512 backend on nightly
+  # (no custom backend cfg or target features are set in this repository), so
+  # the affected arithmetic path is unreachable in qcg's stable builds. The
+  # CLI consumer is openidconnect public ID-token verification; the advisory's
+  # worst case is a valid signature appearing invalid, not signature forgery.
+  # Reassess if CI moves to nightly, enables avx512ifma/avx512vl target
+  # features, or the openidconnect/ed25519-dalek chain changes; remove when a
+  # compatible fixed chain is available.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512-only scalar multiplication bug in curve25519-dalek 4.1.3; qcg builds on stable without AVX-512 backend cfg/target features, and uses it only for public ID-token verification in the CLI (worst case: a valid signature appears invalid, not forgery). Reassess on nightly/target-feature builds or dependency-chain changes." },
 ]
 
 [bans]

@@ -8,4 +8,10 @@ ignore = [
   "RUSTSEC-2026-0387",
   # INFO/unmaintained only; detailed rationale and migration trigger are in deny.toml.
   "RUSTSEC-2026-0543",
+  # AVX-512 backend arithmetic bug. qcg builds on stable with no custom
+  # curve25519_dalek_backend cfg or AVX-512 target features, and the CLI's
+  # only use is public ID-token verification (worst case: a valid signature
+  # appears invalid, not a forgery). Reassess if CI moves to nightly, enables
+  # target features, or the auth dependency chain changes. Details in deny.toml.
+  "RUSTSEC-2026-0620",
 ]
