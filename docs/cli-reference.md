@@ -455,11 +455,12 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   companion setting without an rps refuse boot.
 - `RATE_LIMIT_MAX_IDENTITIES` (default `4096`, range `1..=65536`) and
   `RATE_LIMIT_OVERFLOW` (`fold` or `reject`, default `fold`): deployment
-  identity budget and overflow choice. The bucket map never exceeds the
-  budget; at capacity `fold` shares the anonymous bucket while `reject`
-  denies newcomers with `429` and keeps established budgets independent.
-  Neither mode refills an exhausted bucket via rotation. Invalid values
-  refuse boot.
+  identity budget and overflow choice. The bucket map holds at most the
+  identity budget plus one shared overflow bucket; at capacity `fold`
+  shares that overflow bucket without evicting an established identity,
+  while `reject` denies newcomers with `429` and keeps established budgets
+  independent. Neither mode refills an exhausted bucket via rotation.
+  Invalid values refuse boot.
 - `RATE_LIMIT_IDENTITY_HEADER`: optional trusted header whose value keys the
   bucket, for deployments whose outer proxy strips or overwrites that header
   (otherwise callers can assert their own identity). `authorization` and any

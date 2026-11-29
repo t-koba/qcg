@@ -228,10 +228,11 @@ impl RateLimiter {
             .buckets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // At capacity no exhausted bucket is evicted into a full one
-        // (F10-03): evicting an exhausted bucket and recreating it full
-        // would hand out fresh bursts on rotation. The deployment overflow
+        // At capacity no established bucket is evicted (F10-03): replacing
+        // an exhausted bucket with a fresh full one would hand out bursts
+        // on rotation and demote the identity. The deployment overflow
         // policy chooses what a new identity observes instead.
+        let mut overflow_bucket = false;
         let mut key = key;
         if !buckets.contains_key(&key) && buckets.len() >= self.policy.max_identities {
             match self.policy.overflow {
@@ -257,21 +258,18 @@ impl RateLimiter {
                         );
                         key = None;
                     }
-                    // The folded (or originally anonymous) key may still be
-                    // new at capacity: evict the fullest bucket so an
-                    // exhausted bucket never refills via eviction.
-                    if !buckets.contains_key(&key) && buckets.len() >= self.policy.max_identities {
-                        let fullest = buckets
-                            .iter()
-                            .max_by(|a, b| {
-                                a.1.tokens
-                                    .partial_cmp(&b.1.tokens)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .map(|(key, _)| *key);
-                        if let Some(fullest) = fullest {
-                            buckets.remove(&fullest);
-                        }
+                    // The anonymous overflow bucket may still be absent at
+                    // capacity. Give it one slot beyond the identity budget:
+                    // evicting an established bucket would reclassify that
+                    // identity into the shared budget, and inserting a fresh
+                    // full bucket would mint budget when every identity is
+                    // exhausted (F10-03). Start it exhausted so only the
+                    // ordinary time-based refill can admit overflow traffic.
+                    if key.is_none()
+                        && !buckets.contains_key(&key)
+                        && buckets.len() >= self.policy.max_identities
+                    {
+                        overflow_bucket = true;
                     }
                 }
             }
@@ -279,7 +277,7 @@ impl RateLimiter {
         let rps = f64::from(self.policy.rps);
         let burst = f64::from(self.policy.burst);
         let bucket = buckets.entry(key).or_insert(TokenBucket {
-            tokens: burst,
+            tokens: if overflow_bucket { 0.0 } else { burst },
             last_refill: now,
         });
         let elapsed = now.saturating_duration_since(bucket.last_refill);
@@ -675,12 +673,36 @@ mod tests {
         // exhausted bucket back to full.
         let first = Some(sha256_bytes("user-0"));
         let fresh = Some(sha256_bytes("brand-new-user"));
-        let _ = limiter.try_acquire(fresh, now);
+        assert!(
+            limiter.try_acquire(fresh, now).is_err(),
+            "the overflow bucket must start exhausted at capacity"
+        );
         assert!(
             limiter.try_acquire(first, now).is_err(),
             "no exhausted bucket may be evicted into a refill"
         );
-        assert!(tracked_len(&limiter) <= max + 1, "memory must stay bounded");
+        {
+            let buckets = limiter
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                buckets.contains_key(&first),
+                "established identity must keep its own exhausted bucket"
+            );
+            assert!(buckets.contains_key(&None), "shared overflow bucket exists");
+        }
+        assert_eq!(
+            tracked_len(&limiter),
+            max + 1,
+            "identity budget plus one shared overflow bucket"
+        );
+        assert!(
+            limiter
+                .try_acquire(fresh, now + Duration::from_secs(2))
+                .is_ok(),
+            "ordinary time-based refill still admits overflow traffic"
+        );
     }
 
     #[test]
@@ -700,12 +722,14 @@ mod tests {
             .try_acquire(bob, now)
             .expect("bob admitted independently");
         assert_eq!(tracked_len(&limiter), 2);
-        // Both established buckets are exhausted; the newcomer folds into
-        // the anonymous bucket (one fresh token), not into a refill.
+        // Both established buckets are exhausted. At capacity the newcomer
+        // folds into an exhausted overflow bucket without evicting either
+        // established identity or minting a fresh budget.
         let mallory = Some(sha256_bytes("mallory"));
-        limiter
-            .try_acquire(mallory, now)
-            .expect("folded newcomer shares the anonymous budget once");
+        assert!(
+            limiter.try_acquire(mallory, now).is_err(),
+            "folded newcomer must not mint fresh budget"
+        );
         assert!(
             limiter.try_acquire(alice, now).is_err(),
             "alice must stay exhausted"
@@ -714,8 +738,19 @@ mod tests {
             limiter.try_acquire(bob, now).is_err(),
             "bob must stay exhausted"
         );
+        {
+            let buckets = limiter
+                .buckets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                buckets.contains_key(&alice) && buckets.contains_key(&bob),
+                "both established identities keep their own buckets"
+            );
+            assert!(buckets.contains_key(&None), "shared overflow bucket exists");
+        }
         // Identity churn never replenishes: every further newcomer shares
-        // the now-exhausted anonymous bucket.
+        // the same exhausted anonymous bucket.
         for i in 0..4 {
             let churn = Some(sha256_bytes(&format!("churn-{i}")));
             assert!(
@@ -723,9 +758,10 @@ mod tests {
                 "churn identity {i} must not mint fresh budget"
             );
         }
-        assert!(
-            tracked_len(&limiter) <= 3,
-            "memory must stay bounded by the budget plus overflow"
+        assert_eq!(
+            tracked_len(&limiter),
+            3,
+            "memory must stay bounded by the identity budget plus overflow"
         );
     }
 
