@@ -1499,6 +1499,8 @@ impl Engine {
             journal.event("artifact", artifact)?;
         }
         super::elapsed::close(&mut episode, &journal)?;
+        #[cfg(feature = "test-support")]
+        crate::test_support::pause_before_success_commit(&metadata_dir).await;
         journal.event("run_finished", json!({ "status": "success" }))?;
         crate::release_terminal_reservations(&journal);
         Ok(outputs)

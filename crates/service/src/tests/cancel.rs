@@ -397,7 +397,7 @@ async fn shutdown_cancel_preserves_authoritative_journal_read_error() {
 #[tokio::test]
 async fn completion_racing_with_cancel_commits_exactly_one_terminal_state() {
     let root = temp_run_dir("completion-cancel-race");
-    let _ = std::fs::remove_dir_all(&root);
+    let _guard = TempGuard(root.clone());
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -430,51 +430,69 @@ content = "complete"
 "#,
     )
     .expect("generator manifest should be written");
-    let service = test_service(vec![root.clone()], runs);
-
-    for _ in 0..32 {
-        let id = service
-            .start_run(StartRun {
+    let service = test_service(vec![root], runs);
+    let id = uuid::Uuid::now_v7().to_string();
+    let run_dir = service.inner.runs_dir.join(&id);
+    let gate = engine::test_support::SuccessCommitGate::arm(run_meta_dir(&run_dir));
+    service
+        .start_run_with_id(
+            StartRun {
                 generator_id: "generator".into(),
                 inputs: BTreeMap::new(),
                 ..Default::default()
-            })
-            .await
-            .expect("run should start");
-        tokio::task::yield_now().await;
-        service
-            .cancel(id.clone())
-            .await
-            .expect("cancel should settle the run");
-        let snapshot = service
-            .snapshot(id.clone())
-            .await
-            .expect("settled snapshot should be available");
-        assert!(matches!(
-            snapshot.state,
-            RunStatus::Succeeded | RunStatus::Canceled
-        ));
-        let run_dir = service
-            .run_dir_for(&id)
-            .await
-            .expect("run directory should exist");
+            },
+            Some(id.clone()),
+        )
+        .await
+        .expect("run should start");
+
+    let is_terminal = |event: &Value| {
+        matches!(
+            event["t"].as_str(),
+            Some("run_finished" | "run_error" | "run_canceled" | "run_interrupted")
+        )
+    };
+    let timeout = std::time::Duration::from_secs(15);
+    let resume = tokio::time::timeout(timeout, gate.reached())
+        .await
+        .expect("natural completion should reach the terminal commit boundary");
+    let cancellation = service.inner.runs.read().await[&id].cancellation.clone();
+    let operation = uuid::Uuid::now_v7().to_string();
+    let cancel = service.cancel_with_operation_id(id.clone(), operation.clone());
+    tokio::pin!(cancel);
+    tokio::time::timeout(timeout, async {
+        // The request must signal the still-live engine, not return as a stale no-op.
+        tokio::select! {
+            result = &mut cancel => panic!("cancel returned while completion was paused: {result:?}"),
+            () = cancellation.cancelled() => {}
+        }
         let events = read_journal_events(&run_dir).expect("journal should be valid JSONL");
-        let terminal_count = events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event.get("t").and_then(Value::as_str),
-                    Some("run_finished")
-                        | Some("run_error")
-                        | Some("run_canceled")
-                        | Some("run_interrupted")
-                )
-            })
-            .count();
-        assert_eq!(terminal_count, 1);
-    }
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
+        assert!(events.iter().any(|event| {
+            event["t"] == "user_cancel_requested" && event["operation_id"] == operation
+        }));
+        assert!(!events.iter().any(is_terminal), "completion is still paused before commit");
+        resume.send(()).expect("engine should still be paused");
+        cancel.await.expect("cancel should settle the run");
+    })
+    .await
+    .expect("cancellation and completion should settle");
+
+    let snapshot = service
+        .snapshot(id)
+        .await
+        .expect("settled snapshot should be available");
+    let events = read_journal_events(&run_dir).expect("journal should be valid JSONL");
+    let terminal: Vec<_> = events.iter().filter(|event| is_terminal(event)).collect();
+    assert_eq!(terminal.len(), 1, "exactly one durable terminal event");
+    let state = match terminal[0]["t"].as_str() {
+        Some("run_finished") if terminal[0]["status"] == "success" => RunStatus::Succeeded,
+        Some("run_canceled") => RunStatus::Canceled,
+        _ => panic!("unexpected terminal event: {}", terminal[0]),
+    };
+    assert_eq!(
+        snapshot.state, state,
+        "snapshot must agree with the journal"
+    );
 }
 
 #[cfg(unix)]

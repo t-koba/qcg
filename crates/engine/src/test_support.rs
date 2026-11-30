@@ -1,6 +1,4 @@
-//! Test-only temporary directory guard with process-unique names.
-//! Production code must not depend on developer-machine tempdir behavior;
-//! tests use this guard instead of the `tempfile` crate.
+//! Helpers for engine and downstream tests.
 
 /// Wall-clock deadlock guard for in-memory concurrency tests.
 ///
@@ -172,3 +170,61 @@ pub fn stage_reset_child(
     projection.publish(&child_journal);
     Ok(plan)
 }
+
+#[cfg(feature = "test-support")]
+mod success_commit {
+    use camino::{Utf8Path, Utf8PathBuf};
+    use std::{collections::BTreeMap, sync::Mutex};
+    use tokio::sync::oneshot;
+
+    type Resume = oneshot::Sender<()>;
+    static GATES: Mutex<BTreeMap<Utf8PathBuf, oneshot::Sender<Resume>>> =
+        Mutex::new(BTreeMap::new());
+
+    /// One-shot test rendezvous immediately before the run journals success.
+    pub struct SuccessCommitGate {
+        metadata_dir: Utf8PathBuf,
+        reached: oneshot::Receiver<Resume>,
+    }
+
+    impl SuccessCommitGate {
+        pub fn arm(metadata_dir: Utf8PathBuf) -> Self {
+            let (signal, reached) = oneshot::channel();
+            let mut gates = GATES.lock().unwrap();
+            assert!(!gates.contains_key(&metadata_dir), "gate already armed");
+            gates.insert(metadata_dir.clone(), signal);
+            Self {
+                metadata_dir,
+                reached,
+            }
+        }
+
+        /// Wait until the engine is paused. Sending or dropping the returned handle resumes it.
+        pub async fn reached(mut self) -> Resume {
+            (&mut self.reached)
+                .await
+                .expect("success commit gate dropped")
+        }
+    }
+
+    impl Drop for SuccessCommitGate {
+        fn drop(&mut self) {
+            GATES.lock().unwrap().remove(&self.metadata_dir);
+        }
+    }
+
+    pub(crate) async fn pause_before_success_commit(metadata_dir: &Utf8Path) {
+        let signal = GATES.lock().unwrap().remove(metadata_dir);
+        if let Some(signal) = signal {
+            let (resume, paused) = oneshot::channel();
+            if signal.send(resume).is_ok() {
+                let _ = paused.await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use success_commit::SuccessCommitGate;
+#[cfg(feature = "test-support")]
+pub(crate) use success_commit::pause_before_success_commit;
