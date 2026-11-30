@@ -760,26 +760,34 @@ mod tests {
 
     #[tokio::test]
     async fn safe_http_read_reexecutes_without_resend_cache() {
-        // H06: a safe read must cross the real package -> step -> gateway ->
-        // receiver path twice. Leaving side-effect permission at its default
-        // proves GET needs no approval, and the receiver count proves each
-        // execution re-issues the request instead of replaying a resend.
+        // H06: both safe methods (GET and HEAD) must cross the real package
+        // -> step -> gateway -> receiver path twice. Leaving side-effect
+        // permission at its default proves neither needs approval, and the
+        // per-method receiver counts prove each execution re-issues the
+        // request instead of replaying a resend.
         use super::*;
         use crate::common::{json_test_helpers::Harness, test_helpers::package_node};
-        use axum::extract::State;
+        use axum::extract::{Request, State};
+        use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
 
-        async fn count_request(State(count): State<Arc<Mutex<usize>>>) -> &'static str {
-            *count
+        async fn count_request(
+            State(counts): State<Arc<Mutex<BTreeMap<String, usize>>>>,
+            request: Request,
+        ) -> &'static str {
+            let method = request.method().as_str().to_owned();
+            *counts
                 .lock()
-                .expect("receiver counter lock should be available") += 1;
+                .expect("receiver counter lock should be available")
+                .entry(method)
+                .or_default() += 1;
             "ok"
         }
 
-        let count = Arc::new(Mutex::new(0));
+        let counts = Arc::new(Mutex::new(BTreeMap::new()));
         let app = axum::Router::new()
-            .route("/read", axum::routing::get(count_request))
-            .with_state(count.clone());
+            .route("/read", axum::routing::any(count_request))
+            .with_state(counts.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback listener should bind");
@@ -789,26 +797,27 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let mut harness = Harness::new("http-safe-read");
-        let node = package_node(
-            "safe-read",
-            "http",
-            &format!("url = \"http://{address}/read\""),
-        );
-        for execution in 1..=2 {
-            let outcome = HttpStep.execute(&mut harness.context(), &node).await;
-            assert!(
-                matches!(outcome, Ok(StepOutcome::Success { .. })),
-                "safe read execution {execution} should succeed without approval: {outcome:?}"
+        for method in ["GET", "HEAD"] {
+            let node = package_node(
+                "safe-read",
+                "http",
+                &format!("url = \"http://{address}/read\"\nmethod = \"{method}\""),
             );
+            for execution in 1..=2 {
+                let outcome = HttpStep.execute(&mut harness.context(), &node).await;
+                assert!(
+                    matches!(outcome, Ok(StepOutcome::Success { .. })),
+                    "safe {method} execution {execution} should succeed without approval: {outcome:?}"
+                );
+            }
         }
         server.abort();
-        assert_eq!(
-            *count
-                .lock()
-                .expect("receiver counter lock should be available"),
-            2,
-            "the receiver must see exactly two requests, one per execution"
-        );
+        let seen = counts
+            .lock()
+            .expect("receiver counter lock should be available")
+            .clone();
+        assert_eq!(seen.get("GET"), Some(&2), "GET must reach the receiver twice");
+        assert_eq!(seen.get("HEAD"), Some(&2), "HEAD must reach the receiver twice");
     }
 
     #[test]
