@@ -128,6 +128,26 @@ required = true
     }
 
     #[test]
+    fn resolve_artifact_path_rejects_trailing_and_empty_components() {
+        let workspace = temp_workspace();
+        for path in [
+            "reports/",
+            "reports//result.txt",
+            "reports/./result.txt",
+            "/absolute/",
+        ] {
+            assert!(
+                resolve_artifact_path(&workspace, path).is_err(),
+                "`{path}` must be refused before any no-follow open"
+            );
+            assert!(
+                validate_relative_artifact_path(path, false).is_err(),
+                "`{path}` must fail the shared artifact path validator"
+            );
+        }
+    }
+
+    #[test]
     fn artifact_glob_distinguishes_segment_and_recursive_wildcards() {
         assert!(glob_matches(b"reports/*.json", b"reports/one.json").unwrap());
         assert!(!glob_matches(b"reports/*.json", b"reports/archive/one.json").unwrap());
