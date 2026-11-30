@@ -221,6 +221,10 @@ async fn shared_journal_poll_rejects_event_body_above_limit_with_newline() {
         failure.kind, "stream_error",
         "a poll failure must end with a failure marker, not a terminal event"
     );
+    assert_eq!(
+        failure.seq, 0,
+        "the failure marker must carry the last delivered real seq, never a fabricated next seq"
+    );
     assert!(
         !api::is_terminal_event_kind(failure.kind.as_str()),
         "the failure marker must never fake a normal terminal event"
