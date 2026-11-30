@@ -3297,10 +3297,20 @@ mod unix_staging_tests {
         std::fs::write(workspace.join("suid.sh"), "#!/bin/sh\necho x\n").expect("suid seed");
         std::fs::set_permissions(
             workspace.join("suid.sh"),
-            std::fs::Permissions::from_mode(0o4755),
+            std::fs::Permissions::from_mode(0o7755),
         )
-        .expect("setuid mode should set");
+        .expect("setuid, setgid, and sticky mode should set");
         let suid = gateway.resolve_write("suid.sh").expect("suid target");
+        let seeded_mode = std::fs::metadata(&suid)
+            .expect("special-bit fixture should stat")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            seeded_mode & 0o7000,
+            0o7000,
+            "fixture must contain setuid, setgid, and sticky bits, got {seeded_mode:o}"
+        );
         let text = std::fs::read_to_string(&suid).expect("suid should read");
         let annotated = files::annotate(&text);
         let base_hash = files::base_sha256(&text);
@@ -3419,6 +3429,44 @@ mod unix_staging_tests {
                 & 0o7777,
             before_mode,
             "a refused patch must not touch the mode"
+        );
+        // Valid base but stale anchor is a later rejection path; it must
+        // preserve both content and the original executable mode as well.
+        let valid_base = files::base_sha256("#!/bin/sh\necho a\n");
+        let error = gateway
+            .apply_anchored_patch(
+                &target,
+                Some(&valid_base),
+                vec![files::PatchEdit {
+                    op: files::PatchOp::Replace,
+                    anchor_line: annotated[0].line_no,
+                    anchor_hash: "stale-anchor".to_string(),
+                    lines: vec!["x".to_string()],
+                }],
+                files::PatchLimits {
+                    max_edits: 8,
+                    max_patch_bytes: 4096,
+                    max_result_bytes: 65536,
+                },
+            )
+            .await
+            .expect_err("a stale anchor must be refused");
+        assert!(
+            matches!(
+                error,
+                GatewayError::AnchoredPatch(files::AnchoredPatchError::AnchorStale { .. })
+            ),
+            "must report stale anchor, got: {error:?}"
+        );
+        assert_eq!(std::fs::read(&target).expect("bytes"), before_bytes);
+        assert_eq!(
+            std::fs::metadata(&target)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o7777,
+            before_mode,
+            "a stale-anchor rejection must not touch the mode"
         );
     }
 }
