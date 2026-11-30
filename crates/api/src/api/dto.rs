@@ -478,3 +478,36 @@ pub struct LlmCatalogCapabilities {
     pub parallel_tool_calls: bool,
     pub verbosity: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn confirm_spec_requires_scope_and_operation_digest() {
+        let valid = json!({
+            "id": "node:kind:digest:invocation",
+            "title": "Approve",
+            "kind": "http",
+            "target": "https://example.test/apply",
+            "dry_run": false,
+            "operation_digest": "a".repeat(64),
+            "scope": "invocation",
+        });
+        serde_json::from_value::<ConfirmSpec>(valid.clone())
+            .expect("an explicit scope and digest must deserialize");
+
+        for field in ["scope", "operation_digest"] {
+            let mut corrupt = valid.clone();
+            corrupt
+                .as_object_mut()
+                .expect("fixture is an object")
+                .remove(field);
+            assert!(
+                serde_json::from_value::<ConfirmSpec>(corrupt).is_err(),
+                "a confirmation without `{field}` is corrupt and must fail closed"
+            );
+        }
+    }
+}
