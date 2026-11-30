@@ -328,8 +328,9 @@ pub(crate) async fn run_events(
     let shutdown_for_stream = shutdown.clone();
     // Shared drain state for the live path (E05): the scan below records
     // the last delivered seq and whether a terminal event was sent; the
-    // chained marker reads both so it carries the next seq with a stable id
-    // and is suppressed when a terminal already closed the stream.
+    // chained marker reads both so it reports the next seq as diagnostics
+    // (with no SSE id, preserving the browser cursor) and is suppressed when
+    // a terminal already closed the stream.
     let terminal_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_delivered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(after_seq));
     let terminal_for_scan = terminal_seen.clone();
@@ -399,9 +400,10 @@ pub(crate) async fn run_events(
     // emit one terminal `shutdown` event before closing so clients
     // distinguish shutdown from truncation (E05). Suppressed when the main
     // stream already delivered a terminal event (no double termination).
-    // The marker carries the next seq with a stable id so clients resume
-    // via Last-Event-ID from it (E05). The seq is resolved at close time
-    // from the shared `last_delivered` cursor, never frozen at subscribe.
+    // The marker deliberately carries no SSE id: a named event with an id
+    // would advance the browser's reconnection cursor even without a
+    // listener, skipping the next real run event. Its diagnostic `seq` is
+    // resolved at close time from `last_delivered`, never frozen at subscribe.
     let stream = stream.chain(shutdown_marker_stream_dynamic(
         shutdown,
         last_delivered,
@@ -412,11 +414,12 @@ pub(crate) async fn run_events(
         .into_response())
 }
 /// Seq-aware shutdown marker (E05): the marker carries the next seq after
-/// the last delivered event with a stable id (`seq` as the SSE id) so
-/// clients resume via `Last-Event-ID` from it. Suppressed when a terminal
-/// event already closed the stream (no double termination). The seq is read
-/// at close time from `last_delivered`, so live events that flowed before
-/// the drain are reflected.
+/// the last delivered event as diagnostic JSON data, but no SSE id. A named
+/// event with an id would advance the browser's reconnection cursor even
+/// without a listener, losing the next real run event on resume. Suppressed
+/// when a terminal event already closed the stream (no double termination).
+/// The seq is read at close time from `last_delivered`, so live events that
+/// flowed before the drain are reflected.
 fn shutdown_marker_stream_dynamic(
     shutdown: tokio_util::sync::CancellationToken,
     last_delivered: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -448,10 +451,7 @@ fn shutdown_marker_stream_dynamic(
             let text = serde_json::to_string(&data)
                 .unwrap_or_else(|_| r#"{"kind":"shutdown"}"#.to_string());
             Some((
-                Some(Ok(Event::default()
-                    .id(seq.to_string())
-                    .event(api::SHUTDOWN_KIND)
-                    .data(text))),
+                Some(Ok(Event::default().event(api::SHUTDOWN_KIND).data(text))),
                 true,
             ))
         }
@@ -1456,13 +1456,75 @@ mod tests {
         assert!(error.contains("bytes mismatch"));
     }
 
+    // Serialize the real marker stream through axum so assertions observe
+    // SSE wire bytes; `Debug` text cannot prove the absence of an `id:` field.
+    async fn shutdown_marker_body(last_delivered: u64) -> String {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let stream = shutdown_marker_stream_dynamic(
+            shutdown,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(last_delivered)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let response = Sse::new(stream).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("marker body should be readable");
+        String::from_utf8(bytes.to_vec()).expect("SSE bytes must be UTF-8")
+    }
+
+    fn assert_idless_shutdown_frame(body: &str, expected_seq: u64) {
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("id:")),
+            "shutdown marker must carry no SSE id, got: {body}"
+        );
+        assert!(
+            lines.iter().any(|line| line
+                .trim_start()
+                .strip_prefix("event:")
+                .is_some_and(|name| name.trim() == api::SHUTDOWN_KIND)),
+            "shutdown marker must keep its event name, got: {body}"
+        );
+        let data = lines
+            .iter()
+            .find_map(|line| line.trim_start().strip_prefix("data:"))
+            .expect("shutdown marker must carry data");
+        let value: serde_json::Value =
+            serde_json::from_str(data.trim()).expect("marker data must be JSON");
+        assert_eq!(
+            value["seq"], expected_seq,
+            "marker data must carry the next seq for diagnostics, got: {body}"
+        );
+        assert_eq!(value["kind"], api::SHUTDOWN_KIND);
+        assert_eq!(
+            body.matches("\n\n").count(),
+            1,
+            "the marker stream must end after one event, got: {body}"
+        );
+    }
+
+    // Browser reconnection behavior: an event without an `id:` field leaves
+    // the last event ID buffer untouched.
+    fn last_sse_id(body: &str) -> Option<u64> {
+        body.lines()
+            .filter_map(|line| line.trim_start().strip_prefix("id:"))
+            .next_back()
+            .map(str::trim)
+            .map(str::parse::<u64>)
+            .transpose()
+            .expect("SSE ids are unsigned seqs")
+    }
+
     #[tokio::test]
     async fn sse_shutdown_marker_distinguishes_shutdown_from_truncation() {
         // E05: a shutdown close ends with an explicit `shutdown` marker so
         // clients distinguish it from truncation (no marker) and terminal
         // outcomes (terminal event suppresses the marker, no double
-        // termination). The marker carries the next seq with a stable id so
-        // clients resume via Last-Event-ID from it.
+        // termination). The marker deliberately has no SSE id: its JSON
+        // `seq` is diagnostics only, so the browser keeps the last real id.
         // Box::pin makes the chained marker stream Unpin for
         // `StreamExt::next` below (E05).
         let live = tokio_util::sync::CancellationToken::new();
@@ -1477,37 +1539,13 @@ mod tests {
             futures_util::StreamExt::next(&mut stream).await.is_none(),
             "a live token must yield no marker (truncation has no marker)"
         );
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        shutdown.cancel();
-        let seq_last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let seq_terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut stream = Box::pin(shutdown_marker_stream_dynamic(
-            shutdown.clone(),
-            seq_last,
-            seq_terminal,
-        ));
-        let event = futures_util::StreamExt::next(&mut stream)
-            .await
-            .expect("a cancelled token must yield a shutdown marker")
-            .expect("marker must serialize");
-        // The marker uses the `shutdown` event name so clients branch on it.
-        let text = format!("{event:?}");
-        assert!(
-            text.contains("shutdown"),
-            "the marker must name shutdown, got: {text}"
-        );
-        // Next seq (0 + 1 here) with a stable id enables Last-Event-ID
-        // resume: the id must equal the seq.
-        assert!(
-            text.contains('1'),
-            "the marker must carry the next seq for resume, got: {text}"
-        );
-        assert!(
-            futures_util::StreamExt::next(&mut stream).await.is_none(),
-            "the marker stream must end after one event"
-        );
+        let body = shutdown_marker_body(0).await;
+        assert_idless_shutdown_frame(&body, 1);
+
         // Terminal suppression: a stream that already delivered a terminal
         // event never yields a shutdown marker, even when cancelled.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
         let terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
         let mut suppressed = Box::pin(shutdown_marker_stream_dynamic(shutdown, last, terminal));
@@ -1517,22 +1555,89 @@ mod tests {
                 .is_none(),
             "a terminal close must suppress the shutdown marker (no double termination)"
         );
+
         // Dynamic seq: the marker reflects live events that flowed before
-        // the drain (last 41 -> marker 42).
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        shutdown.cancel();
-        let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(41));
-        let terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut stream = Box::pin(shutdown_marker_stream_dynamic(shutdown, last, terminal));
-        let event = futures_util::StreamExt::next(&mut stream)
+        // the drain (last 41 -> diagnostic seq 42), without an SSE id.
+        let body = shutdown_marker_body(41).await;
+        assert_idless_shutdown_frame(&body, 42);
+    }
+
+    #[tokio::test]
+    async fn sse_idless_shutdown_marker_keeps_replay_cursor_at_last_real_event() {
+        // E05 + E12: real marker bytes plus the real service replay path.
+        // A durable run event 42 must survive a shutdown that followed real
+        // event 41; advancing the cursor to the marker's diagnostic seq would
+        // lose it because replay is strictly greater than the cursor.
+        let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root should exist")
+            .to_path_buf();
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("sse-replay-cursor-{}", uuid::Uuid::now_v7()));
+        // Construct the service before planting the journal fixture: startup
+        // validates every run it finds, and this minimal journal deliberately
+        // contains only the two seq records the replay path needs.
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let run_id = "sse-replay-cursor".to_string();
+        let journal = runs.join(&run_id).join("meta").join("journal.jsonl");
+        std::fs::create_dir_all(journal.parent().expect("journal has a parent"))
+            .expect("run meta directory should be created");
+        std::fs::File::create(engine::journal_lock_path(&journal))
+            .expect("journal lock file should be created");
+        let record = |seq: u64| {
+            serde_json::json!({
+                "t": "run_started",
+                "seq": seq,
+                "ts": "2026-10-02T00:00:00Z",
+                "run_id": run_id,
+                "trace_id": api::trace_id_for_run(&run_id),
+                "span_id": api::span_id_for_seq(seq),
+                "generator": "test",
+                "generator_path": "test",
+                "contract_sha256": "abc",
+                "inputs": {},
+                "resource_hashes": [],
+                "schema_version": 1,
+            })
+            .to_string()
+        };
+        std::fs::write(&journal, format!("{}\n{}\n", record(41), record(42)))
+            .expect("durable journal fixture should be written");
+        let marker = shutdown_marker_body(41).await;
+        assert_idless_shutdown_frame(&marker, 42);
+        // The browser last saw real id 41. The id-less shutdown frame leaves
+        // the reconnection cursor there instead of moving it to 42.
+        let cursor = last_sse_id(&marker).unwrap_or(41);
+        assert_eq!(cursor, 41, "an id-less marker must not move the cursor");
+
+        // `history_events` exercises the real prepare_replay/replay_stream
+        // path used by the reconnecting SSE endpoint.
+        let (mut replay, _settled, last) = service
+            .history_events(&run_id, cursor)
             .await
-            .expect("dynamic marker must yield")
-            .expect("marker must serialize");
-        let text = format!("{event:?}");
+            .expect("replay from the preserved cursor should prepare");
+        let mut delivered = Vec::new();
+        while let Some(event) = futures_util::StreamExt::next(&mut replay).await {
+            delivered.push(event.seq);
+        }
+        assert_eq!(delivered, vec![42], "durable event 42 must be replayed");
+        assert_eq!(last, 42);
+
+        // Counterfactual for the old marker: a cursor advanced to 42 replays
+        // nothing, because the service only delivers seq > cursor.
+        let (mut skipped, _, _) = service
+            .history_events(&run_id, 42)
+            .await
+            .expect("advanced-cursor replay should prepare");
         assert!(
-            text.contains("42"),
-            "the dynamic marker must carry last+1 with a stable id, got: {text}"
+            futures_util::StreamExt::next(&mut skipped).await.is_none(),
+            "an advanced cursor would lose durable event 42"
         );
+        let _ = std::fs::remove_dir_all(&runs);
     }
 
     #[tokio::test]
