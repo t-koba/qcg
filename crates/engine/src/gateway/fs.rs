@@ -1521,23 +1521,32 @@ impl FsGateway {
         // mode silently; the commit-time re-check below still gates content.
         let preserved_mode = Self::existing_sanitized_mode(target);
         let outcome = files::apply_anchored_patch(&current, expected_base, &edits, limits)?;
-        // Commit-time re-check. The lock above only excludes writers inside
-        // this process, so a second qcg process or a direct workspace edit can
-        // still land between the read and the replace. Re-reading the leaf
-        // under the same exclusion refuses that instead of silently
-        // overwriting it. The residual window is the rename itself, which no
-        // portable primitive can close, so the base digest is what a caller
-        // re-checks after a failure.
-        self.require_unchanged_since(target, Some(&files::base_sha256(&current)))
+        self.commit_anchored_patch_under_guard(target, &current, &outcome, preserved_mode, &_guard)
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Commit the calculated patch only if its observed content still owns
+    /// the target. The held process-local guard excludes in-process writers;
+    /// this final read also refuses direct or cross-process edits before the
+    /// atomic replacement.
+    async fn commit_anchored_patch_under_guard(
+        &self,
+        target: &Utf8Path,
+        observed_text: &str,
+        outcome: &files::PatchOutcome,
+        preserved_mode: Option<u32>,
+        guard: &super::PatchPathsGuard,
+    ) -> Result<(), GatewayError> {
+        self.require_unchanged_since(target, Some(&files::base_sha256(observed_text)))
             .await?;
         self.write_file_atomic_with_mode_under_guard(
             target,
             outcome.new_text.as_bytes(),
             preserved_mode,
-            &_guard,
+            guard,
         )
-        .await?;
-        Ok(outcome)
+        .await
     }
 
     /// Sanitized mode of the existing target, if it is a regular file
@@ -2693,25 +2702,56 @@ mod unix_staging_tests {
             );
         };
 
-        std::fs::write(&target, "alpha\n").expect("seed should be written");
-        let seed = files::base_sha256("alpha\n");
+        let observed_text = "alpha\n";
+        std::fs::write(&target, observed_text).expect("seed should be written");
+        let seed = files::base_sha256(observed_text);
         gateway
             .require_unchanged_since(&target, Some(&seed))
             .await
             .expect("an unchanged file must pass");
 
+        let annotated = files::annotate(observed_text);
+        let limits = files::PatchLimits {
+            max_edits: 8,
+            max_patch_bytes: 4096,
+            max_result_bytes: 65536,
+        };
+        let outcome = files::apply_anchored_patch(
+            observed_text,
+            Some(&seed),
+            &[files::PatchEdit {
+                op: files::PatchOp::Replace,
+                anchor_line: annotated[0].line_no,
+                anchor_hash: annotated[0].hash.clone(),
+                lines: vec!["patched".into()],
+            }],
+            limits,
+        )
+        .expect("patch should be calculated from the observed bytes");
+        let preserved_mode = FsGateway::existing_sanitized_mode(&target);
+        let guard = super::super::lock_patch_paths(&[target.as_path()]).await;
+        // A direct writer does not use this process's guard. Simulate its edit
+        // after patch calculation and immediately before the production commit
+        // boundary; the re-check must reject without replacing these bytes.
         std::fs::write(&target, "foreign\n").expect("foreign write should land");
         mismatch(
             gateway
-                .require_unchanged_since(&target, Some(&seed))
+                .commit_anchored_patch_under_guard(
+                    &target,
+                    observed_text,
+                    &outcome,
+                    preserved_mode,
+                    &guard,
+                )
                 .await
-                .expect_err("a changed file must fail the re-check"),
+                .expect_err("commit must refuse foreign bytes after calculation"),
         );
         assert_eq!(
             std::fs::read_to_string(&target).expect("file should be readable"),
             "foreign\n",
-            "the re-check must not write anything itself"
+            "the commit re-check must not overwrite the foreign writer"
         );
+        drop(guard);
 
         // A target that disappeared after the observation is drift too, and an
         // absent target observed as absent still matches.
