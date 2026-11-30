@@ -816,8 +816,16 @@ mod tests {
             .lock()
             .expect("receiver counter lock should be available")
             .clone();
-        assert_eq!(seen.get("GET"), Some(&2), "GET must reach the receiver twice");
-        assert_eq!(seen.get("HEAD"), Some(&2), "HEAD must reach the receiver twice");
+        assert_eq!(
+            seen.get("GET"),
+            Some(&2),
+            "GET must reach the receiver twice"
+        );
+        assert_eq!(
+            seen.get("HEAD"),
+            Some(&2),
+            "HEAD must reach the receiver twice"
+        );
     }
 
     #[test]
