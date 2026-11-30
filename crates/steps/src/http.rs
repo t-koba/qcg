@@ -758,6 +758,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn safe_http_read_reexecutes_without_resend_cache() {
+        // H06: a safe read must cross the real package -> step -> gateway ->
+        // receiver path twice. Leaving side-effect permission at its default
+        // proves GET needs no approval, and the receiver count proves each
+        // execution re-issues the request instead of replaying a resend.
+        use super::*;
+        use crate::common::{json_test_helpers::Harness, test_helpers::package_node};
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        async fn count_request(State(count): State<Arc<Mutex<usize>>>) -> &'static str {
+            *count
+                .lock()
+                .expect("receiver counter lock should be available") += 1;
+            "ok"
+        }
+
+        let count = Arc::new(Mutex::new(0));
+        let app = axum::Router::new()
+            .route("/read", axum::routing::get(count_request))
+            .with_state(count.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener should have an address");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut harness = Harness::new("http-safe-read");
+        let node = package_node(
+            "safe-read",
+            "http",
+            &format!("url = \"http://{address}/read\""),
+        );
+        for execution in 1..=2 {
+            let outcome = HttpStep.execute(&mut harness.context(), &node).await;
+            assert!(
+                matches!(outcome, Ok(StepOutcome::Success { .. })),
+                "safe read execution {execution} should succeed without approval: {outcome:?}"
+            );
+        }
+        server.abort();
+        assert_eq!(
+            *count
+                .lock()
+                .expect("receiver counter lock should be available"),
+            2,
+            "the receiver must see exactly two requests, one per execution"
+        );
+    }
+
     #[test]
     fn explicit_idempotency_header_remains_bound_to_approval_details() {
         use super::http_approval_details;
