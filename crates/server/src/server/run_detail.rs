@@ -252,6 +252,44 @@ pub(crate) fn unsafe_generator_asset_path(path: &str) -> bool {
         || encoded.contains("%2f")
         || encoded.contains("%5c")
 }
+/// Serialize a run event for SSE. Only durable run events establish a
+/// browser reconnection cursor: transport markers can have a diagnostic seq
+/// from a different producer/cursor and must never rewrite Last-Event-ID.
+fn sse_event_for_run_event(event: &api::RunEvent) -> (Event, bool) {
+    let seq = event.seq;
+    let is_marker = matches!(
+        event.kind.as_str(),
+        "lagged" | api::STREAM_ERROR_KIND | api::SHUTDOWN_KIND
+    );
+    match serde_json::to_string(event) {
+        Ok(data) => {
+            let frame = Event::default().data(data);
+            (
+                if is_marker {
+                    frame
+                } else {
+                    frame.id(seq.to_string())
+                },
+                false,
+            )
+        }
+        Err(error) => {
+            tracing::error!(seq, %error, "closing SSE stream after an unserializable event");
+            let marker = serde_json::json!({
+                "seq": seq,
+                "kind": api::STREAM_ERROR_KIND,
+                "data": {"reason": "unserializable event"},
+            });
+            let data = serde_json::to_string(&marker)
+                .unwrap_or_else(|_| r#"{"kind":"stream_error"}"#.to_string());
+            (
+                Event::default().event(api::STREAM_ERROR_KIND).data(data),
+                true,
+            )
+        }
+    }
+}
+
 pub(crate) async fn run_events(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -287,28 +325,19 @@ pub(crate) async fn run_events(
         let terminal_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(terminal_seen));
         let terminal_for_history = terminal_flag.clone();
         let history_stream = history.map(move |event| {
-            let seq = event.seq;
-            if api::is_terminal_event_kind(&event.kind) || event.kind==api::STREAM_ERROR_KIND {terminal_for_history.store(true,std::sync::atomic::Ordering::Relaxed);}
-            else if matches!(event.kind.as_str(),"run_queued" | "run_started" | "run_resumed") {terminal_for_history.store(false,std::sync::atomic::Ordering::Relaxed);}
-            match serde_json::to_string(&event) {
-                Ok(data) => Ok(Event::default().id(seq.to_string()).data(data)),
-                Err(error) => {
-                    tracing::error!(seq, %error, "closing SSE stream after an unserializable event");
-                    let marker = serde_json::json!({
-                        "seq": seq,
-                        "kind": api::STREAM_ERROR_KIND,
-                        "data": {"reason": "unserializable event"},
-                    });
-                    let data = serde_json::to_string(&marker)
-                        .unwrap_or_else(|_| {
-                            r#"{"kind":"stream_error"}"#.to_string()
-                        });
-                    Ok(Event::default()
-                        .id(seq.to_string())
-                        .event(api::STREAM_ERROR_KIND)
-                        .data(data))
-                }
+            if api::is_terminal_event_kind(&event.kind) || event.kind == api::STREAM_ERROR_KIND {
+                terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if matches!(
+                event.kind.as_str(),
+                "run_queued" | "run_started" | "run_resumed"
+            ) {
+                terminal_for_history.store(false, std::sync::atomic::Ordering::Relaxed);
             }
+            let (frame, serialization_failed) = sse_event_for_run_event(&event);
+            if serialization_failed {
+                terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(frame)
         });
         let marker = shutdown_marker_stream_with_seq(
             shutdown.clone(),
@@ -367,33 +396,12 @@ pub(crate) async fn run_events(
                 terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             delivered_for_scan.store(event.seq, std::sync::atomic::Ordering::SeqCst);
-            match serde_json::to_string(&event) {
-                Ok(data) => std::future::ready(Some(Some(Ok(Event::default()
-                    .id(event.seq.to_string())
-                    .data(data))))),
-                Err(error) => {
-                    *done = true;
-                    terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::error!(
-                        seq = event.seq,
-                        %error,
-                        "closing SSE stream after an unserializable event"
-                    );
-                    // Failure-close marker so the client distinguishes a
-                    // truncated stream from a terminal outcome (E05).
-                    let marker = serde_json::json!({
-                        "seq": event.seq,
-                        "kind": api::STREAM_ERROR_KIND,
-                        "data": {"reason": "unserializable event"},
-                    });
-                    let data = serde_json::to_string(&marker)
-                        .unwrap_or_else(|_| r#"{"kind":"stream_error"}"#.to_string());
-                    std::future::ready(Some(Some(Ok(Event::default()
-                        .id(event.seq.to_string())
-                        .event(api::STREAM_ERROR_KIND)
-                        .data(data)))))
-                }
+            let (frame, serialization_failed) = sse_event_for_run_event(&event);
+            if serialization_failed {
+                *done = true;
+                terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            std::future::ready(Some(Some(Ok(frame))))
         })
         .filter_map(std::future::ready);
     // Shutdown marker: when the stream above ends via the shutdown token,
@@ -1563,7 +1571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_idless_shutdown_marker_keeps_replay_cursor_at_last_real_event() {
+    async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
         // E05 + E12: real marker bytes plus the real service replay path.
         // A durable run event 42 must survive a shutdown that followed real
         // event 41; advancing the cursor to the marker's diagnostic seq would
@@ -1607,15 +1615,74 @@ mod tests {
         };
         std::fs::write(&journal, format!("{}\n{}\n", record(41), record(42)))
             .expect("durable journal fixture should be written");
-        let marker = shutdown_marker_body(41).await;
-        assert_idless_shutdown_frame(&marker, 42);
+        let shutdown_marker = shutdown_marker_body(41).await;
+        assert_idless_shutdown_frame(&shutdown_marker, 42);
         // The browser last saw real id 41. The id-less shutdown frame leaves
         // the reconnection cursor there instead of moving it to 42.
-        let cursor = last_sse_id(&marker).unwrap_or(41);
-        assert_eq!(cursor, 41, "an id-less marker must not move the cursor");
+        let shutdown_cursor = last_sse_id(&shutdown_marker).unwrap_or(41);
+        assert_eq!(shutdown_cursor, 41);
+
+        // Serialize the handler's production event conversion through axum's
+        // SSE encoder. Model a shared-poller failure marker whose producer
+        // seq (7) is behind the subscriber's real history cursor (41);
+        // lagged and stream_error markers stay visible but cannot write ids.
+        let (mut prior_history, _, _) = service
+            .history_events(&run_id, 40)
+            .await
+            .expect("history before the real event should prepare");
+        let real_event = prior_history
+            .next()
+            .await
+            .expect("real event 41 should be available");
+        assert_eq!(real_event.seq, 41);
+        let lagged = api::RunEvent::lagged(&run_id, 41);
+        let stream_error = api::RunEvent {
+            seq: 7,
+            ts: "2026-10-02T00:00:00Z".into(),
+            run_id: run_id.clone(),
+            trace_id: api::trace_id_for_run(&run_id),
+            span_id: api::span_id_for_seq(7),
+            parent_span_id: None,
+            path: None,
+            kind: api::STREAM_ERROR_KIND.into(),
+            data: api::RunEventData::Unknown(serde_json::json!({"reason": "poller failure"})),
+        };
+        let frames = [
+            sse_event_for_run_event(&real_event).0,
+            sse_event_for_run_event(&lagged).0,
+            sse_event_for_run_event(&stream_error).0,
+        ]
+        .into_iter()
+        .map(Ok::<_, std::convert::Infallible>);
+        let response = Sse::new(futures_util::stream::iter(frames)).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("event frames should serialize");
+        let body = String::from_utf8(bytes.to_vec()).expect("SSE bytes must be UTF-8");
+        let frames: Vec<&str> = body
+            .split("\n\n")
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        assert_eq!(
+            frames.len(),
+            3,
+            "real and marker frames must remain visible: {body}"
+        );
+        assert!(frames[0].lines().any(|line| line == "id: 41"));
+        for frame in &frames[1..] {
+            assert!(
+                !frame.lines().any(|line| line.starts_with("id:")),
+                "transport markers must not set a reconnect cursor: {frame}"
+            );
+        }
+        assert!(frames[1].contains(r#""kind":"lagged""#));
+        assert!(frames[2].contains(r#""seq":7"#));
+        assert_eq!(last_sse_id(&body), Some(41));
 
         // `history_events` exercises the real prepare_replay/replay_stream
         // path used by the reconnecting SSE endpoint.
+        let cursor = last_sse_id(&body).expect("real event must establish the cursor");
+        assert_eq!(cursor, shutdown_cursor);
         let (mut replay, _settled, last) = service
             .history_events(&run_id, cursor)
             .await
@@ -1627,8 +1694,9 @@ mod tests {
         assert_eq!(delivered, vec![42], "durable event 42 must be replayed");
         assert_eq!(last, 42);
 
-        // Counterfactual for the old marker: a cursor advanced to 42 replays
-        // nothing, because the service only delivers seq > cursor.
+        // Counterfactuals establish why marker IDs are unsafe: advancing to
+        // shutdown's diagnostic seq 42 skips the next event, while adopting
+        // the lagging failure seq 7 replays event 41 that was already seen.
         let (mut skipped, _, _) = service
             .history_events(&run_id, 42)
             .await
@@ -1637,6 +1705,15 @@ mod tests {
             futures_util::StreamExt::next(&mut skipped).await.is_none(),
             "an advanced cursor would lose durable event 42"
         );
+        let (mut repeated, _, _) = service
+            .history_events(&run_id, 7)
+            .await
+            .expect("rewound-cursor replay should prepare");
+        let mut repeated_seqs = Vec::new();
+        while let Some(event) = futures_util::StreamExt::next(&mut repeated).await {
+            repeated_seqs.push(event.seq);
+        }
+        assert_eq!(repeated_seqs, vec![41, 42]);
         let _ = std::fs::remove_dir_all(&runs);
     }
 
