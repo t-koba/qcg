@@ -681,6 +681,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_receiver_key_suppresses_only_http_fallback() {
+        use super::fallback_http_idempotency_key;
+        assert_eq!(
+            fallback_http_idempotency_key("POST", true, "run-local-operation"),
+            None,
+            "the explicit header is sent as-is and qcg must not add a fallback"
+        );
+        assert_eq!(
+            fallback_http_idempotency_key("POST", false, "run-local-operation"),
+            Some("run-local-operation".to_string()),
+            "absent explicit header keeps the existing operation-id fallback"
+        );
+        assert_eq!(fallback_http_idempotency_key("GET", false, "unused"), None);
+        assert_eq!(fallback_http_idempotency_key("HEAD", true, "unused"), None);
+    }
+
     #[tokio::test]
     async fn declared_idempotency_header_reaches_receiver_without_fallback() {
         // H05: drive the real package -> step -> gateway -> receiver path.
