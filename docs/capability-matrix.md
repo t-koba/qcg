@@ -44,7 +44,7 @@ behind (ADR 0001: no inert promises).
 | F15 | No-follow reads reject FIFOs without waiting for a writer (Unix) | `nofollow_read_refuses_fifo_without_waiting_for_a_writer` |
 | F16 | Local catalog and cache reads reject oversized files with visible errors | `oversized_local_catalog_and_cache_fail_with_visible_errors` |
 | F17 | Fork execution uses its admission snapshot; ordinary start/resume read once | `fork_snapshot_derivations_work_after_journal_removal` |
-| F18 | Artifact reopens keep the verified device/inode and manifest hash; same-path replacement or swapped parents fail closed | `bundle_artifact_changes_after_preparation_abort_archive` `dedicated_zip_same_length_mutation_after_preflight_aborts_archive` `artifact_parent_swap_never_reads_outside_sentinel` |
+| F19 | Artifact reopens keep the verified device/inode and manifest hash; same-path replacement or swapped parents fail closed | `bundle_artifact_changes_after_preparation_abort_archive` `dedicated_zip_same_length_mutation_after_preflight_aborts_archive` `artifact_parent_swap_never_reads_outside_sentinel` |
 | F06a | Concurrent same-file patches fail closed on base drift | `concurrent_same_file_patches_fail_closed_on_base_drift` |
 | F06b | Commit-time recheck refuses a foreign writer | `commit_time_recheck_refuses_a_foreign_writer` |
 | H03 | Conditional snapshots use exact-body ETags; matching If-None-Match (including `*` and weak comma-separated lists) returns 304 and malformed validators fail closed with 400 | `body_etag_is_the_exact_body_digest` `conditional_json_handles_lists_and_weak_comparison` `conditional_json_star_matches_any_existing_snapshot` |
