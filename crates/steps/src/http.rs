@@ -681,21 +681,64 @@ mod tests {
         );
     }
 
-    #[test]
-    fn explicit_receiver_key_suppresses_only_http_fallback() {
-        use super::fallback_http_idempotency_key;
-        assert_eq!(
-            fallback_http_idempotency_key("POST", true, "run-local-operation"),
-            None,
-            "the explicit header is sent as-is and qcg must not add a fallback"
+    #[tokio::test]
+    async fn declared_idempotency_header_reaches_receiver_without_fallback() {
+        // H05: drive the real package -> step -> gateway -> receiver path.
+        // A helper-only assertion cannot catch a gateway handoff that drops
+        // or rewrites the declared key, or adds a second fallback value.
+        use super::*;
+        use crate::common::{json_test_helpers::Harness, test_helpers::package_node};
+        use axum::extract::State;
+        use std::sync::{Arc, Mutex};
+
+        async fn record_key(
+            State(seen): State<Arc<Mutex<Vec<String>>>>,
+            headers: axum::http::HeaderMap,
+        ) -> &'static str {
+            for (name, value) in headers.iter() {
+                if name.as_str().eq_ignore_ascii_case("Idempotency-Key") {
+                    seen.lock()
+                        .expect("recorder lock should be available")
+                        .push(value.to_str().expect("header value should be UTF-8").into());
+                }
+            }
+            "ok"
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/apply", axum::routing::post(record_key))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("listener should have an address");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut harness = Harness::new("http-declared-idempotency");
+        harness.run.contract.manifest.permissions.side_effects = contract::SideEffects::Allowed;
+        let node = package_node(
+            "declared-idempotency",
+            "http",
+            &format!(
+                "url = \"http://{address}/apply\"\nmethod = \"POST\"\n[params.headers]\n\"Idempotency-Key\" = \"receiver-business-key\""
+            ),
+        );
+        let outcome = HttpStep.execute(&mut harness.context(), &node).await;
+        server.abort();
+        assert!(
+            matches!(outcome, Ok(StepOutcome::Success { .. })),
+            "the declared-key POST should succeed: {outcome:?}"
         );
         assert_eq!(
-            fallback_http_idempotency_key("POST", false, "run-local-operation"),
-            Some("run-local-operation".to_string()),
-            "absent explicit header keeps the existing operation-id fallback"
+            seen.lock()
+                .expect("recorder lock should be available")
+                .as_slice(),
+            ["receiver-business-key"],
+            "the receiver must see the declared key exactly once"
         );
-        assert_eq!(fallback_http_idempotency_key("GET", false, "unused"), None);
-        assert_eq!(fallback_http_idempotency_key("HEAD", true, "unused"), None);
     }
 
     #[test]

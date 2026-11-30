@@ -1101,35 +1101,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_idempotency_header_is_sent_once_without_fallback() {
-        let (port, server) =
-            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into())
-                .await;
-        let mut request = request("POST", format!("http://127.0.0.1:{port}/apply"), None);
-        request
-            .headers
-            .insert("Idempotency-Key".into(), "receiver-business-key".into());
-        request.follow_redirects = false;
-        // HttpStep suppresses its operation-id fallback when this declared
-        // header is present; verify the gateway sends its one caller value.
-        request.idempotency_key = None;
-        gateway()
-            .request(request)
-            .await
-            .expect("local gateway request should succeed");
-        let (head, _) = server.await.expect("local server should finish");
-        let keys = head
-            .lines()
-            .filter_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("Idempotency-Key")
-                    .then_some(value.trim())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(keys, ["receiver-business-key"]);
-    }
-
-    #[tokio::test]
     async fn side_effect_redirects_are_returned_never_replayed() {
         // D02: the POST reached the first server and applied its effect,
         // then a 307 pointed at a second host. Replaying the POST at the
