@@ -129,7 +129,7 @@ required = true
 
     #[test]
     fn artifact_open_rejects_trailing_and_empty_components() {
-        let workspace = temp_workspace();
+        let workspace = temp_workspace().join(format!("artifact-open-{}", uuid::Uuid::now_v7()));
         let _ = std::fs::remove_dir_all(&workspace);
         std::fs::create_dir_all(workspace.join("reports")).expect("workspace");
         std::fs::write(workspace.join("reports/result.txt"), b"ok").expect("artifact");
