@@ -248,6 +248,36 @@ function redirectResponse(location) {
   const text = await client2.runEvents("x");
   check("G05-02 absolute-base redirect follows", seen.length === 2, seen.join(" | "));
 }
+// G05-02: the browser runtime's location supplies the base for relative
+// request URLs when no absolute baseUrl is configured.
+{
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: { href: "https://browser.test/app/index.html" },
+  });
+  try {
+    const seen = [];
+    const mock = async (url) => {
+      seen.push(String(url));
+      if (seen.length === 1) return redirectResponse("/api/runs/y");
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const client = new QcgClient({ baseUrl: "", fetch: mock });
+    const body = await client.runEvents("x");
+    check("G05-02 browser starts with relative request", seen[0] === "/api/runs/x/events", seen.join(" | "));
+    check(
+      "G05-02 browser location resolves relative redirect",
+      seen[1] === "https://browser.test/api/runs/y",
+      seen.join(" | "),
+    );
+    check("G05-02 browser redirect body", typeof body === "string" && body.includes("ok"), String(body));
+  } finally {
+    if (previousLocation) Object.defineProperty(globalThis, "location", previousLocation);
+    else delete globalThis.location;
+  }
+}
+
 // G05-02b: browser opaque-redirect (status 0, no Location) never loops:
 // it surfaces finitely as an HTTP error.
 {
