@@ -128,23 +128,35 @@ required = true
     }
 
     #[test]
-    fn resolve_artifact_path_rejects_trailing_and_empty_components() {
+    fn artifact_open_rejects_trailing_and_empty_components() {
         let workspace = temp_workspace();
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(workspace.join("reports")).expect("workspace");
+        std::fs::write(workspace.join("reports/result.txt"), b"ok").expect("artifact");
+
+        let control = crate::gateway::open_artifact_file(&workspace, "reports/result.txt")
+            .expect("a canonical artifact path must open in the production path");
+        assert!(
+            control.metadata().expect("control metadata").is_file(),
+            "the control must be a regular file"
+        );
+        drop(control);
+
         for path in [
             "reports/",
             "reports//result.txt",
             "reports/./result.txt",
             "/absolute/",
         ] {
-            assert!(
-                resolve_artifact_path(&workspace, path).is_err(),
-                "`{path}` must be refused before any no-follow open"
-            );
-            assert!(
-                validate_relative_artifact_path(path, false).is_err(),
-                "`{path}` must fail the shared artifact path validator"
+            let error = crate::gateway::open_artifact_file(&workspace, path)
+                .expect_err("malformed artifact path must be refused by the production open");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "`{path}` must fail path validation, not lookup or file type: {error}"
             );
         }
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]
