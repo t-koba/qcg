@@ -3046,10 +3046,9 @@ mod unix_staging_tests {
 
     #[tokio::test]
     async fn g02_delete_recreate_keeps_presence_expectation() {
-        // G02-03: deletions participate in the same exclusion, so a patch
-        // that observed "present" cannot silently commit over a concurrent
-        // delete (it fails on the absent re-check), and a patch that
-        // observed "absent" still matches after the window.
+        // G02-03: the production guarded commit must refuse both deletion and
+        // recreation after the patch outcome was calculated, preserving the
+        // intervening filesystem state rather than committing stale content.
         use super::*;
         use contract::Permissions;
         let base = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
@@ -3064,51 +3063,93 @@ mod unix_staging_tests {
         permissions.fs_write.push("workspace".into());
         permissions.fs_read.push("workspace".into());
         let gateway = FsGateway::new(workspace.clone(), &permissions);
-        std::fs::write(workspace.join("notes.txt"), "alpha\n").expect("seed");
+        let observed_text = "alpha\n";
+        std::fs::write(workspace.join("notes.txt"), observed_text).expect("seed");
         let target = gateway.resolve_write("notes.txt").expect("target");
-        // Observe present, delete underneath, then require-present must fail.
         let observed = gateway
             .observe_patch_state(&target)
             .await
             .expect("observe should succeed");
-        assert!(observed.is_some());
-        gateway
-            .remove_file_resolved(&target)
-            .await
-            .expect("delete should succeed");
-        let error = gateway
-            .require_unchanged_since(&target, observed.as_deref())
-            .await
-            .expect_err("a deleted target must fail the present re-check");
-        assert!(
-            matches!(
-                error,
-                GatewayError::AnchoredPatch(files::AnchoredPatchError::BaseMismatch { .. })
-            ),
-            "delete must surface as base drift, got: {error:?}"
+        let observed_digest = observed.expect("the seeded file must be present");
+        let annotated = files::annotate(observed_text);
+        let limits = files::PatchLimits {
+            max_edits: 8,
+            max_patch_bytes: 4096,
+            max_result_bytes: 65536,
+        };
+        let outcome = files::apply_anchored_patch(
+            observed_text,
+            Some(&observed_digest),
+            &[files::PatchEdit {
+                op: files::PatchOp::Replace,
+                anchor_line: annotated[0].line_no,
+                anchor_hash: annotated[0].hash.clone(),
+                lines: vec!["patched".into()],
+            }],
+            limits,
+        )
+        .expect("patch should be calculated from the observed bytes");
+        let preserved_mode = FsGateway::existing_sanitized_mode(&target);
+        let guard = super::super::lock_patch_paths(&[target.as_path()]).await;
+        let mismatch = |error: GatewayError| {
+            assert!(
+                matches!(
+                    error,
+                    GatewayError::AnchoredPatch(files::AnchoredPatchError::BaseMismatch { .. })
+                ),
+                "presence drift must surface as base mismatch, got: {error:?}"
+            );
+        };
+
+        // Model a delete immediately before the production commit boundary.
+        std::fs::remove_file(&target).expect("concurrent delete should succeed");
+        mismatch(
+            gateway
+                .commit_anchored_patch_under_guard(
+                    &target,
+                    observed_text,
+                    &outcome,
+                    preserved_mode,
+                    &guard,
+                )
+                .await
+                .expect_err("a deleted target must refuse stale patch commit"),
         );
-        // Absent-observed still matches absent.
-        gateway
-            .require_unchanged_since(&target, None)
+        assert!(!target.exists(), "commit must not recreate a deleted file");
+
+        // An absent observation is also invalidated by a later create. A
+        // created file cannot be patched from an empty base, so verify the
+        // production presence re-check directly for this unsupported outcome.
+        let absent = gateway
+            .observe_patch_state(&target)
             .await
-            .expect("absent observed as absent must pass");
-        // Absent-observed plus a concurrent create must fail: the file the
-        // patch assumed missing is now present.
-        gateway
-            .write_file_atomic(&target, b"created\n")
-            .await
-            .expect("concurrent create should succeed");
-        let error = gateway
-            .require_unchanged_since(&target, None)
-            .await
-            .expect_err("a created target must fail the absent re-check");
-        assert!(
-            matches!(
-                error,
-                GatewayError::AnchoredPatch(files::AnchoredPatchError::BaseMismatch { .. })
-            ),
-            "create must surface as base drift, got: {error:?}"
+            .expect("absent target should be observable");
+        assert!(absent.is_none(), "deleted target must be observed absent");
+        std::fs::write(&target, "recreated\n").expect("concurrent recreate should succeed");
+        mismatch(
+            gateway
+                .commit_anchored_patch_under_guard(
+                    &target,
+                    observed_text,
+                    &outcome,
+                    preserved_mode,
+                    &guard,
+                )
+                .await
+                .expect_err("a recreated target must refuse stale patch commit"),
         );
+        mismatch(
+            gateway
+                .require_unchanged_since(&target, absent.as_deref())
+                .await
+                .expect_err("a created target must fail the absent re-check"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("recreated file should remain readable"),
+            "recreated\n",
+            "stale patch commits must preserve the intervening recreate"
+        );
+        drop(guard);
     }
 
     #[tokio::test]
