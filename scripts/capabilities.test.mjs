@@ -192,6 +192,22 @@ test("script-backed capability rows register assertions and CI gates", () => {
       () => verify(matrix, listing, "linux", new Set(), root),
       /Python capability assertion is not registered/,
     );
+    writeFileSync(
+      python,
+      'def test_immediate():\n    pass\nif __name__ == "__main__":\n    if False:\n        test_immediate()\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /Python capability assertion is not registered/,
+    );
+    writeFileSync(
+      python,
+      'if False:\n    def test_immediate():\n        pass\nif __name__ == "__main__":\n    test_immediate()\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /Python capability assertion is not registered/,
+    );
     writeFileSync(python, pythonSource);
     writeFileSync(
       redirect,

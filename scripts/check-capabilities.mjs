@@ -155,45 +155,31 @@ def is_main_guard(test):
         and test.comparators[0].value == "__main__"
     )
 
-# Module-level branches share globals; nested functions and classes do not.
-def module_functions(node):
-    if isinstance(node, ast.FunctionDef):
-        yield node
-        return
-    if isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-        return
-    for child in ast.iter_child_nodes(node):
-        yield from module_functions(child)
-
-# Ignore calls inside a deferred function body.
-def call_lines(node):
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        return
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == marker
-    ):
-        yield node.lineno
-    for child in ast.iter_child_nodes(node):
-        yield from call_lines(child)
-
+# Only direct module or main-guard definitions and direct main-body calls count.
 definitions = [
-    function.lineno
-    for statement in module.body
-    for function in module_functions(statement)
-    if function.name == marker
+    node.lineno
+    for node in module.body
+    if isinstance(node, ast.FunctionDef) and node.name == marker
 ]
+definitions.extend(
+    node.lineno
+    for guard in module.body
+    if isinstance(guard, ast.If) and is_main_guard(guard.test)
+    for node in guard.body
+    if isinstance(node, ast.FunctionDef) and node.name == marker
+)
 called = any(
-    isinstance(statement, ast.If)
-    and is_main_guard(statement.test)
+    isinstance(guard, ast.If)
+    and is_main_guard(guard.test)
     and any(
-        definition < call
-        for body in statement.body
-        for call in call_lines(body)
-        for definition in definitions
+        isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Call)
+        and isinstance(statement.value.func, ast.Name)
+        and statement.value.func.id == marker
+        and any(definition < statement.lineno for definition in definitions)
+        for statement in guard.body
     )
-    for statement in module.body
+    for guard in module.body
 )
 sys.exit(0 if called else 1)
 `;
