@@ -81,6 +81,18 @@ mod unix_only {
 `;
   assert.deepEqual([...unixGatedInFile(source)], ["after_long_raw_string"]);
 });
+test("unix-gated scan strips nested comments without losing line boundaries", () => {
+  const source = `fn portable() {} /* prefix
+    /* nested } */
+    still outer */#[cfg(unix)]
+mod unix_only {
+    fn helper() { /* outer /* inner } */ still outer } */ }
+    #[test]
+    fn after_nested_comment() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)], ["after_nested_comment"]);
+});
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);

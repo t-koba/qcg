@@ -37,9 +37,20 @@ function stripRustNoise(source) {
     if (c === "/" && source[i + 1] === "/") {
       while (i < n && source[i] !== "\n") i++;
     } else if (c === "/" && source[i + 1] === "*") {
+      let depth = 1;
       i += 2;
-      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i++;
-      i += 2;
+      while (i < n && depth > 0) {
+        if (source.startsWith("/*", i)) {
+          depth++;
+          i += 2;
+        } else if (source.startsWith("*/", i)) {
+          depth--;
+          i += 2;
+        } else {
+          if (source[i] === "\n" || source[i] === "\r") out += source[i];
+          i++;
+        }
+      }
     } else if (c === "r") {
       let quote = i + 1;
       while (source[quote] === "#") quote++;
