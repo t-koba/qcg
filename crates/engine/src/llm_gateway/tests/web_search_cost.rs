@@ -886,7 +886,7 @@ retry_attempts = 1
                 }
             };
             socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
             let mut reader = BufReader::new(&mut socket);
             let mut length = None;
