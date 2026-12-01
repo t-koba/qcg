@@ -722,6 +722,10 @@ type QcgModel72 = 'timed_out' | 'network' | 'empty_response' | 'invalid_response
  */
 type QcgModel73 = {
     /**
+     * Acknowledged segment of an open Anthropic Messages turn, reusable before the step finishes.
+     */
+    anthropic_continuation?: boolean | null;
+    /**
      * SHA-256 of the stored response; the sidecar is named after it.
      */
     memo_ref: string;
@@ -887,6 +891,10 @@ type QcgModel90 = 'search' | 'open_page' | 'find_in_page';
  */
 type QcgModel91 = {
     action: QcgModel90;
+    /**
+     * Provider-reported hosted tool error, independent of billing.
+     */
+    error_code?: string | null;
     /**
      * The provider's identifier for the call, when it reports one.
      */
