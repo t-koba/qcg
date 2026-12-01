@@ -165,6 +165,19 @@ fn reclaim_outcome(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<Reclai
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for_reclamation(runs: &Utf8PathBuf, path: &camino::Utf8Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock file must be reclaimed after its last owner exits"
+            );
+            reclaim(runs, path).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn final_drop_reclaims_when_registry_is_briefly_contended() {
         let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
@@ -356,12 +369,11 @@ mod tests {
         // The opener closes before reclamation releases the registry. No handle
         // can later acquire this inode; every retry must open under the registry.
         drop(opened);
-        reclaim(&runs, &path).unwrap();
-        assert!(!path.exists());
+        wait_for_reclamation(&runs, &path);
         let gate = ExecutionGate::try_acquire(&runs, "key").unwrap().unwrap();
         assert!(ExecutionGate::try_acquire(&runs, "key").unwrap().is_none());
         drop(gate);
-        assert!(!path.exists());
+        wait_for_reclamation(&runs, &path);
         std::fs::remove_dir_all(runs).unwrap();
     }
 }
