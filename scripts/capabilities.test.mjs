@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { Script } from "node:vm";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -298,6 +299,35 @@ const complete = pythonImmediate + pythonSplits + redirectCheck;
 
 test("the SDK gate accepts complete passing observations and extra checks", () => {
   assert.equal(verifyObservedMarkers(scriptMatrix, complete + observation(redirectPath, "G05-01b other")), 3);
+});
+
+test("the SDK gate observes formatted JavaScript assertions only when reached", () => {
+  const execute = (body) => {
+    const source = [
+      "const results = [];",
+      "function check(name, condition) {",
+      "  if (!condition) throw new Error(name);",
+      "  results.push(name);",
+      "}",
+      body,
+      `results
+  .map((name) => JSON.stringify({ path: ${JSON.stringify(redirectPath)}, name }))
+  .join("\\n") + (results.length ? "\\n" : "");`,
+    ].join("\n");
+    return new Script(source).runInNewContext();
+  };
+  const formatted = execute(
+    'check /* explain this redirect assertion */ ("G05-01 self-loop", true);',
+  );
+  assert.equal(verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + formatted), 3);
+
+  const unreachable = execute(
+    'if (false) check /* explain this redirect assertion */ ("G05-01 self-loop", true);',
+  );
+  assert.throws(
+    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + unreachable),
+    /not observed at runtime: scripts\/sdk-behavior\/test_sse_redirect\.mjs::G05-01$/,
+  );
 });
 
 test("the SDK gate requires each marker on its matrix path", () => {
