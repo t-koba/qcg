@@ -2238,6 +2238,13 @@
         "additionalProperties": false,
         "description": "A model response kept beside the journal so a continuation can serve it,\nor one served from the parent run (`reused_from`) instead of a provider call.",
         "properties": {
+          "anthropic_continuation": {
+            "description": "Acknowledged segment of an open Anthropic Messages turn, reusable before the step finishes.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "memo_ref": {
             "description": "SHA-256 of the stored response; the sidecar is named after it.",
             "type": "string"
@@ -2659,6 +2666,13 @@
           "action": {
             "$ref": "#/components/schemas/ProviderSearchAction",
             "default": "search"
+          },
+          "error_code": {
+            "description": "Provider-reported hosted tool error, independent of billing.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "default": null,

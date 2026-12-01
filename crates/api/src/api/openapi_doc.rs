@@ -273,6 +273,8 @@ pub fn run_event_reference_markdown() -> String {
             markdown.push_str(
                 "; optional: `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
             );
+        } else if event == "llm_memo" {
+            markdown.push_str("; optional: `anthropic_continuation`, `reused_from`");
         } else if matches!(event, "run_started" | "run_resumed") {
             markdown.push_str("; optional: `step_budget_baseline` (`version`, `used`, `charged`)");
         }
