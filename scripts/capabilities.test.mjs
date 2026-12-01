@@ -181,6 +181,11 @@ test("script-backed capability rows register assertions and CI gates", () => {
     writeFileSync(python, pythonSource);
     writeFileSync(
       python,
+      'if __name__ == "__main__":\n    def test_immediate():\n        pass\n    test_immediate()\n',
+    );
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(
+      python,
       'def outer():\n    def test_immediate():\n        pass\nif __name__ == "__main__":\n    test_immediate()\n',
     );
     assert.throws(
