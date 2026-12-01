@@ -226,7 +226,20 @@ const javaScriptRegexPrefixKeywords = new Set([
 
 const javaScriptRegexAsiPrefixKeywords = new Set(["break", "continue", "debugger"]);
 const javaScriptRegexAsiLabelKeywords = new Set(["break", "continue"]);
-const javaScriptControlHeadKeywords = new Set(["if", "while", "for"]);
+const javaScriptControlHeadKeywords = new Set(["catch", "for", "if", "switch", "while", "with"]);
+const javaScriptBlockPrefixKeywords = new Set(["catch", "do", "else", "finally", "try"]);
+const javaScriptDeclarationPrefixKeywords = new Set(["export", "default", "async"]);
+
+function isJavaScriptStatementStart(previous, contexts) {
+  const parent = contexts.at(-1);
+  if (
+    !(parent === undefined || parent === "block" || parent === "body" || parent === "switch-block")
+  ) return false;
+  if (!previous) return true;
+  if (previous.value === "{" || previous.value === ";") return true;
+  if (previous.beforeStatement) return true;
+  return false;
+}
 
 function isJavaScriptLineTerminator(c) {
   return c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
@@ -239,15 +252,17 @@ function skipJavaScriptLineComment(source, start) {
 }
 
 function javaScriptWordToken(value, previous, lineTerminatorBefore) {
-  const property = previous?.value === "." || previous?.value === "#";
+  const property = [".", "?.", "#"].includes(previous?.value);
   return {
     type: "word",
     value,
     regexPrefix: !property && javaScriptRegexPrefixKeywords.has(value),
+    beforeStatement: !property && javaScriptBlockPrefixKeywords.has(value),
     controlHead: !property && (
       javaScriptControlHeadKeywords.has(value) ||
       (value === "await" && previous?.value === "for" && previous.controlHead)
     ),
+    switchHead: !property && value === "switch",
     asiRegexPrefix: !property && (
       javaScriptRegexAsiPrefixKeywords.has(value) ||
       (!lineTerminatorBefore && previous?.type === "word" && previous.asiRegexPrefix === true &&
@@ -256,14 +271,80 @@ function javaScriptWordToken(value, previous, lineTerminatorBefore) {
   };
 }
 
-function javaScriptPunctuationToken(source, start, previous, parentheses) {
+function javaScriptPunctuationToken(source, start, previous, contexts, declState, switchCase) {
   const pair = source.slice(start, start + 2);
   // A spread operator can precede a keyword expression, unlike a property dot.
   const value = source.startsWith("...", start) ? "..." :
-    pair === "++" || pair === "--" ? pair : source[start];
-  // Only a control head's matching ')' can introduce a statement body.
-  if (value === "(") parentheses.push(previous?.controlHead === true);
-  return { type: "punctuation", value, closesControlHead: value === ")" && parentheses.pop() === true };
+    ["++", "--", "=>", "??", "?."].includes(pair) ? pair : source[start];
+  const token = { type: "punctuation", value };
+  switch (value) {
+    case "(":
+      contexts.push(previous?.switchHead ? "switch-head" : previous?.controlHead ? "control-head" : "(");
+      break;
+    case "[": contexts.push("["); break;
+    case ")": {
+      const context = contexts.pop();
+      token.beforeStatement = context === "control-head" || context === "switch-head";
+      token.opensSwitch = context === "switch-head";
+      break;
+    }
+    case "]": contexts.pop(); break;
+    case "?":
+      if (
+        switchCase.pending &&
+        contexts.length === switchCase.pending.depth &&
+        !source.startsWith("?.", start) &&
+        !source.startsWith("??", start)
+      ) switchCase.pending.conditionals++;
+      break;
+    case ":":
+      if (switchCase.pending && contexts.length === switchCase.pending.depth) {
+        if (switchCase.pending.conditionals > 0) switchCase.pending.conditionals--;
+        else {
+          token.beforeStatement = true;
+          switchCase.pending = null;
+        }
+      } else {
+        token.beforeStatement = previous?.statementStart === true;
+      }
+      break;
+    case "{": {
+      if (previous?.opensSwitch) {
+        contexts.push("switch-block");
+        break;
+      }
+      if (
+        declState?.pending &&
+        declState.pending.depth === contexts.length &&
+        (declState.pending.kind === "class" ||
+          (declState.pending.kind === "function" && previous?.value === ")"))
+      ) {
+        // Function and class declaration bodies close a statement, so a
+        // following slash starts a regex. Expression bodies stay division.
+        contexts.push("block");
+        declState.pending = null;
+        break;
+      }
+      const parent = contexts.at(-1);
+      const inStatements =
+        parent === undefined || parent === "block" || parent === "body" || parent === "switch-block";
+      if (previous?.beforeStatement ||
+          (inStatements && (!previous || previous.value === "{" || previous.value === ";"))) {
+        contexts.push("block");
+      } else {
+        // Function/arrow bodies contain statements, but can close an expression.
+        contexts.push(previous?.value === ")" || previous?.value === "=>" ? "body" : "object");
+      }
+      break;
+    }
+    case "}": {
+      const context = contexts.pop();
+      token.beforeStatement = context === "block" || context === "switch-block";
+      token.closesTemplateExpression = context === "template";
+      break;
+    }
+  }
+  return token;
 }
 
 function canStartJavaScriptRegex(previous, lineTerminatorBefore = false) {
@@ -272,7 +353,7 @@ function canStartJavaScriptRegex(previous, lineTerminatorBefore = false) {
   if (previous.type === "word")
     return previous.regexPrefix ||
       (lineTerminatorBefore && previous.asiRegexPrefix === true);
-  return previous.closesControlHead || !["}", "]", ")", "++", "--"].includes(previous.value);
+  return previous.beforeStatement || !["}", "]", ")", "++", "--"].includes(previous.value);
 }
 
 function skipJavaScriptRegex(source, start) {
@@ -291,9 +372,11 @@ function skipJavaScriptRegex(source, start) {
   return start + 1;
 }
 
-function skipJavaScriptTemplateExpression(source, start) {
-  let depth = 1;
-  const parentheses = [];
+// Scan to a matching template substitution brace, or to the first registered marker.
+function scanJavaScript(source, start, marker = null) {
+  const contexts = marker === null ? ["template"] : [];
+  const declState = { pending: null };
+  const switchCase = { pending: null };
   let previous = null;
   let lineTerminatorBefore = false;
   for (let i = start; i < source.length; ) {
@@ -318,49 +401,68 @@ function skipJavaScriptTemplateExpression(source, start) {
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
       previous = { type: "value" };
-      lineTerminatorBefore = false;
     } else if (c === "`") {
       i = skipJavaScriptTemplate(source, i);
       previous = { type: "value" };
-      lineTerminatorBefore = false;
     } else if (c === "/" && canStartJavaScriptRegex(previous, lineTerminatorBefore)) {
       const end = skipJavaScriptRegex(source, i);
-      if (end > i + 1) {
-        i = end;
-        previous = { type: "value" };
-      } else {
-        i++;
-        previous = { type: "punctuation", value: "/" };
-      }
-      lineTerminatorBefore = false;
+      previous = end > i + 1 ? { type: "value" } : { type: "punctuation", value: "/" };
+      i = end;
     } else if (/[A-Za-z_$]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = javaScriptWordToken(source.slice(i, end), previous, lineTerminatorBefore);
+      const word = source.slice(i, end);
+      if (marker !== null && word === "check") {
+        const lineStart = source.lastIndexOf("\n", i - 1) + 1;
+        if (source.slice(lineStart, i).trim() === "" && javaScriptCallHasMarker(source, i, marker))
+          return i;
+      }
+      const oldPrevious = previous;
+      const statementStart = isJavaScriptStatementStart(oldPrevious, contexts);
+      const isProperty = [".", "?.", "#"].includes(oldPrevious?.value);
+      previous = javaScriptWordToken(word, oldPrevious, lineTerminatorBefore);
+      if (!isProperty && contexts.at(-1) === "switch-block" && (word === "case" || word === "default"))
+        switchCase.pending = { depth: contexts.length, conditionals: 0 };
+      previous.statementStart = statementStart;
+      if (
+        !isProperty &&
+        javaScriptDeclarationPrefixKeywords.has(word) &&
+        (statementStart || oldPrevious?.declPrefix)
+      ) {
+        previous.declPrefix = true;
+      }
+      if (
+        !isProperty &&
+        (word === "function" || word === "class") &&
+        (statementStart || oldPrevious?.declPrefix)
+      ) {
+        declState.pending = { kind: word, depth: contexts.length };
+      }
       i = end;
-      lineTerminatorBefore = false;
     } else if (/[0-9]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
       previous = { type: "value" };
       i = end;
-      lineTerminatorBefore = false;
-    } else if (c === "{") {
-      depth++;
-      previous = { type: "punctuation", value: c };
-      i++;
-      lineTerminatorBefore = false;
-    } else if (c === "}") {
-      depth--;
-      if (depth === 0) return i + 1;
-      previous = { type: "punctuation", value: c };
-      i++;
-      lineTerminatorBefore = false;
     } else {
-      previous = javaScriptPunctuationToken(source, i, previous, parentheses);
+      previous = javaScriptPunctuationToken(source, i, previous, contexts, declState, switchCase);
       i += previous.value.length;
-      lineTerminatorBefore = false;
+      if (previous.closesTemplateExpression) return i;
+      if (
+        previous.value === ";" &&
+        declState.pending &&
+        contexts.length <= declState.pending.depth
+      ) {
+        declState.pending = null;
+      } else if (
+        previous.value === "}" &&
+        declState.pending &&
+        declState.pending.depth > contexts.length
+      ) {
+        declState.pending = null;
+      }
     }
+    lineTerminatorBefore = false;
   }
   return source.length;
 }
@@ -373,7 +475,7 @@ function skipJavaScriptTemplate(source, start) {
     } else if (source[i] === "`") {
       return i + 1;
     } else if (source[i] === "$" && source[i + 1] === "{") {
-      i = skipJavaScriptTemplateExpression(source, i + 2);
+      i = scanJavaScript(source, i + 2);
     } else {
       i++;
     }
@@ -389,7 +491,6 @@ function skipJavaScriptWhitespace(source, start) {
 
 function javaScriptCallHasMarker(source, start, marker) {
   let i = start + "check".length;
-  if (/[A-Za-z0-9_$]/.test(source[i] ?? "")) return false;
   i = skipJavaScriptWhitespace(source, i);
   if (source[i++] !== "(") return false;
   i = skipJavaScriptWhitespace(source, i);
@@ -407,78 +508,7 @@ function javaScriptCallHasMarker(source, start, marker) {
 }
 
 function javaScriptAssertionRegistered(source, marker) {
-  const parentheses = [];
-  let previous = null;
-  let lineTerminatorBefore = false;
-  for (let i = 0; i < source.length; ) {
-    if (source.startsWith("//", i)) {
-      i = skipJavaScriptLineComment(source, i);
-      continue;
-    }
-    if (source.startsWith("/*", i)) {
-      const end = source.indexOf("*/", i + 2);
-      if (end < 0) return false;
-      if (/[\r\n\u2028\u2029]/.test(source.slice(i, end + 2)))
-        lineTerminatorBefore = true;
-      i = end + 2;
-      continue;
-    }
-    const c = source[i];
-    if (/\s/.test(c)) {
-      if (isJavaScriptLineTerminator(c)) lineTerminatorBefore = true;
-      i++;
-      continue;
-    }
-    if (c === "\"" || c === "'") {
-      i = skipJavaScriptString(source, i, c);
-      previous = { type: "value" };
-      lineTerminatorBefore = false;
-      continue;
-    }
-    if (c === "`") {
-      i = skipJavaScriptTemplate(source, i);
-      previous = { type: "value" };
-      lineTerminatorBefore = false;
-      continue;
-    }
-    if (c === "/" && canStartJavaScriptRegex(previous, lineTerminatorBefore)) {
-      const end = skipJavaScriptRegex(source, i);
-      if (end > i + 1) {
-        i = end;
-        previous = { type: "value" };
-      } else {
-        i++;
-        previous = { type: "punctuation", value: "/" };
-      }
-      lineTerminatorBefore = false;
-      continue;
-    }
-    if (source.startsWith("check", i) && !/[A-Za-z0-9_$]/.test(source[i + 5] ?? "")) {
-      const lineStart = source.lastIndexOf("\n", i - 1) + 1;
-      if (
-        source.slice(lineStart, i).trim() === "" &&
-        javaScriptCallHasMarker(source, i, marker)
-      ) return true;
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      let end = i + 1;
-      while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = javaScriptWordToken(source.slice(i, end), previous, lineTerminatorBefore);
-      i = end;
-      lineTerminatorBefore = false;
-    } else if (/[0-9]/.test(c)) {
-      let end = i + 1;
-      while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
-      previous = { type: "value" };
-      i = end;
-      lineTerminatorBefore = false;
-    } else {
-      previous = javaScriptPunctuationToken(source, i, previous, parentheses);
-      i += previous.value.length;
-      lineTerminatorBefore = false;
-    }
-  }
-  return false;
+  return scanJavaScript(source, 0, marker) < source.length;
 }
 
 function readScript(rootDir, path) {

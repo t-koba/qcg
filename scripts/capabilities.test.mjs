@@ -125,19 +125,36 @@ test("script-backed capability rows register assertions and CI gates", () => {
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     for (const statement of [
       'if (ready) /["]./.test(x);',
+      'if (ready) {} /["]./.test(x);',
+      'label: {} /["]./.test(x);',
+      'switch (ready) { case 1: {} /["]./.test(x); }',
+      'switch (ready) { case ready ? 1 : 2: {} /["]./.test(x); }',
+      'switch (ready) { case ready ?? 1: {} /["]./.test(x); }',
+      'switch (ready) { default: {} /["]./.test(x); }',
       'if (ready) {} else /["]./.test(x);',
+      'if (ready) {} else { {} } /["]./.test(x);',
       'do /["]./.test(x); while (false);',
       'for (let i = 0; i < 0; i++) /["]./.test(x);',
+      'function f() {} /["]./.test(x);',
+      'class C {} /["]./.test(x);',
+      'async function f() {} /["]./.test(x);',
+      'function* f() {} /["]./.test(x);',
+      'class C extends Object {} /["]./.test(x);',
       'const t = `${(() => { if (ready(x)) /* body */ /["]./.test(x); })()}`;',
+      'const t = `${(() => { if (ready(x)) {} /["}]./.test(x); })()}`;',
+      'const ratio = { value: {} } / "2/3".length;',
+      'const ratio = function () {} / "2/3".length;',
+      'const ratio = class {} / "2/3".length;',
       'const ratio = value() / "2/3".length + (6) / "2/3".length;',
       'const ratio = obj.if(ready) / "2/3".length;',
       'const ratio = obj.return / "2/3".length;',
+      'const ratio = obj?.return / "2/3".length;',
       'const chars = [...typeof /["]./];',
     ]) {
       const source = `${statement}\ncheck("G05-01 self-loop", true);\n`;
       assert.doesNotThrow(() => new Script(source));
       writeFileSync(redirect, source);
-      assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+      assert.equal(verify(matrix, listing, "linux", new Set(), root), 3, statement);
     }
     writeFileSync(redirect, 'const ratio = 6 / "2/3".length;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
