@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { Script } from "node:vm";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verify, unixGatedInFile, unixGatedTests } from "./check-capabilities.mjs";
@@ -122,6 +123,18 @@ test("script-backed capability rows register assertions and CI gates", () => {
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, 'const pattern = /["`]/;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    for (const statement of [
+      'if (ready) /["]./.test(x);',
+      'for (let i = 0; i < 0; i++) /["]./.test(x);',
+      'const t = `${(() => { if (ready(x)) /* body */ /["]./.test(x); })()}`;',
+      'const ratio = value() / "2/3".length + (6) / "2/3".length;',
+      'const ratio = obj.if(ready) / "2/3".length;',
+    ]) {
+      const source = `${statement}\ncheck("G05-01 self-loop", true);\n`;
+      assert.doesNotThrow(() => new Script(source));
+      writeFileSync(redirect, source);
+      assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    }
     writeFileSync(redirect, 'const ratio = 6 / "2/3".length;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, 'debugger\n/["`]/.test("x");\ncheck("G05-01 self-loop", true);\n');

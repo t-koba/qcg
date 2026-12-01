@@ -224,6 +224,7 @@ const javaScriptRegexPrefixKeywords = new Set([
 
 const javaScriptRegexAsiPrefixKeywords = new Set(["break", "continue", "debugger"]);
 const javaScriptRegexAsiLabelKeywords = new Set(["break", "continue"]);
+const javaScriptControlHeadKeywords = new Set(["if", "while", "for"]);
 
 function isJavaScriptLineTerminator(c) {
   return c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
@@ -236,10 +237,14 @@ function skipJavaScriptLineComment(source, start) {
 }
 
 function javaScriptWordToken(value, previous, lineTerminatorBefore) {
-  const property = previous?.type === "punctuation" && previous.value === ".";
+  const property = previous?.value === "." || previous?.value === "#";
   return {
     type: "word",
     value,
+    controlHead: !property && (
+      javaScriptControlHeadKeywords.has(value) ||
+      (value === "await" && previous?.value === "for" && previous.controlHead)
+    ),
     asiRegexPrefix: !property && (
       javaScriptRegexAsiPrefixKeywords.has(value) ||
       (!lineTerminatorBefore && previous?.type === "word" && previous.asiRegexPrefix === true &&
@@ -248,13 +253,21 @@ function javaScriptWordToken(value, previous, lineTerminatorBefore) {
   };
 }
 
+function javaScriptPunctuationToken(source, start, previous, parentheses) {
+  const pair = source.slice(start, start + 2);
+  const value = pair === "++" || pair === "--" ? pair : source[start];
+  // Only a control head's matching ')' can introduce a statement body.
+  if (value === "(") parentheses.push(previous?.controlHead === true);
+  return { type: "punctuation", value, closesControlHead: value === ")" && parentheses.pop() === true };
+}
+
 function canStartJavaScriptRegex(previous, lineTerminatorBefore = false) {
   if (!previous) return true;
   if (previous.type === "value") return false;
   if (previous.type === "word")
     return javaScriptRegexPrefixKeywords.has(previous.value) ||
       (lineTerminatorBefore && previous.asiRegexPrefix === true);
-  return !["}", "]", ")", "++", "--"].includes(previous.value);
+  return previous.closesControlHead || !["}", "]", ")", "++", "--"].includes(previous.value);
 }
 
 function skipJavaScriptRegex(source, start) {
@@ -275,6 +288,7 @@ function skipJavaScriptRegex(source, start) {
 
 function skipJavaScriptTemplateExpression(source, start) {
   let depth = 1;
+  const parentheses = [];
   let previous = null;
   let lineTerminatorBefore = false;
   for (let i = start; i < source.length; ) {
@@ -338,9 +352,8 @@ function skipJavaScriptTemplateExpression(source, start) {
       i++;
       lineTerminatorBefore = false;
     } else {
-      const pair = source.slice(i, i + 2);
-      previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
-      i += pair === "++" || pair === "--" ? 2 : 1;
+      previous = javaScriptPunctuationToken(source, i, previous, parentheses);
+      i += previous.value.length;
       lineTerminatorBefore = false;
     }
   }
@@ -389,6 +402,7 @@ function javaScriptCallHasMarker(source, start, marker) {
 }
 
 function javaScriptAssertionRegistered(source, marker) {
+  const parentheses = [];
   let previous = null;
   let lineTerminatorBefore = false;
   for (let i = 0; i < source.length; ) {
@@ -454,9 +468,8 @@ function javaScriptAssertionRegistered(source, marker) {
       i = end;
       lineTerminatorBefore = false;
     } else {
-      const pair = source.slice(i, i + 2);
-      previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
-      i += pair === "++" || pair === "--" ? 2 : 1;
+      previous = javaScriptPunctuationToken(source, i, previous, parentheses);
+      i += previous.value.length;
       lineTerminatorBefore = false;
     }
   }
