@@ -68,6 +68,30 @@ fn plain_test() {}
     ["brace_in_string", "direct_gated_test", "unix_test"],
   );
 });
+test("win32 scan exempts only cfg predicates false on Windows", () => {
+  const source = `#[cfg(not(unix))]
+mod non_unix {
+    #[test]
+    fn windows_test() {}
+}
+#[cfg(any(unix, windows))]
+mod both_families {
+    #[test]
+    fn portable_test() {}
+}
+#[cfg(all(test, unix))]
+mod unix_tests {
+    #[test]
+    fn unix_only_test() {}
+}
+#[cfg(any(unix, target_os = "macos"))]
+mod unknown_target {
+    #[test]
+    fn unknown_test() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)], ["unix_only_test"]);
+});
 test("unix-gated scan handles long raw-string delimiters", () => {
   const source = `
 #[cfg(unix)]
@@ -146,6 +170,10 @@ mod unix_only {
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);
+  assert.ok(
+    !gated.has("rejected_new_private_file_is_removed_and_existing_file_is_not_replaced"),
+    "Windows-capable cfg predicates must remain required by the win32 matrix",
+  );
   for (const name of [
     "concurrent_same_file_patches_fail_closed_on_base_drift",
     "commit_time_recheck_refuses_a_foreign_writer",

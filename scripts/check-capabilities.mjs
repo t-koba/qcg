@@ -3,14 +3,11 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Collect test names defined inside `#[cfg(...unix...)]` modules.
-// Those tests never register in Windows builds (`cargo test --list`
-// omits them), so the win32 gate must not demand them while every other
-// platform still does. Scanning is syntactic: a `#[cfg]` attribute naming
-// `unix` immediately above `mod NAME {`, brace-matched to the module end,
-// with `#[test]` / `#[tokio::test]` functions collected inside. Strings,
-// chars, raw strings and comments are stripped before brace counting so
-// format strings and TOML fixtures cannot skew the module span.
+// Collect test names from modules unavailable on the Windows test target.
+// The win32 gate omits tests only when their stacked cfg predicates are false
+// for Windows. It evaluates all/any/not with unix=false and windows=true;
+// unknown predicates are not grounds for exemption. Gated modules are
+// brace-matched after strings, chars, raw strings and comments are stripped.
 export function unixGatedTests(rootDir) {
   const found = new Set();
   const walk = (dir) => {
@@ -134,6 +131,57 @@ function cfgAttributeAt(lines, start) {
   }
 }
 
+function splitCfgArguments(expression) {
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expression.length; i++) {
+    const char = expression[i];
+    if (char === "(") depth++;
+    else if (char === ")") {
+      if (depth === 0) return null;
+      depth--;
+    } else if (char === "," && depth === 0) {
+      const arg = expression.slice(start, i).trim();
+      if (!arg) return null;
+      args.push(arg);
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  const tail = expression.slice(start).trim();
+  if (tail) args.push(tail);
+  else if (expression.trim() && !expression.trimEnd().endsWith(",")) return null;
+  return args;
+}
+
+function windowsCfgValue(expression) {
+  const predicate = expression.trim();
+  if (predicate === "unix") return false;
+  if (predicate === "windows") return true;
+  const call = /^(all|any|not)\s*\(([\s\S]*)\)$/.exec(predicate);
+  if (!call) return null;
+  const args = splitCfgArguments(call[2]);
+  if (!args) return null;
+  const values = args.map(windowsCfgValue);
+  if (call[1] === "not") {
+    if (values.length !== 1 || values[0] === null) return null;
+    return !values[0];
+  }
+  if (call[1] === "all") {
+    if (values.includes(false)) return false;
+    return values.every((value) => value === true) ? true : null;
+  }
+  if (values.includes(true)) return true;
+  return values.every((value) => value === false) ? false : null;
+}
+
+function cfgFalseOnWindows(attribute) {
+  const closing = /\)\s*\]$/.exec(attribute);
+  if (!closing) return false;
+  return windowsCfgValue(attribute.slice("#[cfg(".length, closing.index)) === false;
+}
+
 export function unixGatedInFile(source) {
   const clean = stripRustNoise(source);
   const lines = clean.split("\n");
@@ -142,10 +190,8 @@ export function unixGatedInFile(source) {
     const parsed = cfgAttributeAt(lines, i);
     if (!parsed) continue;
     const { attributes, end: attrEnd } = parsed;
-    const unixGated = attributes.some((attribute) =>
-      /^#\[cfg\([\s\S]*unix[\s\S]*\)\s*\]$/.test(attribute),
-    );
-    if (!unixGated) {
+    const excludedOnWindows = attributes.some(cfgFalseOnWindows);
+    if (!excludedOnWindows) {
       i = attrEnd;
       continue;
     }
