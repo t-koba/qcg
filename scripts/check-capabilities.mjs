@@ -192,7 +192,7 @@ sys.exit(0 if called else 1)
   return result.status === 0;
 }
 
-// Only direct, line-leading check() calls register; skip comments and string text.
+// Only direct, line-leading check() calls register; skip comments and literal contents.
 function skipJavaScriptString(source, start, quote) {
   for (let i = start + 1; i < source.length; i++) {
     if (source[i] === "\\") {
@@ -347,6 +347,7 @@ function javaScriptCallHasMarker(source, start, marker) {
 }
 
 function javaScriptAssertionRegistered(source, marker) {
+  let previous = null;
   for (let i = 0; i < source.length; ) {
     if (source.startsWith("//", i)) {
       const newline = source.indexOf("\n", i + 2);
@@ -362,10 +363,23 @@ function javaScriptAssertionRegistered(source, marker) {
     const c = source[i];
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
+      previous = { type: "value" };
       continue;
     }
     if (c === "`") {
       i = skipJavaScriptTemplate(source, i);
+      previous = { type: "value" };
+      continue;
+    }
+    if (c === "/" && canStartJavaScriptRegex(previous)) {
+      const end = skipJavaScriptRegex(source, i);
+      if (end > i + 1) {
+        i = end;
+        previous = { type: "value" };
+      } else {
+        i++;
+        previous = { type: "punctuation", value: "/" };
+      }
       continue;
     }
     if (source.startsWith("check", i) && !/[A-Za-z0-9_$]/.test(source[i + 5] ?? "")) {
@@ -375,7 +389,21 @@ function javaScriptAssertionRegistered(source, marker) {
         javaScriptCallHasMarker(source, i, marker)
       ) return true;
     }
-    i++;
+    if (/[A-Za-z_$]/.test(c)) {
+      let end = i + 1;
+      while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
+      previous = { type: "word", value: source.slice(i, end) };
+      i = end;
+    } else if (/[0-9]/.test(c)) {
+      let end = i + 1;
+      while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
+      previous = { type: "value" };
+      i = end;
+    } else {
+      const pair = source.slice(i, i + 2);
+      previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
+      i += pair === "++" || pair === "--" ? 2 : 1;
+    }
   }
   return false;
 }

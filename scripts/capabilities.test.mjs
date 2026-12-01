@@ -120,6 +120,11 @@ test("script-backed capability rows register assertions and CI gates", () => {
     ].join("\n");
     const listing = "module::live_test: test";
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, 'const pattern = /["`]/;\ncheck("G05-01 self-loop", true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, 'const ratio = 6 / 2;\ncheck("G05-01 self-loop", true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, redirectSource);
     assert.throws(
       () => verify(matrix.replace("::G05-01", "::G05-02"), listing, "linux", new Set(), root),
       /assertion is not registered/,
