@@ -712,12 +712,14 @@ pub(crate) fn json_response_with_etag(
         .map_err(ApiHttpError::internal)
 }
 /// Single byte ranges only; unsupported units, multipart, and repeated Range
-/// field lines fall back to a full response. If-Range only enables partial
-/// delivery for the exact strong validator.
+/// field lines fall back to a full response. Partial delivery also requires one
+/// exact strong If-Range validator; duplicate or mismatching values fall back.
 fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    if headers
-        .get(header::IF_RANGE)
-        .is_some_and(|value| value.to_str().ok() != Some(etag))
+    let if_range_values = headers.get_all(header::IF_RANGE);
+    let mut if_range_values = if_range_values.iter();
+    if if_range_values
+        .next()
+        .is_some_and(|value| if_range_values.next().is_some() || value.to_str().ok() != Some(etag))
     {
         return Ok(None);
     }
@@ -3145,6 +3147,47 @@ mod tests {
         .await
         .expect("explicit larger override must admit the file");
         assert_eq!(ok_single.status(), StatusCode::OK);
+        let mut repeated_if_range = HeaderMap::new();
+        repeated_if_range.append(header::RANGE, "bytes=0-1".parse().unwrap());
+        repeated_if_range.append(header::IF_RANGE, strong.parse().unwrap());
+        repeated_if_range.append(header::IF_RANGE, "\"different\"".parse().unwrap());
+        let full = read_artifact(
+            State(larger.clone()),
+            Path((run_id.clone(), "large.bin".to_string())),
+            repeated_if_range,
+        )
+        .await
+        .expect("conflicting repeated If-Range fields must not enable a partial response");
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(full.into_body(), 4096)
+                .await
+                .expect("repeated If-Range fallback body"),
+            payload.as_slice()
+        );
+        for (if_range, expected_status, expected_body) in [
+            (strong.as_str(), StatusCode::PARTIAL_CONTENT, &payload[..2]),
+            ("\"different\"", StatusCode::OK, payload.as_slice()),
+        ] {
+            let mut conditional_range = HeaderMap::new();
+            conditional_range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
+            conditional_range.insert(header::IF_RANGE, if_range.parse().unwrap());
+            let response = read_artifact(
+                State(larger.clone()),
+                Path((run_id.clone(), "large.bin".to_string())),
+                conditional_range,
+            )
+            .await
+            .expect("single If-Range values preserve validator behavior");
+            assert_eq!(response.status(), expected_status, "If-Range {if_range}");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .expect("conditional-range body"),
+                expected_body,
+                "If-Range {if_range}"
+            );
+        }
         let mut valid_range = HeaderMap::new();
         valid_range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
         let partial = read_artifact(
