@@ -298,8 +298,14 @@ pub(crate) async fn run_events(
     // `Last-Event-ID` is a plain unsigned journal seq. Surrounding
     // whitespace is trimmed for robustness; multi-value, weak-validator,
     // and `*` forms are not cursors and are rejected (E12).
-    let after_seq = headers
-        .get("last-event-id")
+    let mut cursor_values = headers.get_all("last-event-id").iter();
+    let cursor_value = cursor_values.next();
+    if cursor_values.next().is_some() {
+        return Err(ApiHttpError::bad_request(
+            "Last-Event-ID must be a single value",
+        ));
+    }
+    let after_seq = cursor_value
         .map(|value| value.to_str())
         .transpose()
         .map_err(|_| ApiHttpError::bad_request("Last-Event-ID must be valid ASCII"))?
@@ -1830,6 +1836,53 @@ mod tests {
             "event at the actual Last-Event-ID cursor must not repeat: {replay_body}"
         );
         assert_eq!(last_sse_id(&replay_body), Some(257));
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn last_event_id_rejects_repeated_and_non_cursor_values() {
+        let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root should exist")
+            .to_path_buf();
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("last-event-id-values-{}", uuid::Uuid::now_v7()));
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let state = std::sync::Arc::new(crate::test_state(service, runs.clone(), None, shutdown));
+        let run = |headers| {
+            run_events(
+                axum::extract::State(state.clone()),
+                axum::extract::Path("missing-run".to_string()),
+                headers,
+            )
+        };
+
+        let mut repeated = axum::http::HeaderMap::new();
+        let name = axum::http::HeaderName::from_static("last-event-id");
+        repeated.append(name.clone(), axum::http::HeaderValue::from_static("41"));
+        repeated.append(name, axum::http::HeaderValue::from_static("42"));
+        let error = run(repeated)
+            .await
+            .expect_err("repeated Last-Event-ID fields are not a cursor");
+        assert_eq!(error.problem.status, 400);
+
+        for value in ["41, 42", "W/\"41\"", "*"] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::HeaderName::from_static("last-event-id"),
+                axum::http::HeaderValue::from_static(value),
+            );
+            let error = run(headers)
+                .await
+                .expect_err("non-cursor Last-Event-ID values should be rejected");
+            assert_eq!(error.problem.status, 400, "value: {value}");
+        }
         let _ = std::fs::remove_dir_all(&runs);
     }
 
