@@ -186,14 +186,16 @@ function verifyScriptReferences(matrix, rootDir) {
     if (path.endsWith(".py")) {
       const declaration = new RegExp(`^\\s*def\\s+${escapeRegExp(marker)}\\s*\\(`, "m");
       const mainCall = new RegExp(
-        `if\\s+__name__\\s*==\\s*["']__main__["']:[\\s\\S]*?\\b${escapeRegExp(marker)}\\s*\\(\\s*\\)`,
+        `^\\s*if\\s+__name__\\s*==\\s*["']__main__["']:[^\\S\\r\\n]*\\r?\\n[\\s\\S]*?^\\s*${escapeRegExp(marker)}\\s*\\(\\s*\\)[^\\S\\r\\n]*(?:#.*)?$`,
+        "m",
       );
       if (!declaration.test(source) || !mainCall.test(source))
         throw new Error(`Python capability assertion is not registered: ${reference}`);
     } else if (path.endsWith(".mjs")) {
       const quotes = String.fromCharCode(34, 39, 96);
       const assertion = new RegExp(
-        `\\bcheck\\s*\\(\\s*[${quotes}]${escapeRegExp(marker)}(?:\\s|[${quotes}])`,
+        `^\\s*check\\s*\\(\\s*[${quotes}]${escapeRegExp(marker)}(?:\\s|[${quotes}])`,
+        "m",
       );
       if (!assertion.test(source))
         throw new Error(`JavaScript capability assertion is not registered: ${reference}`);

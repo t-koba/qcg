@@ -87,14 +87,12 @@ test("script-backed capability rows register assertions and CI gates", () => {
   mkdirSync(sdk, { recursive: true });
   mkdirSync(workflows, { recursive: true });
   try {
-    writeFileSync(
-      join(sdk, "test_sse_behavior.py"),
-      'def test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n',
-    );
-    writeFileSync(
-      join(sdk, "test_redirect.mjs"),
-      'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n',
-    );
+    const python = join(sdk, "test_sse_behavior.py");
+    const redirect = join(sdk, "test_redirect.mjs");
+    const pythonSource = 'def test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n';
+    const redirectSource = 'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n';
+    writeFileSync(python, pythonSource);
+    writeFileSync(redirect, redirectSource);
     for (const gate of ["check-capability-matrix.sh", "check-sdk.sh"])
       writeFileSync(join(scripts, gate), "#!/usr/bin/env bash\n");
     const behavior = join(scripts, "check-sdk-behavior.sh");
@@ -143,6 +141,22 @@ test("script-backed capability rows register assertions and CI gates", () => {
       "python3 scripts/sdk-behavior/test_sse_behavior.py\n# node scripts/sdk-behavior/test_redirect.mjs\n",
     );
     assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
+    writeFileSync(behavior, `${behaviorCommands}\n`);
+    writeFileSync(core, `${coreCommands}\n`);
+    writeFileSync(python, pythonSource.replace("    test_immediate()", "    # test_immediate()"));
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /Python capability assertion is not registered/,
+    );
+    writeFileSync(python, pythonSource);
+    writeFileSync(
+      redirect,
+      redirectSource.replace('check("G05-01 self-loop", true);', '// check("G05-01 self-loop", true);'),
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /JavaScript capability assertion is not registered/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
