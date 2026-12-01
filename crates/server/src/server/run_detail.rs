@@ -2057,7 +2057,8 @@ mod tests {
             "#,
         );
         let mut previous = "write_answer".to_string();
-        for index in 0..24 {
+        // `write_answer` plus one step per channel slot guarantees overflow.
+        for index in 0..policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY {
             let id = format!("write_{index:02}");
             contract.push_str(&format!(
                 r#"
