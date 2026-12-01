@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,6 +135,58 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Python AST prevents comments and docstrings from looking like active calls.
+function pythonAssertionRegistered(source, marker) {
+  const checker = `import ast
+import sys
+
+marker = sys.argv[1]
+module = ast.parse(sys.stdin.read())
+
+def is_main_guard(test):
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+def has_call(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return False
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == marker
+    ):
+        return True
+    return any(has_call(child) for child in ast.iter_child_nodes(node))
+
+defined = any(
+    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == marker
+    for node in ast.walk(module)
+)
+called = any(
+    isinstance(statement, ast.If)
+    and is_main_guard(statement.test)
+    and any(has_call(body) for body in statement.body)
+    for statement in module.body
+)
+sys.exit(0 if defined and called else 1)
+`;
+  const result = spawnSync("python3", ["-c", checker, marker], {
+    input: source,
+    encoding: "utf8",
+  });
+  if (result.error)
+    throw new Error(`Python capability checker could not run: ${result.error.message}`);
+  return result.status === 0;
+}
+
 function readScript(rootDir, path) {
   try {
     return readFileSync(join(rootDir, path), "utf8");
@@ -184,13 +237,7 @@ function verifyScriptReferences(matrix, rootDir) {
 
     if (!marker) continue;
     if (path.endsWith(".py")) {
-      const declaration = new RegExp(`^\\s*def\\s+${escapeRegExp(marker)}\\s*\\(`, "m");
-      const call = `${escapeRegExp(marker)}\\s*\\(\\s*\\)`;
-      const mainCall = new RegExp(
-        `^\\s*if\\s+__name__\\s*==\\s*["']__main__["']:[^\\S\\r\\n]*(?:${call}[^\\S\\r\\n]*(?:#.*)?$|\\r?\\n[\\s\\S]*?^\\s*${call}[^\\S\\r\\n]*(?:#.*)?$)`,
-        "m",
-      );
-      if (!declaration.test(source) || !mainCall.test(source))
+      if (!pythonAssertionRegistered(source, marker))
         throw new Error(`Python capability assertion is not registered: ${reference}`);
     } else if (path.endsWith(".mjs")) {
       const quotes = String.fromCharCode(34, 39, 96);
