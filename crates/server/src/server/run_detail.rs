@@ -1570,12 +1570,43 @@ mod tests {
         assert_idless_shutdown_frame(&body, 42);
     }
 
+    async fn run_handler_sse_body(
+        state: std::sync::Arc<crate::server::config::AppState>,
+        run_id: &str,
+        cursor: u64,
+    ) -> String {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static("last-event-id"),
+            cursor
+                .to_string()
+                .parse()
+                .expect("cursor header should parse"),
+        );
+        let response = run_events(
+            axum::extract::State(state),
+            axum::extract::Path(run_id.to_string()),
+            headers,
+        )
+        .await
+        .expect("run-events handler should return SSE response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("SSE handler stream must close promptly")
+        .expect("SSE response body should be readable");
+        String::from_utf8(body.to_vec()).expect("SSE body should be UTF-8")
+    }
+
     #[tokio::test]
     async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
-        // E05 + E12: real marker bytes plus the real service replay path.
-        // A durable run event 42 must survive a shutdown that followed real
-        // event 41; advancing the cursor to the marker's diagnostic seq would
-        // lose it because replay is strictly greater than the cursor.
+        // E05 + E12 + F26: marker wire bytes, service replay, and the
+        // production handler's Last-Event-ID reconnect path. Durable event 42
+        // must survive shutdown after real event 41 because replay is strictly
+        // greater than the cursor.
         let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|path| path.parent())
@@ -1714,6 +1745,91 @@ mod tests {
             repeated_seqs.push(event.seq);
         }
         assert_eq!(repeated_seqs, vec![41, 42]);
+
+        // Exercise the production handler and its Last-Event-ID parse through
+        // an actual SSE response. A bounded first journal batch ends at 256;
+        // the next merged audit batch contains one valid event followed by a
+        // semantically invalid record, so the history stream emits its real
+        // stream_error failure-close marker without any scheduler race.
+        let handler_run_id = "sse-handler-failure".to_string();
+        let handler_meta = runs.join(&handler_run_id).join("meta");
+        let handler_journal = handler_meta.join("journal.jsonl");
+        let handler_audit = handler_meta.join("audit.jsonl");
+        std::fs::create_dir_all(&handler_meta).expect("handler run meta should be created");
+        std::fs::File::create(engine::journal_lock_path(&handler_journal))
+            .expect("handler journal lock should be created");
+        let handler_record = |seq: u64| {
+            serde_json::json!({
+                "t": "run_started",
+                "seq": seq,
+                "ts": "2026-10-02T00:00:00Z",
+                "run_id": handler_run_id,
+                "trace_id": api::trace_id_for_run(&handler_run_id),
+                "span_id": api::span_id_for_seq(seq),
+                "generator": "test",
+                "generator_path": "test",
+                "contract_sha256": "abc",
+                "inputs": {},
+                "resource_hashes": [],
+                "schema_version": 1,
+            })
+            .to_string()
+        };
+        let journal = (1..=257)
+            .map(&handler_record)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&handler_journal, format!("{journal}\n"))
+            .expect("valid handler journal should be written");
+        std::fs::write(
+            &handler_audit,
+            format!("{}\n{}\n", handler_record(1000), r#"{"seq":1001}"#),
+        )
+        .expect("audit fixture should contain a late malformed record");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        let handler_state = std::sync::Arc::new(crate::test_state(
+            service.clone(),
+            runs.clone(),
+            None,
+            shutdown,
+        ));
+        let failure_body = run_handler_sse_body(handler_state.clone(), &handler_run_id, 255).await;
+        let failure_frames: Vec<&str> = failure_body
+            .split("\n\n")
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        assert_eq!(
+            failure_frames.len(),
+            2,
+            "handler must deliver the real event and then close on failure: {failure_body}"
+        );
+        assert!(failure_frames[0].lines().any(|line| line == "id: 256"));
+        assert!(failure_frames[0].contains(r#""seq":256"#));
+        assert!(failure_frames[1].contains(r#""kind":"stream_error""#));
+        assert!(
+            !failure_frames[1]
+                .lines()
+                .any(|line| line.starts_with("id:")),
+            "failure marker must not rewrite the real cursor: {failure_body}"
+        );
+        let cursor = last_sse_id(&failure_body).expect("real handler event must establish cursor");
+        assert_eq!(cursor, 256);
+
+        // Repair the intentionally malformed audit tail. Reconnect through
+        // the same handler with the actual wire cursor: event 256 must not be
+        // repeated and durable journal event 257 must be delivered.
+        std::fs::remove_file(&handler_audit).expect("bad audit tail should be removed");
+        let replay_body = run_handler_sse_body(handler_state, &handler_run_id, cursor).await;
+        assert!(
+            replay_body.contains(r#""seq":257"#),
+            "later event must replay: {replay_body}"
+        );
+        assert!(
+            !replay_body.contains(r#""seq":256"#),
+            "event at the actual Last-Event-ID cursor must not repeat: {replay_body}"
+        );
+        assert_eq!(last_sse_id(&replay_body), Some(257));
         let _ = std::fs::remove_dir_all(&runs);
     }
 
