@@ -214,17 +214,28 @@ export function unixGatedInFile(source) {
       i = attrEnd;
       continue;
     }
-    // Brace-match from the opening line to the module end.
+    // Stop at the exact module-closing character; the rest of that line may
+    // already contain a portable sibling item.
     let depth = 0;
     let k = j;
+    let end = 0;
     for (; k < lines.length; k++) {
-      for (const ch of lines[k]) {
+      for (let position = 0; position < lines[k].length; position++) {
+        const ch = lines[k][position];
         if (ch === "{") depth++;
-        else if (ch === "}") depth--;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            end = position + 1;
+            break;
+          }
+        }
       }
       if (depth === 0) break;
     }
-    const span = lines.slice(j, k + 1).join("\n");
+    const spanLines = lines.slice(j, k);
+    if (k < lines.length) spanLines.push(lines[k].slice(0, end));
+    const span = spanLines.join("\n");
     for (const m of span.matchAll(
       /#\[(?:tokio::)?test[^\]]*\]\s*(?:\/\/[^\n]*\n\s*)*async\s+fn\s+([A-Za-z0-9_]+)\s*\(|#\[(?:tokio::)?test[^\]]*\]\s*(?:\/\/[^\n]*\n\s*)*fn\s+([A-Za-z0-9_]+)\s*\(/g,
     ))

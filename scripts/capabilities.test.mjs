@@ -209,6 +209,24 @@ mod unix_only {
 `;
   assert.deepEqual([...unixGatedInFile(source)], ["unix_test"]);
 });
+test("win32 scan stops at same-line siblings after a gated module", () => {
+  const source = `#[cfg(unix)]
+mod local { #[test] fn local_test() {} } #[test] fn portable_test() {}
+`;
+  const gated = unixGatedInFile(source);
+  assert.deepEqual([...gated], ["local_test"]);
+
+  const listing = "module::unrelated_test: test";
+  assert.equal(
+    verify("| U | Unix module test | `local_test` |", listing, "win32", gated),
+    1,
+  );
+  assert.throws(
+    () => verify("| P | portable test | `portable_test` |", listing, "win32", gated),
+    /portable_test/,
+  );
+});
+
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);
