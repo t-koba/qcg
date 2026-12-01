@@ -534,11 +534,15 @@ enum IfNoneMatch {
 }
 /// Parses `If-None-Match` fail-closed: `*` alone, or a comma-separated
 /// entity-tag list where each entry is `[W/]"opaque-tag"`. Any malformed
-/// value (empty, trailing comma, bare `*` inside a list, lowercase `w/`,
-/// missing quotes, empty or control-containing opaque tag, non-ASCII)
-/// returns 400 instead of falling through to 200 (E16). Repeated field
-/// lines are combined as a comma-separated list before parsing.
+/// value (empty list, trailing comma, bare `*` inside a list, lowercase `w/`,
+/// missing quotes, control-containing opaque tag, non-ASCII) returns 400
+/// instead of falling through to 200 (E16). Commas inside quoted opaque tags
+/// and empty opaque tags are valid. Repeated field lines are combined as a
+/// comma-separated list before parsing.
 fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError> {
+    let invalid = || {
+        ApiHttpError::bad_request("If-None-Match must be `*` or a comma-separated entity-tag list")
+    };
     let values = headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
@@ -551,29 +555,51 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
     let none_match_raw = values.join(",");
     let none_match = none_match_raw.trim();
     if none_match.is_empty() {
-        return Err(ApiHttpError::bad_request(
-            "If-None-Match must be `*` or a comma-separated entity-tag list",
-        ));
+        return Err(invalid());
     }
     if none_match == "*" {
         return Ok(IfNoneMatch::Star);
     }
+    let bytes = none_match.as_bytes();
     let mut tags = Vec::new();
-    for raw in none_match.split(',') {
-        let candidate = raw.trim();
-        let opaque = candidate.strip_prefix("W/").unwrap_or(candidate);
-        if !(opaque.starts_with('"') && opaque.ends_with('"') && opaque.len() >= 2) {
-            return Err(ApiHttpError::bad_request(
-                "If-None-Match must be `*` or a comma-separated entity-tag list",
-            ));
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
         }
-        let inner = &opaque[1..opaque.len() - 1];
-        if inner.is_empty() || inner.bytes().any(|b| b == b'"' || b < 0x21 || b == 0x7f) {
-            return Err(ApiHttpError::bad_request(
-                "If-None-Match must be `*` or a comma-separated entity-tag list",
-            ));
+        if none_match[cursor..].starts_with("W/") {
+            cursor += 2;
         }
-        tags.push(inner.to_string());
+        if bytes.get(cursor) != Some(&b'"') {
+            return Err(invalid());
+        }
+        cursor += 1;
+        let tag_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b'"' {
+            let byte = bytes[cursor];
+            if byte != 0x21 && !(0x23..=0x7e).contains(&byte) {
+                return Err(invalid());
+            }
+            cursor += 1;
+        }
+        if cursor == bytes.len() {
+            return Err(invalid());
+        }
+        tags.push(none_match[tag_start..cursor].to_string());
+        cursor += 1;
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        if cursor == bytes.len() {
+            break;
+        }
+        if bytes[cursor] != b',' {
+            return Err(invalid());
+        }
+        cursor += 1;
+        if cursor == bytes.len() {
+            return Err(invalid());
+        }
     }
     Ok(IfNoneMatch::Tags(tags))
 }
@@ -1403,6 +1429,20 @@ mod tests {
                 .status(),
             StatusCode::NOT_MODIFIED
         );
+        // Commas inside a quoted opaque tag and empty opaque tags are valid
+        // entity-tag syntax, even when followed by a matching validator.
+        assert_eq!(
+            request_with(&format!("\"not,matching\", {etag}"))
+                .expect("quoted comma is valid")
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            request_with(&format!("\"\", {etag}"))
+                .expect("empty opaque tag is valid")
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
         // Separate field lines are a single list-valued precondition: a
         // matching later tag must not be ignored, and malformed later values
         // must still fail closed.
@@ -1450,7 +1490,6 @@ mod tests {
             "w/\"deadbeef\"",
             "deadbeef",
             "W/deadbeef",
-            "W/\"\"",
             "W/\"a\"b\"",
         ] {
             let error = request_with(bad).expect_err("malformed validator must fail");
