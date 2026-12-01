@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verify, unixGatedInFile, unixGatedTests } from "./check-capabilities.mjs";
@@ -75,4 +77,56 @@ test("live tree exposes every unix-only matrix claim to the gate", () => {
     "g06_rejected_patch_leaves_content_and_mode_untouched",
   ])
     assert.ok(gated.has(name), `${name} must be unix-gated`);
+});
+
+test("script-backed capability rows register assertions and CI gates", () => {
+  const root = mkdtempSync(join(tmpdir(), "qcg-capability-script-"));
+  const scripts = join(root, "scripts");
+  const sdk = join(scripts, "sdk-behavior");
+  const workflows = join(root, ".github", "workflows");
+  mkdirSync(sdk, { recursive: true });
+  mkdirSync(workflows, { recursive: true });
+  try {
+    writeFileSync(
+      join(sdk, "test_sse_behavior.py"),
+      'def test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n',
+    );
+    writeFileSync(
+      join(sdk, "test_redirect.mjs"),
+      'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n',
+    );
+    for (const gate of [
+      "check-capability-matrix.sh",
+      "check-sdk.sh",
+      "check-sdk-behavior.sh",
+    ])
+      writeFileSync(join(scripts, gate), "#!/usr/bin/env bash\n");
+    const core = join(scripts, "check-core.sh");
+    const coreCommands = [
+      "bash scripts/check-capability-matrix.sh",
+      "bash scripts/check-sdk.sh",
+      "bash scripts/check-sdk-behavior.sh",
+    ].join("\n");
+    writeFileSync(core, `${coreCommands}\n`);
+    writeFileSync(
+      join(workflows, "ci.yml"),
+      "jobs:\n  core:\n    steps:\n      - shell: bash\n        run: bash scripts/check-core.sh\n",
+    );
+    const matrix = [
+      "| R | Rust | `live_test` |",
+      "| G04 | immediate SSE | See `scripts/sdk-behavior/test_sse_behavior.py::test_immediate` and `scripts/check-sdk-behavior.sh` |",
+      "| G05 | safe redirects | See `scripts/sdk-behavior/test_redirect.mjs::G05-01` and `scripts/check-sdk-behavior.sh` |",
+      "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
+    ].join("\n");
+    const listing = "module::live_test: test";
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    assert.throws(
+      () => verify(matrix.replace("::G05-01", "::G05-02"), listing, "linux", new Set(), root),
+      /assertion is not registered/,
+    );
+    writeFileSync(core, "bash scripts/check-capability-matrix.sh\nbash scripts/check-sdk-behavior.sh\n");
+    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), /not invoked/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

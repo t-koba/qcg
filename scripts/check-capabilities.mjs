@@ -130,23 +130,87 @@ export function unixGatedInFile(source) {
   return found;
 }
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function readScript(rootDir, path) {
+  try {
+    return readFileSync(join(rootDir, path), "utf8");
+  } catch {
+    throw new Error(`capability script is missing: ${path}`);
+  }
+}
+
+function verifyScriptReferences(matrix, rootDir) {
+  const rows = matrix.split("\n").filter((row) => row.startsWith("|") && row.includes("See `scripts/"));
+  const references = new Set(
+    rows.flatMap((row) => [...row.matchAll(/`(scripts\/[^`]+)`/g)].map((match) => match[1])),
+  );
+  if (!references.size) return 0;
+
+  const core = readScript(rootDir, "scripts/check-core.sh");
+  const workflow = readScript(rootDir, ".github/workflows/ci.yml");
+  if (!/^\s*run:\s*bash scripts\/check-core\.sh\s*$/m.test(workflow))
+    throw new Error("capability scripts are not run by the CI core verification");
+
+  let registered = 0;
+  for (const reference of references) {
+    const separator = reference.indexOf("::");
+    const path = separator < 0 ? reference : reference.slice(0, separator);
+    const marker = separator < 0 ? null : reference.slice(separator + 2);
+    const source = readScript(rootDir, path);
+
+    if (
+      path.startsWith("scripts/check-") &&
+      path.endsWith(".sh") &&
+      path !== "scripts/check-core.sh" &&
+      !new RegExp(`(?:^|\\n)\\s*bash\\s+${escapeRegExp(path)}\\s*(?:\\n|$)`, "m").test(core)
+    )
+      throw new Error(`capability gate is not invoked by scripts/check-core.sh: ${path}`);
+
+    if (!marker) continue;
+    if (path.endsWith(".py")) {
+      const declaration = new RegExp(`^\\s*def\\s+${escapeRegExp(marker)}\\s*\\(`, "m");
+      const mainCall = new RegExp(
+        `if\\s+__name__\\s*==\\s*["']__main__["']:[\\s\\S]*?\\b${escapeRegExp(marker)}\\s*\\(\\s*\\)`,
+      );
+      if (!declaration.test(source) || !mainCall.test(source))
+        throw new Error(`Python capability assertion is not registered: ${reference}`);
+    } else if (path.endsWith(".mjs")) {
+      const quotes = String.fromCharCode(34, 39, 96);
+      const assertion = new RegExp(
+        `\\bcheck\\s*\\(\\s*[${quotes}]${escapeRegExp(marker)}(?:\\s|[${quotes}])`,
+      );
+      if (!assertion.test(source))
+        throw new Error(`JavaScript capability assertion is not registered: ${reference}`);
+    } else {
+      throw new Error(`unsupported script capability assertion: ${reference}`);
+    }
+    registered++;
+  }
+  return registered;
+}
+
 export function verify(
   matrix,
   listing,
   platform = process.platform,
   unixGated = new Set(),
+  rootDir = join(dirname(fileURLToPath(import.meta.url)), ".."),
 ) {
   const registered = new Set(
     [...listing.matchAll(/^(.+): test$/gm)].map((m) => m[1].split("::").at(-1)),
   );
   if (!registered.size) throw new Error("test registry is empty");
+  const scriptCount = verifyScriptReferences(matrix, rootDir);
   const rows = matrix
     .split("\n")
     .filter((row) => row.startsWith("|") && !row.includes("See `scripts/"));
   const names = rows.flatMap((row) =>
     [...row.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]),
   );
-  if (!names.length) throw new Error("matrix names no tests");
+  if (!names.length && !scriptCount) throw new Error("matrix names no tests");
   for (const name of names) {
     // Unix file-semantics guarantees (F06/G02/G06 rows) live in Unix-only
     // test modules and never register on Windows; every other platform
@@ -155,13 +219,14 @@ export function verify(
     if (!registered.has(name))
       throw new Error(`test is not registered in this build: ${name}`);
   }
-  return names.length;
+  return names.length + scriptCount;
 }
 if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
   const cratesDir =
     process.argv[4] ??
     join(dirname(process.argv[2] ?? "docs/capability-matrix.md"), "..", "crates");
   console.log(
-    `capability matrix check passed (${verify(readFileSync(process.argv[2], "utf8"), readFileSync(process.argv[3], "utf8"), process.platform, unixGatedTests(cratesDir))} tests)`,
+    `capability matrix check passed (${verify(readFileSync(process.argv[2], "utf8"), readFileSync(process.argv[3], "utf8"), process.platform, unixGatedTests(cratesDir), repoRoot)} tests)`,
   );
 }

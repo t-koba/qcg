@@ -83,9 +83,9 @@ behind (ADR 0001: no inert promises).
 | G06-01 | Patch preserves the executable bit and the script still runs | `g06_patch_preserves_executable_bit_and_runs` |
 | G06-02 | Data mode kept; special bits sanitized; new files owner-only | `g06_data_mode_and_special_bits_are_sanitized` |
 | G06-03 | Rejected patch leaves content and mode untouched | `g06_rejected_patch_leaves_content_and_mode_untouched` |
-| G04 | SSE immediate delivery and chunk-split framing | See `scripts/check-sdk-behavior.sh` (Python/Node live-server behavior tests) |
-| G05 | TypeScript redirect is finite and consistent per runtime | See `scripts/check-sdk-behavior.sh` (loop/cycle/limit/auth/release tests) |
-| G07 | Capability gate and SDK freshness/behavior separation | See `scripts/check-capability-matrix.sh` and `scripts/check-sdk-behavior.sh` |
+| G04 | Python SSE dispatches a flushed event before EOF; Python and TypeScript parse every byte split consistently | See `scripts/sdk-behavior/test_sse_behavior.py::test_g04_01_immediate_delivery_over_real_http` and `scripts/sdk-behavior/test_sse_behavior.py::test_g04_02_split_positions_match_unsplit`; TypeScript split assertion `scripts/sdk-behavior/test_sse_redirect.mjs::G04-02`, run by `scripts/check-sdk-behavior.sh` |
+| G05 | TypeScript redirects terminate on loops/limits, resolve relative locations, strip authorization across origins/downgrades, release intermediate responses, and apply 303 method rules | See `scripts/sdk-behavior/test_sse_redirect.mjs::G05-01`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-02`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-03`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-04`, and `scripts/sdk-behavior/test_sse_redirect.mjs::G05-05`, run by `scripts/check-sdk-behavior.sh` |
+| G07 | Capability mapping, generated SDK freshness/strict typing, and SDK behavior are separate CI gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, and `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |
 
 The gate reads `cargo test --workspace -- --list`, and CI separately runs the
 listed suites. Unix mode tests G06 are constrained to Unix and are excluded on
