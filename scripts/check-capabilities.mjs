@@ -315,16 +315,17 @@ function javaScriptPunctuationToken(source, start, previous, contexts, declState
         contexts.push("switch-block");
         break;
       }
+      const declaration = declState.pending.at(-1);
       if (
-        declState?.pending &&
-        declState.pending.depth === contexts.length &&
-        (declState.pending.kind === "class" ||
-          (declState.pending.kind === "function" && previous?.value === ")"))
+        declaration &&
+        declaration.depth === contexts.length &&
+        (declaration.kind === "class" ||
+          (declaration.kind === "function" && previous?.value === ")"))
       ) {
         // Function and class declaration bodies close a statement, so a
         // following slash starts a regex. Expression bodies stay division.
         contexts.push("block");
-        declState.pending = null;
+        declState.pending.pop();
         break;
       }
       const parent = contexts.at(-1);
@@ -377,7 +378,7 @@ function skipJavaScriptRegex(source, start) {
 // Scan to a matching template substitution brace, or to the first registered marker.
 function scanJavaScript(source, start, marker = null) {
   const contexts = marker === null ? ["template"] : [];
-  const declState = { pending: null };
+  const declState = { pending: [] };
   const switchCase = { pending: null };
   let previous = null;
   let lineTerminatorBefore = false;
@@ -438,7 +439,7 @@ function scanJavaScript(source, start, marker = null) {
         (word === "function" || word === "class") &&
         (statementStart || oldPrevious?.declPrefix)
       ) {
-        declState.pending = { kind: word, depth: contexts.length };
+        declState.pending.push({ kind: word, depth: contexts.length });
       }
       i = end;
     } else if (/[0-9]/.test(c)) {
@@ -450,18 +451,13 @@ function scanJavaScript(source, start, marker = null) {
       previous = javaScriptPunctuationToken(source, i, previous, contexts, declState, switchCase);
       i += previous.value.length;
       if (previous.closesTemplateExpression) return i;
-      if (
-        previous.value === ";" &&
-        declState.pending &&
-        contexts.length <= declState.pending.depth
-      ) {
-        declState.pending = null;
-      } else if (
-        previous.value === "}" &&
-        declState.pending &&
-        declState.pending.depth > contexts.length
-      ) {
-        declState.pending = null;
+      if (previous.value === ";") {
+        while (
+          declState.pending.at(-1) &&
+          contexts.length <= declState.pending.at(-1).depth
+        ) declState.pending.pop();
+      } else if (previous.value === "}") {
+        while (declState.pending.at(-1)?.depth > contexts.length) declState.pending.pop();
       }
     }
     lineTerminatorBefore = false;
