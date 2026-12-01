@@ -711,8 +711,9 @@ pub(crate) fn json_response_with_etag(
         })
         .map_err(ApiHttpError::internal)
 }
-/// Single byte ranges; unsupported units/multipart ranges are ignored.
-/// If-Range only enables partial delivery for the exact strong validator.
+/// Single byte ranges only; unsupported units, multipart, and repeated Range
+/// field lines fall back to a full response. If-Range only enables partial
+/// delivery for the exact strong validator.
 fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     if headers
         .get(header::IF_RANGE)
@@ -720,9 +721,14 @@ fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(
     {
         return Ok(None);
     }
-    let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+    let range_values = headers.get_all(header::RANGE);
+    let mut range_values = range_values.iter();
+    let Some(value) = range_values.next().and_then(|v| v.to_str().ok()) else {
         return Ok(None);
     };
+    if range_values.next().is_some() {
+        return Ok(None);
+    }
     let Some((unit, value)) = value.split_once('=') else {
         return Ok(None);
     };
@@ -3201,6 +3207,27 @@ mod tests {
                 "{unsupported}"
             );
         }
+        let mut repeated_ranges = HeaderMap::new();
+        repeated_ranges.append(header::RANGE, "bytes=0-0".parse().unwrap());
+        repeated_ranges.append(header::RANGE, "bytes=1-1".parse().unwrap());
+        let full = read_artifact(
+            State(larger.clone()),
+            Path((run_id.clone(), "large.bin".to_string())),
+            repeated_ranges,
+        )
+        .await
+        .expect("repeated range field lines must not return an incomplete partial response");
+        assert_eq!(
+            full.status(),
+            StatusCode::OK,
+            "repeated ranges fall back to full body"
+        );
+        assert_eq!(
+            axum::body::to_bytes(full.into_body(), 4096)
+                .await
+                .expect("repeated-range fallback body"),
+            payload.as_slice()
+        );
         let mut range = HeaderMap::new();
         range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
         let error = read_artifact(
