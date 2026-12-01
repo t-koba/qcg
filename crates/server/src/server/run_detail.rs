@@ -533,11 +533,12 @@ enum IfNoneMatch {
     Tags(Vec<Vec<u8>>),
 }
 /// Parses `If-None-Match` fail-closed: `*` alone, or a comma-separated
-/// entity-tag list where each entry is `[W/]"opaque-tag"`. Any malformed
-/// value (empty list, trailing comma, bare `*` inside a list, lowercase `w/`,
-/// missing quotes, or control-containing opaque tag) returns 400 instead of
-/// falling through to 200 (E16). Commas and obs-text inside quoted opaque tags,
-/// and empty opaque tags, are valid. Repeated fields are combined before parsing.
+/// entity-tag list where each entry is `[W/]"opaque-tag"`. Empty list members
+/// are ignored around valid tags, but a list with no tags, a bare `*` inside a
+/// list, lowercase `w/`, missing quotes, or a control-containing opaque tag
+/// returns 400 instead of falling through to 200 (E16). Commas and obs-text
+/// inside quoted opaque tags, and empty opaque tags, are valid. Repeated fields
+/// are combined before parsing.
 fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError> {
     let invalid = || {
         ApiHttpError::bad_request("If-None-Match must be `*` or a comma-separated entity-tag list")
@@ -575,6 +576,13 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
         while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
         }
+        if cursor == bytes.len() {
+            break;
+        }
+        if bytes[cursor] == b',' {
+            cursor += 1;
+            continue;
+        }
         if bytes[cursor..].starts_with(b"W/") {
             cursor += 2;
         }
@@ -605,9 +613,9 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
             return Err(invalid());
         }
         cursor += 1;
-        if cursor == bytes.len() {
-            return Err(invalid());
-        }
+    }
+    if tags.is_empty() {
+        return Err(invalid());
     }
     Ok(IfNoneMatch::Tags(tags))
 }
@@ -1505,6 +1513,20 @@ mod tests {
             request_with("*").expect("conditional").status(),
             StatusCode::NOT_MODIFIED
         );
+        // Empty list members around valid tags are ignored, including leading,
+        // repeated, and trailing commas.
+        assert_eq!(
+            request_with(&format!(", , W/\"deadbeef\",, {etag}, ,"))
+                .expect("empty list members are ignored")
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            request_with("W/\"deadbeef\",")
+                .expect("trailing empty list member is ignored")
+                .status(),
+            StatusCode::OK
+        );
         // Non-matching lists fall through to a full 200.
         assert_eq!(
             request_with("W/\"deadbeef\", W/\"feedface\"")
@@ -1516,8 +1538,7 @@ mod tests {
         for bad in [
             "",
             ",",
-            "W/\"deadbeef\",",
-            ", W/\"deadbeef\"",
+            ",,,",
             "*, W/\"deadbeef\"",
             "w/\"deadbeef\"",
             "deadbeef",
