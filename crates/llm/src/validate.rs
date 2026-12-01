@@ -43,8 +43,10 @@ pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result
                 .any(|sequence| sequence.is_empty() || sequence.len() > 1_024),
         "stop_sequences must contain at most 8 non-empty strings of at most 1024 bytes",
     )?;
+    let has_tools = !req.tools.is_empty()
+        || (api == ApiFlavor::AnthropicMessages && req.provider_web_search.is_some());
     reject_if(
-        (req.tool_choice.is_some() || req.parallel_tool_calls.is_some()) && req.tools.is_empty(),
+        (req.tool_choice.is_some() || req.parallel_tool_calls.is_some()) && !has_tools,
         "tool_choice and parallel_tool_calls require at least one tool",
     )?;
     if let Some(ToolChoice::Tool { tool }) = &req.tool_choice
@@ -96,11 +98,8 @@ pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result
         }
         validate_tool_input_schema(&tool.name, &tool.input_schema, api)?;
     }
+    crate::anthropic::validate_state(req, api)?;
     for message in &req.messages {
-        reject_if(
-            message.provider_state.is_some() && api != ApiFlavor::Responses,
-            "provider state messages are only valid for the Responses API",
-        )?;
         reject_if(
             message.role == "tool" && message.tool_call_id.as_deref().is_none_or(str::is_empty),
             "tool result is missing its tool call id",

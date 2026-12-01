@@ -304,10 +304,98 @@ impl<'a> LlmGateway<'a> {
     where
         F: FnOnce(&TokenUsage) -> Value,
     {
-        self.scan_request(node, &request)?;
-        let digest = self.reuse_digest(node, &request)?;
+        // Settle and memoize each Messages segment before dispatching the next.
+        // A resume consumes the same receipts rather than repeating completed searches.
+        let mut accumulated: Option<ChatResponse> = None;
+        let mut request = request;
+        let mut pinned_route = None;
+        let mut continuation = request.provider_web_search.is_some()
+            && self
+                .provider
+                .hosted_search_dispatch_guard(&request.provider)
+            && request
+                .messages
+                .last()
+                .is_some_and(|message| message.role == "tool" || message.has_open_anthropic_turn());
+        let mut event_extra = Some(event_extra);
+        loop {
+            let next = self
+                .complete_segment(
+                    node,
+                    &request,
+                    pinned_route.as_ref().map_or(routes, std::slice::from_ref),
+                    continuation || pinned_route.is_some(),
+                    |response| {
+                        if response.stop == llm::StopReason::PauseTurn {
+                            return Value::Null;
+                        }
+                        let totals;
+                        let usage = if let Some(prior) = &accumulated {
+                            let Ok(total) = prior.usage.checked_add(&response.usage) else {
+                                return Value::Null;
+                            };
+                            totals = total;
+                            &totals
+                        } else {
+                            &response.usage
+                        };
+                        event_extra.take().map_or(Value::Null, |f| f(usage))
+                    },
+                )
+                .await?;
+            let paused = next.stop == llm::StopReason::PauseTurn;
+            if paused {
+                let (provider, model, items) = next.paused_anthropic_route().ok_or_else(|| {
+                    StepError::failed(
+                        &node.id,
+                        "paused Anthropic turn did not include server state",
+                    )
+                })?;
+                let route = routes
+                    .iter()
+                    .find(|route| route.provider == provider && route.model == model)
+                    .ok_or_else(|| {
+                        StepError::failed(
+                            &node.id,
+                            "paused Anthropic turn's original route is unavailable",
+                        )
+                    })?;
+                request.provider.clone_from(&route.provider);
+                request.model.clone_from(&route.model);
+                request
+                    .messages
+                    .push(llm::ChatMessage::provider_state(items.to_vec()));
+                pinned_route = Some(route.clone());
+                continuation = true;
+            }
+            if let Some(response) = &mut accumulated {
+                response.append_anthropic_segment(next).step_err(&node.id)?;
+            } else if paused {
+                accumulated = Some(next);
+            } else {
+                return Ok(next);
+            }
+            if !paused {
+                return Ok(accumulated.expect("turn has a completed segment"));
+            }
+        }
+    }
+
+    async fn complete_segment<F>(
+        &self,
+        node: &NodeDef,
+        request: &ChatRequest,
+        routes: &[ModelRef],
+        continuation: bool,
+        event_extra: F,
+    ) -> Result<ChatResponse, StepError>
+    where
+        F: FnOnce(&ChatResponse) -> Value,
+    {
+        self.scan_request(node, request)?;
+        let digest = self.reuse_digest(node, request)?;
         if let Some(digest) = &digest
-            && let Some(response) = self.reuse_response(node, digest)
+            && let Some(response) = self.reuse_response(node, digest)?
         {
             return Ok(response);
         }
@@ -316,16 +404,26 @@ impl<'a> LlmGateway<'a> {
         // exceed the budget. Post-hoc enforcement alone lets N parallel
         // calls each pass and overspend N-fold; the estimate itself is not
         // a bound on real spend.
-        let reservation = self.estimate_reservation(node, &request, routes)?;
+        let reservation = self.estimate_reservation(node, request, routes)?;
         self.try_reserve(reservation.clone())?;
         let complete_result = self
             .complete_inner(node, request, routes, event_extra)
             .await;
         self.release_reservation(reservation);
-        if let (Some(digest), Ok(response)) = (&digest, &complete_result)
-            && let Err(error) = self.record_response(node, digest, response, None)
-        {
-            tracing::warn!(node = %node.id, %error, "model response was not recorded for reuse");
+        if let (Some(digest), Ok(response)) = (&digest, &complete_result) {
+            let continuation = continuation
+                || response.stop == llm::StopReason::PauseTurn
+                || (request.provider_web_search.is_some()
+                    && self
+                        .provider
+                        .hosted_search_dispatch_guard(&request.provider)
+                    && response.stop == llm::StopReason::ToolUse);
+            if let Err(error) = self.record_response(node, digest, response, None, continuation) {
+                if continuation {
+                    return Err(error);
+                }
+                tracing::warn!(node = %node.id, %error, "model response was not recorded for reuse");
+            }
         }
         complete_result
     }
@@ -505,12 +603,12 @@ impl<'a> LlmGateway<'a> {
     async fn complete_inner<F>(
         &self,
         node: &NodeDef,
-        request: ChatRequest,
+        request: &ChatRequest,
         routes: &[ModelRef],
         event_extra: F,
     ) -> Result<ChatResponse, StepError>
     where
-        F: FnOnce(&TokenUsage) -> Value,
+        F: FnOnce(&ChatResponse) -> Value,
     {
         let provider_id = request.provider.clone();
         let model_id = request.model.clone();
@@ -562,7 +660,8 @@ impl<'a> LlmGateway<'a> {
                 }
                 Err(error) => {
                     let canceled = error.kind == LlmErrorKind::Canceled;
-                    let rejected = acc.rejection.is_some();
+                    let unknown_search = error.unresolved_hosted_search
+                        || (acc.rejection.is_some() && request.provider_web_search.is_some());
                     let error = trace.finish_error(
                         self.provider.as_ref(),
                         acc.rejection.unwrap_or(error),
@@ -574,7 +673,7 @@ impl<'a> LlmGateway<'a> {
                         attempt + 1,
                         routes.len(),
                         &error,
-                        rejected && request.provider_web_search.is_some(),
+                        unknown_search,
                     )?;
                     if canceled {
                         return Err(StepError::Cancelled);
@@ -656,7 +755,7 @@ impl<'a> LlmGateway<'a> {
                 }
             }
         }
-        merge_event_extra(&mut event, event_extra(&response.usage));
+        merge_event_extra(&mut event, event_extra(&response));
         event["retry_decisions"] = json!(retry_decisions);
         self.journal.event("llm_call", event).step_err(&node.id)?;
         if canceled {
@@ -791,12 +890,17 @@ impl<'a> LlmGateway<'a> {
         observer: llm::RetryObserver,
         acc: &mut StreamAccumulator,
     ) -> Result<ChatResponse, LlmError> {
+        let unresolved_hosted_search = request.provider_web_search.is_some()
+            && self
+                .provider
+                .hosted_search_dispatch_guard(&request.provider);
         if !request.stream {
             return tokio::select! {
                 _ = self.cancellation.cancelled() => Err(LlmError {
                     message: "LLM call canceled".into(),
                     kind: LlmErrorKind::Canceled,
-                ..Default::default()
+                    unresolved_hosted_search,
+                    ..Default::default()
                 }),
                 response = self.provider.complete_observed(request, observer) => response,
             };
@@ -825,7 +929,8 @@ impl<'a> LlmGateway<'a> {
                     return Err(LlmError {
                         message: "LLM stream canceled".into(),
                         kind: LlmErrorKind::Canceled,
-                ..Default::default()
+                    unresolved_hosted_search,
+                    ..Default::default()
                     });
                 }
                 result = &mut stream => {
@@ -848,7 +953,9 @@ impl<'a> LlmGateway<'a> {
                                     "LLM stream failed after {} emitted deltas; route fallback is unsafe: {error}", acc.index
                                 ),
                                 kind: LlmErrorKind::PartialStream,
-                ..Default::default()
+                                facts: error.facts,
+                                unresolved_hosted_search: error.unresolved_hosted_search,
+                                ..Default::default()
                             });
                         }
                         return Err(error);

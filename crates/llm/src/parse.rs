@@ -1,6 +1,6 @@
 use crate::provider::WebSearchBilling;
 use model::{ProviderSearchAction, ProviderSearchEvent, ProviderWebSearchOutcome, UrlCitation};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::types::{ChatContent, ChatResponse, LlmError, LlmErrorKind, StopReason};
 
@@ -281,7 +281,7 @@ fn provider_web_search_outcome(
         }
     }
     outcome.calls = match billing {
-        WebSearchBilling::Unknown => None,
+        WebSearchBilling::Unknown | WebSearchBilling::AnthropicWebSearchRequests => None,
         WebSearchBilling::OpenaiSearchActions => output.map(|_| {
             outcome
                 .events
@@ -342,6 +342,7 @@ pub(crate) fn parse_web_search_event(item: &Value) -> Result<ProviderSearchEvent
         action,
         queries,
         url,
+        error_code: None,
     })
 }
 
@@ -366,60 +367,6 @@ fn parse_url_citation(annotation: &Value) -> Result<UrlCitation, LlmError> {
         start_index: annotation.get("start_index").and_then(Value::as_u64),
         end_index: annotation.get("end_index").and_then(Value::as_u64),
     })
-}
-
-pub(crate) fn parse_anthropic_response(value: Value) -> Result<ChatResponse, LlmError> {
-    let blocks = value
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            LlmError::invalid_response("Anthropic response did not include content array")
-        })?;
-    let stop = parse_anthropic_stop_reason(value["stop_reason"].as_str().unwrap_or("missing"))?;
-    let mut content = Vec::new();
-    let mut structured_response = false;
-    for block in blocks {
-        match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                push_nonempty_text(&mut content, block.get("text").and_then(Value::as_str));
-            }
-            Some("tool_use") => {
-                let id = required_nonempty_text(
-                    block.get("id"),
-                    "Anthropic tool_use did not include id",
-                )?;
-                let name =
-                    required_text(block.get("name"), "Anthropic tool_use did not include name")?;
-                let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                if name == "response" {
-                    structured_response = true;
-                    content.push(ChatContent::Text(args.to_string()));
-                } else {
-                    content.push(ChatContent::ToolCall { id, name, args });
-                }
-            }
-            _ => {}
-        }
-    }
-    if content.is_empty() && stop != StopReason::ModelContextWindowExceeded {
-        return Err(LlmError::invalid_response(
-            "Anthropic response did not include text or tool calls",
-        ));
-    }
-    let mut usage = crate::usage::anthropic_input(&value["usage"])?;
-    usage.output = crate::usage::count(&value["usage"], "output_tokens", true)?;
-    if stop != StopReason::ModelContextWindowExceeded
-        && structured_response
-        && content
-            .iter()
-            .any(|item| matches!(item, ChatContent::ToolCall { .. }))
-    {
-        return Err(LlmError::invalid_response(
-            "Anthropic response mixed response with external tool calls",
-        ));
-    }
-    let stop = anthropic_structured_stop(stop, structured_response)?;
-    Ok(ChatResponse::new(content, usage, stop))
 }
 
 pub(crate) fn llm_http_error(error: reqwest::Error) -> LlmError {
@@ -485,34 +432,4 @@ pub(crate) fn marker_block(prompt: &str, marker: &str) -> Option<String> {
     } else {
         Some(format!("{first}\n{rest}"))
     }
-}
-
-pub(crate) fn parse_anthropic_stop_reason(reason: &str) -> Result<StopReason, LlmError> {
-    match reason {
-        "end_turn" | "stop_sequence" => Ok(StopReason::EndTurn),
-        "tool_use" => Ok(StopReason::ToolUse),
-        "max_tokens" => Ok(StopReason::MaxTokens),
-        "model_context_window_exceeded" => Ok(StopReason::ModelContextWindowExceeded),
-        "refusal" => Ok(StopReason::Refusal),
-        _ => Err(LlmError::invalid_response(
-            "Anthropic response returned an unknown stop_reason",
-        )),
-    }
-}
-
-pub(crate) fn anthropic_structured_stop(
-    stop: StopReason,
-    structured_response: bool,
-) -> Result<StopReason, LlmError> {
-    let stop = if structured_response && stop != StopReason::ModelContextWindowExceeded {
-        if stop != StopReason::ToolUse {
-            return Err(LlmError::invalid_response(
-                "Anthropic response returned response without tool_use stop_reason",
-            ));
-        }
-        StopReason::EndTurn
-    } else {
-        stop
-    };
-    Ok(stop)
 }

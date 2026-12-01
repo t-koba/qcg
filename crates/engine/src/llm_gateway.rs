@@ -6,7 +6,7 @@ mod reuse;
 mod scan;
 mod types;
 
-pub use reuse::ReuseSource;
+pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
 /// Release in-process reservations once a run's terminal state is durable.

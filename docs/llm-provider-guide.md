@@ -175,8 +175,9 @@ Fields:
 - `chat_token_limit_field`: Chat Completions output-limit field. It defaults
   to `max_tokens`; use `max_completion_tokens` for current OpenAI and Azure
   reasoning endpoints. It is rejected for other API flavors.
-- `web_search_billing`: Responses-only hosted-search billable-unit mapping:
-  `unknown` (the default), `openai_search_actions`, or `azure_num_requests`.
+- `web_search_billing`: `unknown` (the default), `openai_search_actions` or
+  `azure_num_requests` for Responses, or `anthropic_web_search_requests` for
+  Anthropic Messages.
   Select it explicitly for the provider's billing semantics; qcg never guesses
   from the provider id or endpoint URL. See [provider-native web search](#provider-native-web-search).
 - `stream_retry_attempts`: retry attempts for a stream that fails before
@@ -1612,13 +1613,13 @@ That is a different mechanism from qcg's own `web.search` tool, from MCP
 tools and from the external search adapters, and qcg never presents one as
 another.
 
-The capability is off unless a contract asks for it. Selecting an OpenAI
-model does not enable it, and a provider offers it only when the registry
-row advertises `web_search = true` in its capabilities.
+The capability is off unless a contract asks for it. Selecting a model does
+not enable search: the model's effective registry capabilities must explicitly
+advertise `web_search = true`.
 
 | Capability | Responses endpoint | Chat Completions endpoint | Anthropic Messages endpoint |
 |---|---|---|---|
-| Provider-hosted web search | supported on models whose row advertises `web_search` | not supported | not supported |
+| Provider-hosted web search | supported with `web_search` | not supported | supported with `web_search` |
 
 A contract opts in per node:
 
@@ -1629,21 +1630,40 @@ type = "llm.generate"
 
 [flow.params]
 prompt = "research.j2"
-provider_web_search = { search_context_size = "medium", allowed_domains = ["example.com"], max_calls = 3 }
+provider_web_search = { allowed_domains = ["example.com"], max_calls = 3 }
 ```
 
 - `allowed_domains`, `blocked_domains`: at most 100 entries each, and a
   contract states one list or the other, never both.
-- `search_context_size`: `low`, `medium` or `high`. The provider's own
-  default applies when the field is absent.
+- `search_context_size`: `low`, `medium` or `high` on Responses. Anthropic
+  Messages rejects it because its web search tool has no equivalent.
 - `user_location`: an approximate `country`, `region`, `city` and
   `timezone`.
-- `max_calls`: the bound on hosted search calls per request, 3 by default;
-  local function-tool calls do not consume this budget. It maps to Responses
-  `max_tool_calls`, which OpenAI defines over built-in tools only. qcg adds
-  `web_search` as the only built-in tool in this request; custom function tools
-  retain their separate local call limits. See the
-  [Responses API reference](https://platform.openai.com/docs/api-reference/responses/create).
+- `max_calls`: 3 by default; client tools have separate limits. On Responses
+  it maps to [built-in `max_tool_calls`](https://platform.openai.com/docs/api-reference/responses/create),
+  with `web_search` the only built-in tool qcg adds. On Anthropic Messages it
+  maps to `max_uses` on the first-party
+  [`web_search_20250305` tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool),
+  alongside top-level domain lists and approximate `user_location` in the tool.
+  Its bound carries across the Anthropic turn, including `pause_turn` and
+  client-tool-result continuations.
+
+On Messages, use prompt structured output and an open tool choice when
+requesting hosted search. Forcing a named function (including the synthetic
+native `response` tool) or disabling tools conflicts with search. Server-tool
+results and citations are not local tool calls; search failures are recorded
+with their provider error code. On `pause_turn`, qcg sends back the complete
+assistant content on the same route with the original `max_uses` cap; Anthropic
+counts prior requests in the same turn. Client-tool-result continuations keep
+the cap and preserve pending server calls; a turn cannot close while a server
+search result is still pending. Once the cap is spent and no call is pending,
+qcg no longer offers the search tool. Failed attempts consume the
+turn cap, while billing uses only Anthropic's reported request count. Streaming
+retains the same assistant blocks, including citations and signed thinking.
+With matching reuse, acknowledged segments can be reused even if the source
+step did not finish. An ambiguous failure during a provider dispatch is not
+automatically retried because qcg cannot establish what the provider executed.
+An explicitly fresh run or a run with reuse disabled does not reuse those memos.
 
 Permissions and networking: the search runs at the provider, so its egress
 is the provider's, not the generator's, and the contract's network
@@ -1651,14 +1671,15 @@ permission allowlist does not govern it. qcg sends no request to the
 searched hosts.
 
 Usage and cost: `llm_call.web_search.calls` counts provider-billable units,
-not every `web_search_call` output item. The provider row's Responses-only
-`web_search_billing` setting selects the mapping:
+not action events or result blocks. The provider row's `web_search_billing`
+setting selects the mapping:
 
 | Setting | Billable count |
 |---|---|
 | `unknown` (default) | Unknown, even if output items or usage are present |
 | `openai_search_actions` | Number of `search` actions in the output array; `open_page` and `find_in_page` are not billed calls |
 | `azure_num_requests` | Provider-reported nonnegative integer `tool_usage.web_search.num_requests` (Bing requests); absent or invalid values remain unknown |
+| `anthropic_web_search_requests` | Messages: provider-reported nonnegative integer `usage.server_tool_use.web_search_requests`; each segment is metered separately; absent or invalid values remain unknown |
 
 The shipped `openai_responses` profile selects `openai_search_actions`;
 `azure-openai` selects `azure_num_requests`. Other compatible endpoints must
@@ -1667,8 +1688,10 @@ For OpenAI mode, an output array with no search actions reports zero; no
 output array leaves the count unknown. In streaming, only OpenAI mode may
 fall back to observed finished search actions when the terminal response
 omits output. Azure and unknown modes never infer usage from streamed items.
-All modes retain the full action events and URL citations independently of
-the billable count, including streamed items when terminal output is absent.
+Responses retains action events and citations even when terminal output is
+absent. Messages reads its usage counter from message usage in both JSON and
+SSE; an explicit zero is zero, even if there is a result error. It never
+counts result or citation blocks as billable requests.
 A null count is unknown, never zero.
 
 OpenAI's public Responses pricing lists `web_search` at $10 per 1,000 calls
@@ -1676,7 +1699,8 @@ OpenAI's public Responses pricing lists `web_search` at $10 per 1,000 calls
 input rates. For that rate, set `web_search_call_cost_usd = 0.01` on the selected
 model's contract pricing row; configure token rates separately. For Azure,
 price the reported Bing request unit at the applicable Azure rate, not an
-OpenAI action rate. qcg does not infer hosted-search prices: unknown usage or
+OpenAI action rate. For Anthropic, set `web_search_call_cost_usd` to your rate
+per reported web search request. qcg does not infer hosted-search prices: unknown usage or
 a missing price for positive billable usage remains unmetered, never free.
 A run whose cost budget requires pricing refuses requested-but-unknown search
 usage and known positive counts without a price; no request and known zero are

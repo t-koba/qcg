@@ -60,6 +60,10 @@ pub trait LlmProvider: Send + Sync {
     ) -> Option<PromptCacheRetention> {
         None
     }
+    /// Whether a hosted-search dispatch with no response must not be retried.
+    fn hosted_search_dispatch_guard(&self, _provider: &str) -> bool {
+        false
+    }
     fn configuration_error_for(&self, _provider: &str) -> Option<String> {
         None
     }
@@ -494,6 +498,7 @@ pub enum WebSearchBilling {
     Unknown,
     OpenaiSearchActions,
     AzureNumRequests,
+    AnthropicWebSearchRequests,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -501,7 +506,7 @@ pub enum WebSearchBilling {
 pub struct ProviderSpec {
     pub id: String,
     pub api: ApiFlavor,
-    /// Responses-only billing mapping. Omission leaves hosted-search usage unknown.
+    /// API-specific hosted-search billing mapping. Omission leaves usage unknown.
     pub web_search_billing: Option<WebSearchBilling>,
     pub base_url: Option<String>,
     pub base_url_env: Option<String>,
@@ -731,10 +736,20 @@ impl ProviderSpec {
             }
         }
         validate_capabilities_for_api(&self.id, self.api, &self.capabilities)?;
-        reject(
-            self.web_search_billing.is_some() && self.api != ApiFlavor::Responses,
-            "may only set `web_search_billing` for responses",
-        )?;
+        if let Some(billing) = self.web_search_billing {
+            let compatible = match self.api {
+                ApiFlavor::Responses => billing != WebSearchBilling::AnthropicWebSearchRequests,
+                ApiFlavor::AnthropicMessages => matches!(
+                    billing,
+                    WebSearchBilling::Unknown | WebSearchBilling::AnthropicWebSearchRequests
+                ),
+                _ => false,
+            };
+            reject(
+                !compatible,
+                "has an incompatible `web_search_billing` for its API",
+            )?;
+        }
         reject(
             self.chat_token_limit_field.is_some() && self.api != ApiFlavor::ChatCompletions,
             "may only set `chat_token_limit_field` for chat_completions",
@@ -965,9 +980,11 @@ fn validate_capabilities_for_api(
             "may only advertise `verbosity` for the Responses API",
         ));
     }
-    if capabilities.web_search && api != ApiFlavor::Responses {
+    if capabilities.web_search
+        && !matches!(api, ApiFlavor::Responses | ApiFlavor::AnthropicMessages)
+    {
         return Err(invalid(
-            "may only advertise `web_search` for the Responses API",
+            "may only advertise `web_search` for Responses or Anthropic Messages",
         ));
     }
     if (capabilities.tool_choice || capabilities.parallel_tool_calls) && !capabilities.tool_use {

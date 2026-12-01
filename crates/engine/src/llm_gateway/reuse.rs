@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 /// Recorded `(seq, memo_ref)` pairs by `(node, request digest)`.
-type Calls = BTreeMap<(String, String), VecDeque<(u64, String)>>;
+type Calls = BTreeMap<(String, String), VecDeque<(u64, String, bool)>>;
 
 const MEMO_DIR: &str = "llm-memo";
 
@@ -24,7 +24,7 @@ pub struct ReuseSource {
 }
 
 impl ReuseSource {
-    /// Indexes the `llm_memo` records of nodes that finished successfully.
+    /// Indexes successful nodes and individually acknowledged Anthropic segments.
     pub fn from_events(run_id: &str, metadata: &Utf8Path, events: &[Value]) -> Self {
         let succeeded: BTreeSet<&str> = events
             .iter()
@@ -33,10 +33,11 @@ impl ReuseSource {
             .collect();
         let mut calls = BTreeMap::<_, VecDeque<_>>::new();
         for event in events.iter().filter(|event| event["t"] == "llm_memo") {
+            let continuation = event["anthropic_continuation"] == true;
             if let (Some(node), Some(digest), Some(name), Some(seq)) = (
                 event["node"]
                     .as_str()
-                    .filter(|node| succeeded.contains(node)),
+                    .filter(|node| continuation || succeeded.contains(node)),
                 event["request_digest"].as_str(),
                 event["memo_ref"].as_str(),
                 event["seq"].as_u64(),
@@ -44,7 +45,7 @@ impl ReuseSource {
                 calls
                     .entry((node.to_string(), digest.to_string()))
                     .or_default()
-                    .push_back((seq, name.to_string()));
+                    .push_back((seq, name.to_string(), continuation));
             }
         }
         Self {
@@ -96,27 +97,40 @@ impl LlmGateway<'_> {
             .transpose()
     }
 
-    /// The source's verified response for this request, journaled as reused.
-    /// Anything missing, altered or invalid falls through to a live call.
-    pub(crate) fn reuse_response(&self, node: &NodeDef, digest: &str) -> Option<ChatResponse> {
-        let source = self.reuse.as_ref()?.source.as_ref()?;
-        let (seq, name) = source
-            .calls
-            .lock()
-            .ok()?
-            .get_mut(&(node.id.clone(), digest.to_string()))?
-            .pop_front()?;
-        let path = source.metadata.join(MEMO_DIR).join(format!("{name}.json"));
-        let bytes =
-            files::read_nofollow_bounded(&path, Some(policy::DEFAULT_MAX_STATE_BYTES)).ok()?;
-        if hex::encode(Sha256::digest(&bytes)) != name {
-            return None;
+    /// A missing normal memo can be regenerated. A recorded Anthropic segment
+    /// must verify, or continuing could repeat a billed search.
+    pub(crate) fn reuse_response(
+        &self,
+        node: &NodeDef,
+        digest: &str,
+    ) -> Result<Option<ChatResponse>, StepError> {
+        let Some(source) = self.reuse.as_ref().and_then(|reuse| reuse.source.as_ref()) else {
+            return Ok(None);
+        };
+        let Some((seq, name, continuation)) = source.calls.lock().ok().and_then(|mut calls| {
+            calls
+                .get_mut(&(node.id.clone(), digest.to_string()))?
+                .pop_front()
+        }) else {
+            return Ok(None);
+        };
+        let restored = (|| {
+            let response = serde_json::from_value(read_model_state(&source.metadata, &name)?)?;
+            self.scan_response(node, &response)?;
+            self.record_response(
+                node,
+                digest,
+                &response,
+                Some((&source.run_id, seq)),
+                continuation,
+            )?;
+            Ok(response)
+        })();
+        if continuation {
+            restored.map(Some)
+        } else {
+            Ok(restored.ok())
         }
-        let response: ChatResponse = serde_json::from_slice(&bytes).ok()?;
-        self.scan_response(node, &response).ok()?;
-        self.record_response(node, digest, &response, Some((&source.run_id, seq)))
-            .ok()?;
-        Some(response)
     }
 
     /// Persists a response beside the journal and records its digest.
@@ -126,24 +140,61 @@ impl LlmGateway<'_> {
         digest: &str,
         response: &ChatResponse,
         reused_from: Option<(&str, u64)>,
+        continuation: bool,
     ) -> Result<(), StepError> {
         let Some(reuse) = &self.reuse else {
             return Ok(());
         };
         let bytes = serde_json::to_vec(response)?;
-        if bytes.len() > policy::DEFAULT_MAX_STATE_BYTES {
+        if bytes.len() > policy::DEFAULT_MAX_STATE_BYTES && !continuation {
             return Ok(());
         }
-        let name = hex::encode(Sha256::digest(&bytes));
-        let dir = reuse.metadata.join(MEMO_DIR);
-        std::fs::create_dir_all(&dir)?;
-        files::write_sidecar_atomic(&dir.join(format!("{name}.json")), &bytes)?;
+        let name = write_model_state_bytes(&reuse.metadata, &bytes)?;
         let mut event = json!({ "node": node.id, "request_digest": digest, "memo_ref": name });
+        if continuation {
+            event["anthropic_continuation"] = json!(true);
+        }
         if let Some((run_id, seq)) = reused_from {
             event["reused_from"] = json!({ "run_id": run_id, "seq": seq });
         }
-        self.journal
-            .event("llm_memo", event)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))
+        if continuation {
+            self.journal.durable_event("llm_memo", event)
+        } else {
+            self.journal.event("llm_memo", event)
+        }
+        .map_err(|error| StepError::failed(&node.id, error.to_string()))
     }
+}
+
+/// Stores opaque model state beside the journal; only the verified digest is public.
+pub fn write_model_state(metadata: &Utf8Path, state: &Value) -> Result<String, StepError> {
+    write_model_state_bytes(metadata, &serde_json::to_vec(state)?)
+}
+
+fn write_model_state_bytes(metadata: &Utf8Path, bytes: &[u8]) -> Result<String, StepError> {
+    if bytes.len() > policy::DEFAULT_MAX_STATE_BYTES {
+        return Err(StepError::failed(
+            "llm",
+            "model state exceeds the response memo size limit",
+        ));
+    }
+    let name = hex::encode(Sha256::digest(bytes));
+    let dir = metadata.join(MEMO_DIR);
+    std::fs::create_dir_all(&dir)?;
+    files::write_sidecar_atomic(&dir.join(format!("{name}.json")), bytes)?;
+    Ok(name)
+}
+
+pub fn read_model_state(metadata: &Utf8Path, name: &str) -> Result<Value, StepError> {
+    let invalid = || StepError::failed("llm", "private model state is missing or did not verify");
+    if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let path = metadata.join(MEMO_DIR).join(format!("{name}.json"));
+    let bytes = files::read_nofollow_bounded(&path, Some(policy::DEFAULT_MAX_STATE_BYTES))
+        .map_err(|_| invalid())?;
+    if hex::encode(Sha256::digest(&bytes)) != name {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }

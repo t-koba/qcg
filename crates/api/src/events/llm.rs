@@ -243,6 +243,9 @@ pub struct LlmMemoEventData {
     pub request_digest: String,
     /// SHA-256 of the stored response; the sidecar is named after it.
     pub memo_ref: String,
+    /// Acknowledged segment of an open Anthropic Messages turn, reusable before the step finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic_continuation: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused_from: Option<LlmReusedFrom>,
 }

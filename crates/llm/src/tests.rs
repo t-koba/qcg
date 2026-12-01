@@ -264,7 +264,7 @@ fn structured_output_mode_selects_strict_compatible_or_prompt_transport() {
         false,
     );
     assert!(prompt.get("response_format").is_none());
-    let anthropic = anthropic_payload(&request, None, None);
+    let anthropic = anthropic_payload(&request, None, None, None);
     assert!(anthropic.get("tool_choice").is_none());
 }
 
@@ -323,8 +323,8 @@ fn auto_matches_explicit_native_transport_or_fail_closed() {
         responses_payload(&auto_req, None, None, false)["text"],
         responses_payload(&strict_req, None, None, false)["text"]
     );
-    let auto_anthropic = anthropic_payload(&auto_req, None, None);
-    let strict_anthropic = anthropic_payload(&strict_req, None, None);
+    let auto_anthropic = anthropic_payload(&auto_req, None, None, None);
+    let strict_anthropic = anthropic_payload(&strict_req, None, None, None);
     assert_eq!(auto_anthropic["tools"], strict_anthropic["tools"]);
     assert_eq!(
         auto_anthropic["tool_choice"],
@@ -365,7 +365,7 @@ fn auto_matches_explicit_native_transport_or_fail_closed() {
         .is_none()
     );
     assert!(
-        anthropic_payload(&auto_open, None, None)["tools"]
+        anthropic_payload(&auto_open, None, None, None)["tools"]
             .as_array()
             .is_none_or(|tools| tools.iter().all(|tool| tool["name"] != "response"))
     );
@@ -620,7 +620,7 @@ fn multimodal_parts_map_to_provider_native_payloads() {
     let responses = responses_payload(&request, None, None, false);
     assert_eq!(responses["input"][1]["content"][2]["type"], "input_file");
     assert_eq!(responses["input"][1]["content"][2]["filename"], "input.pdf");
-    let anthropic = anthropic_payload(&request, None, None);
+    let anthropic = anthropic_payload(&request, None, None, None);
     assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
     assert_eq!(
         anthropic["messages"][0]["content"][2]["source"]["media_type"],
@@ -669,7 +669,7 @@ fn provider_payloads_map_explicit_invocation_policy() {
     assert_eq!(responses["parallel_tool_calls"], false);
     assert_eq!(responses["text"]["verbosity"], "high");
 
-    let anthropic = anthropic_payload(&request, None, None);
+    let anthropic = anthropic_payload(&request, None, None, None);
     assert_eq!(anthropic["top_p"], 0.25);
     assert_eq!(anthropic["stop_sequences"], json!(["END"]));
     assert_eq!(anthropic["tool_choice"]["type"], "any");
@@ -694,7 +694,7 @@ fn provider_payloads_map_explicit_invocation_policy() {
         "lookup"
     );
     assert_eq!(
-        anthropic_payload(&request, None, None)["tool_choice"]["name"],
+        anthropic_payload(&request, None, None, None)["tool_choice"]["name"],
         "lookup"
     );
 }
@@ -1166,7 +1166,7 @@ fn anthropic_payload_forces_response_tool_choice() {
     let mut request = sample_request();
     request.response_schema = Some(json!({ "type": "object" }));
 
-    let payload = anthropic_payload(&request, None, None);
+    let payload = anthropic_payload(&request, None, None, None);
 
     assert_eq!(payload["tool_choice"]["name"], "response");
     assert_eq!(payload["system"], "system");
@@ -3640,6 +3640,8 @@ async fn anthropic_context_exhaustion_messages_and_sse_retain_equivalent_partial
             let mut start = block.clone();
             if block["type"] == "tool_use" {
                 start["input"] = json!({});
+            } else if block["type"] == "text" {
+                start["text"] = json!("");
             }
             accumulator
                 .ingest(

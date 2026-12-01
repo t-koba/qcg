@@ -114,7 +114,9 @@ pub struct ProviderWebSearch {
     pub search_context_size: Option<SearchContextSize>,
     /// Approximate location used to localize the hosted search.
     pub user_location: Option<UserLocation>,
-    /// Upper bound on hosted search calls per request, never local function calls.
+    /// Upper bound on hosted search calls for the provider request/turn,
+    /// including continuations of a paused or client-tool turn; never local
+    /// function calls.
     pub max_calls: u32,
 }
 
@@ -174,6 +176,9 @@ pub struct ProviderSearchEvent {
     pub queries: Vec<String>,
     /// The page a page action opened. Absent for a search action.
     pub url: Option<String>,
+    /// Provider-reported hosted tool error, independent of billing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 /// One citation the provider attached to its answer.

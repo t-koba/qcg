@@ -269,8 +269,7 @@ pub(crate) async fn execute_specialist_agent(
         }
         if let Some(state) = provider_state {
             let Some(items) = state.as_array().cloned() else {
-                let error =
-                    StepError::failed(&node.id, "Responses API provider state must be an array");
+                let error = StepError::failed(&node.id, "LLM provider state must be an array");
                 record_tool_call_failures(
                     ctx,
                     node,

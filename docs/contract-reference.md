@@ -698,8 +698,7 @@ during contract loading with a source line.
 
 An `llm.*` node can ask the provider to run its own hosted web search. The
 opt-in is closed and off by default: a node that does not name it never
-asks the provider to search, and naming an OpenAI model does not enable
-it.
+asks the provider to search, and naming a model does not enable it.
 
 ```toml
 [[flow]]
@@ -708,16 +707,20 @@ type = "llm.generate"
 
 [flow.params]
 prompt = "research.j2"
-provider_web_search = { search_context_size = "medium", allowed_domains = ["example.com"], max_calls = 3 }
+provider_web_search = { allowed_domains = ["example.com"], max_calls = 3 }
 ```
 
 - `allowed_domains`, `blocked_domains`: at most 100 entries each, and a
   contract states one list or the other, never both.
-- `search_context_size`: `low`, `medium` or `high`.
+- `search_context_size`: `low`, `medium` or `high` on Responses only.
 - `user_location`: an approximate `country`, `region`, `city` and
   `timezone`.
-- `max_calls`: the bound on hosted search calls per request, 3 by default
-  and 1 at least. It does not limit local function-tool calls.
+- `max_calls`: the hosted-search bound, 3 by default and at least 1. It applies
+  across requests continuing one Anthropic turn, including `pause_turn` and
+  client-tool-result continuations. Anthropic receives the original cap on each
+  continuation and counts prior requests; qcg omits the tool when the cap is
+  spent unless a server call is still pending. Local function-tool calls have
+  separate limits.
 
 The search runs at the provider, so it is not a local HTTP tool and the
 contract's network permissions do not govern it. The provider bills
@@ -725,9 +728,10 @@ hosted-search usage separately from tokens, so a run that wants it metered
 prices each provider-billable unit with
 `web_search_call_cost_usd` on the model's pricing row. This price is
 per provider-billable unit, not per action event: OpenAI mode counts `search`
-actions only; Azure mode uses the reported Bing request count. The provider
-row must select the appropriate `web_search_billing` mapping. Unknown usage
-remains null and unmetered, never an inferred zero or an output-item charge.
+actions only; Azure uses the reported Bing request count and Anthropic uses
+its reported web search request count. The provider row must select the
+appropriate `web_search_billing` mapping. Unknown usage remains null and
+unmetered, never an inferred zero or an output-item charge.
 See the [provider guide](llm-provider-guide.md#provider-native-web-search) for the
 capability matrix and the usage semantics.
 

@@ -63,10 +63,17 @@ replay.
 for steps whose reuse policy allows it, with the SHA-256 `request_digest` of the node
 and request. In a continuation (`run_queued.reuse = "matching"`) a served response is
 journaled as `llm_memo` with `reused_from` (`run_id`, `seq` of the source record) and no
-`llm_call`, so it adds no tokens or cost. Journals without `llm_memo` events reuse nothing.
+`llm_call`, so it adds no tokens or cost. `anthropic_continuation: true` marks
+an acknowledged Messages segment that can be reused by an exact matching
+request even if the source step had not finished. If that memo cannot be
+verified, qcg refuses to regenerate the segment. Journals without `llm_memo`
+events reuse nothing.
 
 Completion `llm_call` events carry optional `stop_reason` (absent in older
-journals and decision calls). `model_context_window_exceeded` retains Anthropic's
+journals and decision calls). Anthropic `pause_turn` segments resume with the
+exact assistant state and original search cap; Anthropic counts prior requests
+in the same turn. Tool-result continuations keep that cap and any pending server
+calls. `model_context_window_exceeded` retains Anthropic's
 context-exhaustion terminal after its reported tokens and configured cost have
 settled exactly once. Canonical failures use `provider_context_exhausted` with no
 numeric `exhaustion`: Anthropic supplies no used/allowed capacity amounts.
@@ -167,7 +174,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `regenerate_attempt_finished` | `attempt`, `status` |
 | `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
-| `llm_memo` | `request_digest`, `memo_ref` |
+| `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
 | `agent_file_changes` | `removed_files`, `written_files` |
 | `agent_delegated` | `agent`, `tool_call_id`, `tools`, `max_calls`, `max_iterations`, `max_tokens_total`, `max_tool_calls_total` |
@@ -308,6 +315,9 @@ that enabled hosted search records one durable `llm_route_failed.web_search`
 liability: `{"calls": null, "cost_microusd": null}`, with no text, events, citations,
 token usage, or fabricated `llm_call`. Its `kind` is `partial_stream` and
 `fallback_taken` is false. Calls without hosted search do not create a liability.
+Anthropic Messages requests with a possibly dispatched failure and no metered
+completion also record this liability and are not retried or sent to another
+route.
 Queued completions on terminal/cancel paths are settled at most once, without
 also recording an unknown liability.
 
@@ -326,8 +336,11 @@ The search cost field is the hosted-search component of the priced portion
 `llm_call.cost_microusd` shown above. `calls` is the provider-billable unit count
 selected by the provider row's `web_search_billing`: OpenAI counts `search`
 actions (not `open_page`/`find_in_page`); Azure reads the nonnegative integer
-`tool_usage.web_search.num_requests`. Missing/invalid Azure usage and the
-default `unknown` mapping leave `calls` null, never guessed from output items.
+`tool_usage.web_search.num_requests`; Anthropic reads the nonnegative integer
+`usage.server_tool_use.web_search_requests` per Messages segment. Missing or
+invalid Azure/Anthropic usage and the default `unknown` mapping leave `calls`
+null, never guessed from output items. A Messages search event may include
+`error_code` for a provider-reported tool result error.
 Events and citations remain complete independently of billing. If a streamed
 terminal response omits output, its usage still controls Azure billing; only
 OpenAI mode may fall back to observed search actions. All modes retain the

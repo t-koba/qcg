@@ -3,6 +3,7 @@ use model::{
     ProviderSearchAction, ProviderSearchEvent, ProviderWebSearch, ProviderWebSearchOutcome,
     UrlCitation,
 };
+use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -59,6 +60,7 @@ impl LlmProvider for SearchProvider {
                     action: ProviderSearchAction::Search,
                     queries: vec!["qcg".into()],
                     url: None,
+                    error_code: None,
                 }],
                 citations: vec![UrlCitation {
                     url: "https://example.com/a".into(),
@@ -845,4 +847,295 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
+}
+
+/// Script one reply per Messages request and capture the exact replay payloads.
+fn anthropic_http_fixture(
+    replies: Vec<Value>,
+) -> (Arc<dyn LlmProvider>, std::thread::JoinHandle<Vec<Value>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let provider = llm::LlmRouter::parse_text(&format!(
+        r#"
+[[provider]]
+id = "search-metered"
+api = "anthropic_messages"
+base_url = "http://{}"
+web_search_billing = "anthropic_web_search_requests"
+capabilities = {{ web_search = true }}
+retry_attempts = 1
+"#,
+        server.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut payloads = Vec::new();
+        for reply in replies {
+            let mut socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("expected a Messages request: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut bytes = vec![0; length.unwrap()];
+            reader.read_exact(&mut bytes).unwrap();
+            payloads.push(serde_json::from_slice(&bytes).unwrap());
+            let body = reply.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+        payloads
+    });
+    (Arc::new(provider), server)
+}
+
+#[tokio::test]
+async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_replay() {
+    let search_and_tool = json!([
+        {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"query"}},
+        {"type":"tool_use","id":"client_1","name":"lookup","input":{}}
+    ]);
+    let first = json!({
+        "content":search_and_tool,
+        "stop_reason":"tool_use",
+        "usage":{"input_tokens":10,"output_tokens":4,"server_tool_use":{"web_search_requests":0}}
+    });
+    let answer = json!({
+        "content":[
+            {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"opaque","page_age":null}]},
+            {"type":"text","text":"answer"}
+        ],
+        "stop_reason":"end_turn",
+        "usage":{"input_tokens":12,"output_tokens":5,"server_tool_use":{"web_search_requests":1}}
+    });
+    let (provider, server) = anthropic_http_fixture(vec![first, answer]);
+    let source_dir = test_dir("anthropic-tool-source");
+    let journal = test_journal(&source_dir, "anthropic-tool-source");
+    let secrets = SecretStore::default();
+    let budget = LlmCostBudget {
+        max_tokens: None,
+        max_cost_microusd: None,
+        require_pricing: true,
+    };
+    let routes = [search_pricing(Some(0.01))];
+    let node = test_node();
+    let mut request = search_request();
+    request.provider_web_search.as_mut().unwrap().max_calls = 1;
+    let gateway = LlmGateway::new(
+        provider,
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        budget,
+        vec![],
+    )
+    .with_reuse(true, None, &source_dir);
+
+    let first_response = gateway
+        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(first_response.stop, StopReason::ToolUse);
+    request.messages.push(llm::ChatMessage::provider_state(
+        first_response
+            .provider_state
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone(),
+    ));
+    request
+        .messages
+        .push(llm::ChatMessage::tool_result("client_1", "done"));
+    let completed = gateway
+        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(completed.stop, StopReason::EndTurn);
+    let payloads = server.join().unwrap();
+    assert_eq!(payloads[0]["tools"][0]["max_uses"], 1);
+    assert_eq!(
+        payloads[1]["tools"][0]["max_uses"], 1,
+        "a pending server search keeps its tool definition on client-tool continuation"
+    );
+    assert_eq!(payloads[1]["messages"][1]["content"], search_and_tool);
+    assert!(payloads[1]["messages"][2]["content"][0]["type"] == "tool_result");
+
+    let events: Vec<Value> = persisted_text(&source_dir)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let memos: Vec<_> = events
+        .iter()
+        .filter(|event| event["t"] == "llm_memo")
+        .collect();
+    assert_eq!(memos.len(), 2);
+    assert!(
+        memos
+            .iter()
+            .all(|event| event["anthropic_continuation"] == true)
+    );
+
+    // The continuation response is replayable even though the source node has
+    // not yet emitted a successful step_finished event.
+    let replay_dir = test_dir("anthropic-tool-replay");
+    let replay_journal = test_journal(&replay_dir, "anthropic-tool-replay");
+    let source = Arc::new(ReuseSource::from_events(
+        "anthropic-tool-source",
+        &source_dir,
+        &[memos[1].clone().clone()],
+    ));
+    let (provider, server) = anthropic_http_fixture(vec![]);
+    let replay = LlmGateway::new(
+        provider,
+        &secrets,
+        &replay_journal,
+        CancellationToken::new(),
+        budget,
+        vec![],
+    )
+    .with_reuse(true, Some(source), &replay_dir)
+    .complete(&node, request, &routes, |_| Value::Null)
+    .await
+    .unwrap();
+    assert_eq!(json!(replay), json!(completed));
+    assert!(
+        server.join().unwrap().is_empty(),
+        "memo replay must not dispatch"
+    );
+
+    drop((journal, replay_journal));
+    std::fs::remove_dir_all(source_dir).unwrap();
+    std::fs::remove_dir_all(replay_dir).unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_repeating_it() {
+    let blocks = |id| {
+        json!([
+            {"type":"thinking","thinking":"plan","signature":"signature"},
+            {"type":"server_tool_use","id":id,"name":"web_search","input":{"query":"query"}},
+            {"type":"web_search_tool_result","tool_use_id":id,"content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"raw-result","page_age":null}]},
+        ])
+    };
+    let first = blocks("srvtoolu_1");
+    let second = blocks("srvtoolu_2");
+    let answer = json!([{"type":"text","text":"answer","citations":[{"type":"web_search_result_location","url":"https://example.com","title":"Example","encrypted_index":"raw-index","cited_text":"quote"}]}]);
+    let reply = |content: Value, stop, calls| json!({"content":content,"stop_reason":stop,"usage":{"input_tokens":10,"output_tokens":4,"server_tool_use":{"web_search_requests":calls}}});
+    let begin = reply(first.clone(), "pause_turn", 1);
+    let middle = reply(second.clone(), "pause_turn", 1);
+    let end = reply(answer, "end_turn", 0);
+    let (provider, server) = anthropic_http_fixture(vec![begin, middle.clone(), end.clone()]);
+    let source_dir = test_dir("anthropic-paused-source");
+    let journal = test_journal(&source_dir, "anthropic-paused-source");
+    let secrets = SecretStore::default();
+    let budget = LlmCostBudget {
+        max_tokens: None,
+        max_cost_microusd: None,
+        require_pricing: true,
+    };
+    let routes = [search_pricing(Some(0.01))];
+    let mut request = search_request();
+    request.provider_web_search.as_mut().unwrap().max_calls = 2;
+    let node = test_node();
+    let gateway = LlmGateway::new(
+        provider,
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        budget,
+        vec![],
+    )
+    .with_reuse(true, None, &source_dir);
+    let completed = gateway
+        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .await
+        .unwrap();
+    let payloads = server.join().unwrap();
+    assert_eq!(payloads[0]["tools"][0]["max_uses"], 2);
+    assert_eq!(payloads[1]["tools"][0]["max_uses"], 2);
+    assert_eq!(payloads[1]["messages"][1]["content"], first);
+    assert!(payloads[2].get("tools").is_none());
+    let mut joined = first.as_array().unwrap().clone();
+    joined.extend(second.as_array().unwrap().iter().cloned());
+    assert_eq!(payloads[2]["messages"][1]["content"], json!(joined));
+    assert_eq!(completed.stop, StopReason::EndTurn);
+    let state = completed
+        .provider_state
+        .as_ref()
+        .and_then(Value::as_array)
+        .unwrap();
+    assert_eq!(state[0]["paused"], false);
+    assert_eq!(state[0]["turn_open"], false);
+    assert_eq!(completed.usage.input, 30);
+    assert_eq!(completed.web_search.as_ref().unwrap().calls, Some(2));
+    assert_eq!(
+        completed.web_search.as_ref().unwrap().citations[0].url,
+        "https://example.com"
+    );
+    assert_eq!(journal.state().budget.cost_microusd, 20_042);
+
+    // A matching continuation whose source stopped after the first durable
+    // memo must send only the second and final requests, without rebilling the memo.
+    let mut events: Vec<Value> = persisted_text(&source_dir)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    events.truncate(
+        events
+            .iter()
+            .position(|event| event["t"] == "llm_memo")
+            .unwrap()
+            + 1,
+    );
+    assert_eq!(events.last().unwrap()["anthropic_continuation"], true);
+    let replay_dir = test_dir("anthropic-paused-replay");
+    let replay_journal = test_journal(&replay_dir, "anthropic-paused-replay");
+    let source = Arc::new(ReuseSource::from_events(
+        "anthropic-paused-source",
+        &source_dir,
+        &events,
+    ));
+    let (provider, server) = anthropic_http_fixture(vec![middle, end]);
+    let gateway = LlmGateway::new(
+        provider,
+        &secrets,
+        &replay_journal,
+        CancellationToken::new(),
+        budget,
+        vec![],
+    )
+    .with_reuse(true, Some(source), &replay_dir);
+    let resumed = gateway
+        .complete(&node, request, &routes, |_| Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(server.join().unwrap(), payloads[1..]);
+    assert_eq!(json!(resumed), json!(completed));
+    assert_eq!(replay_journal.state().budget.cost_microusd, 10_028);
+    drop((journal, replay_journal));
+    std::fs::remove_dir_all(source_dir).unwrap();
+    std::fs::remove_dir_all(replay_dir).unwrap();
 }

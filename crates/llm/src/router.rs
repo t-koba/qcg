@@ -320,6 +320,12 @@ impl LlmProvider for LlmRouter {
             .and_then(|entry| entry.prompt_cache_retention_for(provider, model))
     }
 
+    fn hosted_search_dispatch_guard(&self, provider: &str) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|entry| entry.hosted_search_dispatch_guard(provider))
+    }
+
     fn configuration_error_for(&self, provider: &str) -> Option<String> {
         self.providers
             .get(provider)
@@ -363,6 +369,7 @@ impl LlmProvider for LlmRouter {
         for attempt in 1..=max_attempts {
             let result = timed_request(
                 provider.timeout_seconds(),
+                false,
                 provider.decide(req.clone()),
                 || "decision request timed out".into(),
             )
@@ -407,6 +414,8 @@ impl LlmProvider for LlmRouter {
         let provider = self.providers.get(&req.provider).ok_or_else(|| {
             LlmError::new(format!("LLM provider `{}` is not registered", req.provider))
         })?;
+        let guarded = req.provider_web_search.is_some()
+            && provider.hosted_search_dispatch_guard(&req.provider);
         let attempts = provider.stream_retry_attempts();
         let mut attempt = 1_usize;
         let mut retries = RetryState::new(provider.as_ref(), observer, attempts, true);
@@ -429,6 +438,7 @@ impl LlmProvider for LlmRouter {
             });
             let result = timed_request(
                 provider.timeout_seconds(),
+                guarded,
                 provider.stream(req.clone(), proxy_tx),
                 || {
                     format!(
@@ -524,15 +534,22 @@ async fn complete_with_retry_observed(
     observer: RetryObserver,
 ) -> Result<ChatResponse, LlmError> {
     let timeout_seconds = provider.timeout_seconds();
+    let guarded =
+        req.provider_web_search.is_some() && provider.hosted_search_dispatch_guard(&req.provider);
     let max_attempts = provider.retry_attempts().max(1);
     let mut retries = RetryState::new(provider, observer, max_attempts, false);
     for attempt in 1..=max_attempts {
-        let result = timed_request(timeout_seconds, provider.complete(req.clone()), || {
-            format!(
-                "LLM provider `{}` timed out after {timeout_seconds} seconds",
-                provider.id()
-            )
-        })
+        let result = timed_request(
+            timeout_seconds,
+            guarded,
+            provider.complete(req.clone()),
+            || {
+                format!(
+                    "LLM provider `{}` timed out after {timeout_seconds} seconds",
+                    provider.id()
+                )
+            },
+        )
         .await;
         match result {
             Ok(response) => return Ok(response),
@@ -544,6 +561,7 @@ async fn complete_with_retry_observed(
 
 async fn timed_request<T>(
     seconds: u64,
+    unresolved_hosted_search: bool,
     request: impl std::future::Future<Output = Result<T, LlmError>>,
     message: impl FnOnce() -> String,
 ) -> Result<T, LlmError> {
@@ -552,6 +570,7 @@ async fn timed_request<T>(
         .map_err(|_| LlmError {
             message: message(),
             kind: LlmErrorKind::TimedOut,
+            unresolved_hosted_search,
             ..Default::default()
         })?
 }

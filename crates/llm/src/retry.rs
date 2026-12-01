@@ -177,7 +177,7 @@ impl RetryPolicy {
         if emitted {
             decision.action = RetryAction::FailFast;
             decision.guard = Some(RetryGuard::StreamEmitted);
-        } else if is_terminal_error_kind(error.kind) {
+        } else if error.unresolved_hosted_search || is_terminal_error_kind(error.kind) {
             // Configuration/validation errors are not transport policy inputs.
             decision.action = RetryAction::FailFast;
             decision.guard = Some(RetryGuard::TerminalError);

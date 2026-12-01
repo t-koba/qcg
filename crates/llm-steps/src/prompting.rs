@@ -676,6 +676,10 @@ pub(crate) fn validate_agent_stop(
         (StopReason::ModelContextWindowExceeded, _) => Err(StepError::ProviderContextExhausted {
             node: node_id.into(),
         }),
+        (StopReason::PauseTurn, _) => Err(StepError::failed(
+            node_id,
+            "LLM provider turn was not completed",
+        )),
         (StopReason::MaxTokens, _) => Err(StepError::failed(
             node_id,
             "LLM agent response reached the provider output-token limit",
@@ -726,9 +730,10 @@ pub(crate) fn append_agent_validation_retry(
     error: &str,
 ) -> Result<(), StepError> {
     if let Some(state) = provider_state {
-        let items = state.as_array().cloned().ok_or_else(|| {
-            StepError::failed(node_id, "Responses API provider state must be an array")
-        })?;
+        let items = state
+            .as_array()
+            .cloned()
+            .ok_or_else(|| StepError::failed(node_id, "LLM provider state must be an array"))?;
         messages.push(ChatMessage::provider_state(items));
     } else {
         messages.push(ChatMessage::text("assistant", text));

@@ -17,8 +17,7 @@ use crate::config::{
     read_body_bounded, read_credential_file, validate_base_url, validate_query_parameters,
 };
 use crate::parse::{
-    llm_http_error, llm_response_error, parse_anthropic_response, parse_chat_completions_response,
-    parse_responses_response,
+    llm_http_error, llm_response_error, parse_chat_completions_response, parse_responses_response,
 };
 use crate::payload::{anthropic_payload, chat_completions_payload, responses_payload};
 use crate::provider::{
@@ -318,12 +317,15 @@ impl HttpProvider {
         req: &ChatRequest,
         capabilities: &Capabilities,
     ) -> Result<(), LlmError> {
-        if req.provider_web_search.is_none() {
+        let Some(search) = &req.provider_web_search else {
             return Ok(());
-        }
-        if self.spec.api != ApiFlavor::Responses {
+        };
+        if !matches!(
+            self.spec.api,
+            ApiFlavor::Responses | ApiFlavor::AnthropicMessages
+        ) {
             return Err(LlmError::new(format!(
-                "provider `{}` model `{}` cannot use provider web search: the hosted search tool exists only on the Responses API; use a Responses endpoint or remove `provider_web_search`",
+                "provider `{}` model `{}` cannot use provider web search: use a Responses or Anthropic Messages endpoint or remove `provider_web_search`",
                 self.spec.id, req.model
             )));
         }
@@ -332,6 +334,44 @@ impl HttpProvider {
                 "provider `{}` model `{}` does not support provider web search: select a model whose registry row advertises the `web_search` capability or remove `provider_web_search`",
                 self.spec.id, req.model
             )));
+        }
+        if self.spec.api == ApiFlavor::AnthropicMessages {
+            let invalid = |detail| {
+                LlmError::new(format!(
+                    "provider `{}` model `{}`: {detail}",
+                    self.spec.id, req.model
+                ))
+            };
+            if search.search_context_size.is_some() {
+                return Err(invalid(
+                    "Anthropic web search does not support `search_context_size`",
+                ));
+            }
+            if search.max_calls == 0
+                || (!search.allowed_domains.is_empty() && !search.blocked_domains.is_empty())
+            {
+                return Err(invalid(
+                    "Anthropic web search requires positive max_calls and at most one domain list",
+                ));
+            }
+            if req.tools.iter().any(|tool| tool.name == "web_search") {
+                return Err(invalid(
+                    "client tool `web_search` conflicts with Anthropic hosted search",
+                ));
+            }
+            if crate::payload::native_response_schema(req).is_some()
+                || matches!(
+                    req.tool_choice,
+                    Some(
+                        model::ToolChoice::Tool { .. }
+                            | model::ToolChoice::Mode(model::ToolChoiceMode::None)
+                    )
+                )
+            {
+                return Err(invalid(
+                    "Anthropic hosted search cannot run with a forced response or exclusive tool choice; use prompt structured output and an open tool choice",
+                ));
+            }
         }
         Ok(())
     }
@@ -357,7 +397,15 @@ impl HttpProvider {
             ApiFlavor::Responses => {
                 responses_payload(req, prompt_cache, cache_retention, cache_explicit_disable)
             }
-            ApiFlavor::AnthropicMessages => anthropic_payload(req, prompt_cache, cache_retention),
+            ApiFlavor::AnthropicMessages => {
+                let uses = req
+                    .provider_web_search
+                    .as_ref()
+                    .map_or(Ok(None), |search| {
+                        crate::anthropic::tool_max_uses(req, search)
+                    })?;
+                anthropic_payload(req, prompt_cache, cache_retention, uses)
+            }
             ApiFlavor::SystemOne => {
                 return Err(LlmError::new("system_one requires typed decisions"));
             }
@@ -546,13 +594,9 @@ impl HttpProvider {
         result
     }
 
-    async fn send(
-        &self,
-        payload: Value,
-        model: &str,
-        provider_web_search: bool,
-    ) -> Result<ChatResponse, LlmError> {
-        let value = self.send_json(payload, model).await?;
+    async fn send(&self, payload: Value, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+        let value = self.send_json(payload, &req.model).await?;
+        let provider_web_search = req.provider_web_search.is_some();
         match self.spec.api {
             ApiFlavor::ChatCompletions => parse_chat_completions_response(value),
             ApiFlavor::Responses => parse_responses_response(
@@ -560,7 +604,14 @@ impl HttpProvider {
                 provider_web_search,
                 self.spec.web_search_billing.unwrap_or_default(),
             ),
-            ApiFlavor::AnthropicMessages => parse_anthropic_response(value),
+            ApiFlavor::AnthropicMessages => crate::anthropic::seal_response(
+                req,
+                crate::anthropic::parse_response(
+                    value,
+                    provider_web_search,
+                    self.spec.web_search_billing.unwrap_or_default(),
+                )?,
+            ),
             ApiFlavor::SystemOne => Err(LlmError::new("system_one requires typed decisions")),
         }
     }
@@ -655,6 +706,17 @@ impl HttpProvider {
         Ok(parsed)
     }
 
+    fn hosted_search_error(&self, req: &ChatRequest, mut error: LlmError) -> LlmError {
+        if self.hosted_search_dispatch_guard(&req.provider)
+            && req.provider_web_search.is_some()
+            && error.facts.dispatch != model::RequestDispatch::NotSent
+            && !matches!(error.kind, crate::LlmErrorKind::HttpStatus(400..=499))
+        {
+            error.unresolved_hosted_search = true;
+        }
+        error
+    }
+
     fn prepare_request(&self, req: &ChatRequest) -> Result<Value, LlmError> {
         validate_chat_request(req, self.spec.api)?;
         let capabilities = self.capabilities_for_model(&req.model);
@@ -698,11 +760,11 @@ impl HttpProvider {
     async fn send_stream(
         &self,
         payload: Value,
-        model: &str,
-        provider_web_search: bool,
+        req: &ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<(), LlmError> {
-        let (response, credential) = self.send_request(payload, model).await?;
+        let provider_web_search = req.provider_web_search.is_some();
+        let (response, credential) = self.send_request(payload, &req.model).await?;
         let body = response.bytes_stream().scan(
             Some(self.response_body_limit_bytes),
             |remaining, chunk| {
@@ -787,6 +849,11 @@ impl HttpProvider {
             self.forward_gated_text(&mut gate_rx, &mut credential_gate, &events)
                 .await?;
         };
+        let response = if self.spec.api == ApiFlavor::AnthropicMessages {
+            crate::anthropic::seal_response(req, response)?
+        } else {
+            response
+        };
         if credential.as_deref().is_some_and(|key| {
             !key.is_empty()
                 && json_contains_credential(
@@ -863,6 +930,10 @@ impl HttpProvider {
 impl LlmProvider for HttpProvider {
     fn id(&self) -> &str {
         &self.spec.id
+    }
+
+    fn hosted_search_dispatch_guard(&self, provider: &str) -> bool {
+        provider == self.spec.id && self.spec.api == ApiFlavor::AnthropicMessages
     }
 
     fn timeout_seconds(&self) -> u64 {
@@ -974,8 +1045,12 @@ impl LlmProvider for HttpProvider {
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
         let payload = self.prepare_request(&req)?;
-        self.with_request_slot(self.send(payload, &req.model, req.provider_web_search.is_some()))
-            .await
+        self.with_request_slot(async {
+            self.send(payload, &req)
+                .await
+                .map_err(|error| self.hosted_search_error(&req, error))
+        })
+        .await
     }
 
     async fn stream(
@@ -988,12 +1063,11 @@ impl LlmProvider for HttpProvider {
         if self.spec.api == ApiFlavor::ChatCompletions {
             payload["stream_options"] = json!({ "include_usage": true });
         }
-        self.with_request_slot(self.send_stream(
-            payload,
-            &req.model,
-            req.provider_web_search.is_some(),
-            events,
-        ))
+        self.with_request_slot(async {
+            self.send_stream(payload, &req, events)
+                .await
+                .map_err(|error| self.hosted_search_error(&req, error))
+        })
         .await
     }
 }
@@ -1031,6 +1105,68 @@ mod loopback_stream_tests {
             let _ = stream.write_all(&response);
         });
         (format!("http://{address}"), handle)
+    }
+
+    fn spawn_json_response(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("test listener should have an address");
+        let handle = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut header_end = None;
+            let mut content_length = 0;
+            while header_end.is_none() || request.len() < header_end.unwrap() + content_length {
+                let mut buffer = [0_u8; 1024];
+                let count = stream
+                    .read(&mut buffer)
+                    .expect("test request should arrive");
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if header_end.is_none()
+                    && let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                {
+                    let end = end + 4;
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    header_end = Some(end);
+                }
+                assert!(request.len() <= 16 * 1024, "test request is too large");
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    fn loopback_anthropic_provider(base_url: String) -> HttpProvider {
+        let spec: ProviderSpec = serde_json::from_value(json!({
+            "id": "loopback",
+            "api": "anthropic_messages",
+            "base_url": base_url,
+            "capabilities": {"web_search": true},
+            "retry_attempts": 1,
+            "timeout_seconds": 30,
+        }))
+        .expect("test provider spec should parse");
+        HttpProvider::from_spec(spec)
     }
 
     /// Writes raw SSE body parts without adding data framing. The response is
@@ -1150,6 +1286,23 @@ mod loopback_stream_tests {
             format!("loopback provider stream exceeded response_body_limit_bytes ({limit})")
         );
         assert!(!completed, "a capped stream must not report completion");
+    }
+
+    #[tokio::test]
+    async fn direct_anthropic_search_failure_marks_dispatch_as_unresolved() {
+        let (base_url, server) = spawn_json_response("{}");
+        let provider = loopback_anthropic_provider(base_url);
+        let mut request = sample_stream_request();
+        request.model = "canary-model".into();
+        request.stream = false;
+        request.provider_web_search = Some(model::ProviderWebSearch::default());
+        let error = provider
+            .complete(request)
+            .await
+            .expect_err("invalid provider response must fail");
+        server.join().expect("test server must finish");
+        assert!(error.unresolved_hosted_search);
+        assert!(!error.is_retryable());
     }
 
     #[tokio::test]

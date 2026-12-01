@@ -193,8 +193,12 @@ pub(crate) fn anthropic_payload(
     req: &ChatRequest,
     prompt_cache: Option<PromptCacheField>,
     retention: Option<PromptCacheRetention>,
+    search_uses: Option<u32>,
 ) -> Value {
     let mut tools: Vec<Value> = req.tools.iter().map(anthropic_tool).collect();
+    if let (Some(search), Some(search_uses)) = (&req.provider_web_search, search_uses) {
+        tools.push(crate::anthropic::tool(search, search_uses));
+    }
     if let Some((schema, _)) = native_response_schema(req) {
         tools.push(json!({
             "name": "response",
@@ -725,9 +729,23 @@ fn responses_tool(tool: &ToolSpec) -> Value {
 }
 
 pub(crate) fn anthropic_messages(req: &ChatRequest) -> Vec<Value> {
-    req.messages
-        .iter()
-        .filter_map(|message| match message.role.as_str() {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut previous_state = false;
+    for message in &req.messages {
+        if let Some(blocks) = crate::anthropic::state_blocks(message) {
+            if previous_state
+                && let Some(tail) = messages.last_mut()
+                && let Some(content) = tail["content"].as_array_mut()
+            {
+                content.extend(blocks.iter().cloned());
+            } else {
+                messages.push(json!({"role":"assistant", "content":blocks}));
+            }
+            previous_state = true;
+            continue;
+        }
+        previous_state = false;
+        if let Some(value) = match message.role.as_str() {
             "system" => None,
             "tool" => Some(json!({
                 "role": "user",
@@ -756,8 +774,11 @@ pub(crate) fn anthropic_messages(req: &ChatRequest) -> Vec<Value> {
                 "role": role,
                 "content": anthropic_message_content(message),
             })),
-        })
-        .collect()
+        } {
+            messages.push(value);
+        }
+    }
+    messages
 }
 
 fn anthropic_message_content(message: &ChatMessage) -> Value {
@@ -838,7 +859,7 @@ mod tests {
     #[test]
     fn off_cache_sends_no_cache_instructions() {
         let req = request(Some("stable system"), PromptCache::Off);
-        let anthropic = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None);
+        let anthropic = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None, None);
         assert_eq!(anthropic["system"], json!("stable system"));
 
         let chat = chat_completions_payload(
@@ -859,7 +880,7 @@ mod tests {
     #[test]
     fn auto_cache_marks_the_anthropic_system_block() {
         let req = request(Some("stable system"), PromptCache::Auto);
-        let payload = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None);
+        let payload = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None, None);
         let blocks = payload["system"]
             .as_array()
             .expect("cached system should be a text block array");
@@ -869,7 +890,7 @@ mod tests {
         assert_eq!(blocks[0]["cache_control"], json!({"type": "ephemeral"}));
 
         // Without a declared mechanism the builder must not guess.
-        let payload = anthropic_payload(&req, None, None);
+        let payload = anthropic_payload(&req, None, None, None);
         assert_eq!(payload["system"], json!("stable system"));
     }
 
@@ -877,14 +898,14 @@ mod tests {
     fn auto_tail_uses_top_level_marker_only_on_opt_in() {
         let req = request(Some("stable system"), PromptCache::Auto);
         // Explicit-only stays the safe default: system marker, no top level.
-        let explicit = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None);
+        let explicit = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None, None);
         assert_eq!(
             explicit["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
         assert!(explicit.get("cache_control").is_none());
         // Opt-in robust combination: same system marker plus top-level tail.
-        let auto = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None);
+        let auto = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None, None);
         assert_eq!(
             auto["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
@@ -893,7 +914,8 @@ mod tests {
         assert_eq!(explicit["system"], auto["system"]);
         // Off sends neither marker.
         let off = request(Some("stable system"), PromptCache::Off);
-        let off_payload = anthropic_payload(&off, Some(PromptCacheField::CacheControlAuto), None);
+        let off_payload =
+            anthropic_payload(&off, Some(PromptCacheField::CacheControlAuto), None, None);
         assert_eq!(off_payload["system"], json!("stable system"));
         assert!(off_payload.get("cache_control").is_none());
     }
@@ -985,8 +1007,8 @@ mod tests {
         assert_eq!(key1, key2, "key must survive append-only turns");
 
         // Anthropic breakpoint prefix (tools + system) identical; append-only.
-        let prefix1 = anthropic_payload(&turn1, Some(PromptCacheField::CacheControl), None);
-        let prefix2 = anthropic_payload(&turn2, Some(PromptCacheField::CacheControl), None);
+        let prefix1 = anthropic_payload(&turn1, Some(PromptCacheField::CacheControl), None, None);
+        let prefix2 = anthropic_payload(&turn2, Some(PromptCacheField::CacheControl), None, None);
         assert_eq!(prefix1["tools"], prefix2["tools"]);
         assert_eq!(prefix1["system"], prefix2["system"]);
         assert_eq!(
@@ -999,7 +1021,7 @@ mod tests {
         let mut shuffled = turn1.clone();
         shuffled.tools = vec![tool("search_web"), tool("lookup")];
         let shuffled_payload =
-            anthropic_payload(&shuffled, Some(PromptCacheField::CacheControl), None);
+            anthropic_payload(&shuffled, Some(PromptCacheField::CacheControl), None, None);
         assert_ne!(prefix1["tools"], shuffled_payload["tools"]);
 
         // Volatile system suffix breaks key and system block.
@@ -1021,7 +1043,7 @@ mod tests {
             "per-run system bytes must break the key"
         );
         let volatile_payload =
-            anthropic_payload(&volatile, Some(PromptCacheField::CacheControl), None);
+            anthropic_payload(&volatile, Some(PromptCacheField::CacheControl), None, None);
         assert_ne!(prefix1["system"], volatile_payload["system"]);
 
         // Head truncation diverges messages.
@@ -1041,7 +1063,7 @@ mod tests {
         // automatic cache writes can occur without explicit markers.
         let mut req = request(Some("stable system"), PromptCache::Auto);
         req.cache_write = CacheWritePolicy::Forbid;
-        let payload = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None);
+        let payload = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None, None);
         assert_eq!(payload["system"], json!("stable system"));
         assert!(payload.get("cache_control").is_none());
         assert!(payload.get("prompt_cache_key").is_none());
@@ -1147,6 +1169,7 @@ mod tests {
             &req,
             Some(PromptCacheField::CacheControlAuto),
             Some(PromptCacheRetention::Ttl1h),
+            None,
         );
         assert_eq!(
             payload["system"][0]["cache_control"],
@@ -1191,7 +1214,7 @@ mod tests {
         assert!(chat.get("prompt_cache_key").is_some());
         assert!(chat.get("prompt_cache_options").is_none());
         assert!(chat.get("prompt_cache_retention").is_none());
-        let anthropic = anthropic_payload(&auto, Some(PromptCacheField::CacheControl), None);
+        let anthropic = anthropic_payload(&auto, Some(PromptCacheField::CacheControl), None, None);
         assert_eq!(
             anthropic["system"][0]["cache_control"],
             json!({ "type": "ephemeral" })

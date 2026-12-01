@@ -305,7 +305,7 @@ async fn openai_search_stream_falls_back_to_observed_search_actions() {
 }
 
 #[tokio::test]
-async fn hosted_search_is_refused_on_a_non_responses_endpoint() {
+async fn hosted_search_is_refused_on_chat_completions() {
     let router = LlmRouter::parse_text(&test_provider_row(
         "chat",
         "chat_completions",
@@ -329,7 +329,9 @@ async fn hosted_search_is_refused_on_a_non_responses_endpoint() {
         .await
         .expect_err("the hosted search must be refused before the request");
     assert!(
-        error.message.contains("only on the Responses API"),
+        error
+            .message
+            .contains("a Responses or Anthropic Messages endpoint"),
         "{error}"
     );
     assert!(!error.is_retryable(), "the refusal must not be retried");
@@ -546,7 +548,7 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
 }
 
 #[test]
-fn hosted_search_billing_config_is_explicit_and_responses_only() {
+fn hosted_search_billing_config_is_explicit_and_api_specific() {
     for id in ["openai_responses", "azure-openai", "arbitrary-id"] {
         let row = test_provider_row(id, "responses", "https://api.openai.com/v1", "");
         let file = ProvidersFile::parse(&row).unwrap();
@@ -559,6 +561,10 @@ fn hosted_search_billing_config_is_explicit_and_responses_only() {
             WebSearchBilling::OpenaiSearchActions,
         ),
         ("azure_num_requests", WebSearchBilling::AzureNumRequests),
+        (
+            "anthropic_web_search_requests",
+            WebSearchBilling::AnthropicWebSearchRequests,
+        ),
     ] {
         for api in [
             "responses",
@@ -572,7 +578,13 @@ fn hosted_search_billing_config_is_explicit_and_responses_only() {
                 "https://example.invalid",
                 &format!("web_search_billing = \"{name}\"\n"),
             );
-            if api == "responses" {
+            if (api == "responses" && mode != WebSearchBilling::AnthropicWebSearchRequests)
+                || (api == "anthropic_messages"
+                    && matches!(
+                        mode,
+                        WebSearchBilling::Unknown | WebSearchBilling::AnthropicWebSearchRequests
+                    ))
+            {
                 let file = ProvidersFile::parse(&row).unwrap();
                 assert_eq!(file.provider[0].web_search_billing, Some(mode));
             } else {
@@ -636,4 +648,322 @@ async fn openai_search_count_uses_normalized_actions() {
     let streamed =
         stream_search_response(terminal, WebSearchBilling::OpenaiSearchActions, items).await;
     assert_eq!(streamed.web_search.unwrap(), direct);
+}
+
+#[tokio::test]
+async fn anthropic_web_search_requires_registry_capability_and_rejects_options() {
+    let registry = test_provider_row(
+        "claude",
+        "anthropic_messages",
+        "https://example.invalid/v1",
+        "[[provider.models]]\nid = 'with-search'\ncapabilities = { web_search = true }\n[[provider.models]]\nid = 'without-search'\n",
+    );
+    let router = LlmRouter::parse_text(&registry).unwrap();
+    let provider = &router.providers["claude"];
+    let mut request = search_request();
+    request.provider = "claude".into();
+    request.model = "without-search".into();
+    request.temperature = None;
+    request.seed = None;
+    let error = provider.complete(request.clone()).await.unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("does not support provider web search")
+    );
+    request.model = "with-search".into();
+    let error = provider.complete(request.clone()).await.unwrap_err();
+    assert!(error.message.contains("search_context_size"));
+    request
+        .provider_web_search
+        .as_mut()
+        .unwrap()
+        .search_context_size = None;
+    request.tool_choice = Some(model::ToolChoice::Mode(model::ToolChoiceMode::Auto));
+    assert!(crate::validate::validate_chat_request(&request, ApiFlavor::AnthropicMessages).is_ok());
+    request.tool_choice = Some(model::ToolChoice::Mode(model::ToolChoiceMode::None));
+    let error = provider.complete(request.clone()).await.unwrap_err();
+    assert!(error.message.contains("exclusive tool choice"));
+    request.tool_choice = None;
+    let search = request.provider_web_search.as_mut().unwrap();
+    search.search_context_size = None;
+    search.user_location = Some(UserLocation {
+        country: Some("JP".into()),
+        region: Some("Tokyo".into()),
+        city: Some("Tokyo".into()),
+        timezone: Some("Asia/Tokyo".into()),
+    });
+    let search = search.clone();
+    assert_eq!(
+        anthropic_payload(&request, None, None, Some(search.max_calls))["tools"][0],
+        json!({
+            "type":"web_search_20250305", "name":"web_search", "max_uses":3,
+            "allowed_domains":["example.com"],
+            "user_location":{"type":"approximate", "country":"JP", "region":"Tokyo", "city":"Tokyo", "timezone":"Asia/Tokyo"}
+        })
+    );
+    request.provider_web_search = None;
+    assert!(
+        anthropic_payload(&request, None, None, None)
+            .get("tools")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citations() {
+    use crate::anthropic::{parse_response, seal_response};
+    let mut request = search_request();
+    request.provider = "claude".into();
+    let citation = json!({"type":"web_search_result_location", "url":"https://example.com/a", "title":"A", "cited_text":"quote", "encrypted_index":"opaque-index"});
+    let blocks = json!([
+        {"type":"thinking", "thinking":"thought", "signature":"signed"},
+        {"type":"server_tool_use", "id":"srvtoolu_1", "name":"web_search", "input":{"query":"rust"}},
+        {"type":"web_search_tool_result", "tool_use_id":"srvtoolu_1", "content":{"type":"web_search_tool_result_error", "error_code":"unavailable"}},
+        {"type":"text", "text":"answer", "citations":[citation]},
+    ]);
+    let billing = WebSearchBilling::AnthropicWebSearchRequests;
+    let usage =
+        json!({"input_tokens":10, "output_tokens":8, "server_tool_use":{"web_search_requests":0}});
+    let parse = |usage, billing| {
+        seal_response(
+            &request,
+            parse_response(
+                json!({"content":blocks,"stop_reason":"pause_turn","usage":usage}),
+                true,
+                billing,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let direct = parse(usage.clone(), billing);
+    for (wire, mode) in [
+        (json!("0"), billing),
+        (json!(-1), billing),
+        (json!(1), WebSearchBilling::Unknown),
+    ] {
+        let mut usage = usage.clone();
+        usage["server_tool_use"]["web_search_requests"] = wire;
+        assert_eq!(parse(usage, mode).web_search.unwrap().calls, None);
+    }
+    let mut accumulator =
+        HttpStreamAccumulator::new(ApiFlavor::AnthropicMessages, true, billing).unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut malformed =
+        HttpStreamAccumulator::new(ApiFlavor::AnthropicMessages, true, billing).unwrap();
+    assert!(
+        malformed
+            .ingest(
+                json!({"type":"content_block_start","content_block":{"type":"text","text":""}}),
+                &tx,
+            )
+            .await
+            .unwrap_err()
+            .message
+            .contains("omitted a valid index")
+    );
+    let mut events = vec![
+        json!({"type":"message_start","message":{"usage":{"input_tokens":10,"server_tool_use":{"web_search_requests":1}}}}),
+    ];
+    for (index, block) in blocks.as_array().unwrap().iter().enumerate() {
+        let mut start = block.clone();
+        let mut deltas = Vec::new();
+        match index {
+            0 => {
+                start["thinking"] = json!("");
+                start["signature"] = json!("");
+                deltas.push(json!({"type":"thinking_delta","thinking":"thought"}));
+                deltas.push(json!({"type":"signature_delta","signature":"signed"}));
+            }
+            1 => {
+                start["input"] = json!({});
+                deltas.push(json!({"type":"input_json_delta","partial_json":"{\"que"}));
+                deltas.push(json!({"type":"input_json_delta","partial_json":"ry\":\"rust\"}"}));
+            }
+            3 => {
+                start["text"] = json!("");
+                start["citations"] = Value::Null;
+                deltas.push(json!({"type":"text_delta","text":"answer"}));
+                deltas.push(json!({"type":"citations_delta","citation":citation}));
+            }
+            _ => {}
+        }
+        events.push(json!({"type":"content_block_start","index":index,"content_block":start}));
+        events.extend(
+            deltas
+                .into_iter()
+                .map(|delta| json!({"type":"content_block_delta","index":index,"delta":delta})),
+        );
+        events.push(json!({"type":"content_block_stop","index":index}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":usage}));
+    events.push(json!({"type":"message_stop"}));
+    for event in events {
+        accumulator.ingest(event, &tx).await.unwrap();
+    }
+    assert!(
+        matches!(rx.try_recv().unwrap(), ChatStreamEvent::TextDelta { text } if text == "answer")
+    );
+    let streamed = seal_response(&request, accumulator.finish().unwrap()).unwrap();
+    assert_eq!(json!(streamed), json!(direct));
+    let outcome = direct.web_search.unwrap();
+    assert_eq!(outcome.calls, Some(0));
+    assert_eq!(outcome.events[0].queries, ["rust"]);
+    assert_eq!(outcome.events[0].error_code.as_deref(), Some("unavailable"));
+    assert_eq!(outcome.citations[0].url, "https://example.com/a");
+    assert_eq!(outcome.citations[0].start_index, None);
+    assert!(matches!(&direct.content[..], [ChatContent::Text(text)] if text == "answer"));
+}
+
+#[test]
+fn anthropic_search_error_codes_are_bounded_and_safe() {
+    use crate::anthropic::{parse_response, seal_response};
+
+    let request = search_request();
+    let response = parse_response(
+        json!({
+            "content": [
+                {"type":"server_tool_use","id":"search_1","name":"web_search","input":{"query":"rust"}},
+                {"type":"web_search_tool_result","tool_use_id":"search_1","content":{"type":"web_search_tool_result_error","error_code":"not safe"}}
+            ],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":10,"output_tokens":4}
+        }),
+        true,
+        WebSearchBilling::Unknown,
+    )
+    .unwrap();
+    assert!(
+        seal_response(&request, response)
+            .unwrap_err()
+            .message
+            .contains("invalid code")
+    );
+}
+
+#[test]
+fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_user() {
+    use crate::anthropic::{parse_response, remaining_uses, seal_response};
+
+    let mut request = search_request();
+    request.provider = "claude".into();
+    request.provider_web_search.as_mut().unwrap().max_calls = 2;
+    let malformed = parse_response(
+        json!({
+            "content": [{"type":"server_tool_use", "id":"search_1", "name":"web_search", "input":{"query":"rust"}}],
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":10, "output_tokens":8}
+        }),
+        true,
+        WebSearchBilling::Unknown,
+    )
+    .unwrap_err();
+    assert!(malformed.message.contains("requires a client tool call"));
+    let response = parse_response(
+        json!({
+            "content": [
+                {"type":"server_tool_use", "id":"search_1", "name":"web_search", "input":{"query":"rust"}},
+                {"type":"tool_use", "id":"client_1", "name":"lookup", "input":{}}
+            ],
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":10, "output_tokens":8}
+        }),
+        true,
+        WebSearchBilling::Unknown,
+    )
+    .unwrap();
+    let response = seal_response(&request, response).unwrap();
+    let state = response.provider_state.unwrap().as_array().unwrap().clone();
+    request.messages.push(ChatMessage::provider_state(state));
+    request
+        .messages
+        .push(ChatMessage::tool_result("client_1", "done"));
+
+    assert_eq!(
+        remaining_uses(&request, request.provider_web_search.as_ref().unwrap()).unwrap(),
+        1,
+        "a client tool result continues the Anthropic turn and retains its search use"
+    );
+    assert_eq!(
+        crate::anthropic::tool_max_uses(&request, request.provider_web_search.as_ref().unwrap())
+            .unwrap(),
+        Some(2),
+        "Anthropic receives the turn's original cap and accounts for earlier requests itself"
+    );
+    let mut without_opt_in = request.clone();
+    without_opt_in.provider_web_search = None;
+    assert!(
+        crate::anthropic::validate_state(&without_opt_in, ApiFlavor::AnthropicMessages)
+            .unwrap_err()
+            .message
+            .contains("requires provider web search opt-in")
+    );
+    let missing_result = parse_response(
+        json!({
+            "content": [{"type":"text", "text":"answer"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":10, "output_tokens":8}
+        }),
+        true,
+        WebSearchBilling::Unknown,
+    )
+    .unwrap();
+    assert!(
+        seal_response(&request, missing_result)
+            .unwrap_err()
+            .message
+            .contains("unresolved hosted search call")
+    );
+
+    request
+        .messages
+        .push(ChatMessage::text("user", "new question"));
+    assert_eq!(
+        remaining_uses(&request, request.provider_web_search.as_ref().unwrap()).unwrap(),
+        2,
+        "a new user prompt starts a fresh turn"
+    );
+}
+
+#[test]
+fn anthropic_paused_search_rejects_repeated_uses_excess_uses_and_stalls() {
+    use crate::anthropic::{parse_response, seal_response};
+    let mut request = search_request();
+    request.provider_web_search.as_mut().unwrap().max_calls = 1;
+    let invocation =
+        |id| json!({"type":"server_tool_use","name":"web_search","id":id,"input":{"query":"q"}});
+    let reply = |content, stop| {
+        parse_response(json!({"content":content,"stop_reason":stop,"usage":{"input_tokens":10,"output_tokens":8}}), true, WebSearchBilling::Unknown).unwrap()
+    };
+    let initial =
+        seal_response(&request, reply(json!([invocation("first")]), "pause_turn")).unwrap();
+    request.messages.push(ChatMessage::provider_state(
+        initial.provider_state.unwrap().as_array().cloned().unwrap(),
+    ));
+    for (blocks, message) in [
+        (json!([invocation("first")]), "repeated"),
+        (json!([invocation("second")]), "max_calls"),
+        (
+            json!([{"type":"text","text":"not done"}]),
+            "without advancing",
+        ),
+    ] {
+        assert!(
+            seal_response(&request, reply(blocks, "pause_turn"))
+                .unwrap_err()
+                .message
+                .contains(message)
+        );
+    }
+    let settled = seal_response(
+        &request,
+        reply(
+            json!([{"type":"web_search_tool_result","tool_use_id":"first","content":[]}]),
+            "pause_turn",
+        ),
+    )
+    .unwrap();
+    assert_eq!(settled.stop, StopReason::PauseTurn);
+    assert!(settled.web_search.unwrap().events.is_empty());
 }

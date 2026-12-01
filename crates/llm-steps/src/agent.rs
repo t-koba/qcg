@@ -590,6 +590,7 @@ impl StepExecutor for LlmAgentStep {
             .unwrap_or_else(|| {
                 build_user_message(ctx, node, prompt).map(|message| vec![message])
             })?;
+        restore_anthropic_transcript(ctx, &mut messages)?;
         let mut mcp_tools = McpAgentTools::prepare(ctx, node, &self.runtime, &params.tools).await?;
         // Keep discovery sessions owned outside the body: every exit,
         // including interaction pauses and early errors, drains and settles
@@ -1059,7 +1060,7 @@ impl StepExecutor for LlmAgentStep {
                     None => {
                         let error = StepError::failed(
                             &node.id,
-                            "Responses API provider state must be an array",
+                            "LLM provider state must be an array",
                         );
                         record_tool_call_failures(
                             ctx,
@@ -1074,7 +1075,9 @@ impl StepExecutor for LlmAgentStep {
                     }
                 };
                 messages.push(ChatMessage::provider_state(items));
-            } else {
+            } else if !((resumed_this_turn || resumed_mcp_this_turn || resumed_user_this_turn)
+                && messages.last().is_some_and(ChatMessage::has_anthropic_state))
+            {
                 messages.push(ChatMessage::assistant_tool_calls(
                     text_parts.join("\n"),
                     tool_calls.clone(),
@@ -1462,7 +1465,11 @@ impl StepExecutor for LlmAgentStep {
                                 // the answered question, while side-effect
                                 // checkpoints keep current messages to
                                 // continue after the guard (E07).
-                                messages: turn_start_messages.clone(),
+                                messages: if messages.last().is_some_and(ChatMessage::has_anthropic_state) {
+                                    messages.clone()
+                                } else {
+                                    turn_start_messages.clone()
+                                },
                                 next_turn: turn,
                                 tokens_total,
                                 tool_calls_total: turn_start_tool_calls_total,
@@ -1504,7 +1511,11 @@ impl StepExecutor for LlmAgentStep {
                             turn,
                             "waiting_for_confirmation",
                             &AgentCheckpoint {
-                                messages: turn_start_messages.clone(),
+                                messages: if messages.last().is_some_and(ChatMessage::has_anthropic_state) {
+                                    messages.clone()
+                                } else {
+                                    turn_start_messages.clone()
+                                },
                                 next_turn: turn,
                                 tokens_total,
                                 tool_calls_total: turn_start_tool_calls_total,
@@ -1733,6 +1744,28 @@ pub(crate) fn agent_tool_requires_serial_execution(tools: &[ToolDecl], name: &st
         })
 }
 
+const ANTHROPIC_CHECKPOINT_STATE: &str = "anthropic_state_ref";
+
+fn restore_anthropic_transcript(
+    ctx: &StepContext<'_>,
+    messages: &mut [ChatMessage],
+) -> Result<(), StepError> {
+    for message in messages {
+        if let Some(digest) = message
+            .provider_state
+            .as_ref()
+            .and_then(|items| items.first())
+            .and_then(|item| item[ANTHROPIC_CHECKPOINT_STATE].as_str())
+        {
+            message.provider_state = Some(serde_json::from_value(engine::read_model_state(
+                &ctx.run.metadata,
+                digest,
+            )?)?);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn record_agent_checkpoint(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -1801,6 +1834,15 @@ pub(crate) fn record_agent_checkpoint(
         }
     }
     journaled.messages = redact_messages_for_journal(tools, &checkpoint.messages);
+    for message in journaled
+        .messages
+        .iter_mut()
+        .filter(|message| message.has_anthropic_state())
+    {
+        let state = json!(message.provider_state.take());
+        let digest = engine::write_model_state(&ctx.run.metadata, &state)?;
+        message.provider_state = Some(vec![json!({ANTHROPIC_CHECKPOINT_STATE: digest})]);
+    }
     ctx.journal
         .event(
             "agent_checkpoint",
@@ -2549,6 +2591,99 @@ mod tests {
             "invalid forms must write zero journal events"
         );
         let _ = journal;
+    }
+
+    #[test]
+    fn anthropic_provider_state_checkpoint_is_private_and_restorable() {
+        let run_id = format!("agent-anthropic-state-{}", std::process::id());
+        let (_temp, journal, journal_path) = execute_level_journal("anthropic-state", &run_id);
+        let root = journal_path.parent().expect("journal parent");
+        let workspace = root.join("workspace");
+        let metadata = root.join("meta");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&metadata).expect("metadata");
+        std::fs::write(
+            root.join(contract::MANIFEST_FILE),
+            "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n",
+        )
+        .expect("manifest");
+        let contract = contract::Contract::load(root).expect("contract");
+        let node = NodeDef {
+            id: "agent".into(),
+            kind: contract::StepType::literal("llm.agent"),
+            needs: vec![],
+            when: None,
+            on_deps: contract::OnDeps::AllSucceeded,
+            context: vec![],
+            output: None,
+            artifact: None,
+            on_fail: None,
+            failure: None,
+            retry: None,
+            reuse: None,
+            params: Default::default(),
+        };
+        let run = engine::RunContext::for_tests(
+            run_id,
+            workspace,
+            metadata,
+            contract,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .expect("run");
+        let state = json!([{
+            "type":"qcg.anthropic_messages",
+            "provider":"anthropic",
+            "model":"claude",
+            "paused":false,
+            "turn_open":true,
+            "blocks":[{"type":"server_tool_use","id":"srvtoolu_1","input":{"query":"q"},"encrypted_content":"private"}]
+        }]);
+        let checkpoint = AgentCheckpoint {
+            messages: vec![llm::ChatMessage::provider_state(
+                state.as_array().unwrap().clone(),
+            )],
+            next_turn: 1,
+            tokens_total: 0,
+            tool_calls_total: 0,
+            tool_call_counts: BTreeMap::new(),
+            pending_side_effect: None,
+            pending_confirm: None,
+            pending_mcp_call: None,
+            used_calls: BTreeMap::new(),
+            removed_files: BTreeSet::new(),
+        };
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: None,
+        };
+        record_agent_checkpoint(&ctx, &node, 1, "turn_completed", &checkpoint, &[])
+            .expect("checkpoint should journal");
+        let journal_state = journal.state();
+        let saved = journal_state.checkpoints[&model::NodePath::root("agent")]["messages"][0]
+            ["provider_state"]
+            .as_array()
+            .unwrap();
+        assert!(saved[0][ANTHROPIC_CHECKPOINT_STATE].as_str().is_some());
+        assert!(
+            !serde_json::to_string(saved)
+                .unwrap()
+                .contains("encrypted_content")
+        );
+
+        let mut messages: Vec<llm::ChatMessage> = serde_json::from_value(
+            journal_state.checkpoints[&model::NodePath::root("agent")]["messages"].clone(),
+        )
+        .expect("checkpoint messages should decode");
+        restore_anthropic_transcript(&ctx, &mut messages).expect("private state should restore");
+        assert_eq!(
+            messages[0].provider_state,
+            Some(state.as_array().unwrap().clone())
+        );
     }
 
     #[test]

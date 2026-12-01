@@ -252,6 +252,21 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Sum counters already reported and settled on separate requests.
+    pub fn checked_add(&self, other: &Self) -> Result<Self, LlmError> {
+        let add = |left: u64, right: u64| {
+            left.checked_add(right)
+                .ok_or_else(|| LlmError::invalid_response("turn token usage overflowed"))
+        };
+        Ok(Self {
+            input: add(self.input, other.input)?,
+            output: add(self.output, other.output)?,
+            reasoning: add(self.reasoning, other.reasoning)?,
+            cached_input: add(self.cached_input, other.cached_input)?,
+            cache_creation_input: add(self.cache_creation_input, other.cache_creation_input)?,
+        })
+    }
+
     /// Validate provider counters before metering disjoint input categories.
     pub fn ordinary_input(&self) -> Result<u64, LlmError> {
         if self.reasoning > self.output {
@@ -270,6 +285,8 @@ impl TokenUsage {
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     EndTurn,
+    /// A provider-hosted turn needs another request with its assistant state.
+    PauseTurn,
     ToolUse,
     MaxTokens,
     ModelContextWindowExceeded,
@@ -292,6 +309,8 @@ pub struct LlmError {
     /// Raw representable `Retry-After` seconds observed on this failure.
     /// Provider retry policy bounds the delay candidate; `None` preserves backoff.
     pub retry_after_secs: Option<u64>,
+    /// Hosted search may have run without a metered completion. Never retry it.
+    pub unresolved_hosted_search: bool,
 }
 
 impl LlmError {
@@ -304,7 +323,7 @@ impl LlmError {
     }
 
     pub fn is_retryable(&self) -> bool {
-        is_retryable_llm_error(self)
+        !self.unresolved_hosted_search && is_retryable_llm_error(self)
     }
 
     fn response_error(kind: LlmErrorKind, message: impl Into<String>) -> Self {

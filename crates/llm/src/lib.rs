@@ -1,5 +1,6 @@
 mod search;
 
+mod anthropic;
 mod catalog;
 mod config;
 pub use catalog::*;
@@ -18,6 +19,8 @@ mod types;
 mod usage;
 mod validate;
 
+#[cfg(test)]
+pub(crate) use anthropic::parse_anthropic_response;
 #[cfg(test)]
 pub(crate) use config::*;
 pub use http_provider::*;

@@ -1,5 +1,5 @@
 use model::{ProviderSearchAction, ProviderSearchEvent, UrlCitation};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 
@@ -50,7 +50,11 @@ impl HttpStreamAccumulator {
                 billing,
                 ..ResponsesAccumulator::default()
             }),
-            ApiFlavor::AnthropicMessages => Self::Anthropic(AnthropicAccumulator::default()),
+            ApiFlavor::AnthropicMessages => Self::Anthropic(AnthropicAccumulator {
+                opted_in: provider_web_search,
+                billing,
+                ..Default::default()
+            }),
         })
     }
 
@@ -117,6 +121,13 @@ fn block_index(value: &Value) -> usize {
         .get("index")
         .and_then(Value::as_u64)
         .unwrap_or_default() as usize
+}
+
+fn required_block_index(value: &Value) -> Result<usize, LlmError> {
+    value["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| LlmError::invalid_response("Anthropic stream block omitted a valid index"))
 }
 
 #[derive(Default)]
@@ -335,12 +346,35 @@ impl ResponsesAccumulator {
 
 #[derive(Default)]
 pub(crate) struct AnthropicAccumulator {
-    text: String,
-    tool_calls: BTreeMap<usize, PartialToolCall>,
+    opted_in: bool,
+    billing: WebSearchBilling,
+    blocks: BTreeMap<usize, AnthropicBlock>,
     input_usage: Option<TokenUsage>,
     usage_invalid: bool,
     output_tokens: Option<u64>,
-    stop: Option<StopReason>,
+    search_requests: Option<u64>,
+    stop: Option<String>,
+    message_complete: bool,
+}
+
+#[derive(Default)]
+struct AnthropicBlock {
+    value: Value,
+    partial_json: String,
+    closed: bool,
+}
+
+fn append_string(field: &mut Value, suffix: &str) -> Result<(), LlmError> {
+    match field {
+        Value::String(text) => text.push_str(suffix),
+        Value::Null => *field = Value::String(suffix.into()),
+        _ => {
+            return Err(LlmError::invalid_response(
+                "Anthropic stream delta had an invalid destination",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl AnthropicAccumulator {
@@ -349,131 +383,195 @@ impl AnthropicAccumulator {
         value: &Value,
         events: &mpsc::Sender<ChatStreamEvent>,
     ) -> Result<(), LlmError> {
-        match value.get("type").and_then(Value::as_str) {
+        let invalid = |message| LlmError::invalid_response(message);
+        match value["type"].as_str() {
             Some("message_start") => {
-                match crate::usage::anthropic_input(&value["message"]["usage"]) {
+                let usage = &value["message"]["usage"];
+                match crate::usage::anthropic_input(usage) {
                     Ok(usage) => self.input_usage = Some(usage),
                     Err(_) => self.usage_invalid = true,
                 }
-                if value["message"]["usage"].get("output_tokens").is_some() {
-                    match crate::usage::count(&value["message"]["usage"], "output_tokens", true) {
-                        Ok(output) => self.output_tokens = Some(output),
-                        Err(_) => self.usage_invalid = true,
-                    }
+                if usage.get("output_tokens").is_some() {
+                    self.update_output(usage);
                 }
+                self.search_requests = crate::anthropic::search_requests(usage, self.billing);
             }
             Some("content_block_start") => {
-                let index = block_index(value);
-                let block = value.get("content_block").unwrap_or(&Value::Null);
-                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    let partial = self.tool_calls.entry(index).or_default();
-                    partial.id = block
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    partial.name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
+                let index = if self.opted_in {
+                    required_block_index(value)?
+                } else {
+                    block_index(value)
+                };
+                let block = &value["content_block"];
+                if !block.is_object()
+                    || self
+                        .blocks
+                        .insert(
+                            index,
+                            AnthropicBlock {
+                                value: block.clone(),
+                                ..Default::default()
+                            },
+                        )
+                        .is_some()
+                {
+                    return Err(invalid(
+                        "Anthropic stream started an invalid or duplicate block",
+                    ));
+                }
+                if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+                    send_text_delta(events, text)?;
                 }
             }
             Some("content_block_delta") => {
-                let delta = value.get("delta").unwrap_or(&Value::Null);
-                match delta.get("type").and_then(Value::as_str) {
-                    Some("text_delta") | Some("refusal_delta") => {
-                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                            self.text.push_str(text);
+                let delta = &value["delta"];
+                let index = if self.opted_in {
+                    required_block_index(value)?
+                } else {
+                    block_index(value)
+                };
+                let block = if self.opted_in {
+                    self.blocks
+                        .get_mut(&index)
+                        .filter(|block| !block.closed)
+                        .ok_or_else(|| {
+                            invalid("Anthropic stream sent a delta outside a content block")
+                        })?
+                } else {
+                    self.blocks.entry(index).or_insert_with(|| AnthropicBlock {
+                        value: json!({"type":"text"}),
+                        ..Default::default()
+                    })
+                };
+                match delta["type"].as_str() {
+                    Some("text_delta" | "refusal_delta") => {
+                        if let Some(text) = delta["text"].as_str() {
+                            append_string(&mut block.value["text"], text)?;
                             send_text_delta(events, text)?;
                         }
                     }
                     Some("input_json_delta") => {
-                        let index = block_index(value);
-                        if let Some(json) = delta.get("partial_json").and_then(Value::as_str) {
-                            self.tool_calls
-                                .entry(index)
-                                .or_default()
-                                .arguments
-                                .push_str(json);
+                        if let Some(json) = delta["partial_json"].as_str() {
+                            block.partial_json.push_str(json);
                         }
+                    }
+                    Some("thinking_delta" | "signature_delta") => {
+                        let field = if delta["type"] == "thinking_delta" {
+                            "thinking"
+                        } else {
+                            "signature"
+                        };
+                        if let Some(text) = delta[field].as_str() {
+                            append_string(&mut block.value[field], text)?;
+                        }
+                    }
+                    Some("citations_delta") => {
+                        let citations = &mut block.value["citations"];
+                        if citations.is_null() {
+                            *citations = json!([]);
+                        }
+                        let citation = delta
+                            .get("citation")
+                            .filter(|citation| citation.is_object())
+                            .ok_or_else(|| invalid("Anthropic stream sent an invalid citation"))?;
+                        citations
+                            .as_array_mut()
+                            .ok_or_else(|| invalid("Anthropic stream had invalid citations"))?
+                            .push(citation.clone());
                     }
                     _ => {}
                 }
             }
+            Some("content_block_stop") => {
+                let index = if self.opted_in {
+                    required_block_index(value)?
+                } else {
+                    block_index(value)
+                };
+                if self.opted_in {
+                    let block = self
+                        .blocks
+                        .get_mut(&index)
+                        .filter(|block| !block.closed)
+                        .ok_or_else(|| invalid("Anthropic stream stopped an unknown block"))?;
+                    block.closed = true;
+                } else if let Some(block) = self.blocks.get_mut(&index) {
+                    block.closed = true;
+                }
+            }
             Some("message_delta") => {
+                let usage = &value["usage"];
                 if let Some(previous) = &self.input_usage {
-                    match crate::usage::anthropic_update(&value["usage"], previous) {
+                    match crate::usage::anthropic_update(usage, previous) {
                         Ok(usage) => self.input_usage = Some(usage),
                         Err(_) => self.usage_invalid = true,
                     }
                 }
-                match crate::usage::count(&value["usage"], "output_tokens", true) {
-                    Ok(output) => self.output_tokens = Some(output),
-                    Err(_) => self.usage_invalid = true,
+                self.update_output(usage);
+                if usage.get("server_tool_use").is_some() {
+                    self.search_requests = crate::anthropic::search_requests(usage, self.billing);
                 }
-                self.stop = value
-                    .pointer("/delta/stop_reason")
-                    .and_then(Value::as_str)
-                    .map(crate::parse::parse_anthropic_stop_reason)
-                    .transpose()?;
+                if let Some(stop) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    crate::anthropic::parse_stop_reason(stop)?;
+                    self.stop = Some(stop.to_owned());
+                }
             }
+            Some("message_stop") => self.message_complete = true,
             _ => {}
         }
         Ok(())
     }
 
+    fn update_output(&mut self, usage: &Value) {
+        match crate::usage::count(usage, "output_tokens", true) {
+            Ok(output) => self.output_tokens = Some(output),
+            Err(_) => self.usage_invalid = true,
+        }
+    }
+
     pub(crate) fn finish(self) -> Result<ChatResponse, LlmError> {
+        let invalid = |message| LlmError::invalid_response(message);
         if self.usage_invalid {
-            return Err(LlmError::invalid_response(
-                "Anthropic stream included invalid usage",
-            ));
+            return Err(invalid("Anthropic stream included invalid usage"));
         }
-        let stop = self.stop.ok_or_else(|| {
-            LlmError::invalid_response("Anthropic stream did not include stop_reason")
-        })?;
-        let mut content = Vec::new();
-        let mut structured_response = false;
-        if !self.text.is_empty() {
-            content.push(ChatContent::Text(self.text));
-        }
-        for (_, call) in self.tool_calls {
-            let (id, name, args) =
-                call.finish("Anthropic", stop == StopReason::ModelContextWindowExceeded)?;
-            if name == "response" {
-                structured_response = true;
-                content.push(ChatContent::Text(args.to_string()));
-            } else {
-                content.push(ChatContent::ToolCall { id, name, args });
-            }
-        }
-        if content.is_empty() && stop != StopReason::ModelContextWindowExceeded {
-            return Err(LlmError::invalid_response(
-                "Anthropic stream did not include text or tool calls",
-            ));
-        }
-        if stop != StopReason::ModelContextWindowExceeded
-            && structured_response
-            && content
-                .iter()
-                .any(|item| matches!(item, ChatContent::ToolCall { .. }))
+        let stop = self
+            .stop
+            .ok_or_else(|| invalid("Anthropic stream did not include stop_reason"))?;
+        if self.opted_in
+            && (!self.message_complete || self.blocks.values().any(|block| !block.closed))
         {
-            return Err(LlmError::invalid_response(
-                "Anthropic stream mixed response with external tool calls",
+            return Err(invalid(
+                "Anthropic hosted search stream ended before its message or blocks completed",
             ));
         }
-        let stop = crate::parse::anthropic_structured_stop(stop, structured_response)?;
-        Ok(ChatResponse::new(
-            content,
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for mut block in self.blocks.into_values() {
+            if !block.partial_json.is_empty() {
+                block.value["input"] = serde_json::from_str(&block.partial_json)
+                    .or_else(|error| {
+                        if stop == "model_context_window_exceeded" {
+                            Ok(Value::String(block.partial_json)) // Retain, never execute.
+                        } else {
+                            Err(error)
+                        }
+                    })
+                    .map_err(|_| invalid("Anthropic stream returned invalid tool input JSON"))?;
+            }
+            blocks.push(block.value);
+        }
+        crate::anthropic::parse_blocks(
+            Value::Array(blocks),
+            &stop,
             TokenUsage {
-                output: self.output_tokens.ok_or_else(|| {
-                    LlmError::invalid_response("Anthropic stream did not include output usage")
-                })?,
-                ..self.input_usage.ok_or_else(|| {
-                    LlmError::invalid_response("Anthropic stream did not include input usage")
-                })?
+                output: self
+                    .output_tokens
+                    .ok_or_else(|| invalid("Anthropic stream did not include output usage"))?,
+                ..self
+                    .input_usage
+                    .ok_or_else(|| invalid("Anthropic stream did not include input usage"))?
             },
-            stop,
-        ))
+            self.opted_in,
+            self.search_requests,
+        )
     }
 }
