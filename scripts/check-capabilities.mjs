@@ -204,9 +204,11 @@ export function unixGatedInFile(source) {
     if (!modMatch) {
       // A directly gated test function (no enclosing gated module):
       // `#[cfg(unix)]` above `#[test]` + `fn`, or directly above the fn.
+      // Match only attributes and the declaration of the item immediately
+      // after cfg; never scan past an ordinary helper to a later test.
       const rest = lines.slice(j, j + 3).join("\n");
       const direct =
-        /#\[(?:tokio::)?test[^\]]*\]\s*(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(/.exec(
+        /^\s*(?:#\[[^\]\n]+\]\s*)*#\[(?:tokio::)?test[^\]\n]*\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(/.exec(
           rest,
         );
       if (direct) found.add(direct[1]);

@@ -92,6 +92,29 @@ mod unknown_target {
 `;
   assert.deepEqual([...unixGatedInFile(source)], ["unix_only_test"]);
 });
+test("win32 scan binds a direct cfg only to its annotated test item", () => {
+  const source = `#[cfg(unix)]
+fn unix_helper() {}
+#[test]
+fn portable_test() {}
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_only_test() {}
+`;
+  const gated = unixGatedInFile(source);
+  assert.deepEqual([...gated], ["unix_only_test"]);
+  const matrix =
+    "| U | unix guarantee | `unix_only_test` |\n| P | portable guarantee | `portable_test` |";
+  assert.throws(
+    () => verify(matrix, "module::unrelated_test: test", "win32", gated),
+    /portable_test/,
+  );
+  assert.equal(
+    verify(matrix, "module::portable_test: test", "win32", gated),
+    2,
+  );
+});
+
 test("win32 scan honors semantics of stacked cfg predicates", () => {
   const source = `#[cfg(any(unix, windows))] #[cfg(test)]
 mod both_families {
