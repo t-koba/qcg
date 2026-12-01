@@ -166,6 +166,7 @@ fn history(req: &ChatRequest) -> Result<Searches<'_>, LlmError> {
                 .and_then(envelope)
                 .is_some_and(|state| state["turn_open"] == true)
     });
+    let mut segments = Vec::new();
     for message in req.messages.iter().rev() {
         if !turn_open {
             break;
@@ -179,6 +180,11 @@ fn history(req: &ChatRequest) -> Result<Searches<'_>, LlmError> {
         if state["turn_open"] != true {
             break;
         }
+        segments.push(state);
+    }
+    // Walk back to find this turn's boundary, then replay its blocks in wire
+    // order: a later segment may contain the result for an earlier search use.
+    for state in segments.into_iter().rev() {
         for block in state["blocks"].as_array().into_iter().flatten() {
             history.record(block)?;
         }

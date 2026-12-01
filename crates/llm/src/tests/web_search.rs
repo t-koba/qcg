@@ -927,6 +927,69 @@ fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_u
 }
 
 #[test]
+fn anthropic_search_result_can_follow_its_use_in_a_later_pause_segment() {
+    use crate::anthropic::{parse_response, remaining_uses, seal_response, tool_max_uses};
+
+    let mut request = search_request();
+    request.provider = "claude".into();
+    request.provider_web_search.as_mut().unwrap().max_calls = 1;
+    let reply = |content, stop| {
+        parse_response(
+            json!({
+                "content": content,
+                "stop_reason": stop,
+                "usage": {"input_tokens": 10, "output_tokens": 8}
+            }),
+            true,
+            WebSearchBilling::Unknown,
+        )
+        .unwrap()
+    };
+
+    let started = seal_response(
+        &request,
+        reply(
+            json!([{
+                "type": "server_tool_use",
+                "id": "search_1",
+                "name": "web_search",
+                "input": {"query": "q"}
+            }]),
+            "pause_turn",
+        ),
+    )
+    .unwrap();
+    request.messages.push(ChatMessage::provider_state(
+        started.provider_state.unwrap().as_array().cloned().unwrap(),
+    ));
+
+    let settled = seal_response(
+        &request,
+        reply(
+            json!([{
+                "type": "web_search_tool_result",
+                "tool_use_id": "search_1",
+                "content": []
+            }]),
+            "pause_turn",
+        ),
+    )
+    .unwrap();
+    request.messages.push(ChatMessage::provider_state(
+        settled.provider_state.unwrap().as_array().cloned().unwrap(),
+    ));
+
+    assert_eq!(
+        remaining_uses(&request, request.provider_web_search.as_ref().unwrap()).unwrap(),
+        0
+    );
+    assert_eq!(
+        tool_max_uses(&request, request.provider_web_search.as_ref().unwrap()).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn anthropic_paused_search_rejects_repeated_uses_excess_uses_and_stalls() {
     use crate::anthropic::{parse_response, seal_response};
     let mut request = search_request();
