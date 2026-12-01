@@ -128,16 +128,21 @@ test("script-backed capability rows register assertions and CI gates", () => {
     );
     writeFileSync(core, "bash scripts/check-capability-matrix.sh\nbash scripts/check-sdk-behavior.sh\n");
     assert.throws(() => verify(matrix, listing, "linux", new Set(), root), /not invoked/);
+    const missingRunner = /not run by scripts\/check-sdk-behavior\.sh/;
     writeFileSync(behavior, "node scripts/sdk-behavior/test_redirect.mjs\n");
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /not run by scripts\/check-sdk-behavior\.sh/,
+    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
+    writeFileSync(behavior, "python3 scripts/sdk-behavior/test_sse_behavior.py\n");
+    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
+    writeFileSync(
+      behavior,
+      "# python3 scripts/sdk-behavior/test_sse_behavior.py\nnode scripts/sdk-behavior/test_redirect.mjs\n",
     );
-    writeFileSync(behavior, `python3 scripts/sdk-behavior/test_sse_behavior.py\n`);
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /not run by scripts\/check-sdk-behavior\.sh/,
+    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
+    writeFileSync(
+      behavior,
+      "python3 scripts/sdk-behavior/test_sse_behavior.py\n# node scripts/sdk-behavior/test_redirect.mjs\n",
     );
+    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

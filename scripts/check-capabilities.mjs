@@ -170,12 +170,15 @@ function verifyScriptReferences(matrix, rootDir) {
       throw new Error(`capability gate is not invoked by scripts/check-core.sh: ${path}`);
 
     if (path.startsWith("scripts/sdk-behavior/")) {
-      const behaviorRunner = readScript(rootDir, "scripts/check-sdk-behavior.sh");
+      const behaviorCommands = readScript(rootDir, "scripts/check-sdk-behavior.sh")
+        .split(/\r?\n/)
+        .filter((line) => !line.trimStart().startsWith("#"))
+        .join("\n");
       const invocation = new RegExp(
-        `(?:^|\\s)(?:python3|node)\\s+[^\\n]*${escapeRegExp(path)}(?:\\s|["']|$)`,
+        `^\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\\s]+))\\s+)*(?:python3|node)\\s+[^\\n]*${escapeRegExp(path)}(?:\\s|["']|$)`,
         "m",
       );
-      if (!invocation.test(behaviorRunner))
+      if (!invocation.test(behaviorCommands))
         throw new Error(`script-backed assertion source is not run by scripts/check-sdk-behavior.sh: ${path}`);
     }
 
