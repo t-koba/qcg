@@ -89,7 +89,7 @@ test("script-backed capability rows register assertions and CI gates", () => {
   try {
     const python = join(sdk, "test_sse_behavior.py");
     const redirect = join(sdk, "test_redirect.mjs");
-    const pythonSource = 'def test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n';
+    const pythonSource = '# Unicode source: 日本語 🎉\ndef test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n';
     const redirectSource = 'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n';
     writeFileSync(python, pythonSource);
     writeFileSync(redirect, redirectSource);

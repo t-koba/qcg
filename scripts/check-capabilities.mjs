@@ -141,7 +141,7 @@ function pythonAssertionRegistered(source, marker) {
 import sys
 
 marker = sys.argv[1]
-module = ast.parse(sys.stdin.read())
+module = ast.parse(sys.stdin.buffer.read().decode("utf-8"))
 
 def is_main_guard(test):
     return (
