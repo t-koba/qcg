@@ -1,5 +1,8 @@
 // G04/G05 behavior tests for the generated TypeScript SDK.
+import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { verifyObservedMarkers } from "../check-capabilities.mjs";
+
 // Bundled via esbuild (see check-sdk-behavior.sh); exercises the real
 // QcgClient streaming + redirect paths with mocked fetch/ReadableStream.
 // The bundle path arrives via env and must be a file URL: a bare Windows
@@ -458,13 +461,11 @@ function redirectResponse(location) {
   check("typed 304 null", none === null, String(none));
 }
 
-console.log(`TS SSE/redirect behavior: all G04/G05 checks passed (${results.length} assertions)`);
-
 // The SPA, TypeScript SDK and Python SDK consume the same wire fixtures.
 // Raw WHATWG conformance (`data:` and bare `data` dispatch `""`) is asserted
 // at the parser level; the public projection parses only non-empty data
 // strings as JSON.
-const fixtures = JSON.parse(await (await import('node:fs/promises')).readFile(new URL('../fixtures/sse.json', import.meta.url), 'utf8'));
+const fixtures = JSON.parse(await readFile(new URL('../fixtures/sse.json', import.meta.url), 'utf8'));
 for (const fixture of fixtures) {
   const wire = fixture.wire_hex ? Buffer.from(fixture.wire_hex, "hex") : enc.encode(fixture.wire);
   for (let split = 1; split < wire.length; split++) {
@@ -491,3 +492,7 @@ for (const fixture of fixtures) {
   const frames = parser.push("data:\n\ndata\n\n");
   check("raw empty data and bare data", JSON.stringify(frames.map((f) => f.data)) === JSON.stringify(["", ""]));
 }
+
+const matrix = await readFile(new URL("../../docs/capability-matrix.md", import.meta.url), "utf8");
+verifyObservedMarkers(matrix, "scripts/sdk-behavior/test_sse_redirect.mjs", results);
+console.log(`TS SSE/redirect behavior: all G04/G05 checks passed (${results.length} assertions)`);

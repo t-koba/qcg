@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { Script } from "node:vm";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verify, unixGatedInFile, unixGatedTests } from "./check-capabilities.mjs";
+import {
+  verify,
+  verifyObservedMarkers,
+  unixGatedInFile,
+  unixGatedTests,
+} from "./check-capabilities.mjs";
 test("only registered tests satisfy claims; empty inputs fail closed", () => {
   assert.equal(
     verify("| A | guarantee | `live_test` |", "module::live_test: test"),
@@ -89,7 +94,8 @@ test("script-backed capability rows register assertions and CI gates", () => {
   mkdirSync(workflows, { recursive: true });
   try {
     const python = join(sdk, "test_sse_behavior.py");
-    const redirect = join(sdk, "test_redirect.mjs");
+    const redirectPath = "scripts/sdk-behavior/test_redirect.mjs";
+    const redirect = join(root, redirectPath);
     const pythonSource = '# Unicode source: 日本語 🎉\ndef test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n';
     const redirectSource = 'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n';
     writeFileSync(python, pythonSource);
@@ -99,7 +105,7 @@ test("script-backed capability rows register assertions and CI gates", () => {
     const behavior = join(scripts, "check-sdk-behavior.sh");
     const behaviorCommands = [
       "python3 scripts/sdk-behavior/test_sse_behavior.py",
-      "node scripts/sdk-behavior/test_redirect.mjs",
+      `node ${redirectPath}`,
     ].join("\n");
     writeFileSync(behavior, `${behaviorCommands}\n`);
     const core = join(scripts, "check-core.sh");
@@ -116,11 +122,30 @@ test("script-backed capability rows register assertions and CI gates", () => {
     const matrix = [
       "| R | Rust | `live_test` |",
       "| G04 | immediate SSE | See `scripts/sdk-behavior/test_sse_behavior.py::test_immediate` and `scripts/check-sdk-behavior.sh` |",
-      "| G05 | safe redirects | See `scripts/sdk-behavior/test_redirect.mjs::G05-01` and `scripts/check-sdk-behavior.sh` |",
+      `| G05 | safe redirects | See \`${redirectPath}::G05-01\` and \`scripts/check-sdk-behavior.sh\` |`,
       "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
     ].join("\n");
     const listing = "module::live_test: test";
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+
+    const runtimeSource = [
+      "const results = [];",
+      'function check(name, condition) { if (!condition) throw new Error(name); results.push(name); }',
+      'check("G05-01b other assertion", true);',
+      "if (false) {",
+      '  check("G05-01 self-loop finite", true);',
+      "}",
+      "results;",
+    ].join("\n");
+    writeFileSync(redirect, runtimeSource);
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    assert.throws(
+      () => verifyObservedMarkers(matrix, redirectPath, new Script(runtimeSource).runInNewContext()),
+      /not observed at runtime: .*::G05-01$/,
+    );
+    const activeResults = new Script(runtimeSource.replace("if (false)", "if (true)")).runInNewContext();
+    verifyObservedMarkers(matrix, redirectPath, activeResults);
+
     writeFileSync(redirect, 'const pattern = /["`]/;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     for (const statement of [

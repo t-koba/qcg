@@ -519,11 +519,29 @@ function readScript(rootDir, path) {
   }
 }
 
-function verifyScriptReferences(matrix, rootDir) {
+function scriptReferences(matrix) {
   const rows = matrix.split("\n").filter((row) => row.startsWith("|") && row.includes("See `scripts/"));
-  const references = new Set(
+  return new Set(
     rows.flatMap((row) => [...row.matchAll(/`(scripts\/[^`]+)`/g)].map((match) => match[1])),
   );
+}
+
+export function verifyObservedMarkers(matrix, path, results) {
+  const prefix = `${path}::`;
+  const expected = [...scriptReferences(matrix)].filter((reference) => reference.startsWith(prefix));
+  if (!expected.length) throw new Error(`capability matrix names no markers for ${path}`);
+
+  const observed = new Set(results.map((name) => name.split(/\s/, 1)[0]));
+  const missing = expected.filter((reference) => {
+    const marker = reference.slice(prefix.length);
+    return !marker || !observed.has(marker);
+  });
+  if (missing.length)
+    throw new Error(`JavaScript capability assertions not observed at runtime: ${missing.join(", ")}`);
+}
+
+function verifyScriptReferences(matrix, rootDir) {
+  const references = scriptReferences(matrix);
   if (!references.size) return 0;
 
   const core = readScript(rootDir, "scripts/check-core.sh");
