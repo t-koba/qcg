@@ -105,15 +105,32 @@ function cfgAttributeAt(lines, start) {
   if (!first.startsWith("#[cfg(")) return null;
   let text = first;
   let end = start;
+  let cursor = 0;
+  const attributes = [];
   while (true) {
-    const closing = /\)\s*\]/.exec(text);
-    if (closing) {
-      const after = text.slice(closing.index + closing[0].length);
-      if (after.trim() !== "") return null;
-      return { attribute: text.slice(0, closing.index + closing[0].length), end };
+    const closing = /\)\s*\]/.exec(text.slice(cursor));
+    if (!closing) {
+      if (end + 1 >= lines.length) return null;
+      text += `\n${lines[++end].trim()}`;
+      continue;
     }
-    if (end + 1 >= lines.length) return null;
-    text += `\n${lines[++end].trim()}`;
+    const closeEnd = cursor + closing.index + closing[0].length;
+    attributes.push(text.slice(cursor, closeEnd));
+    const after = text.slice(closeEnd);
+    if (after.trim() !== "") {
+      const next = after.trimStart();
+      if (!next.startsWith("#[cfg(")) return null;
+      cursor = closeEnd + after.length - next.length;
+      continue;
+    }
+    let nextLine = end + 1;
+    while (nextLine < lines.length && lines[nextLine].trim() === "") nextLine++;
+    if (nextLine >= lines.length || !lines[nextLine].trim().startsWith("#[cfg("))
+      return { attributes, end };
+    const nextAttribute = lines[nextLine].trim();
+    cursor = text.length + 1;
+    text += `\n${nextAttribute}`;
+    end = nextLine;
   }
 }
 
@@ -124,8 +141,11 @@ export function unixGatedInFile(source) {
   for (let i = 0; i < lines.length; i++) {
     const parsed = cfgAttributeAt(lines, i);
     if (!parsed) continue;
-    const { attribute, end: attrEnd } = parsed;
-    if (!/^#\[cfg\([\s\S]*unix[\s\S]*\)\s*\]$/.test(attribute)) {
+    const { attributes, end: attrEnd } = parsed;
+    const unixGated = attributes.some((attribute) =>
+      /^#\[cfg\([\s\S]*unix[\s\S]*\)\s*\]$/.test(attribute),
+    );
+    if (!unixGated) {
       i = attrEnd;
       continue;
     }

@@ -108,6 +108,26 @@ mod multiline_unix {
 `;
   assert.deepEqual([...unixGatedInFile(source)].sort(), ["inline_cfg", "multiline_cfg"]);
 });
+test("unix-gated scan recognizes stacked cfg attributes", () => {
+  const source = `#[cfg(unix)] #[cfg(test)]
+mod unix_then_test {
+    #[test]
+    fn only_unix() {}
+}
+#[cfg(test)] #[cfg(unix)]
+mod test_then_unix {
+    #[test]
+    fn reversed_order() {}
+}
+#[cfg(test)]
+#[cfg(unix)]
+mod separate_lines {
+    #[test]
+    fn stacked_lines() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)].sort(), ["only_unix", "reversed_order", "stacked_lines"]);
+});
 test("unix-gated scan does not mix cfg attributes across adjacent items", () => {
   const source = `#[cfg(test)] fn unix_helper() {}
 #[cfg(test)]
