@@ -201,6 +201,32 @@ test("script-backed capability rows register assertions and CI gates", () => {
       () => verify(matrix, listing, "linux", new Set(), root),
       /JavaScript capability assertion is not registered/,
     );
+    writeFileSync(
+      redirect,
+      'const fixture = `\ncheck("G05-01 self-loop", true);\n`;\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /JavaScript capability assertion is not registered/,
+    );
+    writeFileSync(
+      redirect,
+      'const fixture = `${false ? `\ncheck("G05-01 self-loop", true);\n` : ""}`;\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /JavaScript capability assertion is not registered/,
+    );
+    writeFileSync(
+      redirect,
+      '/*\ncheck("G05-01 self-loop", true);\n*/\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /JavaScript capability assertion is not registered/,
+    );
+    writeFileSync(redirect, 'check(`G05-01 self-loop`, true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

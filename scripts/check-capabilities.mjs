@@ -206,6 +206,194 @@ sys.exit(0 if called else 1)
   return result.status === 0;
 }
 
+// Only direct, line-leading check() calls register; skip comments and string text.
+function skipJavaScriptString(source, start, quote) {
+  for (let i = start + 1; i < source.length; i++) {
+    if (source[i] === "\\") {
+      if (source[i + 1] === "\r" && source[i + 2] === "\n") i += 2;
+      else i++;
+    } else if (source[i] === quote) {
+      return i + 1;
+    } else if (quote !== "`" && (source[i] === "\n" || source[i] === "\r")) {
+      return source.length;
+    }
+  }
+  return source.length;
+}
+
+const javaScriptRegexPrefixKeywords = new Set([
+  "case",
+  "delete",
+  "in",
+  "instanceof",
+  "new",
+  "of",
+  "return",
+  "throw",
+  "typeof",
+  "void",
+  "await",
+  "yield",
+]);
+
+function canStartJavaScriptRegex(previous) {
+  if (!previous) return true;
+  if (previous.type === "value") return false;
+  if (previous.type === "word")
+    return javaScriptRegexPrefixKeywords.has(previous.value);
+  return !["}", "]", ")", "++", "--"].includes(previous.value);
+}
+
+function skipJavaScriptRegex(source, start) {
+  let inClass = false;
+  for (let i = start + 1; i < source.length; i++) {
+    if (source[i] === "\\") i++;
+    else if (source[i] === "\n" || source[i] === "\r") return start + 1;
+    else if (source[i] === "[" && !inClass) inClass = true;
+    else if (source[i] === "]" && inClass) inClass = false;
+    else if (source[i] === "/" && !inClass) {
+      i++;
+      while (/[A-Za-z]/.test(source[i] ?? "")) i++;
+      return i;
+    }
+  }
+  return start + 1;
+}
+
+function skipJavaScriptTemplateExpression(source, start) {
+  let depth = 1;
+  let previous = null;
+  for (let i = start; i < source.length; ) {
+    if (source.startsWith("//", i)) {
+      const newline = source.indexOf("\n", i + 2);
+      i = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (source.startsWith("/*", i)) {
+      const end = source.indexOf("*/", i + 2);
+      if (end < 0) return source.length;
+      i = end + 2;
+      continue;
+    }
+    const c = source[i];
+    if (c === "\"" || c === "'") {
+      i = skipJavaScriptString(source, i, c);
+      previous = { type: "value" };
+    } else if (c === "`") {
+      i = skipJavaScriptTemplate(source, i);
+      previous = { type: "value" };
+    } else if (c === "/" && canStartJavaScriptRegex(previous)) {
+      const end = skipJavaScriptRegex(source, i);
+      if (end > i + 1) {
+        i = end;
+        previous = { type: "value" };
+      } else {
+        i++;
+        previous = { type: "punctuation", value: "/" };
+      }
+    } else if (/[A-Za-z_$]/.test(c)) {
+      let end = i + 1;
+      while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
+      previous = { type: "word", value: source.slice(i, end) };
+      i = end;
+    } else if (/[0-9]/.test(c)) {
+      let end = i + 1;
+      while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
+      previous = { type: "value" };
+      i = end;
+    } else if (c === "{") {
+      depth++;
+      previous = { type: "punctuation", value: c };
+      i++;
+    } else if (c === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+      previous = { type: "punctuation", value: c };
+      i++;
+    } else {
+      const pair = source.slice(i, i + 2);
+      previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
+      i += pair === "++" || pair === "--" ? 2 : 1;
+    }
+  }
+  return source.length;
+}
+
+function skipJavaScriptTemplate(source, start) {
+  for (let i = start + 1; i < source.length; ) {
+    if (source[i] === "\\") {
+      if (source[i + 1] === "\r" && source[i + 2] === "\n") i += 3;
+      else i += 2;
+    } else if (source[i] === "`") {
+      return i + 1;
+    } else if (source[i] === "$" && source[i + 1] === "{") {
+      i = skipJavaScriptTemplateExpression(source, i + 2);
+    } else {
+      i++;
+    }
+  }
+  return source.length;
+}
+
+function skipJavaScriptWhitespace(source, start) {
+  let i = start;
+  while (/\s/.test(source[i] ?? "")) i++;
+  return i;
+}
+
+function javaScriptCallHasMarker(source, start, marker) {
+  let i = start + "check".length;
+  if (/[A-Za-z0-9_$]/.test(source[i] ?? "")) return false;
+  i = skipJavaScriptWhitespace(source, i);
+  if (source[i++] !== "(") return false;
+  i = skipJavaScriptWhitespace(source, i);
+  const quote = source[i];
+  if (quote !== "\"" && quote !== "'" && quote !== "`") return false;
+  const literalEnd = quote === "`" ? skipJavaScriptTemplate(source, i) : skipJavaScriptString(source, i, quote);
+  if (source[literalEnd - 1] !== quote) return false;
+  const markerEnd = i + 1 + marker.length;
+  if (
+    !source.startsWith(marker, i + 1) ||
+    !/[\s\"'`]/.test(source[markerEnd] ?? "")
+  ) return false;
+  const next = skipJavaScriptWhitespace(source, literalEnd);
+  return source[next] === "," || source[next] === ")";
+}
+
+function javaScriptAssertionRegistered(source, marker) {
+  for (let i = 0; i < source.length; ) {
+    if (source.startsWith("//", i)) {
+      const newline = source.indexOf("\n", i + 2);
+      i = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (source.startsWith("/*", i)) {
+      const end = source.indexOf("*/", i + 2);
+      if (end < 0) return false;
+      i = end + 2;
+      continue;
+    }
+    const c = source[i];
+    if (c === "\"" || c === "'") {
+      i = skipJavaScriptString(source, i, c);
+      continue;
+    }
+    if (c === "`") {
+      i = skipJavaScriptTemplate(source, i);
+      continue;
+    }
+    if (source.startsWith("check", i) && !/[A-Za-z0-9_$]/.test(source[i + 5] ?? "")) {
+      const lineStart = source.lastIndexOf("\n", i - 1) + 1;
+      if (
+        source.slice(lineStart, i).trim() === "" &&
+        javaScriptCallHasMarker(source, i, marker)
+      ) return true;
+    }
+    i++;
+  }
+  return false;
+}
+
 function readScript(rootDir, path) {
   try {
     return readFileSync(join(rootDir, path), "utf8");
@@ -259,12 +447,7 @@ function verifyScriptReferences(matrix, rootDir) {
       if (!pythonAssertionRegistered(source, marker))
         throw new Error(`Python capability assertion is not registered: ${reference}`);
     } else if (path.endsWith(".mjs")) {
-      const quotes = String.fromCharCode(34, 39, 96);
-      const assertion = new RegExp(
-        `^\\s*check\\s*\\(\\s*[${quotes}]${escapeRegExp(marker)}(?:\\s|[${quotes}])`,
-        "m",
-      );
-      if (!assertion.test(source))
+      if (!javaScriptAssertionRegistered(source, marker))
         throw new Error(`JavaScript capability assertion is not registered: ${reference}`);
     } else {
       throw new Error(`unsupported script capability assertion: ${reference}`);
