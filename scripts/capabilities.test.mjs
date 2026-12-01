@@ -93,6 +93,21 @@ mod unix_only {
 `;
   assert.deepEqual([...unixGatedInFile(source)], ["after_nested_comment"]);
 });
+test("unix-gated scan handles multiline cfg attributes after comments", () => {
+  const source = `#[cfg(/* comment */unix)]
+mod inline_unix {
+    #[test]
+    fn inline_cfg() {}
+}
+#[cfg(/* comment
+ */unix)]
+mod multiline_unix {
+    #[test]
+    fn multiline_cfg() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)].sort(), ["inline_cfg", "multiline_cfg"]);
+});
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);

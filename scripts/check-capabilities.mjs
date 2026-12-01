@@ -105,10 +105,17 @@ export function unixGatedInFile(source) {
   const lines = clean.split("\n");
   const found = new Set();
   for (let i = 0; i < lines.length; i++) {
-    const attr = lines[i].trim();
-    if (!/^#\[cfg\(.*unix.*\)\]$/.test(attr)) continue;
+    const firstAttrLine = lines[i].trim();
+    if (!firstAttrLine.startsWith("#[cfg(")) continue;
+    let attrEnd = i;
+    let attr = firstAttrLine;
+    while (!attr.endsWith(")]")) {
+      if (attrEnd + 1 >= lines.length) break;
+      attr += `\n${lines[++attrEnd].trim()}`;
+    }
+    if (!/^#\[cfg\([\s\S]*unix[\s\S]*\)\]$/.test(attr)) continue;
     // Skip blank lines between the attribute and the module it gates.
-    let j = i + 1;
+    let j = attrEnd + 1;
     while (j < lines.length && lines[j].trim() === "") j++;
     const modMatch = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*\{/.exec(
       lines[j]?.trim() ?? "",
