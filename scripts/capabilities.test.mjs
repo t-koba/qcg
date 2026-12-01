@@ -92,6 +92,25 @@ mod unknown_target {
 `;
   assert.deepEqual([...unixGatedInFile(source)], ["unix_only_test"]);
 });
+test("win32 scan honors semantics of stacked cfg predicates", () => {
+  const source = `#[cfg(any(unix, windows))] #[cfg(test)]
+mod both_families {
+    #[test]
+    fn portable_test() {}
+}
+#[cfg(not(unix))] #[cfg(test)]
+mod non_unix {
+    #[test]
+    fn windows_test() {}
+}
+#[cfg(unix)] #[cfg(test)]
+mod unix_only {
+    #[test]
+    fn unix_test() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)], ["unix_test"]);
+});
 test("unix-gated scan handles long raw-string delimiters", () => {
   const source = `
 #[cfg(unix)]
