@@ -95,12 +95,14 @@ test("script-backed capability rows register assertions and CI gates", () => {
       join(sdk, "test_redirect.mjs"),
       'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n',
     );
-    for (const gate of [
-      "check-capability-matrix.sh",
-      "check-sdk.sh",
-      "check-sdk-behavior.sh",
-    ])
+    for (const gate of ["check-capability-matrix.sh", "check-sdk.sh"])
       writeFileSync(join(scripts, gate), "#!/usr/bin/env bash\n");
+    const behavior = join(scripts, "check-sdk-behavior.sh");
+    const behaviorCommands = [
+      "python3 scripts/sdk-behavior/test_sse_behavior.py",
+      "node scripts/sdk-behavior/test_redirect.mjs",
+    ].join("\n");
+    writeFileSync(behavior, `${behaviorCommands}\n`);
     const core = join(scripts, "check-core.sh");
     const coreCommands = [
       "bash scripts/check-capability-matrix.sh",
@@ -126,6 +128,16 @@ test("script-backed capability rows register assertions and CI gates", () => {
     );
     writeFileSync(core, "bash scripts/check-capability-matrix.sh\nbash scripts/check-sdk-behavior.sh\n");
     assert.throws(() => verify(matrix, listing, "linux", new Set(), root), /not invoked/);
+    writeFileSync(behavior, "node scripts/sdk-behavior/test_redirect.mjs\n");
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /not run by scripts\/check-sdk-behavior\.sh/,
+    );
+    writeFileSync(behavior, `python3 scripts/sdk-behavior/test_sse_behavior.py\n`);
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /not run by scripts\/check-sdk-behavior\.sh/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
