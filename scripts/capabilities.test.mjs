@@ -68,6 +68,19 @@ fn plain_test() {}
     ["brace_in_string", "direct_gated_test", "unix_test"],
   );
 });
+test("unix-gated scan handles long raw-string delimiters", () => {
+  const source = `
+#[cfg(unix)]
+mod unix_only {
+    fn helper() {
+        let _ = r#######"" } "#######;
+    }
+    #[test]
+    fn after_long_raw_string() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)], ["after_long_raw_string"]);
+});
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);

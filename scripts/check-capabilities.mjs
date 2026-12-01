@@ -41,10 +41,12 @@ function stripRustNoise(source) {
       while (i < n && !(source[i] === "*" && source[i + 1] === "/")) i++;
       i += 2;
     } else if (c === "r") {
-      const hashes = /^r(#+)"/.exec(source.slice(i, i + 8));
-      if (hashes) {
-        const close = `"${hashes[1]}`;
-        const end = source.indexOf(close, i + hashes[0].length);
+      let quote = i + 1;
+      while (source[quote] === "#") quote++;
+      if (quote > i + 1 && source[quote] === '"') {
+        const hashes = source.slice(i + 1, quote);
+        const close = `"${hashes}`;
+        const end = source.indexOf(close, quote + 1);
         i = end === -1 ? n : end + close.length;
       } else if (source[i + 1] === '"') {
         i += 2;
