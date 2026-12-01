@@ -235,14 +235,14 @@ function skipJavaScriptLineComment(source, start) {
   return i;
 }
 
-function javaScriptWordToken(value, previous) {
+function javaScriptWordToken(value, previous, lineTerminatorBefore) {
   const property = previous?.type === "punctuation" && previous.value === ".";
   return {
     type: "word",
     value,
     asiRegexPrefix: !property && (
       javaScriptRegexAsiPrefixKeywords.has(value) ||
-      (previous?.type === "word" && previous.asiRegexPrefix === true &&
+      (!lineTerminatorBefore && previous?.type === "word" && previous.asiRegexPrefix === true &&
         javaScriptRegexAsiLabelKeywords.has(previous.value))
     ),
   };
@@ -317,7 +317,7 @@ function skipJavaScriptTemplateExpression(source, start) {
     } else if (/[A-Za-z_$]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = javaScriptWordToken(source.slice(i, end), previous);
+      previous = javaScriptWordToken(source.slice(i, end), previous, lineTerminatorBefore);
       i = end;
       lineTerminatorBefore = false;
     } else if (/[0-9]/.test(c)) {
@@ -444,7 +444,7 @@ function javaScriptAssertionRegistered(source, marker) {
     if (/[A-Za-z_$]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = javaScriptWordToken(source.slice(i, end), previous);
+      previous = javaScriptWordToken(source.slice(i, end), previous, lineTerminatorBefore);
       i = end;
       lineTerminatorBefore = false;
     } else if (/[0-9]/.test(c)) {
