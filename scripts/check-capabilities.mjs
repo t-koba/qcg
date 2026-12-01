@@ -100,20 +100,35 @@ function stripRustNoise(source) {
   return out;
 }
 
+function cfgAttributeAt(lines, start) {
+  const first = lines[start].trim();
+  if (!first.startsWith("#[cfg(")) return null;
+  let text = first;
+  let end = start;
+  while (true) {
+    const closing = /\)\s*\]/.exec(text);
+    if (closing) {
+      const after = text.slice(closing.index + closing[0].length);
+      if (after.trim() !== "") return null;
+      return { attribute: text.slice(0, closing.index + closing[0].length), end };
+    }
+    if (end + 1 >= lines.length) return null;
+    text += `\n${lines[++end].trim()}`;
+  }
+}
+
 export function unixGatedInFile(source) {
   const clean = stripRustNoise(source);
   const lines = clean.split("\n");
   const found = new Set();
   for (let i = 0; i < lines.length; i++) {
-    const firstAttrLine = lines[i].trim();
-    if (!firstAttrLine.startsWith("#[cfg(")) continue;
-    let attrEnd = i;
-    let attr = firstAttrLine;
-    while (!attr.endsWith(")]")) {
-      if (attrEnd + 1 >= lines.length) break;
-      attr += `\n${lines[++attrEnd].trim()}`;
+    const parsed = cfgAttributeAt(lines, i);
+    if (!parsed) continue;
+    const { attribute, end: attrEnd } = parsed;
+    if (!/^#\[cfg\([\s\S]*unix[\s\S]*\)\s*\]$/.test(attribute)) {
+      i = attrEnd;
+      continue;
     }
-    if (!/^#\[cfg\([\s\S]*unix[\s\S]*\)\]$/.test(attr)) continue;
     // Skip blank lines between the attribute and the module it gates.
     let j = attrEnd + 1;
     while (j < lines.length && lines[j].trim() === "") j++;
@@ -129,6 +144,7 @@ export function unixGatedInFile(source) {
           rest,
         );
       if (direct) found.add(direct[1]);
+      i = attrEnd;
       continue;
     }
     // Brace-match from the opening line to the module end.

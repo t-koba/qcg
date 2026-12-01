@@ -108,6 +108,21 @@ mod multiline_unix {
 `;
   assert.deepEqual([...unixGatedInFile(source)].sort(), ["inline_cfg", "multiline_cfg"]);
 });
+test("unix-gated scan does not mix cfg attributes across adjacent items", () => {
+  const source = `#[cfg(test)] fn unix_helper() {}
+#[cfg(test)]
+mod portable {
+    #[test]
+    fn portable_test() {}
+}
+#[cfg(unix)]
+mod unix_only {
+    #[test]
+    fn unix_test() {}
+}
+`;
+  assert.deepEqual([...unixGatedInFile(source)], ["unix_test"]);
+});
 test("live tree exposes every unix-only matrix claim to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);
