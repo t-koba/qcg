@@ -168,7 +168,7 @@ def has_call(node):
 
 defined = any(
     isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == marker
-    for node in ast.walk(module)
+    for node in module.body
 )
 called = any(
     isinstance(statement, ast.If)

@@ -180,6 +180,15 @@ test("script-backed capability rows register assertions and CI gates", () => {
     );
     writeFileSync(python, pythonSource);
     writeFileSync(
+      python,
+      'def outer():\n    def test_immediate():\n        pass\nif __name__ == "__main__":\n    test_immediate()\n',
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /Python capability assertion is not registered/,
+    );
+    writeFileSync(python, pythonSource);
+    writeFileSync(
       redirect,
       redirectSource.replace('check("G05-01 self-loop", true);', '// check("G05-01 self-loop", true);'),
     );
