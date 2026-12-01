@@ -1887,6 +1887,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_events_lag_marker_keeps_cursor_at_last_real_event() {
+        // F26: drive a real per-run broadcast overflow through `run_events`.
+        // The response body is deliberately not polled while the resumed run
+        // emits more events than the frozen channel can retain.
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("sse-lag-handler-{}", uuid::Uuid::now_v7()));
+        let generators = root.join("generators");
+        let generator_dir = generators.join("sse-lag");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generator_dir).expect("generator directory should be created");
+
+        let mut contract = String::from(
+            r#"[generator]
+            description = "SSE lag integration fixture"
+            id = "sse-lag"
+            name = "SSE Lag"
+            version = "0.1.0"
+
+            [[flow]]
+            id = "choose_mode"
+            output = "mode"
+            type = "ask_user"
+
+            [flow.params]
+            content = "Choose the output mode"
+            options = ["brief", "detailed"]
+
+            [[flow]]
+            id = "write_answer"
+            type = "write"
+            artifact = { label = "Answer", required = true }
+
+            [flow.params]
+            content = "mode={{ steps.mode.output }}"
+            output_file = "answer.txt"
+            "#,
+        );
+        let mut previous = "write_answer".to_string();
+        for index in 0..24 {
+            let id = format!("write_{index:02}");
+            contract.push_str(&format!(
+                r#"
+                [[flow]]
+                id = "{id}"
+                type = "write"
+                needs = ["{previous}"]
+                artifact = {{ label = "Result {index:02}", required = true }}
+
+                [flow.params]
+                content = "result {index:02}"
+                output_file = "result-{index:02}.txt"
+                "#
+            ));
+            previous = id;
+        }
+        contract.push_str(
+            r#"
+            [permissions]
+            fs_read = []
+            network = []
+            commands = []
+            side_effects = "none"
+            side_effects_scope = "invocation"
+            fs_write = ["workspace"]
+
+            [permissions.containers]
+            enabled = false
+            "#,
+        );
+        std::fs::write(generator_dir.join("qcg.toml"), contract)
+            .expect("integration generator should be written");
+
+        let deployment = service::ServiceDeploymentPolicy {
+            live_event_channel_capacity: policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY,
+            ..service::ServiceDeploymentPolicy::default()
+        };
+        let service = service::LocalService::with_generator_roots_policy_and_store_mode(
+            vec![generators],
+            runs.clone(),
+            None,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            service::RunStoreMode::Exclusive,
+            deployment,
+        )
+        .expect("service should initialize with a bounded test event channel");
+        let capacity = service.live_event_channel_capacity();
+        assert_eq!(capacity, policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY);
+        let run_id = service
+            .start_run(api::StartRun {
+                generator_id: "sse-lag".into(),
+                inputs: std::collections::BTreeMap::new(),
+                ..Default::default()
+            })
+            .await
+            .expect("interactive run should start");
+        let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snapshot = service
+                    .snapshot(run_id.clone())
+                    .await
+                    .expect("run snapshot should exist");
+                if snapshot.state == api::RunStatus::Waiting {
+                    break snapshot;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("run should reach its interactive prompt");
+        let cursor = waiting.seq;
+        let question = waiting
+            .question
+            .expect("waiting run should expose its question");
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let state = std::sync::Arc::new(crate::test_state(
+            service.clone(),
+            runs.clone(),
+            None,
+            shutdown,
+        ));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static("last-event-id"),
+            axum::http::HeaderValue::from_str(&cursor.to_string()).expect("cursor header"),
+        );
+        let response = run_events(
+            axum::extract::State(state),
+            axum::extract::Path(run_id.clone()),
+            headers,
+        )
+        .await
+        .expect("live handler should return an SSE response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        service
+            .answer(
+                run_id.clone(),
+                question.id,
+                api::AnswerPayload {
+                    values: std::collections::BTreeMap::from([(
+                        "answer".into(),
+                        serde_json::json!("brief"),
+                    )]),
+                },
+            )
+            .await
+            .expect("answer should resume the run");
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snapshot = service
+                    .snapshot(run_id.clone())
+                    .await
+                    .expect("run snapshot should exist");
+                if snapshot.state.is_terminal() {
+                    break snapshot;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("write chain should finish while the SSE body is unpolled");
+        assert!(
+            terminal.seq > cursor + capacity as u64,
+            "fixture must overflow the live channel: cursor={cursor}, terminal={}, capacity={capacity}",
+            terminal.seq
+        );
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("lagged SSE stream should close promptly")
+        .expect("SSE response body should be readable");
+        let body = String::from_utf8(body.to_vec()).expect("SSE body should be UTF-8");
+        assert!(
+            body.contains(r#""kind":"lagged""#),
+            "lag marker must remain visible: {body}"
+        );
+        assert!(
+            !body.lines().any(|line| line.starts_with("id:")),
+            "lag marker must not replace the browser cursor: {body}"
+        );
+        assert_eq!(
+            last_sse_id(&body).unwrap_or(cursor),
+            cursor,
+            "reconnect cursor must remain the last real event"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn sse_drain_serves_history_without_spawning_a_live_tail() {
         // E05: subscribing during shutdown must not create a new shared
         // poller; the drain serves history-then-close plus the shutdown
