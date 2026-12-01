@@ -875,7 +875,12 @@ retry_attempts = 1
         for reply in replies {
             let mut socket = loop {
                 match server.accept() {
-                    Ok((socket, _)) => break socket,
+                    Ok((socket, _)) => {
+                        socket
+                            .set_nonblocking(false)
+                            .expect("accepted fixture socket should be blocking");
+                        break socket;
+                    }
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             && std::time::Instant::now() < deadline =>
