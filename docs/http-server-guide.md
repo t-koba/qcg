@@ -548,11 +548,13 @@ The `lagged`, `stream_error` and `shutdown` control frames do not advance the
 durable cursor; reconnect using the last real event's seq.
 
 Single-artifact downloads support a single `bytes` range, returning `206`,
-`Content-Range` and `Accept-Ranges`. A matching strong `If-Range` validator
-permits the range; a mismatch returns the complete `200` representation.
-Unsatisfiable ranges return `416` with `Content-Range: bytes */size`.
-Unsupported units and multipart ranges fall back to the complete representation.
-The complete file is verified before delivering a successful range response.
+`Content-Range` and `Accept-Ranges`. A single matching strong `If-Range`
+validator permits the partial response; a mismatch returns the complete `200`
+representation. Unsatisfiable ranges return `416` with
+`Content-Range: bytes */size`. Unsupported units, multipart ranges, and
+repeated `Range` or `If-Range` field lines fall back to the complete
+representation. The complete file is verified before delivering a successful
+range response.
 
 ### Artifact and run-snapshot response bounds (provisional)
 
