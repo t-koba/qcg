@@ -210,6 +210,8 @@ function skipJavaScriptString(source, start, quote) {
 const javaScriptRegexPrefixKeywords = new Set([
   "case",
   "delete",
+  "do",
+  "else",
   "in",
   "instanceof",
   "new",
@@ -241,6 +243,7 @@ function javaScriptWordToken(value, previous, lineTerminatorBefore) {
   return {
     type: "word",
     value,
+    regexPrefix: !property && javaScriptRegexPrefixKeywords.has(value),
     controlHead: !property && (
       javaScriptControlHeadKeywords.has(value) ||
       (value === "await" && previous?.value === "for" && previous.controlHead)
@@ -255,7 +258,9 @@ function javaScriptWordToken(value, previous, lineTerminatorBefore) {
 
 function javaScriptPunctuationToken(source, start, previous, parentheses) {
   const pair = source.slice(start, start + 2);
-  const value = pair === "++" || pair === "--" ? pair : source[start];
+  // A spread operator can precede a keyword expression, unlike a property dot.
+  const value = source.startsWith("...", start) ? "..." :
+    pair === "++" || pair === "--" ? pair : source[start];
   // Only a control head's matching ')' can introduce a statement body.
   if (value === "(") parentheses.push(previous?.controlHead === true);
   return { type: "punctuation", value, closesControlHead: value === ")" && parentheses.pop() === true };
@@ -265,7 +270,7 @@ function canStartJavaScriptRegex(previous, lineTerminatorBefore = false) {
   if (!previous) return true;
   if (previous.type === "value") return false;
   if (previous.type === "word")
-    return javaScriptRegexPrefixKeywords.has(previous.value) ||
+    return previous.regexPrefix ||
       (lineTerminatorBefore && previous.asiRegexPrefix === true);
   return previous.closesControlHead || !["}", "]", ")", "++", "--"].includes(previous.value);
 }

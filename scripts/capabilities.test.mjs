@@ -125,10 +125,14 @@ test("script-backed capability rows register assertions and CI gates", () => {
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     for (const statement of [
       'if (ready) /["]./.test(x);',
+      'if (ready) {} else /["]./.test(x);',
+      'do /["]./.test(x); while (false);',
       'for (let i = 0; i < 0; i++) /["]./.test(x);',
       'const t = `${(() => { if (ready(x)) /* body */ /["]./.test(x); })()}`;',
       'const ratio = value() / "2/3".length + (6) / "2/3".length;',
       'const ratio = obj.if(ready) / "2/3".length;',
+      'const ratio = obj.return / "2/3".length;',
+      'const chars = [...typeof /["]./];',
     ]) {
       const source = `${statement}\ncheck("G05-01 self-loop", true);\n`;
       assert.doesNotThrow(() => new Script(source));
