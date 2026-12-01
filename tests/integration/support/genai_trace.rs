@@ -107,7 +107,7 @@ pub fn assert_trace(payload: &Value, records: &[Value]) {
                 (1767225602000000000, 1767225602000000000),
             ][i];
             assert_eq!(span["kind"], 3);
-            let operation = "chat";
+            let operation = record["inference"]["operation"].as_str().unwrap();
             assert_eq!(
                 span["name"],
                 format!("{} {}", operation, record["model"].as_str().unwrap())

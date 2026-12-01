@@ -93,11 +93,12 @@ impl<'a> LlmRouteSpan<'a> {
         let Some((start, end)) = self.time_range() else {
             return;
         };
-        // Both qcg route purposes use the predefined client-inference
-        // operation `chat`; `decision` is an internal journal distinction,
-        // not a provider operation name in the GenAI conventions.
         let operation = match self.inference.operation {
-            LlmInferenceOperation::Chat | LlmInferenceOperation::Decision => "chat",
+            LlmInferenceOperation::Chat => "chat",
+            // `llm.decide` is a distinct typed operation, not chat completion.
+            // This documented qcg-specific value is used because no predefined
+            // GenAI operation describes it.
+            LlmInferenceOperation::Decision => "decision",
         };
         span["name"] = json!(format!("{operation} {}", self.model));
         span["kind"] = json!(3); // SPAN_KIND_CLIENT

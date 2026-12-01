@@ -1247,12 +1247,10 @@ Unattended limits:
   conventions (**Development**). These are **spans, not metrics**. One span
   covers the route including same-route retries and backoff, and each observed
   fallback route has its own outcome. Successful inference leaves status unset;
-  failed inference sets `ERROR`. The spans use the predefined `chat` operation
-  (including qcg's internal decision requests, which use the same chat inference
-  path), request model, and known input/output token totals plus non-zero
-  reasoning/cache breakdowns. `gen_ai.provider.name`
-  is the configured provider ID as observed by
-  qcg, not a canonical vendor name. Inference spans omit prompts, completions,
+  failed inference sets `ERROR`. The spans include the logical operation (`chat`
+  or the qcg-specific `decision`), request model, and known input/output token
+  totals plus non-zero reasoning/cache breakdowns. `gen_ai.provider.name` is the
+  configured provider ID as observed by qcg, not a canonical vendor name. Inference spans omit prompts, completions,
   credentials, citations, raw bodies and free-form event data. Legacy events
   and failures without established dispatch or usable timing stay generic.
   Normal audit policy still determines which observation records are available.
