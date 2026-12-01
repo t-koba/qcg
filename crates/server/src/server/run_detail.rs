@@ -711,6 +711,23 @@ pub(crate) fn json_response_with_etag(
         })
         .map_err(ApiHttpError::internal)
 }
+/// HTTP range decimals are unbounded; saturation preserves comparisons with the
+/// u64 representation size without accepting signs or overflowing.
+fn range_decimal(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut parsed = 0_u64;
+    for digit in value.bytes() {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        parsed = parsed
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0'));
+    }
+    Some(parsed)
+}
 /// Single byte ranges only; unsupported units, multipart, and repeated Range
 /// field lines fall back to a full response. Partial delivery also requires one
 /// exact strong If-Range validator; duplicate or mismatching values fall back.
@@ -747,17 +764,17 @@ fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(
         return Err(());
     }
     if start.is_empty() {
-        let suffix = end.parse::<u64>().map_err(|_| ())?;
+        let suffix = range_decimal(end).ok_or(())?;
         if suffix == 0 {
             return Err(());
         }
         return Ok(Some((size.saturating_sub(suffix), size - 1)));
     }
-    let start = start.parse::<u64>().map_err(|_| ())?;
+    let start = range_decimal(start).ok_or(())?;
     let end = if end.is_empty() {
         size - 1
     } else {
-        end.parse::<u64>().map_err(|_| ())?.min(size - 1)
+        range_decimal(end).ok_or(())?.min(size - 1)
     };
     if start >= size || end < start {
         return Err(());
@@ -3232,6 +3249,58 @@ mod tests {
                 .expect("mixed-case partial body"),
             &payload[..2]
         );
+        for range_value in [
+            "bytes=0-18446744073709551616",
+            "bytes=-18446744073709551616",
+        ] {
+            let mut oversized_range = HeaderMap::new();
+            oversized_range.insert(header::RANGE, range_value.parse().unwrap());
+            let response = read_artifact(
+                State(larger.clone()),
+                Path((run_id.clone(), "large.bin".to_string())),
+                oversized_range,
+            )
+            .await
+            .expect("oversized end and suffix decimals still describe satisfiable ranges");
+            assert_eq!(
+                response.status(),
+                StatusCode::PARTIAL_CONTENT,
+                "{range_value}"
+            );
+            assert_eq!(
+                response.headers().get(header::CONTENT_RANGE).unwrap(),
+                "bytes 0-2047/2048",
+                "{range_value}"
+            );
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .expect("oversized range body"),
+                payload.as_slice(),
+                "{range_value}"
+            );
+        }
+        for unsatisfiable in ["bytes=18446744073709551616-", "bytes=+0-+1", "bytes=0-+1"] {
+            let mut invalid_range = HeaderMap::new();
+            invalid_range.insert(header::RANGE, unsatisfiable.parse().unwrap());
+            let response = read_artifact(
+                State(larger.clone()),
+                Path((run_id.clone(), "large.bin".to_string())),
+                invalid_range,
+            )
+            .await
+            .expect("oversized start and signed numerals should be unsatisfiable");
+            assert_eq!(
+                response.status(),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "{unsatisfiable}"
+            );
+            assert_eq!(
+                response.headers().get(header::CONTENT_RANGE).unwrap(),
+                "bytes */2048",
+                "{unsatisfiable}"
+            );
+        }
         for unsupported in ["items=0-1", "bytes=0-1,2-3"] {
             let mut unsupported_range = HeaderMap::new();
             unsupported_range.insert(header::RANGE, unsupported.parse().unwrap());
