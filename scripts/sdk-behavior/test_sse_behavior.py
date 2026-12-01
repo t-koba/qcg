@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -301,13 +302,21 @@ def test_raw_whatwg_data_fields() -> None:
     print("raw WHATWG data fields passed")
 
 
+def run_observed(test) -> None:
+    test()
+    if path := os.environ.get("QCG_SDK_OBSERVATIONS"):
+        with open(path, "a", encoding="utf-8") as observations:
+            record = {"path": "scripts/sdk-behavior/test_sse_behavior.py", "name": test.__name__}
+            print(json.dumps(record), file=observations)
+
+
 if __name__ == "__main__":
     test_raw_whatwg_data_fields()
-    test_g04_02_split_positions_match_unsplit()
+    run_observed(test_g04_02_split_positions_match_unsplit)
     test_g04_03_multi_data_and_eof()
     test_g04_04_explicit_close_and_parse_error()
     test_g04_04_context_manager_closes_after_early_exit()
-    test_g04_01_immediate_delivery_over_real_http()
+    run_observed(test_g04_01_immediate_delivery_over_real_http)
     test_typed_readers()
     test_frame_limit()
     print("Python SSE behavior: all G04 checks passed")

@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Script } from "node:vm";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -230,255 +229,102 @@ test("live tree exposes every unix-only matrix claim to the gate", () => {
     assert.ok(gated.has(name), `${name} must be unix-gated`);
 });
 
-test("script-backed capability rows register assertions and CI gates", () => {
+const pythonPath = "scripts/sdk-behavior/test_sse_behavior.py";
+const redirectPath = "scripts/sdk-behavior/test_sse_redirect.mjs";
+const scriptMatrix = [
+  "| R | Rust | `live_test` |",
+  `| G04 | immediate SSE and consistent splits | See \`${pythonPath}::test_g04_01_immediate_delivery_over_real_http\` and \`${pythonPath}::test_g04_02_split_positions_match_unsplit\`, run by \`scripts/check-sdk-behavior.sh\` |`,
+  `| G05 | safe redirects | See \`${redirectPath}::G05-01\`, run by \`scripts/check-sdk-behavior.sh\` |`,
+  "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
+].join("\n");
+
+test("script-backed capability rows check script existence and CI wiring, not source assertions", (t) => {
   const root = mkdtempSync(join(tmpdir(), "qcg-capability-script-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const scripts = join(root, "scripts");
-  const sdk = join(scripts, "sdk-behavior");
   const workflows = join(root, ".github", "workflows");
-  mkdirSync(sdk, { recursive: true });
+  mkdirSync(join(scripts, "sdk-behavior"), { recursive: true });
   mkdirSync(workflows, { recursive: true });
-  try {
-    const python = join(sdk, "test_sse_behavior.py");
-    const redirectPath = "scripts/sdk-behavior/test_redirect.mjs";
-    const redirect = join(root, redirectPath);
-    const pythonSource = '# Unicode source: 日本語 🎉\ndef test_immediate():\n    pass\nif __name__ == "__main__":\n    test_immediate()\n';
-    const redirectSource = 'function check(name, condition) {}\ncheck("G05-01 self-loop", true);\n';
-    writeFileSync(python, pythonSource);
-    writeFileSync(redirect, redirectSource);
-    for (const gate of ["check-capability-matrix.sh", "check-sdk.sh"])
-      writeFileSync(join(scripts, gate), "#!/usr/bin/env bash\n");
-    const behavior = join(scripts, "check-sdk-behavior.sh");
-    const behaviorCommands = [
-      "python3 scripts/sdk-behavior/test_sse_behavior.py",
-      `node ${redirectPath}`,
-    ].join("\n");
-    writeFileSync(behavior, `${behaviorCommands}\n`);
-    const core = join(scripts, "check-core.sh");
-    const coreCommands = [
-      "bash scripts/check-capability-matrix.sh",
-      "bash scripts/check-sdk.sh",
-      "bash scripts/check-sdk-behavior.sh",
-    ].join("\n");
-    writeFileSync(core, `${coreCommands}\n`);
-    writeFileSync(
-      join(workflows, "ci.yml"),
-      "jobs:\n  core:\n    steps:\n      - shell: bash\n        run: bash scripts/check-core.sh\n",
-    );
-    const matrix = [
-      "| R | Rust | `live_test` |",
-      "| G04 | immediate SSE | See `scripts/sdk-behavior/test_sse_behavior.py::test_immediate` and `scripts/check-sdk-behavior.sh` |",
-      `| G05 | safe redirects | See \`${redirectPath}::G05-01\` and \`scripts/check-sdk-behavior.sh\` |`,
-      "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
-    ].join("\n");
-    const listing = "module::live_test: test";
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+  for (const path of [pythonPath, redirectPath, "scripts/check-capability-matrix.sh", "scripts/check-sdk.sh"])
+    writeFileSync(join(root, path), "");
+  const behavior = join(scripts, "check-sdk-behavior.sh");
+  const behaviorCommands = [
+    `QCG_SDK_OBSERVATIONS="$observations" PYTHONOPTIMIZE=0 python3 "$repo_root/${pythonPath}"`,
+    `QCG_SDK_OBSERVATIONS="$observations" QCG_TS_CLIENT="$bundle" node "$repo_root/${redirectPath}"`,
+  ];
+  writeFileSync(behavior, behaviorCommands.join("\n"));
+  const core = join(scripts, "check-core.sh");
+  const coreCommands = [
+    "bash scripts/check-capability-matrix.sh",
+    "bash scripts/check-sdk.sh",
+    "bash scripts/check-sdk-behavior.sh",
+  ];
+  writeFileSync(core, coreCommands.join("\n"));
+  const workflow = join(workflows, "ci.yml");
+  writeFileSync(workflow, "jobs:\n  core:\n    steps:\n      - shell: bash\n        run: bash scripts/check-core.sh\n");
+  const verifyMapping = () => verify(scriptMatrix, "module::live_test: test", "linux", new Set(), root);
+  assert.equal(verifyMapping(), 4);
+  assert.throws(
+    () => verify(`${scriptMatrix}\n| X | unrelated | See \`scripts/other/check.py::some_test\` |`, "module::live_test: test", "linux", new Set(), root),
+    /unsupported script capability assertion/,
+  );
 
-    const runtimeSource = [
-      "const results = [];",
-      'function check(name, condition) { if (!condition) throw new Error(name); results.push(name); }',
-      'check("G05-01b other assertion", true);',
-      "if (false) {",
-      '  check("G05-01 self-loop finite", true);',
-      "}",
-      "results;",
-    ].join("\n");
-    writeFileSync(redirect, runtimeSource);
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    assert.throws(
-      () => verifyObservedMarkers(matrix, redirectPath, new Script(runtimeSource).runInNewContext()),
-      /not observed at runtime: .*::G05-01$/,
-    );
-    const activeResults = new Script(runtimeSource.replace("if (false)", "if (true)")).runInNewContext();
-    verifyObservedMarkers(matrix, redirectPath, activeResults);
+  for (const path of [pythonPath, redirectPath]) {
+    rmSync(join(root, path));
+    assert.throws(verifyMapping, /capability script is missing/);
+    writeFileSync(join(root, path), "");
+    writeFileSync(behavior, behaviorCommands.map((command) => command.includes(path) ? `# ${command}` : command).join("\n"));
+    assert.throws(verifyMapping, /not run by scripts\/check-sdk-behavior\.sh/);
+    writeFileSync(behavior, behaviorCommands.join("\n"));
+  }
+  writeFileSync(core, coreCommands.filter((command) => !command.endsWith("check-sdk.sh")).join("\n"));
+  assert.throws(verifyMapping, /not invoked by scripts\/check-core\.sh: scripts\/check-sdk\.sh/);
+  writeFileSync(core, coreCommands.join("\n"));
+  writeFileSync(workflow, "jobs: {}\n");
+  assert.throws(verifyMapping, /not run by the CI core verification/);
+});
 
-    writeFileSync(redirect, 'const pattern = /["`]/;\ncheck("G05-01 self-loop", true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    for (const statement of [
-      'if (ready) /["]./.test(x);',
-      'if (ready) {} /["]./.test(x);',
-      'label: {} /["]./.test(x);',
-      'switch (ready) { case 1: {} /["]./.test(x); }',
-      'switch (ready) { case ready ? 1 : 2: {} /["]./.test(x); }',
-      'switch (ready) { case ready ?? 1: {} /["]./.test(x); }',
-      'switch (ready) { default: {} /["]./.test(x); }',
-      'if (ready) {} else /["]./.test(x);',
-      'if (ready) {} else { {} } /["]./.test(x);',
-      'do /["]./.test(x); while (false);',
-      'for (let i = 0; i < 0; i++) /["]./.test(x);',
-      'function f() {} /["]./.test(x);',
-      'function outer(a = function(){ function inner() {} }) {} /["]./.test(x);',
-      'class C {} /["]./.test(x);',
-      'class Outer extends (function(){ function inner() {} }) {} /["]./.test(x);',
-      'async function f() {} /["]./.test(x);',
-      'function* f() {} /["]./.test(x);',
-      'class C extends Object {} /["]./.test(x);',
-      'const t = `${(() => { if (ready(x)) /* body */ /["]./.test(x); })()}`;',
-      'const t = `${(() => { if (ready(x)) {} /["}]./.test(x); })()}`;',
-      'const ratio = { value: {} } / "2/3".length;',
-      'const ratio = function () {} / "2/3".length;',
-      'const ratio = class {} / "2/3".length;',
-      'const ratio = value() / "2/3".length + (6) / "2/3".length;',
-      'const ratio = obj.if(ready) / "2/3".length;',
-      'const ratio = obj.return / "2/3".length;',
-      'const ratio = obj?.return / "2/3".length;',
-      'const chars = [...typeof /["]./];',
-    ]) {
-      const source = `${statement}\ncheck("G05-01 self-loop", true);\n`;
-      assert.doesNotThrow(() => new Script(source));
-      writeFileSync(redirect, source);
-      assert.equal(verify(matrix, listing, "linux", new Set(), root), 3, statement);
-    }
-    writeFileSync(redirect, 'const ratio = 6 / "2/3".length;\ncheck("G05-01 self-loop", true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(redirect, 'debugger\n/["`]/.test("x");\ncheck("G05-01 self-loop", true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(redirect, 'const ratio = 6\n/ "2/3".length;\ncheck("G05-01 self-loop", true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(redirect, 'function useBreak() { outer: while (true) { break outer\n/["`]/.test("x"); } }\nfunction useContinue() { outer: for (;;) { continue outer\n/["`]/.test("x"); } }\ncheck("G05-01 self-loop", true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    const breakAndDivision = [
-      "function f() { while (true) { break",
-      "foo",
-      '/ "2/3".length; } }',
-      'check("G05-01 self-loop", true);',
-      "",
-    ].join("\n");
-    writeFileSync(redirect, breakAndDivision);
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    const templateBreakAndDivision = [
-      'const t = `${(() => { while (true) { break',
-      "foo",
-      '/ "2/3".length; } })()}`;',
-      'check("G05-01 self-loop", true);',
-      "",
-    ].join("\n");
-    writeFileSync(redirect, templateBreakAndDivision);
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(redirect, redirectSource);
-    assert.throws(
-      () => verify(matrix.replace("::G05-01", "::G05-02"), listing, "linux", new Set(), root),
-      /assertion is not registered/,
-    );
-    writeFileSync(core, "bash scripts/check-capability-matrix.sh\nbash scripts/check-sdk-behavior.sh\n");
-    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), /not invoked/);
-    const missingRunner = /not run by scripts\/check-sdk-behavior\.sh/;
-    writeFileSync(behavior, "node scripts/sdk-behavior/test_redirect.mjs\n");
-    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
-    writeFileSync(behavior, "python3 scripts/sdk-behavior/test_sse_behavior.py\n");
-    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
-    writeFileSync(
-      behavior,
-      "# python3 scripts/sdk-behavior/test_sse_behavior.py\nnode scripts/sdk-behavior/test_redirect.mjs\n",
-    );
-    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
-    writeFileSync(
-      behavior,
-      "python3 scripts/sdk-behavior/test_sse_behavior.py\n# node scripts/sdk-behavior/test_redirect.mjs\n",
-    );
-    assert.throws(() => verify(matrix, listing, "linux", new Set(), root), missingRunner);
-    writeFileSync(behavior, `${behaviorCommands}\n`);
-    writeFileSync(core, `${coreCommands}\n`);
-    writeFileSync(python, pythonSource.replace("    test_immediate()", "    # test_immediate()"));
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(python, pythonSource);
-    const inlinePythonSource = pythonSource.replace(
-      'if __name__ == "__main__":\n    test_immediate()',
-      'if __name__ == "__main__": test_immediate()',
-    );
-    writeFileSync(python, inlinePythonSource);
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(
-      python,
-      inlinePythonSource.replace(
-        'if __name__ == "__main__": test_immediate()',
-        '# if __name__ == "__main__": test_immediate()',
-      ),
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(python, pythonSource);
-    writeFileSync(
-      python,
-      pythonSource.replace(
-        'if __name__ == "__main__":\n    test_immediate()',
-        'if __name__ == "__main__":\n    """\n    test_immediate()\n    """',
-      ),
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(python, pythonSource);
-    writeFileSync(
-      python,
-      'if __name__ == "__main__":\n    def test_immediate():\n        pass\n    test_immediate()\n',
-    );
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(
-      python,
-      'def outer():\n    def test_immediate():\n        pass\nif __name__ == "__main__":\n    test_immediate()\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(
-      python,
-      'def test_immediate():\n    pass\nif __name__ == "__main__":\n    if False:\n        test_immediate()\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(
-      python,
-      'if False:\n    def test_immediate():\n        pass\nif __name__ == "__main__":\n    test_immediate()\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /Python capability assertion is not registered/,
-    );
-    writeFileSync(python, pythonSource);
-    writeFileSync(
-      redirect,
-      redirectSource.replace('check("G05-01 self-loop", true);', '// check("G05-01 self-loop", true);'),
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /JavaScript capability assertion is not registered/,
-    );
-    writeFileSync(
-      redirect,
-      'const fixture = `\ncheck("G05-01 self-loop", true);\n`;\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /JavaScript capability assertion is not registered/,
-    );
-    writeFileSync(
-      redirect,
-      'const fixture = `${false ? `\ncheck("G05-01 self-loop", true);\n` : ""}`;\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /JavaScript capability assertion is not registered/,
-    );
-    writeFileSync(
-      redirect,
-      '/*\ncheck("G05-01 self-loop", true);\n*/\n',
-    );
-    assert.throws(
-      () => verify(matrix, listing, "linux", new Set(), root),
-      /JavaScript capability assertion is not registered/,
-    );
-    writeFileSync(redirect, 'check(`G05-01 self-loop`, true);\n');
-    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+const observation = (path, name) => `${JSON.stringify({ path, name })}\n`;
+const pythonImmediate = observation(
+  pythonPath,
+  "test_g04_01_immediate_delivery_over_real_http",
+);
+const pythonSplits = observation(
+  pythonPath,
+  "test_g04_02_split_positions_match_unsplit",
+);
+const redirectCheck = observation(redirectPath, "G05-01 self-loop finite");
+const complete = pythonImmediate + pythonSplits + redirectCheck;
+
+test("the SDK gate accepts complete passing observations and extra checks", () => {
+  assert.equal(verifyObservedMarkers(scriptMatrix, complete + observation(redirectPath, "G05-01b other")), 3);
+});
+
+test("the SDK gate requires each marker on its matrix path", () => {
+  assert.throws(
+    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + observation(redirectPath, "G05-01b other")),
+    /not observed at runtime: scripts\/sdk-behavior\/test_sse_redirect\.mjs::G05-01$/,
+  );
+  assert.throws(
+    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + redirectCheck + observation(redirectPath, "test_splits")),
+    /not observed at runtime: scripts\/sdk-behavior\/test_sse_behavior\.py::test_g04_02_split_positions_match_unsplit$/,
+  );
+});
+
+test("the SDK gate rejects missing script output", () => {
+  for (const [partial, missingPath] of [[redirectCheck, pythonPath], [pythonImmediate + pythonSplits, redirectPath]]) {
+    assert.throws(() => verifyObservedMarkers(scriptMatrix, partial), { message: new RegExp(`not observed at runtime: ${missingPath}::`) });
+  }
+  assert.throws(() => verifyObservedMarkers(scriptMatrix, ""), /not observed at runtime/);
+});
+
+test("the SDK gate refuses marker paths outside its behavior runner", () => {
+  const matrix = `${scriptMatrix}\n| X | unrelated | See \`scripts/other/check.py::some_test\` |`;
+  assert.throws(() => verifyObservedMarkers(matrix, complete), /outside the observed behavior runner/);
+});
+
+test("the SDK gate rejects malformed records even with complete observations", () => {
+  for (const bad of ["{\n", observation(pythonPath, null), observation("unknown-script", "test_immediate")]) {
+    assert.throws(() => verifyObservedMarkers(scriptMatrix, complete + bad), /malformed SDK observation at line 4/);
   }
 });

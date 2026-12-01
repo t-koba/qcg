@@ -1,7 +1,6 @@
 // G04/G05 behavior tests for the generated TypeScript SDK.
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { verifyObservedMarkers } from "../check-capabilities.mjs";
 
 // Bundled via esbuild (see check-sdk-behavior.sh); exercises the real
 // QcgClient streaming + redirect paths with mocked fetch/ReadableStream.
@@ -493,6 +492,12 @@ for (const fixture of fixtures) {
   check("raw empty data and bare data", JSON.stringify(frames.map((f) => f.data)) === JSON.stringify(["", ""]));
 }
 
-const matrix = await readFile(new URL("../../docs/capability-matrix.md", import.meta.url), "utf8");
-verifyObservedMarkers(matrix, "scripts/sdk-behavior/test_sse_redirect.mjs", results);
+const observations = process.env.QCG_SDK_OBSERVATIONS;
+if (observations) {
+  const path = "scripts/sdk-behavior/test_sse_redirect.mjs";
+  await appendFile(
+    observations,
+    results.map((name) => `${JSON.stringify({ path, name })}\n`).join(""),
+  );
+}
 console.log(`TS SSE/redirect behavior: all G04/G05 checks passed (${results.length} assertions)`);
