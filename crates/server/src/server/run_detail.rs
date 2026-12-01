@@ -723,9 +723,12 @@ fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(
     let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
         return Ok(None);
     };
-    let Some(value) = value.strip_prefix("bytes=") else {
+    let Some((unit, value)) = value.split_once('=') else {
         return Ok(None);
     };
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Ok(None);
+    }
     if value.contains(',') {
         return Ok(None);
     }
@@ -3156,6 +3159,48 @@ mod tests {
                 .expect("partial body"),
             &payload[..2]
         );
+        let mut mixed_case_range = HeaderMap::new();
+        mixed_case_range.insert(header::RANGE, "Bytes=0-1".parse().unwrap());
+        let mixed_case_partial = read_artifact(
+            State(larger.clone()),
+            Path((run_id.clone(), "large.bin".to_string())),
+            mixed_case_range,
+        )
+        .await
+        .expect("mixed-case bytes unit is supported");
+        assert_eq!(mixed_case_partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            mixed_case_partial
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .unwrap(),
+            "bytes 0-1/2048"
+        );
+        assert_eq!(
+            axum::body::to_bytes(mixed_case_partial.into_body(), 16)
+                .await
+                .expect("mixed-case partial body"),
+            &payload[..2]
+        );
+        for unsupported in ["items=0-1", "bytes=0-1,2-3"] {
+            let mut unsupported_range = HeaderMap::new();
+            unsupported_range.insert(header::RANGE, unsupported.parse().unwrap());
+            let full = read_artifact(
+                State(larger.clone()),
+                Path((run_id.clone(), "large.bin".to_string())),
+                unsupported_range,
+            )
+            .await
+            .expect("unknown units and multipart ranges fall back to full response");
+            assert_eq!(full.status(), StatusCode::OK, "{unsupported}");
+            assert_eq!(
+                axum::body::to_bytes(full.into_body(), 4096)
+                    .await
+                    .expect("full fallback body"),
+                payload.as_slice(),
+                "{unsupported}"
+            );
+        }
         let mut range = HeaderMap::new();
         range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
         let error = read_artifact(
