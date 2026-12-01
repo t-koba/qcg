@@ -185,8 +185,9 @@ function verifyScriptReferences(matrix, rootDir) {
     if (!marker) continue;
     if (path.endsWith(".py")) {
       const declaration = new RegExp(`^\\s*def\\s+${escapeRegExp(marker)}\\s*\\(`, "m");
+      const call = `${escapeRegExp(marker)}\\s*\\(\\s*\\)`;
       const mainCall = new RegExp(
-        `^\\s*if\\s+__name__\\s*==\\s*["']__main__["']:[^\\S\\r\\n]*\\r?\\n[\\s\\S]*?^\\s*${escapeRegExp(marker)}\\s*\\(\\s*\\)[^\\S\\r\\n]*(?:#.*)?$`,
+        `^\\s*if\\s+__name__\\s*==\\s*["']__main__["']:[^\\S\\r\\n]*(?:${call}[^\\S\\r\\n]*(?:#.*)?$|\\r?\\n[\\s\\S]*?^\\s*${call}[^\\S\\r\\n]*(?:#.*)?$)`,
         "m",
       );
       if (!declaration.test(source) || !mainCall.test(source))

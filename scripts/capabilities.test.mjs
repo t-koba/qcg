@@ -149,6 +149,24 @@ test("script-backed capability rows register assertions and CI gates", () => {
       /Python capability assertion is not registered/,
     );
     writeFileSync(python, pythonSource);
+    const inlinePythonSource = pythonSource.replace(
+      'if __name__ == "__main__":\n    test_immediate()',
+      'if __name__ == "__main__": test_immediate()',
+    );
+    writeFileSync(python, inlinePythonSource);
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(
+      python,
+      inlinePythonSource.replace(
+        'if __name__ == "__main__": test_immediate()',
+        '# if __name__ == "__main__": test_immediate()',
+      ),
+    );
+    assert.throws(
+      () => verify(matrix, listing, "linux", new Set(), root),
+      /Python capability assertion is not registered/,
+    );
+    writeFileSync(python, pythonSource);
     writeFileSync(
       redirect,
       redirectSource.replace('check("G05-01 self-loop", true);', '// check("G05-01 self-loop", true);'),
