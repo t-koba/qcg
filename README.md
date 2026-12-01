@@ -22,10 +22,13 @@ profile remains an OAuth alternative, and
 [provider guide](docs/llm-provider-guide.md) and
 [contract reference](docs/contract-reference.md).
 
-Web search is never enabled implicitly. A contract must explicitly declare
-either `web.search` for a registry-defined REST search mapping or `mcp` for a
-provider's MCP search tool, and must grant the corresponding hosts in
-`permissions.network` (or the exact MCP command in `permissions.commands`).
+Web search is never enabled implicitly. A contract may declare `web.search`
+for a registry-defined REST mapping, `mcp` for a provider's MCP search tool,
+or `provider_web_search` on an LLM call for provider-hosted search when the
+selected model's registry row advertises the capability (currently supported
+on Responses and Anthropic Messages). The contract's network or command
+permissions govern REST and MCP calls; provider-hosted search runs at the
+provider, so those generator permissions do not govern its egress.
 
 ## Quick start
 
