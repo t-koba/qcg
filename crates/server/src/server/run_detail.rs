@@ -530,44 +530,52 @@ fn weak_etag(value: &str) -> String {
 enum IfNoneMatch {
     Absent,
     Star,
-    Tags(Vec<String>),
+    Tags(Vec<Vec<u8>>),
 }
 /// Parses `If-None-Match` fail-closed: `*` alone, or a comma-separated
 /// entity-tag list where each entry is `[W/]"opaque-tag"`. Any malformed
 /// value (empty list, trailing comma, bare `*` inside a list, lowercase `w/`,
-/// missing quotes, control-containing opaque tag, non-ASCII) returns 400
-/// instead of falling through to 200 (E16). Commas inside quoted opaque tags
-/// and empty opaque tags are valid. Repeated field lines are combined as a
-/// comma-separated list before parsing.
+/// missing quotes, or control-containing opaque tag) returns 400 instead of
+/// falling through to 200 (E16). Commas and obs-text inside quoted opaque tags,
+/// and empty opaque tags, are valid. Repeated fields are combined before parsing.
 fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError> {
     let invalid = || {
         ApiHttpError::bad_request("If-None-Match must be `*` or a comma-separated entity-tag list")
     };
-    let values = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .map(|value| value.to_str())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiHttpError::bad_request("If-None-Match must be valid ASCII"))?;
-    if values.is_empty() {
+    let mut none_match = Vec::new();
+    let mut present = false;
+    for value in headers.get_all(header::IF_NONE_MATCH).iter() {
+        if present {
+            none_match.push(b',');
+        }
+        present = true;
+        none_match.extend_from_slice(value.as_bytes());
+    }
+    if !present {
         return Ok(IfNoneMatch::Absent);
     }
-    let none_match_raw = values.join(",");
-    let none_match = none_match_raw.trim();
-    if none_match.is_empty() {
+    let mut start = 0;
+    let mut end = none_match.len();
+    while matches!(none_match.get(start), Some(b' ' | b'\t')) {
+        start += 1;
+    }
+    while end > start && matches!(none_match[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    let bytes = &none_match[start..end];
+    if bytes.is_empty() {
         return Err(invalid());
     }
-    if none_match == "*" {
+    if bytes == b"*" {
         return Ok(IfNoneMatch::Star);
     }
-    let bytes = none_match.as_bytes();
     let mut tags = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
         while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
         }
-        if none_match[cursor..].starts_with("W/") {
+        if bytes[cursor..].starts_with(b"W/") {
             cursor += 2;
         }
         if bytes.get(cursor) != Some(&b'"') {
@@ -577,7 +585,7 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
         let tag_start = cursor;
         while cursor < bytes.len() && bytes[cursor] != b'"' {
             let byte = bytes[cursor];
-            if byte != 0x21 && !(0x23..=0x7e).contains(&byte) {
+            if !(byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80) {
                 return Err(invalid());
             }
             cursor += 1;
@@ -585,7 +593,7 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
         if cursor == bytes.len() {
             return Err(invalid());
         }
-        tags.push(none_match[tag_start..cursor].to_string());
+        tags.push(bytes[tag_start..cursor].to_vec());
         cursor += 1;
         while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
@@ -603,6 +611,10 @@ fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError>
     }
     Ok(IfNoneMatch::Tags(tags))
 }
+fn tag_list_matches(tags: &[Vec<u8>], current_opaque: &str) -> bool {
+    tags.iter()
+        .any(|tag| tag.as_slice() == current_opaque.as_bytes())
+}
 /// Weak comparison of a current opaque tag against a parsed precondition:
 /// `*` matches any existing representation, otherwise any listed tag equal
 /// to the current one matches (E16).
@@ -610,7 +622,7 @@ fn if_none_match_matches(precondition: &IfNoneMatch, current_opaque: &str) -> bo
     match precondition {
         IfNoneMatch::Absent => false,
         IfNoneMatch::Star => true,
-        IfNoneMatch::Tags(tags) => tags.iter().any(|tag| tag == current_opaque),
+        IfNoneMatch::Tags(tags) => tag_list_matches(tags, current_opaque),
     }
 }
 /// Current opaque tag from a weak ETag value (`W/"..."` or `"..."`).
@@ -1166,10 +1178,7 @@ pub(crate) async fn read_journal(
                 .map_err(ApiHttpError::internal);
         }
         IfNoneMatch::Tags(tags) => {
-            if tags
-                .iter()
-                .any(|tag| tag == current_opaque_tag(&revision_etag).as_str())
-            {
+            if tag_list_matches(&tags, &current_opaque_tag(&revision_etag)) {
                 return Response::builder()
                     .status(StatusCode::NOT_MODIFIED)
                     .header(header::ETAG, revision_etag)
@@ -1395,7 +1404,7 @@ mod tests {
         // validators match when any entry matches weakly, non-matching lists
         // fall through to 200, and malformed values fail closed with 400. Body is a real
         // `RunSnapshot` serialization, never ad-hoc bytes.
-        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
         let body =
             serde_json::to_vec(&snapshot_for_etag(Some(1), 7)).expect("snapshot should serialize");
         let etag = body_etag(&body);
@@ -1443,6 +1452,29 @@ mod tests {
                 .status(),
             StatusCode::NOT_MODIFIED
         );
+        let mut obs_text_value = vec![b'"', 0x80, b'"', b',', b' '];
+        obs_text_value.extend_from_slice(etag.as_bytes());
+        let mut obs_text_headers = HeaderMap::new();
+        obs_text_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_bytes(&obs_text_value).expect("obs-text header value"),
+        );
+        assert_eq!(
+            conditional_response(&obs_text_headers, body.clone(), "application/json")
+                .expect("obs-text in quoted opaque tag is valid")
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        let mut control_value = vec![b'"', b'\t', b'"', b',', b' '];
+        control_value.extend_from_slice(etag.as_bytes());
+        let mut control_headers = HeaderMap::new();
+        control_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_bytes(&control_value).expect("tab is allowed in a header value"),
+        );
+        let error = conditional_response(&control_headers, body.clone(), "application/json")
+            .expect_err("control bytes in quoted tags must fail closed");
+        assert_eq!(error.problem.status, StatusCode::BAD_REQUEST.as_u16());
         // Separate field lines are a single list-valued precondition: a
         // matching later tag must not be ignored, and malformed later values
         // must still fail closed.
