@@ -1236,15 +1236,26 @@ Unattended limits:
   hierarchical spans, but no SLO is defined here. With `--otlp-endpoint`,
   `qcg runs trace` reads the collector's 2xx body with the resident exporter's
   bounded parser: rejected spans fail the command without a resend, warnings
-  are printed, and malformed replies fail closed. For a valid event both
-  exporters emit one span and agree on the status code (OK or ERROR) and, on
-  ERROR, the `error.type` attribute. The streaming server additionally sets
-  `status.message` and outcome/reason detail attributes; `qcg runs trace`
-  does not. An OK status means that event indicates no failure, not that the
-  run or step completed successfully. `qcg runs trace` also synthesizes a run
-  span and per-node step spans for offline inspection, which the streaming
-  server export does not. Treat traces as mechanism facts for external
-  analysis.
+  are printed, and malformed replies fail closed. Both exporters emit one
+  span per event with the same status and, on error, the same `error.type`.
+  For generic outcomes the resident exporter also includes status/reason
+  details where applicable. `qcg runs trace` also synthesizes a run span and
+  per-node step spans for offline inspection; the resident exporter does not.
+  An OK event span does not mean the enclosing run or step succeeded.
+- When a provider route has dispatch evidence and timing, both exporters map
+  its event to a `CLIENT` inference span using the OpenTelemetry GenAI semantic
+  conventions (**Development**). These are **spans, not metrics**. One span
+  covers the route including same-route retries and backoff, and each observed
+  fallback route has its own outcome. Successful inference leaves status unset;
+  failed inference sets `ERROR`. The spans use the predefined `chat` operation
+  (including qcg's internal decision requests, which use the same chat inference
+  path), request model, and known input/output token totals plus non-zero
+  reasoning/cache breakdowns. `gen_ai.provider.name`
+  is the configured provider ID as observed by
+  qcg, not a canonical vendor name. Inference spans omit prompts, completions,
+  credentials, citations, raw bodies and free-form event data. Legacy events
+  and failures without established dispatch or usable timing stay generic.
+  Normal audit policy still determines which observation records are available.
 
 ## Priority scheduling and preemption
 

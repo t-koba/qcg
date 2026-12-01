@@ -9,6 +9,7 @@ mod resources;
 mod run;
 mod steps;
 mod tools;
+mod trace;
 
 pub use attempts::*;
 pub use completion::*;
@@ -21,6 +22,7 @@ pub use resources::*;
 pub use run::*;
 pub use steps::*;
 pub use tools::*;
+pub use trace::*;
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +329,7 @@ mod tests {
         }
         // Serializing the decoded form omits defaults but keeps non-defaults.
         let roundtrip = serde_json::to_value(RunEventData::LlmCall(crate::LlmCallEventData {
+            inference: None,
             provider: "fake".into(),
             model: "fake".into(),
             agent: None,

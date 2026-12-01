@@ -314,6 +314,10 @@ mod tests {
                     return Err(LlmError {
                         message: "primary route timed out".into(),
                         kind: LlmErrorKind::TimedOut,
+                        facts: llm::TransportFacts {
+                            dispatch: llm::RequestDispatch::Sent,
+                            phase: llm::TransportPhase::Response,
+                        },
                         ..Default::default()
                     });
                 }
@@ -328,6 +332,10 @@ mod tests {
                     return Err(LlmError {
                         message: "route returned an invalid response".into(),
                         kind: LlmErrorKind::InvalidResponse,
+                        facts: llm::TransportFacts {
+                            dispatch: llm::RequestDispatch::NotSent,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     });
                 }
@@ -430,7 +438,23 @@ mod tests {
             Some(ChatContent::Text(text)) if text == "fallback response"
         ));
         let journal_text = persisted_text(&dir);
-        assert!(journal_text.contains("llm_route_failed"));
+        let events: Vec<_> = journal_text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect();
+        for (kind, provider) in [("llm_route_failed", "primary"), ("llm_call", "fallback")] {
+            let event = events.iter().find(|event| event["t"] == kind).unwrap();
+            assert_eq!(event["provider"], provider);
+            assert_eq!(event["inference"]["operation"], "chat");
+            assert!(event["inference"]["duration_ns"].as_u64().is_some());
+            assert!(
+                api::otlp_unix_nano(event["inference"]["started_at"].as_str().unwrap()).is_some()
+            );
+            if kind == "llm_route_failed" {
+                assert_eq!(event["fallback_taken"], true);
+                assert_eq!(event["retry_decisions"][0]["facts"]["dispatch"], "sent");
+            }
+        }
     }
 
     #[tokio::test]
@@ -490,6 +514,11 @@ mod tests {
         assert_eq!(events[0]["provider"], "nonretryable");
         assert_eq!(events[0]["attempt"], 1);
         assert_eq!(events[0]["kind"], "invalid_response");
+        assert_eq!(
+            events[0]["retry_decisions"][0]["facts"]["dispatch"],
+            "not_sent"
+        );
+        assert!(events[0].get("inference").is_none());
     }
 
     #[tokio::test]

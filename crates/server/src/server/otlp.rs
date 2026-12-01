@@ -126,21 +126,37 @@ pub(crate) fn trace_payload(run_id: &str, events: &[Value]) -> Result<Value, Str
         if let Some(node) = event.get("node").and_then(Value::as_str) {
             attributes.push(string_attribute("node.id", node));
         }
-        let (status_code, status_message) = span_status_for_event(kind, event);
+        let route_event = api::is_llm_route_event(kind);
+        let (status_code, status_message) = if route_event {
+            (
+                if api::is_failure_event_kind(kind) {
+                    2
+                } else {
+                    1
+                },
+                None,
+            )
+        } else {
+            span_status_for_event(kind, event)
+        };
         if status_code == 2 {
-            attributes.push(string_attribute(
-                "error.type",
-                &api::error_type_for(kind, event),
-            ));
+            let error_type = if route_event {
+                kind.to_owned()
+            } else {
+                api::error_type_for(kind, event)
+            };
+            attributes.push(string_attribute("error.type", &error_type));
         }
-        for (key, value) in status_detail_attributes(event) {
-            attributes.push(string_attribute(&key, &value));
+        if !route_event {
+            for (key, value) in status_detail_attributes(event) {
+                attributes.push(string_attribute(&key, &value));
+            }
         }
         let mut status = json!({ "code": status_code });
         if let Some(message) = status_message {
             status["message"] = Value::String(message);
         }
-        spans.push(json!({
+        let mut span = json!({
             "traceId": trace_id,
             "spanId": span_id,
             "parentSpanId": event.get("parent_span_id").and_then(Value::as_str).unwrap_or(""),
@@ -150,7 +166,11 @@ pub(crate) fn trace_payload(run_id: &str, events: &[Value]) -> Result<Value, Str
             "endTimeUnixNano": unix_nano.saturating_add(1).to_string(),
             "attributes": attributes,
             "status": status
-        }));
+        });
+        if let Some(inference) = api::LlmRouteSpan::from_flat(kind, event) {
+            inference.apply(&mut span);
+        }
+        spans.push(span);
     }
     Ok(json!({
         "resourceSpans": [{
@@ -275,16 +295,8 @@ fn status_detail_attributes(event: &Value) -> Vec<(String, String)> {
     out
 }
 
-fn unix_nano(timestamp: &str) -> Result<u128, String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map_err(|error| format!("invalid record timestamp `{timestamp}`: {error}"))?;
-    let seconds = parsed.timestamp();
-    if seconds < 0 {
-        return Err(format!(
-            "record timestamp `{timestamp}` predates the Unix epoch"
-        ));
-    }
-    Ok(seconds as u128 * 1_000_000_000 + u128::from(parsed.timestamp_subsec_nanos()))
+fn unix_nano(timestamp: &str) -> Result<u64, String> {
+    api::otlp_unix_nano(timestamp).ok_or_else(|| format!("invalid OTLP timestamp `{timestamp}`"))
 }
 
 /// Resident export loop. Each tick exports only records after the per-run
@@ -537,6 +549,26 @@ mod tests {
         assert!(resolve(Some("https://collector.example/v1/traces"), Some("99")).is_err());
     }
 
+    mod genai_trace {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/integration/support/genai_trace.rs"
+        ));
+    }
+
+    #[test]
+    fn trace_payload_exports_only_observed_genai_routes() {
+        let mut records = genai_trace::records();
+        // The resident reader is untyped. Raw diagnostics may not escape even
+        // on an untimed route failure that takes the generic event path.
+        for index in [0, 4] {
+            records[index]["reason"] = json!({"code": "private-code", "message": "private-body"});
+            records[index]["status"] = json!("private-status");
+        }
+        let payload = trace_payload(genai_trace::RUN, &records).unwrap();
+        genai_trace::assert_trace(&payload, &records);
+    }
+
     #[test]
     fn trace_payload_maps_records_to_event_spans() {
         let events = vec![
@@ -675,7 +707,9 @@ mod tests {
             let payload = trace_payload("run-1", &events).expect("records should map");
             let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
             assert_eq!(span["status"]["code"], 2, "{kind} must be ERROR");
-            assert_eq!(span["status"]["message"], "boom: stopped", "{kind} reason");
+            if !api::is_llm_route_event(kind) {
+                assert_eq!(span["status"]["message"], "boom: stopped", "{kind} reason");
+            }
         }
     }
 

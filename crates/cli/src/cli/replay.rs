@@ -137,7 +137,7 @@ pub(crate) async fn export_run_trace(
     }
     let trace_id = first.trace_id.clone();
     let start = event_time_unix_nano(first)?;
-    let end = event_time_unix_nano(last)?.max(start + 1);
+    let end = event_time_unix_nano(last)?.max(start.saturating_add(1));
     // The root span reflects the run's durable settlement, not any single
     // recoverable step failure. The last terminal event decides it; a journal
     // without one has not settled yet, so leave the status UNSET instead of
@@ -159,7 +159,7 @@ pub(crate) async fn export_run_trace(
         "attributes": [otlp_string_attribute("run.id", id)],
         "status": { "code": run_status_code }
     })];
-    let mut node_ranges = BTreeMap::<String, (u128, u128)>::new();
+    let mut node_ranges = BTreeMap::<String, (u64, u64)>::new();
     for event in &events {
         let Some(node) = event.path.as_ref().map(model::NodePath::as_str) else {
             continue;
@@ -240,6 +240,7 @@ pub(crate) async fn export_run_trace(
         };
         if status_code == 2 {
             let error_type = match raw_data {
+                _ if api::is_llm_route_event(kind) => kind.to_owned(),
                 Some(data) => api::error_type_for(kind, data),
                 None => {
                     let data = serde_json::to_value(&event.data)?;
@@ -248,7 +249,7 @@ pub(crate) async fn export_run_trace(
             };
             attributes.push(otlp_string_attribute("error.type", &error_type));
         }
-        spans.push(json!({
+        let mut span = json!({
             "traceId": trace_id,
             "spanId": event.span_id,
             "parentSpanId": parent,
@@ -258,7 +259,11 @@ pub(crate) async fn export_run_trace(
             "endTimeUnixNano": timestamp.saturating_add(1).to_string(),
             "attributes": attributes,
             "status": { "code": status_code }
-        }));
+        });
+        if let Some(inference) = api::LlmRouteSpan::from_typed(&event.data) {
+            inference.apply(&mut span);
+        }
+        spans.push(span);
     }
     let payload = json!({
         "resourceSpans": [{
@@ -378,14 +383,9 @@ fn event_status_code(kind: &str, data: &api::RunEventData) -> u8 {
     }
 }
 
-fn event_time_unix_nano(event: &api::RunEvent) -> Result<u128> {
-    let timestamp = chrono::DateTime::parse_from_rfc3339(&event.ts)
-        .with_context(|| format!("invalid trace timestamp `{}`", event.ts))?;
-    let seconds = timestamp.timestamp();
-    if seconds < 0 {
-        anyhow::bail!("trace timestamp predates the Unix epoch");
-    }
-    Ok(seconds as u128 * 1_000_000_000 + u128::from(timestamp.timestamp_subsec_nanos()))
+fn event_time_unix_nano(event: &api::RunEvent) -> Result<u64> {
+    api::otlp_unix_nano(&event.ts)
+        .ok_or_else(|| anyhow::anyhow!("invalid OTLP timestamp `{}`", event.ts))
 }
 
 fn otlp_string_attribute(key: &str, value: &str) -> Value {

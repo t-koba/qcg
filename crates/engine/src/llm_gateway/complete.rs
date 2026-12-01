@@ -1,4 +1,5 @@
 use crate::{JournalWriter, ResultExt, SecretStore, StepError};
+use api::{LlmInferenceEventData, LlmInferenceOperation};
 use contract::{ModelRef, NodeDef};
 use llm::{
     ChatRequest, ChatResponse, ChatStreamEvent, LlmError, LlmErrorKind, LlmProvider, TokenUsage,
@@ -7,6 +8,7 @@ use policy::LlmCostBudget;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Per-run pending LLM reservations shared across parallel tasks in this
@@ -89,6 +91,24 @@ pub(super) fn release_terminal_reservations(journal: &JournalWriter) {
     }
 }
 
+/// A route owns its retries and backoff; accounting and journal writes happen after it returns.
+async fn timed_route<T>(
+    operation: LlmInferenceOperation,
+    route: impl Future<Output = T>,
+) -> (T, Option<LlmInferenceEventData>) {
+    let started_at = chrono::Utc::now();
+    let start = Instant::now();
+    let result = route.await;
+    let timing = u64::try_from(start.elapsed().as_nanos())
+        .ok()
+        .map(|duration_ns| LlmInferenceEventData {
+            operation,
+            started_at: started_at.to_rfc3339(),
+            duration_ns: Some(duration_ns),
+        });
+    (result, timing)
+}
+
 struct DecisionReservationGuard {
     run_id: String,
     reservation: PendingReservation,
@@ -98,6 +118,7 @@ struct DecisionReservationGuard {
 /// tail retains the joint-scan window for boundary-spanning secrets.
 #[derive(Default)]
 struct StreamAccumulator {
+    provider_event_seen: bool,
     index: usize,
     pending: String,
     published_tail: String,
@@ -237,16 +258,19 @@ impl<'a> LlmGateway<'a> {
             reservation,
         };
         let trace = RetryTrace::default();
-        let response = tokio::select! {
-            biased;
-            _ = self.cancellation.cancelled() => Err(LlmError { kind: LlmErrorKind::Canceled, message: "LLM decision canceled".into(), ..Default::default() }),
-            result = self.provider.decide_observed(request.clone(), trace.observer()) => result,
-        };
+        let (response, inference) = timed_route(LlmInferenceOperation::Decision, async {
+            tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => Err(LlmError { kind: LlmErrorKind::Canceled, message: "LLM decision canceled".into(), ..Default::default() }),
+                result = self.provider.decide_observed(request.clone(), trace.observer()) => result,
+            }
+        }).await;
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                let inference = inference.filter(|_| trace.proves_dispatch(&error));
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
-                self.record_route_failure(node, model, 1, 1, &error, false)?;
+                self.record_route_failure(node, routes, 0, &error, false, inference)?;
                 if error.kind == LlmErrorKind::Canceled {
                     return Err(StepError::Cancelled);
                 }
@@ -276,7 +300,7 @@ impl<'a> LlmGateway<'a> {
                 json!({
                     "node": node.id, "provider": model.provider, "model": model.model,
                     "max_tokens": max_tokens, "tokens": usage, "cost_microusd": cost_microusd,
-                    "retry_decisions": trace.decisions()
+                    "retry_decisions": trace.decisions(), "inference": inference
                 }),
             )
             .step_err(&node.id)?;
@@ -639,12 +663,15 @@ impl<'a> LlmGateway<'a> {
                 llm::validate_route_capabilities(self.provider.as_ref(), &routed_request)
             };
             let mut acc = StreamAccumulator::default();
-            let result = match validation {
+            let (result, inference) = match validation {
                 Ok(()) => {
-                    self.complete_route(node, routed_request, trace.observer(), &mut acc)
-                        .await
+                    timed_route(
+                        LlmInferenceOperation::Chat,
+                        self.complete_route(node, routed_request, trace.observer(), &mut acc),
+                    )
+                    .await
                 }
-                Err(error) => Err(error),
+                Err(error) => (Err(error), None),
             };
             match result {
                 Ok(completed) => {
@@ -653,6 +680,7 @@ impl<'a> LlmGateway<'a> {
                         model.clone(),
                         completed,
                         trace.decisions(),
+                        inference,
                         acc.rejection,
                         acc.canceled,
                     ));
@@ -662,6 +690,8 @@ impl<'a> LlmGateway<'a> {
                     let canceled = error.kind == LlmErrorKind::Canceled;
                     let unknown_search = error.unresolved_hosted_search
                         || (acc.rejection.is_some() && request.provider_web_search.is_some());
+                    let inference = inference
+                        .filter(|_| acc.provider_event_seen || trace.proves_dispatch(&error));
                     let error = trace.finish_error(
                         self.provider.as_ref(),
                         acc.rejection.unwrap_or(error),
@@ -669,11 +699,11 @@ impl<'a> LlmGateway<'a> {
                     );
                     self.record_route_failure(
                         node,
-                        route,
-                        attempt + 1,
-                        routes.len(),
+                        routes,
+                        attempt,
                         &error,
                         unknown_search,
+                        inference,
                     )?;
                     if canceled {
                         return Err(StepError::Cancelled);
@@ -684,7 +714,7 @@ impl<'a> LlmGateway<'a> {
                 }
             }
         }
-        let (provider_id, model_id, response, retry_decisions, rejection, canceled) =
+        let (provider_id, model_id, response, retry_decisions, inference, rejection, canceled) =
             response.ok_or_else(|| StepError::failed(&node.id, "no LLM route was available"))?;
         let usage = response.usage.clone();
         // A requested search remains visible even if the provider omitted usage.
@@ -757,6 +787,7 @@ impl<'a> LlmGateway<'a> {
         }
         merge_event_extra(&mut event, event_extra(&response));
         event["retry_decisions"] = json!(retry_decisions);
+        event["inference"] = json!(inference);
         self.journal.event("llm_call", event).step_err(&node.id)?;
         if canceled {
             return Err(StepError::Cancelled);
@@ -853,23 +884,29 @@ impl<'a> LlmGateway<'a> {
     fn record_route_failure(
         &self,
         node: &NodeDef,
-        route: &ModelRef,
-        attempt: usize,
-        routes_total: usize,
+        routes: &[ModelRef],
+        index: usize,
         error: &LlmError,
         unknown_search: bool,
+        inference: Option<LlmInferenceEventData>,
     ) -> Result<(), StepError> {
+        let route = &routes[index];
+        let attempt = index + 1;
+        let routes_total = routes.len();
         let mut event = json!({
             "node": node.id,
             "provider": route.provider,
             "model": route.model,
             "attempt": attempt,
-            "fallback_index": attempt.saturating_sub(1),
+            "fallback_index": index,
             "routes_total": routes_total,
             "kind": error.kind,
             "retry_decisions": error.decisions,
             "fallback_taken": attempt < routes_total && error.allows_next_route(),
         });
+        if let Some(inference) = inference {
+            event["inference"] = json!(inference);
+        }
         if unknown_search {
             event["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
@@ -983,6 +1020,7 @@ impl<'a> LlmGateway<'a> {
         event: ChatStreamEvent,
         acc: &mut StreamAccumulator,
     ) -> Result<(), LlmError> {
+        acc.provider_event_seen = true;
         // The first completion settles this operation; queued duplicates and
         // post-completion deltas cannot publish or settle it again.
         if acc.response.is_some() {

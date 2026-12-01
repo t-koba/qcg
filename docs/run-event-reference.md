@@ -172,7 +172,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `repair_attempt_finished` | `attempt`, `status` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
 | `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
@@ -183,7 +183,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `agent_handoff` | `agent`, `tool_call_id` |
 | `context_compacted` | none |
 | `llm_validation_failed` | `attempt`, `message` |
-| `llm_route_failed` | `provider`, `model`, `attempt`, `kind` |
+| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference` |
 | `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire` |
@@ -225,6 +225,15 @@ records policy, not proof of authorization or an earlier effect.
 MCP call answers the original remote request instead of starting a new one.
 
 ## LLM transport decisions
+
+`llm_call` and `llm_route_failed` can carry `inference`: the gateway's logical
+`operation` (`chat`, including streaming, or `decision`), an RFC 3339 wall-clock
+`started_at`, and monotonic `duration_ns`. These describe one provider route,
+including its same-route retries and backoff, not an individual HTTP request.
+Failed routes carry timing only when dispatch was established by transport or
+stream evidence. Historical, non-dispatched, and unconfirmed failures can
+lack timing; exporters keep those records as generic event spans. See
+[trace export](operations.md#observability) for the span mapping.
 
 `llm_call.retry_decisions` records failed provider attempts that preceded a
 successful call (chat, streaming, or decision). `llm_route_failed.retry_decisions`

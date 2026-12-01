@@ -24,6 +24,22 @@ impl RetryTrace {
             .clone()
     }
 
+    /// Prove at least one dispatch on the route, even if a later retry was not sent.
+    /// Check before `finish_error` adds policy/guard decisions, which are not transport observations.
+    pub fn proves_dispatch(&self, error: &LlmError) -> bool {
+        error.facts.dispatch == llm::RequestDispatch::Sent
+            || error
+                .decisions
+                .iter()
+                .any(|d| d.facts.dispatch == llm::RequestDispatch::Sent)
+            || self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|d| d.facts.dispatch == llm::RequestDispatch::Sent)
+    }
+
     pub fn finish_error(
         &self,
         provider: &dyn LlmProvider,

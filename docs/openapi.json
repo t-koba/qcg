@@ -1686,6 +1686,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "inference": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LlmInferenceEventData"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent on historical records and when dispatch was not established."
+          },
           "max_tokens": {
             "format": "uint32",
             "minimum": 0,
@@ -2234,6 +2245,41 @@
           }
         ]
       },
+      "LlmInferenceEventData": {
+        "additionalProperties": false,
+        "description": "Timing for one dispatched provider route, including same-route retries and backoff.",
+        "properties": {
+          "duration_ns": {
+            "description": "Monotonic elapsed nanoseconds until the route returned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/LlmInferenceOperation"
+          },
+          "started_at": {
+            "description": "RFC 3339 wall-clock anchor at route entry, not the journal timestamp.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "started_at"
+        ],
+        "type": "object"
+      },
+      "LlmInferenceOperation": {
+        "description": "Logical inference operation selected by the gateway, independent of the route's wire API.",
+        "enum": [
+          "chat",
+          "decision"
+        ],
+        "type": "string"
+      },
       "LlmMemoEventData": {
         "additionalProperties": false,
         "description": "A model response kept beside the journal so a continuation can serve it,\nor one served from the parent run (`reused_from`) instead of a provider call.",
@@ -2308,6 +2354,17 @@
             "default": false,
             "description": "Whether this invocation advanced to the next declared route.",
             "type": "boolean"
+          },
+          "inference": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LlmInferenceEventData"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent on historical records and when dispatch was not established."
           },
           "kind": {
             "$ref": "#/components/schemas/LlmErrorKind"

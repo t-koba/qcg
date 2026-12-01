@@ -72,6 +72,8 @@
   "LlmCatalogSource",
   "LlmDeltaEventData",
   "LlmErrorKind",
+  "LlmInferenceEventData",
+  "LlmInferenceOperation",
   "LlmMemoEventData",
   "LlmReusedFrom",
   "LlmRouteFailedEventData",

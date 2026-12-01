@@ -8,6 +8,31 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod genai_trace {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/integration/support/genai_trace.rs"
+    ));
+}
+
+#[test]
+fn trace_command_exports_only_observed_genai_routes() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-trace-genai-{}", uuid::Uuid::now_v7()));
+    let meta = root.join("runs").join(genai_trace::RUN).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let records = genai_trace::records();
+    let mut journal = std::fs::File::create(meta.join("journal.jsonl")).unwrap();
+    for record in &records {
+        writeln!(journal, "{record}").unwrap();
+    }
+    drop(journal);
+    let payload = trace(&root, genai_trace::RUN);
+    std::fs::remove_dir_all(root).unwrap();
+    genai_trace::assert_trace(&payload, &records);
+}
+
 fn seed_run(root: &Utf8PathBuf, id: &str, status: &str) {
     let meta = root.join("runs").join(id).join("meta");
     std::fs::create_dir_all(&meta).unwrap();

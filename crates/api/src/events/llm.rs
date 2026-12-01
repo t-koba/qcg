@@ -5,11 +5,34 @@ use serde_json::Value;
 
 use super::attempts::TokenUsageEventData;
 
+/// Logical inference operation selected by the gateway, independent of the route's wire API.
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmInferenceOperation {
+    Chat,
+    Decision,
+}
+
+/// Timing for one dispatched provider route, including same-route retries and backoff.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LlmInferenceEventData {
+    pub operation: LlmInferenceOperation,
+    /// RFC 3339 wall-clock anchor at route entry, not the journal timestamp.
+    pub started_at: String,
+    /// Monotonic elapsed nanoseconds until the route returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LlmCallEventData {
     pub provider: String,
     pub model: String,
+    /// Absent on historical records and when dispatch was not established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<LlmInferenceEventData>,
     #[serde(default)]
     pub agent: Option<String>,
     #[serde(default)]
@@ -215,6 +238,9 @@ pub struct LlmValidationFailedEventData {
 pub struct LlmRouteFailedEventData {
     pub provider: String,
     pub model: String,
+    /// Absent on historical records and when dispatch was not established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<LlmInferenceEventData>,
     pub attempt: usize,
     pub kind: LlmRouteFailureKind,
     #[serde(default)]
