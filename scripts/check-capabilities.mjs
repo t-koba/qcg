@@ -262,6 +262,10 @@ function skipJavaScriptTemplateExpression(source, start) {
       continue;
     }
     const c = source[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
       previous = { type: "value" };
@@ -361,6 +365,10 @@ function javaScriptAssertionRegistered(source, marker) {
       continue;
     }
     const c = source[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
       previous = { type: "value" };

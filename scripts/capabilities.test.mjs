@@ -122,7 +122,7 @@ test("script-backed capability rows register assertions and CI gates", () => {
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, 'const pattern = /["`]/;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
-    writeFileSync(redirect, 'const ratio = 6 / 2;\ncheck("G05-01 self-loop", true);\n');
+    writeFileSync(redirect, 'const ratio = 6 / "2/3".length;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, redirectSource);
     assert.throws(
