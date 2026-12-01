@@ -536,16 +536,19 @@ enum IfNoneMatch {
 /// entity-tag list where each entry is `[W/]"opaque-tag"`. Any malformed
 /// value (empty, trailing comma, bare `*` inside a list, lowercase `w/`,
 /// missing quotes, empty or control-containing opaque tag, non-ASCII)
-/// returns 400 instead of falling through to 200 (E16).
+/// returns 400 instead of falling through to 200 (E16). Repeated field
+/// lines are combined as a comma-separated list before parsing.
 fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, ApiHttpError> {
-    let header_value = headers
-        .get(header::IF_NONE_MATCH)
+    let values = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
         .map(|value| value.to_str())
-        .transpose()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApiHttpError::bad_request("If-None-Match must be valid ASCII"))?;
-    let Some(none_match_raw) = header_value else {
+    if values.is_empty() {
         return Ok(IfNoneMatch::Absent);
-    };
+    }
+    let none_match_raw = values.join(",");
     let none_match = none_match_raw.trim();
     if none_match.is_empty() {
         return Err(ApiHttpError::bad_request(
@@ -1362,9 +1365,9 @@ mod tests {
     #[test]
     fn conditional_json_handles_lists_and_weak_comparison() {
         // E16: RFC 7232 list handling on the run-detail path itself (not
-        // only the shared helper tests): comma-separated validators match
-        // when any entry matches weakly, non-matching lists fall through to
-        // 200, and malformed values fail closed with 400. Body is a real
+        // only the shared helper tests): comma-separated and repeated-field
+        // validators match when any entry matches weakly, non-matching lists
+        // fall through to 200, and malformed values fail closed with 400. Body is a real
         // `RunSnapshot` serialization, never ad-hoc bytes.
         use axum::http::{HeaderMap, StatusCode, header};
         let body =
@@ -1400,6 +1403,31 @@ mod tests {
                 .status(),
             StatusCode::NOT_MODIFIED
         );
+        // Separate field lines are a single list-valued precondition: a
+        // matching later tag must not be ignored, and malformed later values
+        // must still fail closed.
+        let mut repeated = HeaderMap::new();
+        repeated.append(
+            header::IF_NONE_MATCH,
+            "W/\"deadbeef\"".parse().expect("header value"),
+        );
+        repeated.append(header::IF_NONE_MATCH, etag.parse().expect("header value"));
+        assert_eq!(
+            conditional_response(&repeated, body.clone(), "application/json")
+                .expect("conditional")
+                .status(),
+            StatusCode::NOT_MODIFIED,
+            "a matching tag on a later field line must be considered"
+        );
+        let mut repeated_malformed = HeaderMap::new();
+        repeated_malformed.append(header::IF_NONE_MATCH, etag.parse().expect("header value"));
+        repeated_malformed.append(
+            header::IF_NONE_MATCH,
+            "malformed".parse().expect("header value"),
+        );
+        let error = conditional_response(&repeated_malformed, body.clone(), "application/json")
+            .expect_err("malformed repeated field must fail closed");
+        assert_eq!(error.problem.status, StatusCode::BAD_REQUEST.as_u16());
         // `*` matches any existing representation.
         assert_eq!(
             request_with("*").expect("conditional").status(),
