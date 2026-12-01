@@ -222,11 +222,38 @@ const javaScriptRegexPrefixKeywords = new Set([
   "yield",
 ]);
 
-function canStartJavaScriptRegex(previous) {
+const javaScriptRegexAsiPrefixKeywords = new Set(["break", "continue", "debugger"]);
+const javaScriptRegexAsiLabelKeywords = new Set(["break", "continue"]);
+
+function isJavaScriptLineTerminator(c) {
+  return c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
+}
+
+function skipJavaScriptLineComment(source, start) {
+  let i = start + 2;
+  while (i < source.length && !isJavaScriptLineTerminator(source[i])) i++;
+  return i;
+}
+
+function javaScriptWordToken(value, previous) {
+  const property = previous?.type === "punctuation" && previous.value === ".";
+  return {
+    type: "word",
+    value,
+    asiRegexPrefix: !property && (
+      javaScriptRegexAsiPrefixKeywords.has(value) ||
+      (previous?.type === "word" && previous.asiRegexPrefix === true &&
+        javaScriptRegexAsiLabelKeywords.has(previous.value))
+    ),
+  };
+}
+
+function canStartJavaScriptRegex(previous, lineTerminatorBefore = false) {
   if (!previous) return true;
   if (previous.type === "value") return false;
   if (previous.type === "word")
-    return javaScriptRegexPrefixKeywords.has(previous.value);
+    return javaScriptRegexPrefixKeywords.has(previous.value) ||
+      (lineTerminatorBefore && previous.asiRegexPrefix === true);
   return !["}", "]", ")", "++", "--"].includes(previous.value);
 }
 
@@ -249,30 +276,35 @@ function skipJavaScriptRegex(source, start) {
 function skipJavaScriptTemplateExpression(source, start) {
   let depth = 1;
   let previous = null;
+  let lineTerminatorBefore = false;
   for (let i = start; i < source.length; ) {
     if (source.startsWith("//", i)) {
-      const newline = source.indexOf("\n", i + 2);
-      i = newline < 0 ? source.length : newline + 1;
+      i = skipJavaScriptLineComment(source, i);
       continue;
     }
     if (source.startsWith("/*", i)) {
       const end = source.indexOf("*/", i + 2);
       if (end < 0) return source.length;
+      if (/[\r\n\u2028\u2029]/.test(source.slice(i, end + 2)))
+        lineTerminatorBefore = true;
       i = end + 2;
       continue;
     }
     const c = source[i];
     if (/\s/.test(c)) {
+      if (isJavaScriptLineTerminator(c)) lineTerminatorBefore = true;
       i++;
       continue;
     }
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
       previous = { type: "value" };
+      lineTerminatorBefore = false;
     } else if (c === "`") {
       i = skipJavaScriptTemplate(source, i);
       previous = { type: "value" };
-    } else if (c === "/" && canStartJavaScriptRegex(previous)) {
+      lineTerminatorBefore = false;
+    } else if (c === "/" && canStartJavaScriptRegex(previous, lineTerminatorBefore)) {
       const end = skipJavaScriptRegex(source, i);
       if (end > i + 1) {
         i = end;
@@ -281,29 +313,35 @@ function skipJavaScriptTemplateExpression(source, start) {
         i++;
         previous = { type: "punctuation", value: "/" };
       }
+      lineTerminatorBefore = false;
     } else if (/[A-Za-z_$]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = { type: "word", value: source.slice(i, end) };
+      previous = javaScriptWordToken(source.slice(i, end), previous);
       i = end;
+      lineTerminatorBefore = false;
     } else if (/[0-9]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
       previous = { type: "value" };
       i = end;
+      lineTerminatorBefore = false;
     } else if (c === "{") {
       depth++;
       previous = { type: "punctuation", value: c };
       i++;
+      lineTerminatorBefore = false;
     } else if (c === "}") {
       depth--;
       if (depth === 0) return i + 1;
       previous = { type: "punctuation", value: c };
       i++;
+      lineTerminatorBefore = false;
     } else {
       const pair = source.slice(i, i + 2);
       previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
       i += pair === "++" || pair === "--" ? 2 : 1;
+      lineTerminatorBefore = false;
     }
   }
   return source.length;
@@ -352,34 +390,39 @@ function javaScriptCallHasMarker(source, start, marker) {
 
 function javaScriptAssertionRegistered(source, marker) {
   let previous = null;
+  let lineTerminatorBefore = false;
   for (let i = 0; i < source.length; ) {
     if (source.startsWith("//", i)) {
-      const newline = source.indexOf("\n", i + 2);
-      i = newline < 0 ? source.length : newline + 1;
+      i = skipJavaScriptLineComment(source, i);
       continue;
     }
     if (source.startsWith("/*", i)) {
       const end = source.indexOf("*/", i + 2);
       if (end < 0) return false;
+      if (/[\r\n\u2028\u2029]/.test(source.slice(i, end + 2)))
+        lineTerminatorBefore = true;
       i = end + 2;
       continue;
     }
     const c = source[i];
     if (/\s/.test(c)) {
+      if (isJavaScriptLineTerminator(c)) lineTerminatorBefore = true;
       i++;
       continue;
     }
     if (c === "\"" || c === "'") {
       i = skipJavaScriptString(source, i, c);
       previous = { type: "value" };
+      lineTerminatorBefore = false;
       continue;
     }
     if (c === "`") {
       i = skipJavaScriptTemplate(source, i);
       previous = { type: "value" };
+      lineTerminatorBefore = false;
       continue;
     }
-    if (c === "/" && canStartJavaScriptRegex(previous)) {
+    if (c === "/" && canStartJavaScriptRegex(previous, lineTerminatorBefore)) {
       const end = skipJavaScriptRegex(source, i);
       if (end > i + 1) {
         i = end;
@@ -388,6 +431,7 @@ function javaScriptAssertionRegistered(source, marker) {
         i++;
         previous = { type: "punctuation", value: "/" };
       }
+      lineTerminatorBefore = false;
       continue;
     }
     if (source.startsWith("check", i) && !/[A-Za-z0-9_$]/.test(source[i + 5] ?? "")) {
@@ -400,17 +444,20 @@ function javaScriptAssertionRegistered(source, marker) {
     if (/[A-Za-z_$]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      previous = { type: "word", value: source.slice(i, end) };
+      previous = javaScriptWordToken(source.slice(i, end), previous);
       i = end;
+      lineTerminatorBefore = false;
     } else if (/[0-9]/.test(c)) {
       let end = i + 1;
       while (/[A-Za-z0-9_.]/.test(source[end] ?? "")) end++;
       previous = { type: "value" };
       i = end;
+      lineTerminatorBefore = false;
     } else {
       const pair = source.slice(i, i + 2);
       previous = { type: "punctuation", value: pair === "++" || pair === "--" ? pair : c };
       i += pair === "++" || pair === "--" ? 2 : 1;
+      lineTerminatorBefore = false;
     }
   }
   return false;

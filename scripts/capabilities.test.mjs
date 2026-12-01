@@ -124,6 +124,12 @@ test("script-backed capability rows register assertions and CI gates", () => {
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, 'const ratio = 6 / "2/3".length;\ncheck("G05-01 self-loop", true);\n');
     assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, 'debugger\n/["`]/.test("x");\ncheck("G05-01 self-loop", true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, 'const ratio = 6\n/ "2/3".length;\ncheck("G05-01 self-loop", true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
+    writeFileSync(redirect, 'function useBreak() { outer: while (true) { break outer\n/["`]/.test("x"); } }\nfunction useContinue() { outer: for (;;) { continue outer\n/["`]/.test("x"); } }\ncheck("G05-01 self-loop", true);\n');
+    assert.equal(verify(matrix, listing, "linux", new Set(), root), 3);
     writeFileSync(redirect, redirectSource);
     assert.throws(
       () => verify(matrix.replace("::G05-01", "::G05-02"), listing, "linux", new Set(), root),
