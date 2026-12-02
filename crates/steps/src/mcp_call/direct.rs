@@ -244,8 +244,7 @@ pub(crate) async fn execute_direct_mcp_call(
                         tool_name
                     )));
                 }
-                let value = engine::redact_mcp_urls(value, &resume.private_urls)
-                    .map_err(|message| fail(message.into()))?;
+                // Validate the server value, not a projection that can change schema validity.
                 if !value
                     .get("isError")
                     .is_some_and(|is_error| is_error == &Value::Bool(true))
@@ -268,6 +267,8 @@ pub(crate) async fn execute_direct_mcp_call(
                         )));
                     }
                 }
+                let value = engine::redact_mcp_urls(value, &resume.private_urls)
+                    .map_err(|message| fail(message.into()))?;
                 consume_direct_mcp_continuation(
                     ctx,
                     node,

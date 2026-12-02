@@ -511,12 +511,16 @@ private. Resume refuses missing or invalid private data. A round's private
 payload is removed when the engine durably takes the answer for resume; final
 run settlement and deletion remove any remaining entries.
 
-Exact known URL strings are removed from MCP result keys and values before
-output validation, receipts, tool events, and model delivery. A result whose
-keys collide after redaction is rejected. This does not detect arbitrary
-encodings or unrelated secrets. Older journals and their exports are not
-rewritten and may contain URL-mode values. A pending URL interaction without
-its exact URL set cannot be resumed.
+MCP validates the original remote result against the server's output schema
+before redaction. While private URL context is active, response and schema
+validation failures report only `MCP URL continuation failed`, without raw
+values or response-derived paths. After validation, exact known URL strings
+are recursively redacted from result keys and values before receipts, tool
+events, model delivery, or tool and step outputs. A result whose keys collide
+after redaction is rejected. This does not detect arbitrary encodings or
+unrelated secrets. Older journals and their exports are not rewritten and may
+contain URL-mode values. A pending URL interaction without its exact URL set
+cannot be resumed.
 
 MCP OAuth uses authorization-server discovery, PKCE, state validation, and
 single-use callback state. The default `oauth_store = "keyring"` keeps access

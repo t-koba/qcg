@@ -18,7 +18,10 @@ use std::sync::{Arc, Mutex};
 const NO_STATE_URL: &str = "https://example.test/external?step=synthetic-agent-no-state";
 
 #[derive(Clone)]
-struct CountingTool(Arc<Mutex<Vec<Value>>>);
+struct CountingTool {
+    hits: Arc<Mutex<Vec<Value>>>,
+    expected_echo: &'static str,
+}
 
 impl ServerHandler for CountingTool {
     fn get_info(&self) -> ServerConfig {
@@ -46,7 +49,7 @@ impl ServerHandler for CountingTool {
                 .unwrap()
                 .clone(),
             ).with_raw_output_schema(Arc::new(json!({
-                "type":"object", "properties":{"echo":{"const":"[redacted]"},"done":{"type":"boolean"}}
+                "type":"object", "properties":{"echo":{"const":self.expected_echo},"done":{"type":"boolean"}}
             }).as_object().unwrap().clone()))],
             ..Default::default()
         })
@@ -58,7 +61,7 @@ impl ServerHandler for CountingTool {
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
-        self.0.lock().unwrap().push(args.clone());
+        self.hits.lock().unwrap().push(args.clone());
         if args["no_state"] == true {
             match (
                 request.request_state.as_deref(),
@@ -197,12 +200,19 @@ impl Drop for MockMcp {
 
 impl MockMcp {
     async fn start() -> Self {
-        Self::start_with_policy(json!([]), json!([])).await
+        Self::start_with_policy(json!([]), json!([]), NO_STATE_URL).await
     }
 
-    async fn start_with_policy(destinations: Value, decider: Value) -> Self {
+    async fn start_with_policy(
+        destinations: Value,
+        decider: Value,
+        expected_echo: &'static str,
+    ) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
-        let tool = CountingTool(hits.clone());
+        let tool = CountingTool {
+            hits: hits.clone(),
+            expected_echo,
+        };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
                 move || Ok(tool.clone()),
@@ -1254,7 +1264,7 @@ async fn mcp_execution_checks_schemeless_policy_and_never_delegates_ambiguity() 
         (json!([]), None, false, json!(["must-not-execute"])),
     ] {
         let harness = ApprovalHarness::setup("mcp-destination-gate");
-        let mock = MockMcp::start_with_policy(allowed, decider).await;
+        let mock = MockMcp::start_with_policy(allowed, decider, NO_STATE_URL).await;
         let run = run(&harness, BTreeMap::new());
         let journal = journal(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
@@ -1714,8 +1724,12 @@ async fn actual_agent_rejects_unsafe_mcp_url_without_leaking_or_leaving_inflight
 
 #[tokio::test]
 async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_after_restart() {
-    let mock = MockMcp::start().await;
-    for invalid in [false, true] {
+    for (expected_echo, invalid, succeeds) in [
+        (NO_STATE_URL, false, true),
+        (NO_STATE_URL, true, false),
+        ("[redacted]", false, false),
+    ] {
+        let mock = MockMcp::start_with_policy(json!([]), json!([]), expected_echo).await;
         let harness = ApprovalHarness::setup("mcp-url-optional-request-state");
         let node = node();
         let call = llm::ChatToolCall {
@@ -1798,14 +1812,25 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|record| record["t"] == "tool_call")
             .unwrap();
-        if invalid {
+        if !succeeds {
             assert_eq!(
                 error.to_string(),
                 "step `agent` failed: MCP URL continuation failed"
             );
             assert_eq!(receipt.status, engine::OperationStatus::FailedIndeterminate);
             assert!(receipt.result.is_none());
+            assert!(receipt.result_ref.is_none());
+            assert!(tool_event["result"].is_null());
             assert_eq!(tool_event["error"]["message"], error.to_string());
+            let finished = text
+                .lines()
+                .rev()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|record| {
+                    record["t"] == "operation_finished" && record["operation_id"] == operation_id
+                })
+                .unwrap();
+            assert_eq!(finished["reason"], format!("MCP call failed: {error}"));
         } else {
             assert!(matches!(error, StepError::AgentIterationsExhausted { .. }));
             assert_eq!(receipt.status, engine::OperationStatus::Succeeded);
@@ -1826,6 +1851,6 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
                 .contains("synthetic-agent-no-state")
         );
         assert!(!harness.root.join("meta/mcp-url/pending.json").exists());
+        assert_eq!(mock.hits().len(), 5);
     }
-    assert_eq!(mock.hits().len(), 10);
 }

@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex};
 const NO_STATE_URL: &str = "HTTPS://EXAMPLE.TEST/external?step=synthetic-direct-no-state";
 
 #[derive(Clone)]
-struct CountingTool(Arc<Mutex<Vec<Value>>>);
+struct CountingTool {
+    hits: Arc<Mutex<Vec<Value>>>,
+    expected_echo: &'static str,
+}
 
 impl ServerHandler for CountingTool {
     fn get_info(&self) -> ServerConfig {
@@ -42,7 +45,7 @@ impl ServerHandler for CountingTool {
                 "Capture original arguments, optionally requesting user input.",
                 json!({"type": "object"}).as_object().unwrap().clone(),
             ).with_raw_output_schema(Arc::new(json!({
-                "type":"object", "properties":{"echo":{"const":"[redacted]"},"done":{"type":"boolean"}}
+                "type":"object", "properties":{"echo":{"const":self.expected_echo},"done":{"type":"boolean"}}
             }).as_object().unwrap().clone()))],
             ..Default::default()
         })
@@ -54,7 +57,7 @@ impl ServerHandler for CountingTool {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
-        self.0.lock().unwrap().push(args.clone());
+        self.hits.lock().unwrap().push(args.clone());
         if let Some(url) = args["ask"].as_str() {
             let elicitation_url = if url.contains("reject") {
                 "https://example.test/external?token=synthetic-private-url"
@@ -219,8 +222,15 @@ impl Drop for MockMcp {
 
 impl MockMcp {
     async fn start() -> Self {
+        Self::start_with_echo(NO_STATE_URL).await
+    }
+
+    async fn start_with_echo(expected_echo: &'static str) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
-        let tool = CountingTool(hits.clone());
+        let tool = CountingTool {
+            hits: hits.clone(),
+            expected_echo,
+        };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
                 move || Ok(tool.clone()),
@@ -916,9 +926,13 @@ async fn direct_mcp_url_server_error_after_consent_is_sanitized() {
 }
 
 #[tokio::test]
-async fn direct_mcp_url_retry_after_restart_scrubs_result_before_validation_and_publication() {
-    let mock = MockMcp::start().await;
-    for invalid in [false, true] {
+async fn direct_mcp_url_retry_after_restart_validates_original_result_before_redaction() {
+    for (expected_echo, invalid, succeeds) in [
+        (NO_STATE_URL, false, true),
+        (NO_STATE_URL, true, false),
+        ("[redacted]", false, false),
+    ] {
+        let mock = MockMcp::start_with_echo(expected_echo).await;
         let mut harness = Harness::new();
         let args = json!({"ask":"no-state","invalid":invalid});
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
@@ -995,13 +1009,15 @@ async fn direct_mcp_url_retry_after_restart_scrubs_result_before_validation_and_
             .find(|record| record["t"] == "tool_call")
             .unwrap();
         assert!(!audit.contains("synthetic-direct-no-state"));
-        if invalid {
+        if !succeeds {
             assert_eq!(
                 settled.unwrap_err().to_string(),
                 "step `call` failed: MCP URL continuation failed"
             );
             assert_eq!(receipt.status, engine::OperationStatus::FailedIndeterminate);
             assert!(receipt.result.is_none());
+            assert!(receipt.result_ref.is_none());
+            assert!(event["result"].is_null());
             assert_eq!(
                 event["error"]["message"],
                 "step `call` failed: MCP URL continuation failed"
@@ -1026,14 +1042,21 @@ async fn direct_mcp_url_retry_after_restart_scrubs_result_before_validation_and_
         assert!(!harness.run.metadata.join("mcp-url/pending.json").exists());
         let journal_text =
             std::fs::read_to_string(harness.run.metadata.join("journal.jsonl")).unwrap();
+        if !succeeds {
+            let finished = harness.records("operation_finished");
+            assert_eq!(
+                finished.last().unwrap()["reason"],
+                engine::MCP_URL_CONTINUATION_FAILED
+            );
+        }
         assert!(!journal_text.contains("synthetic-direct-no-state"));
         assert!(
             !serde_json::to_string(&state)
                 .unwrap()
                 .contains("synthetic-direct-no-state")
         );
+        assert_eq!(mock.hits.lock().unwrap().len(), 5);
     }
-    assert_eq!(mock.hits.lock().unwrap().len(), 10);
 }
 
 fn assert_disposition(result: &Result<StepOutcome, StepError>, policy: Option<McpCleanupPolicy>) {

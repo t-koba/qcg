@@ -771,11 +771,9 @@ impl McpAgentTools {
             ) => result,
         };
         let private = !resume.private_urls.is_empty();
-        if private && matches!(outcome, Err(McpError::ToolFailed { .. })) {
-            return Err(StepError::failed(
-                &node.id,
-                engine::MCP_URL_CONTINUATION_FAILED,
-            ));
+        let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
+        if private && outcome.is_err() {
+            return Err(private_failure());
         }
         let result = agent_mcp_result(outcome)
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
@@ -783,14 +781,13 @@ impl McpAgentTools {
             return Ok(result);
         };
         if private && value.get("isError").and_then(Value::as_bool) == Some(true) {
-            return Err(StepError::failed(
-                &node.id,
-                engine::MCP_URL_CONTINUATION_FAILED,
-            ));
+            return Err(private_failure());
         }
+        // Validate the original result without exposing response-derived diagnostics.
+        validate_mcp_complete_result(&node.id, alias, tool.output_validator.as_ref(), &value)
+            .map_err(|error| if private { private_failure() } else { error })?;
         let value = engine::redact_mcp_urls(value, &resume.private_urls)
             .map_err(|message| StepError::failed(&node.id, message))?;
-        validate_mcp_complete_result(&node.id, alias, tool.output_validator.as_ref(), &value)?;
         Ok(McpCallOutcome::Complete(value))
     }
 }
