@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const RUSTC_PINNED = "1.99.1";
+const RUSTC_PINNED = "1.100.0";
 const BUDGETED_ENV = {
   RUNNER_OS: "Linux",
   QCG_RUST_CACHE_EXACT_HIT: "true",
@@ -15,7 +15,7 @@ const BUDGETED_ENV = {
 function bash(script, env = {}) {
   const sourceLine = "source scripts/check-core.sh";
   const rustcStub =
-    "qcg_rustc_version() { _qcg_rustc_version_line=\"rustc ${TEST_RUSTC_VERSION:-1.99.1} (test)\"; }";
+    "qcg_rustc_version() { _qcg_rustc_version_line=\"rustc ${TEST_RUSTC_VERSION:-1.100.0} (test)\"; }";
   script = script.replace(sourceLine, `${sourceLine}\n${rustcStub}`);
   return spawnSync("bash", ["-c", script], {
     encoding: "utf8",
@@ -33,18 +33,18 @@ printf '%s' "$(qcg_test_time_budget_for_label ${JSON.stringify(label)})"`, {
   return r.stdout;
 }
 
-test("v3 profile budgets only Linux exact-cache-hit rustc-1.99.1 default workspace", () => {
-  assert.equal(budgetFor("default workspace"), "151");
+test("v4 profile budgets only Linux exact-cache-hit rustc-1.100.0 invocations", () => {
+  assert.equal(budgetFor("default workspace"), "175");
   assert.equal(
     budgetFor("default workspace", {
       QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S: "9999",
     }),
-    "151",
+    "175",
   );
-  assert.equal(budgetFor("MCP no-default"), "16");
-  assert.equal(budgetFor("server no-default"), "16");
-  assert.equal(budgetFor("MCP live server"), "27");
-  assert.equal(budgetFor("MCP no-default live server"), "24");
+  assert.equal(budgetFor("MCP no-default"), "19");
+  assert.equal(budgetFor("server no-default"), "17");
+  assert.equal(budgetFor("MCP live server"), "32");
+  assert.equal(budgetFor("MCP no-default live server"), "30");
   assert.equal(budgetFor("server no-default build"), "");
   assert.equal(budgetFor("unknown invocation"), "");
   assert.equal(budgetFor("default workspace ", BUDGETED_ENV), "");
@@ -67,6 +67,12 @@ test("v3 profile budgets only Linux exact-cache-hit rustc-1.99.1 default workspa
   );
   assert.equal(
     budgetFor("default workspace", {
+      TEST_RUSTC_VERSION: "1.99.1",
+    }),
+    "",
+  );
+  assert.equal(
+    budgetFor("default workspace", {
       TEST_RUSTC_VERSION: "1.99.0",
     }),
     "",
@@ -83,29 +89,40 @@ test("v3 profile budgets only Linux exact-cache-hit rustc-1.99.1 default workspa
   );
 });
 
-test("every timing ceiling follows its recorded evidence", () => {
-  // Each ceiling line records the sample statistics it came from, so the
-  // recorded statistics, the documented ceiling and the constant must agree.
+test("every timing ceiling follows its recorded exact-hit evidence", () => {
   const policy = readFileSync("scripts/check-core.sh", "utf8");
+  const observationRows = [...policy.matchAll(/^#   run (\d+): ([\d, ]+) s$/gm)];
+  assert.deepEqual(
+    observationRows.map(([, run, values]) => [run, ...values.split(", ").map(Number)]),
+    [
+      ["46733794421", 155, 13, 11, 21, 19],
+      ["46752999991", 143, 15, 11, 25, 23],
+    ],
+    "policy must retain both exact-hit artifact observations",
+  );
+  const samples = observationRows.map(([, , values]) => values.split(", ").map(Number));
+  const columns = {
+    "default workspace": 0,
+    "MCP no-default": 1,
+    "server no-default": 2,
+    "MCP live server": 3,
+    "MCP no-default live server": 4,
+  };
   const lines = [
     ...policy.matchAll(
       /^#   (.+): mean ([\d.]+), sample SD ([\d.]+), max (\d+) -> (\d+)s$/gm,
     ),
   ];
-  assert.equal(
-    lines.length,
-    4,
-    "policy comment must retain four statistical ceilings",
-  );
+  assert.equal(lines.length, 4, "policy must retain four statistical ceilings");
   const server = policy.match(
-    /^#   server no-default: harness sample \(([\d., ]+) s\), margin ([\d.]+) -> (\d+)s$/m,
+    /^#   server no-default: whole-command sample \(([\d., ]+) s\), margin ([\d.]+) -> (\d+)s$/m,
   );
   assert.ok(server, "policy must record the post-build budget basis");
-  const harnessSample = server[1].split(", ").map(Number);
-  assert.deepEqual(harnessSample, [10.23, 10.40]);
+  const serverSample = server[1].split(", ").map(Number);
+  assert.deepEqual(serverSample, samples.map((run) => run[columns["server no-default"]]));
   assert.equal(Number(server[2]), 1.5);
   assert.equal(
-    Math.ceil(Number(server[2]) * Math.max(...harnessSample)),
+    Math.ceil(Number(server[2]) * Math.max(...serverSample)),
     Number(server[3]),
   );
   assert.equal(Number(server[3]), Number(budgetFor("server no-default")));
@@ -122,32 +139,38 @@ test("every timing ceiling follows its recorded evidence", () => {
     ),
     "warn-denying build must precede the unchanged feature-off test command",
   );
-  const sampleMatch = policy.match(/\(([\d, ]+) s\)\./);
-  assert.ok(sampleMatch, "policy comment must record the default-workspace sample");
-  const sample = sampleMatch[1].split(", ").map(Number);
-  const sampleMean = sample.reduce((sum, value) => sum + value, 0) / sample.length;
-  const sampleSd = Math.sqrt(
-    sample.reduce((sum, value) => sum + (value - sampleMean) ** 2, 0) /
-      (sample.length - 1),
-  );
+
   for (const [, label, mean, sd, max, ceiling] of lines) {
-    if (label === "default workspace") {
-      assert.equal(Number(mean).toFixed(2), sampleMean.toFixed(2));
-      assert.equal(Number(sd).toFixed(2), sampleSd.toFixed(2));
-      assert.equal(Number(max), Math.max(...sample));
-    }
+    const sample = samples.map((run) => run[columns[label]]);
+    const sampleMean = sample.reduce((sum, value) => sum + value, 0) / sample.length;
+    const sampleSd = Math.sqrt(
+      sample.reduce((sum, value) => sum + (value - sampleMean) ** 2, 0) /
+        (sample.length - 1),
+    );
+    assert.equal(Number(mean).toFixed(2), sampleMean.toFixed(2), `${label}: recorded mean`);
+    assert.equal(Number(sd).toFixed(2), sampleSd.toFixed(2), `${label}: recorded sample SD`);
+    assert.equal(Number(max), Math.max(...sample), `${label}: recorded maximum`);
     assert.equal(
       Math.ceil(Number(mean) + 3 * Number(sd)),
       Number(ceiling),
       `${label}: ceiling must be ceil(mean+3*sample_SD)`,
     );
     assert.ok(Number(max) <= Number(ceiling), `${label}: max must fit the ceiling`);
-    assert.equal(
-      Number(ceiling),
-      Number(budgetFor(label)),
-      `${label}: recorded ceiling must equal the configured budget`,
-    );
+    assert.equal(Number(ceiling), Number(budgetFor(label)), `${label}: configured ceiling`);
   }
+});
+
+test("budget toolchain pin matches the Rust CI job", () => {
+  const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
+  const rustJob = workflow.match(/^  rust:\n([\s\S]*?)(?=^  [a-z][a-z0-9_-]*:)/m);
+  assert.ok(rustJob, "CI workflow must define its rust job");
+  const workflowPin = rustJob[1].match(/^\s+toolchain:\s*([0-9.]+)(?:\s+#.*)?$/m);
+  assert.ok(workflowPin, "Rust CI job must pin its toolchain");
+
+  const policy = readFileSync("scripts/check-core.sh", "utf8");
+  const budgetPin = policy.match(/^QCG_TEST_TIME_BUDGET_RUSTC_VERSION=([0-9.]+)$/m);
+  assert.ok(budgetPin, "budget profile must pin the toolchain it measures");
+  assert.equal(budgetPin[1], workflowPin[1]);
 });
 
 test("budget verdict is synthetic: within at the bound, exceeded above it", () => {
@@ -164,7 +187,7 @@ echo "rc=$?"`,
   r = bash(
     `source scripts/check-core.sh
 set +e
-qcg_test_time_check_budget "default workspace" 151
+qcg_test_time_check_budget "default workspace" 175
 echo "rc=$?"`,
     BUDGETED_ENV,
   );
@@ -174,7 +197,7 @@ echo "rc=$?"`,
   r = bash(
     `source scripts/check-core.sh
 set +e
-qcg_test_time_check_budget "default workspace" 152
+qcg_test_time_check_budget "default workspace" 176
 echo "rc=$?"`,
     BUDGETED_ENV,
   );
@@ -182,8 +205,8 @@ echo "rc=$?"`,
   assert.match(r.stdout, /rc=1/);
   assert.match(r.stderr, /qcg-test-time-budget exceeded/);
   assert.match(r.stderr, /label="default workspace"/);
-  assert.match(r.stderr, /budget_s=151/);
-  assert.match(r.stderr, /policy=v3/);
+  assert.match(r.stderr, /budget_s=175/);
+  assert.match(r.stderr, /policy=v4/);
 
   // Unbudgeted labels never exceed, even far above the budget.
   r = bash(
@@ -212,7 +235,7 @@ echo "rc=$?"`,
   assert.match(r.stdout, /qcg-test-time label="default workspace" result=passed elapsed_s=/);
   assert.match(
     r.stdout,
-    /qcg-test-time-budget policy=v3 label="default workspace" budget_s=151 elapsed_s=\d+ verdict=within/,
+    /qcg-test-time-budget policy=v4 label="default workspace" budget_s=175 elapsed_s=\d+ verdict=within/,
   );
 
   // Unbudgeted label reports no budget and still passes.
@@ -231,7 +254,7 @@ echo "rc=$?"`,
   r = bash(
     `source scripts/check-core.sh
 unset GITHUB_STEP_SUMMARY
-fake_over_budget() { SECONDS=$((start + 152)); }
+fake_over_budget() { SECONDS=$((start + 176)); }
 set +e
 qcg_test_time "default workspace" fake_over_budget
 echo "rc=$?"`,
@@ -239,7 +262,7 @@ echo "rc=$?"`,
   );
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /result=passed/);
-  assert.match(r.stdout, /budget_s=151 elapsed_s=152 verdict=exceeded/);
+  assert.match(r.stdout, /budget_s=175 elapsed_s=176 verdict=exceeded/);
   assert.match(r.stderr, /qcg-test-time-budget exceeded/);
   assert.match(r.stdout, /rc=1/);
 
@@ -247,7 +270,7 @@ echo "rc=$?"`,
   r = bash(
     `source scripts/check-core.sh
 unset GITHUB_STEP_SUMMARY
-fake_failed_over_budget() { SECONDS=$((start + 152)); return 42; }
+fake_failed_over_budget() { SECONDS=$((start + 176)); return 42; }
 set +e
 qcg_test_time "default workspace" fake_failed_over_budget
 echo "rc=$?"`,
@@ -255,7 +278,7 @@ echo "rc=$?"`,
   );
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /result=failed/);
-  assert.match(r.stdout, /budget_s=151 elapsed_s=152 verdict=exceeded/);
+  assert.match(r.stdout, /budget_s=175 elapsed_s=176 verdict=exceeded/);
   assert.match(r.stderr, /qcg-test-time-budget exceeded/);
   assert.match(r.stdout, /rc=42/);
 });
@@ -274,7 +297,7 @@ qcg_test_time "default workspace" true
 qcg_test_time "MCP no-default" true
 qcg_test_time "server no-default build" true
 qcg_test_time "server no-default" true
-fake_over_budget() { SECONDS=$((start + 152)); }
+fake_over_budget() { SECONDS=$((start + 176)); }
 qcg_test_time "default workspace" fake_over_budget
 echo "rc=$?"`,
       {
@@ -286,12 +309,12 @@ echo "rc=$?"`,
     );
     assert.equal(r.status, 0, r.stderr);
     const text = readFileSync(summary, "utf8");
-    assert.match(text, /timing_budget_policy=v3/);
-    assert.match(text, /budgets_s=\{default workspace:151; MCP no-default:16; server no-default:16;/);
-    assert.match(text, /MCP live server:27; MCP no-default live server:24\}/);
+    assert.match(text, /timing_budget_policy=v4/);
+    assert.match(text, /budgets_s=\{default workspace:175; MCP no-default:19; server no-default:17;/);
+    assert.match(text, /MCP live server:32; MCP no-default live server:30\}/);
     assert.ok(
       text.includes(
-        "timing_budget_basis=server no-default: ceil(1.5 * max(10.23, 10.40))=16s from observed harness durations, with room for Cargo overhead; other four ceilings retain ceil(mean+3*sample_sd) from their exact-cache-hit samples. Engineering margins, not calibrated false-alarm guarantees. Prior same-source whole invocations were 54s (43.75s build + 10.23s harness) and 51s (39.94s build + 10.40s harness), versus a prior same-image 42s; 54s/48s failed v2 despite all 195 tests passing.",
+        "timing_budget_basis=Rust 1.100.0 exact-hit whole-command samples from runs 46733794421 and 46752999991: default 155/143s, MCP no-default 13/15s, server no-default 11/11s, MCP live 21/25s, MCP no-default live server 19/23s. Four ceilings use ceil(mean+3*sample_sd); server no-default uses ceil(1.5*max)=17s. These are engineering margins, not calibrated false-alarm guarantees.",
       ),
       "timing summary must carry the complete basis sentence",
     );
@@ -299,16 +322,16 @@ echo "rc=$?"`,
       text,
       /\| invocation \| result \| elapsed_s \| budget_s \| budget_result \|/,
     );
-    assert.match(text, /\| default workspace \| passed \| \d+ \| 151 \| within \|/);
-    assert.match(text, /\| MCP no-default \| passed \| \d+ \| 16 \| within \|/);
-    assert.match(text, /\| default workspace \| passed \| 152 \| 151 \| exceeded \|/);
+    assert.match(text, /\| default workspace \| passed \| \d+ \| 175 \| within \|/);
+    assert.match(text, /\| MCP no-default \| passed \| \d+ \| 19 \| within \|/);
+    assert.match(text, /\| default workspace \| passed \| 176 \| 175 \| exceeded \|/);
     assert.match(text, /server no-default measures the post-build Cargo test invocation/);
     assert.match(text, /server no-default build is a separate visible, unbudgeted diagnostic/);
     assert.match(text, /\| server no-default build \| passed \| \d+ \| none \| none \|/);
-    assert.match(text, /\| server no-default \| passed \| \d+ \| 16 \| within \|/);
+    assert.match(text, /\| server no-default \| passed \| \d+ \| 17 \| within \|/);
     assert.match(text, /\*\*qcg-test-time-budget exceeded\*\*/);
     const artifactText = readFileSync(artifact, "utf8");
-    assert.match(artifactText, /timing_budget_policy=v3/);
+    assert.match(artifactText, /timing_budget_policy=v4/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(artifact, { force: true });

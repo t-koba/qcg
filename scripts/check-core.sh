@@ -9,36 +9,34 @@ cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.."
 _qcg_test_time_header_written=0
 _qcg_test_time_artifact="target/qcg-test-time-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}.md"
 
-# Measured invocation budget v3 (Bash SECONDS whole-command wall time,
-# not pure test or per-test timing). server no-default measures the post-build
-# Cargo test invocation; its separate build row is visible and unbudgeted.
-# Evidence: same-source Linux server no-default whole invocations took 54s
-# (43.75s build + 10.23s harness) and 51s (39.94s build + 10.40s harness),
-# versus a prior same-image 42s. All 195 tests passed, but 54s/48s failed v2.
-# The new server ceiling is ceil(1.5 * max observed harness duration), leaving
-# room for Cargo overhead while catching substantial test-runtime regressions:
-#   server no-default: harness sample (10.23, 10.40 s), margin 1.5 -> 16s
-# The other four ceilings retain v2's ceil(mean+3*sample_SD) exact-cache-hit
-# evidence: small invocations use v1 (n=16: 15 historical plus run 40102552370 /
-# SHA 3ffa8bed); default workspace uses four later passes (103, 121, 123, 127 s).
-#   MCP no-default: mean 12.00, sample SD 1.26, max 14 -> 16s
-#   MCP live server: mean 19.94, sample SD 2.26, max 24 -> 27s
-#   MCP no-default live server: mean 18.44, sample SD 1.67, max 21 -> 24s
-#   default workspace: mean 118.50, sample SD 10.63, max 127 -> 151s
-# Margins are engineering envelopes, not calibrated false-alarm guarantees;
-# changing thresholds requires a new policy version and fresh evidence. Apply
-# only with RUNNER_OS=Linux, cargo exact cache hit=true and rustc=1.99.1. Other
-# OS/groups, cache/setup brackets, CI job duration and run/day totals remain
-# unbudgeted.
+# Measured invocation budget v4 (Bash SECONDS whole-command wall time,
+# not pure test or per-test timing). All five values use exact-cache-hit Linux
+# timing artifacts from runs 46733794421 (sha fa6788e) and 46752999991
+# (sha 0883932), both on rustc 1.100.0. Four ceilings use ceil(mean+3*sample_SD)
+# across those two observations; the server no-default test keeps the existing
+# 1.5x maximum margin because it is a short post-build invocation:
+#   default workspace: mean 149.00, sample SD 8.49, max 155 -> 175s
+#   MCP no-default: mean 14.00, sample SD 1.41, max 15 -> 19s
+#   MCP live server: mean 23.00, sample SD 2.83, max 25 -> 32s
+#   MCP no-default live server: mean 21.00, sample SD 2.83, max 23 -> 30s
+#   server no-default: whole-command sample (11, 11 s), margin 1.5 -> 17s
+# Exact-hit artifact observations (Bash SECONDS, in the order above):
+#   run 46733794421: 155, 13, 11, 21, 19 s
+#   run 46752999991: 143, 15, 11, 25, 23 s
+# The ceilings are engineering envelopes, not calibrated false-alarm
+# guarantees. Apply only with RUNNER_OS=Linux, cargo exact cache hit=true and
+# rustc=1.100.0. Other OS/groups, cache/setup brackets, CI job duration and
+# run/day totals remain unbudgeted. `check-core-timing-budget.test.mjs` keeps
+# this pin aligned with the `rust` job in `.github/workflows/ci.yml`.
 # Focused tests synthesize elapsed time through Bash SECONDS; production
 # policy values are fixed here and cannot be raised through the environment.
-QCG_TEST_TIME_BUDGET_POLICY_VERSION=v3
-QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S=151
-QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_S=16
-QCG_TEST_TIME_BUDGET_LINUX_SERVER_NO_DEFAULT_S=16
-QCG_TEST_TIME_BUDGET_LINUX_MCP_LIVE_SERVER_S=27
-QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_LIVE_SERVER_S=24
-QCG_TEST_TIME_BUDGET_RUSTC_VERSION=1.99.1
+QCG_TEST_TIME_BUDGET_POLICY_VERSION=v4
+QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S=175
+QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_S=19
+QCG_TEST_TIME_BUDGET_LINUX_SERVER_NO_DEFAULT_S=17
+QCG_TEST_TIME_BUDGET_LINUX_MCP_LIVE_SERVER_S=32
+QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_LIVE_SERVER_S=30
+QCG_TEST_TIME_BUDGET_RUSTC_VERSION=1.100.0
 _qcg_rustc_version_line=""
 qcg_rustc_version() {
   if [[ -z "$_qcg_rustc_version_line" ]]; then
@@ -127,7 +125,7 @@ qcg_test_time() {
         printf 'context: RUNNER_OS=%s rustc=%s\n\n' "${RUNNER_OS:-$(uname -s)}" "$_qcg_rustc_version_line"
         printf 'cargo_cache_exact_hit=%s restore_bracket_elapsed_s=%s (whole-second pre-test bracket; runner overhead included, cache post-save excluded)\n\n' "${QCG_RUST_CACHE_EXACT_HIT:-unknown}" "${QCG_RUST_CACHE_RESTORE_BRACKET_ELAPSED_S:-unknown}"
         printf 'timing_budget_policy=%s Linux_exact_hit_rustc=%s budgets_s={default workspace:%s; MCP no-default:%s; server no-default:%s; MCP live server:%s; MCP no-default live server:%s}; other profiles unbudgeted. Values are Bash SECONDS whole-command invocation wall time including Cargo overhead, not pure test or per-test timing. server no-default measures the post-build Cargo test invocation; server no-default build is a separate visible, unbudgeted diagnostic.\n\n' "$QCG_TEST_TIME_BUDGET_POLICY_VERSION" "$QCG_TEST_TIME_BUDGET_RUSTC_VERSION" "$QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_SERVER_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_LIVE_SERVER_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_LIVE_SERVER_S"
-        printf 'timing_budget_basis=server no-default: ceil(1.5 * max(10.23, 10.40))=16s from observed harness durations, with room for Cargo overhead; other four ceilings retain ceil(mean+3*sample_sd) from their exact-cache-hit samples. Engineering margins, not calibrated false-alarm guarantees. Prior same-source whole invocations were 54s (43.75s build + 10.23s harness) and 51s (39.94s build + 10.40s harness), versus a prior same-image 42s; 54s/48s failed v2 despite all 195 tests passing.\n\n'
+        printf 'timing_budget_basis=Rust 1.100.0 exact-hit whole-command samples from runs 46733794421 and 46752999991: default 155/143s, MCP no-default 13/15s, server no-default 11/11s, MCP live 21/25s, MCP no-default live server 19/23s. Four ceilings use ceil(mean+3*sample_sd); server no-default uses ceil(1.5*max)=17s. These are engineering margins, not calibrated false-alarm guarantees.\n\n'
         printf 'Values use Bash SECONDS (whole-second resolution; a displayed 0 may mean <1s) and are whole-command invocation wall times. The server no-default test row is post-build; its separate build row records compilation. '
         printf "Cargo's normal \`test result ... finished in\` lines remain target-harness timing, not per-test timing.\n\n"
         printf '| invocation | result | elapsed_s | budget_s | budget_result |\n'
