@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+const NO_STATE_URL: &str = "HTTPS://EXAMPLE.TEST/external?step=synthetic-direct-no-state";
+
 #[derive(Clone)]
 struct CountingTool(Arc<Mutex<Vec<Value>>>);
 
@@ -39,7 +41,9 @@ impl ServerHandler for CountingTool {
                 "echo",
                 "Capture original arguments, optionally requesting user input.",
                 json!({"type": "object"}).as_object().unwrap().clone(),
-            )],
+            ).with_raw_output_schema(Arc::new(json!({
+                "type":"object", "properties":{"echo":{"const":"[redacted]"},"done":{"type":"boolean"}}
+            }).as_object().unwrap().clone()))],
             ..Default::default()
         })
     }
@@ -57,7 +61,7 @@ impl ServerHandler for CountingTool {
             } else {
                 url
             };
-            if url.contains("no-state") {
+            if url == "no-state" {
                 match (
                     request.request_state.as_deref(),
                     request.input_responses.as_ref(),
@@ -67,7 +71,7 @@ impl ServerHandler for CountingTool {
                             ElicitRequestParams::UrlElicitationParams {
                                 meta: None,
                                 message: "Follow the external steps".into(),
-                                url: url.into(),
+                                url: NO_STATE_URL.into(),
                                 elicitation_id: String::new(),
                             },
                         ));
@@ -82,7 +86,43 @@ impl ServerHandler for CountingTool {
                         return Ok(InputRequiredResult::new(Some(BTreeMap::new()), None).into());
                     }
                     (None, Some(responses)) if responses.is_empty() => {
-                        return Ok(CallToolResult::structured(json!({"done": true})).into());
+                        let input = InputRequest::Elicitation(ElicitRequest::new(
+                            ElicitRequestParams::FormElicitationParams {
+                                meta: None,
+                                message: format!("Provide a name after {NO_STATE_URL}"),
+                                requested_schema: serde_json::from_value(json!({
+                                    "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                                })).unwrap(),
+                            },
+                        ));
+                        return Ok(InputRequiredResult::new(
+                            Some(BTreeMap::from([(NO_STATE_URL.into(), input)])),
+                            Some(NO_STATE_URL.into()),
+                        )
+                        .into());
+                    }
+                    (Some(NO_STATE_URL), Some(responses)) => {
+                        assert_eq!(
+                            responses[NO_STATE_URL],
+                            json!({"action":"accept","content":{"name":"Ada"}})
+                        );
+                        return Ok(InputRequiredResult::new(
+                            Some(BTreeMap::new()),
+                            Some(NO_STATE_URL.into()),
+                        )
+                        .into());
+                    }
+                    (Some(NO_STATE_URL), None) => {
+                        let done = if args["invalid"] == true {
+                            json!(NO_STATE_URL)
+                        } else {
+                            json!(true)
+                        };
+                        return Ok(CallToolResult::structured(json!({
+                            "done": done, "echo": NO_STATE_URL,
+                            "nested": [{(NO_STATE_URL): format!("before {NO_STATE_URL} after")}],
+                        }))
+                        .into());
                     }
                     other => panic!("unexpected no-state URL continuation: {other:?}"),
                 }
@@ -583,9 +623,10 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
             llm: None,
         };
         let execution = execute(&mock, &ctx, &harness.node, false).await;
-        let Ok(DirectMcpCallOutcome::Complete(ref raw)) = execution else {
+        let Ok(DirectMcpCallOutcome::Complete { value: ref raw, .. }) = execution else {
             panic!("{execution:?}")
         };
+        assert_eq!(raw["structuredContent"], json!({"done": true}));
         let raw = raw.clone();
         let before = mock.hits.lock().unwrap().len();
         let settled = settle(&ctx, &harness.node, policy, false, execution);
@@ -622,7 +663,7 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
             llm: None,
         };
         let replay = execute(&mock, &ctx, &harness.node, false).await.unwrap();
-        assert!(matches!(replay, DirectMcpCallOutcome::Complete(value) if value == raw));
+        assert!(matches!(replay, DirectMcpCallOutcome::Complete { value, .. } if value == raw));
         assert_eq!(mock.hits.lock().unwrap().len(), before);
     }
 }
@@ -677,7 +718,7 @@ async fn pending_continuation_survives_every_cleanup_disposition() {
                 llm: None,
             };
             let resumed = execute(&mock, &ctx, &harness.node, true).await.unwrap();
-            assert!(matches!(resumed, DirectMcpCallOutcome::Complete(_)));
+            assert!(matches!(resumed, DirectMcpCallOutcome::Complete { .. }));
             assert_eq!(mock.hits.lock().unwrap().len(), before + 1);
             assert!(journal.state().mcp_pending.is_empty());
         }
@@ -740,7 +781,7 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
             .unwrap();
         assert_eq!(mock.hits.lock().unwrap().len(), round + 2);
         if round == 2 {
-            assert!(matches!(result, DirectMcpCallOutcome::Complete(_)));
+            assert!(matches!(result, DirectMcpCallOutcome::Complete { .. }));
             assert!(journal.state().mcp_pending.is_empty());
             assert!(journal.state().mcp_url_answers.is_empty());
             break;
@@ -875,85 +916,124 @@ async fn direct_mcp_url_server_error_after_consent_is_sanitized() {
 }
 
 #[tokio::test]
-async fn direct_mcp_url_retry_without_request_state_preserves_empty_responses() {
+async fn direct_mcp_url_retry_after_restart_scrubs_result_before_validation_and_publication() {
     let mock = MockMcp::start().await;
-    let harness = Harness::new();
-    let mut journal = harness.journal();
-    let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let url = "https://example.test/external?step=no-state".to_string();
-
-    let outcome = {
+    for invalid in [false, true] {
+        let mut harness = Harness::new();
+        let args = json!({"ask":"no-state","invalid":invalid});
+        let mut vars = ValueBag::with_inputs(BTreeMap::new());
+        for (links, answer) in [
+            (Some(1), json!({"response_0":"accept"})),
+            (Some(0), json!({})),
+            (None, json!({"response_0":{"name":"Ada"}})),
+        ] {
+            let journal = harness.journal();
+            let outcome = {
+                let ctx = StepContext {
+                    run: &harness.run,
+                    journal: &journal,
+                    vars: &mut vars,
+                    llm: None,
+                };
+                execute_with_arguments(&mock, &ctx, &harness.node, args.clone())
+                    .await
+                    .unwrap()
+            };
+            let DirectMcpCallOutcome::NeedsUser(question) = outcome else {
+                panic!("must ask for consent, manual retry, or form input")
+            };
+            assert_eq!(question.mcp_urls.as_ref().map(Vec::len), links);
+            if links == Some(1) {
+                assert_eq!(
+                    question.mcp_urls.as_ref().unwrap()[0].url,
+                    NO_STATE_URL.to_ascii_lowercase()
+                );
+            }
+            if links.is_none() {
+                assert_eq!(question.fields.len(), 1);
+                assert!(
+                    serde_json::to_string(&question)
+                        .unwrap()
+                        .contains("Provide a name after [redacted]")
+                );
+            }
+            journal
+                .event(
+                    "user_answered",
+                    json!({"question_id":question.id.clone(),"values":answer.clone()}),
+                )
+                .unwrap();
+            harness.run.answers.insert(question.id, answer);
+        }
+        let journal = harness.journal();
         let ctx = StepContext {
             run: &harness.run,
             journal: &journal,
             vars: &mut vars,
             llm: None,
         };
-        execute(&mock, &ctx, &harness.node, url.clone())
-            .await
-            .unwrap()
-    };
-    let DirectMcpCallOutcome::NeedsUser(question) = outcome else {
-        panic!("must ask for external-interaction consent")
-    };
-    assert_eq!(question.mcp_urls.as_ref().unwrap().len(), 1);
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":harness.node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-        )
-        .unwrap();
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":{"response_0":"accept"}}),
-        )
-        .unwrap();
-    drop(journal);
-    journal = harness.journal();
-
-    let outcome = {
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
-        execute(&mock, &ctx, &harness.node, url.clone())
-            .await
-            .unwrap()
-    };
-    let DirectMcpCallOutcome::NeedsUser(question) = outcome else {
-        panic!("server still pending must ask for a manual retry")
-    };
-    assert!(question.mcp_urls.as_ref().unwrap().is_empty());
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":harness.node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-        )
-        .unwrap();
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":{}}),
-        )
-        .unwrap();
-    drop(journal);
-    journal = harness.journal();
-
-    let outcome = {
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
-        execute(&mock, &ctx, &harness.node, url).await.unwrap()
-    };
-    assert!(matches!(outcome, DirectMcpCallOutcome::Complete(_)));
-    assert_eq!(mock.hits.lock().unwrap().len(), 3);
-    assert!(journal.state().mcp_pending.is_empty());
+        let execution = execute_with_arguments(&mock, &ctx, &harness.node, args.clone()).await;
+        let settled = settle_direct_mcp(
+            &ctx,
+            &harness.node,
+            &params(None, false),
+            execution,
+            &args,
+            None,
+            0,
+        );
+        let state = journal.state();
+        let receipt = state
+            .operation_records
+            .values()
+            .find(|record| !record.digest.is_empty())
+            .unwrap();
+        let audit = std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap();
+        let event = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["t"] == "tool_call")
+            .unwrap();
+        assert!(!audit.contains("synthetic-direct-no-state"));
+        if invalid {
+            assert_eq!(
+                settled.unwrap_err().to_string(),
+                "step `call` failed: MCP URL continuation failed"
+            );
+            assert_eq!(receipt.status, engine::OperationStatus::FailedIndeterminate);
+            assert!(receipt.result.is_none());
+            assert_eq!(
+                event["error"]["message"],
+                "step `call` failed: MCP URL continuation failed"
+            );
+        } else {
+            let StepOutcome::Success {
+                output: Some(output),
+                ..
+            } = settled.unwrap()
+            else {
+                panic!("expected output")
+            };
+            let result = &output["result"];
+            assert_eq!(
+                result["structuredContent"],
+                json!({"done":true,"echo":"[redacted]","nested":[{"[redacted]":"before [redacted] after"}]})
+            );
+            assert!(!output.to_string().contains("synthetic-direct-no-state"));
+            assert_eq!(receipt.result.as_ref(), Some(result));
+            assert_eq!(event["result"]["value"], *result);
+        }
+        assert!(!harness.run.metadata.join("mcp-url/pending.json").exists());
+        let journal_text =
+            std::fs::read_to_string(harness.run.metadata.join("journal.jsonl")).unwrap();
+        assert!(!journal_text.contains("synthetic-direct-no-state"));
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("synthetic-direct-no-state")
+        );
+    }
+    assert_eq!(mock.hits.lock().unwrap().len(), 10);
 }
 
 fn assert_disposition(result: &Result<StepOutcome, StepError>, policy: Option<McpCleanupPolicy>) {
@@ -1071,7 +1151,10 @@ fn cleanup_success_does_not_select_cleanup_policy() {
             &ctx,
             &harness.node,
             &params(cleanup_failure, false),
-            Ok(DirectMcpCallOutcome::Complete(json!({"ok": true}))),
+            Ok(DirectMcpCallOutcome::Complete {
+                value: json!({"ok": true}),
+                private_url: false,
+            }),
             &json!({}),
             None,
             0,
@@ -1119,7 +1202,7 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
         llm: None,
     };
     let execution = execute_large(&mock, &ctx, &harness.node).await;
-    let Ok(DirectMcpCallOutcome::Complete(ref raw)) = execution else {
+    let Ok(DirectMcpCallOutcome::Complete { value: ref raw, .. }) = execution else {
         panic!("{execution:?}");
     };
     let raw = raw.clone();
@@ -1146,7 +1229,7 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
         llm: None,
     };
     let replay = execute_large(&mock, &ctx, &harness.node).await.unwrap();
-    assert!(matches!(replay, DirectMcpCallOutcome::Complete(value) if value == raw));
+    assert!(matches!(replay, DirectMcpCallOutcome::Complete { value, .. } if value == raw));
     assert_eq!(mock.hits.lock().unwrap().len(), before);
 }
 
@@ -1185,7 +1268,7 @@ tool = "echo"
             execute_with_arguments(&mock, &ctx, &harness.node, json!({"size": 20 * 1024}))
                 .await
                 .expect("direct call should succeed");
-        let DirectMcpCallOutcome::Complete(raw) = &execution else {
+        let DirectMcpCallOutcome::Complete { value: raw, .. } = &execution else {
             panic!("{execution:?}");
         };
         let expected = raw.clone();
@@ -1267,7 +1350,7 @@ max_tool_value_bytes = 98304
     let execution = execute_with_arguments(&mock, &ctx, &harness.node, json!({"size": 35 * 1024}))
         .await
         .expect("direct call should succeed");
-    let DirectMcpCallOutcome::Complete(raw) = &execution else {
+    let DirectMcpCallOutcome::Complete { value: raw, .. } = &execution else {
         panic!("{execution:?}");
     };
     let expected = raw.clone();
@@ -1329,7 +1412,10 @@ fn cleanup_policy_never_hides_invalid_completed_output_even_when_optional() {
                 &ctx,
                 &harness.node,
                 &params,
-                Ok(DirectMcpCallOutcome::Complete(json!({"invalid": true}))),
+                Ok(DirectMcpCallOutcome::Complete {
+                    value: json!({"invalid": true}),
+                    private_url: false,
+                }),
                 &json!({}),
                 Some(&cleanup_error),
                 0,

@@ -68,7 +68,7 @@ pub(crate) fn validate_mcp_call_timeout(
 
 #[derive(Debug)]
 pub(crate) enum DirectMcpCallOutcome {
-    Complete(Value),
+    Complete { value: Value, private_url: bool },
     NeedsUser(FormSpec),
 }
 

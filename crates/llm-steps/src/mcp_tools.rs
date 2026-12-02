@@ -740,14 +740,9 @@ impl McpAgentTools {
         node: &NodeDef,
         alias: &str,
         args: Value,
-        resume: McpResumeInput,
+        resume: &mut McpResumeInput,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<McpCallOutcome, StepError> {
-        let McpResumeInput {
-            input_responses,
-            request_state,
-            url_consent,
-        } = resume;
         let tool = self.tools.get(alias).ok_or_else(|| {
             StepError::failed(
                 &node.id,
@@ -771,28 +766,32 @@ impl McpAgentTools {
             result = entry.session.call_tool_with_input(
                 &tool.remote_name,
                 args,
-                input_responses,
-                request_state,
+                resume.input_responses.take(),
+                resume.request_state.take(),
             ) => result,
         };
-        let result = match outcome {
-            Err(McpError::ToolFailed { .. }) if url_consent => {
-                return Err(StepError::failed(&node.id, "MCP URL continuation failed"));
-            }
-            result => agent_mcp_result(result)
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?,
-        };
-        if url_consent
-            && matches!(&result, McpCallOutcome::Complete(value)
-                if value.get("isError").and_then(Value::as_bool) == Some(true))
-        {
-            return Err(StepError::failed(&node.id, "MCP URL continuation failed"));
+        let private = !resume.private_urls.is_empty();
+        if private && matches!(outcome, Err(McpError::ToolFailed { .. })) {
+            return Err(StepError::failed(
+                &node.id,
+                engine::MCP_URL_CONTINUATION_FAILED,
+            ));
         }
-        let McpCallOutcome::Complete(value) = &result else {
+        let result = agent_mcp_result(outcome)
+            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+        let McpCallOutcome::Complete(value) = result else {
             return Ok(result);
         };
-        validate_mcp_complete_result(&node.id, alias, tool.output_validator.as_ref(), value)?;
-        Ok(result)
+        if private && value.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(StepError::failed(
+                &node.id,
+                engine::MCP_URL_CONTINUATION_FAILED,
+            ));
+        }
+        let value = engine::redact_mcp_urls(value, &resume.private_urls)
+            .map_err(|message| StepError::failed(&node.id, message))?;
+        validate_mcp_complete_result(&node.id, alias, tool.output_validator.as_ref(), &value)?;
+        Ok(McpCallOutcome::Complete(value))
     }
 }
 

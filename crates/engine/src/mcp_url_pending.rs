@@ -28,14 +28,14 @@ pub(crate) struct PrivateMcpUrl {
     pub(crate) question: FormSpec,
     pub(crate) requests: Vec<(String, McpInputMode)>,
     pub(crate) request_state: Option<String>,
+    pub(crate) urls: BTreeSet<String>,
 }
 
 impl PrivateMcpUrl {
     pub(crate) fn new(
         pending_key: &str,
         operation_id: Option<&str>,
-        question: &FormSpec,
-        requests: &[(String, McpInputMode)],
+        elicitation: &crate::McpElicitation,
         request_state: Option<String>,
     ) -> Self {
         Self {
@@ -44,9 +44,10 @@ impl PrivateMcpUrl {
             salt: [(); 2].map(|()| uuid::Uuid::new_v7(uuid::Timestamp::now(uuid::NoContext))),
             pending_key: pending_key.into(),
             operation_id: operation_id.map(str::to_owned),
-            question: question.clone(),
-            requests: requests.to_vec(),
+            question: elicitation.question.clone(),
+            requests: elicitation.requests.clone(),
             request_state,
+            urls: elicitation.private_urls.clone(),
         }
     }
 }
@@ -217,9 +218,13 @@ fn decode(
         return Err(UNAVAILABLE);
     }
     let entry: PrivateMcpUrl = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
+    let url_consent = descriptor.get("url_consent").and_then(Value::as_bool);
     if entry.pending_key != pending_key
         || entry.question.id != id
-        || entry.question.mcp_urls.is_none()
+        || url_consent != Some(entry.question.mcp_urls.is_some())
+        || (entry.question.mcp_urls.is_some() && !is_mcp_url_question_id(id))
+        || entry.urls.is_empty()
+        || entry.urls.contains("")
         || entry.operation_id.as_deref() != descriptor.get("operation_id").and_then(Value::as_str)
     {
         return Err(UNAVAILABLE);
@@ -252,11 +257,14 @@ pub(crate) fn resumable_operations<'a>(
         let Some(operation_id) = descriptor.get("operation_id").and_then(Value::as_str) else {
             continue;
         };
+        let answered = if descriptor.get("url_consent").and_then(Value::as_bool) == Some(true) {
+            state.mcp_url_answers.contains_key(id)
+        } else {
+            state.answers.contains_key(id)
+        };
         if descriptor_pin(descriptor).is_none()
-            || !is_mcp_url_question_id(id)
-            || descriptor.get("url_consent").and_then(Value::as_bool) != Some(true)
             || state.mcp_resumed.get(key).map(String::as_str) == Some(id)
-            || !(state.mcp_url_answers.contains_key(id) || waiting.contains(id))
+            || !(answered || waiting.contains(id))
             || !state
                 .operation_records
                 .get(operation_id)

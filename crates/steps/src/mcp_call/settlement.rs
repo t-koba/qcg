@@ -42,17 +42,26 @@ pub(super) fn settle_direct_mcp(
     let settlement = params.cleanup_settlement();
     let cleanup_policy = settlement.policy;
     event.cleanup_settlement = Some(settlement);
-    // Store the raw result even if output validation or cleanup settlement fails.
+    // Keep the scrubbed result even if local validation or cleanup fails.
     let validated = match &execution {
-        DirectMcpCallOutcome::Complete(result) => {
-            event.result = Some(result);
-            Some(validate_direct_mcp_result(
-                node,
-                &params.server,
-                &params.tool,
-                params.output_schema.as_ref(),
-                result.clone(),
-            ))
+        DirectMcpCallOutcome::Complete { value, private_url } => {
+            event.result = Some(value);
+            Some(
+                validate_direct_mcp_result(
+                    node,
+                    &params.server,
+                    &params.tool,
+                    params.output_schema.as_ref(),
+                    value.clone(),
+                )
+                .map_err(|error| {
+                    if *private_url {
+                        StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
+                    } else {
+                        error
+                    }
+                }),
+            )
         }
         DirectMcpCallOutcome::NeedsUser(_) => None,
     };
@@ -72,7 +81,7 @@ pub(super) fn settle_direct_mcp(
             question,
             files: Vec::new(),
         }),
-        DirectMcpCallOutcome::Complete(_) => {
+        DirectMcpCallOutcome::Complete { .. } => {
             let result = result.expect("completed execution was validated");
             let sources = tool_call_sources(&result);
             Ok(StepOutcome::success(Some(

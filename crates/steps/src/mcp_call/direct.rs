@@ -74,9 +74,7 @@ pub(crate) async fn execute_direct_mcp_call(
             })
         })
         .transpose()?;
-    let mut input_responses = None;
-    let mut request_state: Option<String> = None;
-    let mut url_consent = false;
+    let mut resume = McpResumeInput::default();
     let invocation = RunContext::execution_invocation(ctx.journal, node);
     // Resume the same remote request from its typed descriptor and original request_state, never a new call.
     match resume_direct_mcp_continuation(
@@ -88,13 +86,10 @@ pub(crate) async fn execute_direct_mcp_call(
         &invocation,
     )? {
         ContinuationDecision::Fresh => {}
-        ContinuationDecision::Resume(input) => {
-            request_state = input.request_state;
-            input_responses = input.input_responses;
-            url_consent = input.url_consent;
-        }
+        ContinuationDecision::Resume(input) => resume = input,
     }
-    let fresh = request_state.is_none() && input_responses.is_none();
+    let fresh = resume.request_state.is_none() && resume.input_responses.is_none();
+    let private_url = !resume.private_urls.is_empty();
     let details = Some(arguments.clone());
     // Single-shot IDs survive retries/restarts until completion; repair or regenerate starts a new invocation (Q1).
     let target = format!("{}/{}", session.server_id(), tool_name);
@@ -109,7 +104,10 @@ pub(crate) async fn execute_direct_mcp_call(
         )? {
             engine::GuardDecision::Proceed { operation_id } => Some(operation_id),
             engine::GuardDecision::Resend { result, .. } => {
-                return Ok(DirectMcpCallOutcome::Complete(result));
+                return Ok(DirectMcpCallOutcome::Complete {
+                    value: result,
+                    private_url: false,
+                });
             }
         }
     } else {
@@ -134,8 +132,8 @@ pub(crate) async fn execute_direct_mcp_call(
                 session.call_tool_with_input(
                     tool_name,
                     arguments.clone(),
-                    input_responses.take(),
-                    request_state.take(),
+                    resume.input_responses.take(),
+                    resume.request_state.take(),
                 ),
             ) => match outcome
         {
@@ -157,7 +155,7 @@ pub(crate) async fn execute_direct_mcp_call(
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(McpError::ToolFailed { .. }) if url_consent => {
+            Err(McpError::ToolFailed { .. }) if private_url => {
                 consume_direct_mcp_continuation(
                     ctx,
                     node,
@@ -181,9 +179,9 @@ pub(crate) async fn execute_direct_mcp_call(
                         ctx.journal,
                         node,
                         operation_id,
-                        if url_consent {
+                        if private_url {
                             engine::OperationOutcome::Indeterminate {
-                                reason: "MCP URL continuation failed".into(),
+                                reason: engine::MCP_URL_CONTINUATION_FAILED.into(),
                             }
                         } else {
                             direct_mcp_error_outcome(&error)
@@ -192,8 +190,8 @@ pub(crate) async fn execute_direct_mcp_call(
                 }
                 return Err(StepError::failed(
                     &node.id,
-                    if url_consent {
-                        "MCP URL continuation failed".into()
+                    if private_url {
+                        engine::MCP_URL_CONTINUATION_FAILED.into()
                     } else {
                         error.to_string()
                     },
@@ -205,7 +203,7 @@ pub(crate) async fn execute_direct_mcp_call(
                 // A server may echo validation details after an external
                 // authorization response. Keep that result out of operation
                 // records, the model, and diagnostics.
-                if url_consent && value.get("isError").and_then(Value::as_bool) == Some(true) {
+                if private_url && value.get("isError").and_then(Value::as_bool) == Some(true) {
                     consume_direct_mcp_continuation(
                         ctx,
                         node,
@@ -221,7 +219,12 @@ pub(crate) async fn execute_direct_mcp_call(
                     ));
                 }
                 // Validation rejects a received result after remote execution: it is indeterminate; retry needs explicit at-least-once opt-in.
-                let fail = |node: &NodeDef, message: String| {
+                let fail = |message: String| {
+                    let message = if private_url {
+                        engine::MCP_URL_CONTINUATION_FAILED.into()
+                    } else {
+                        message
+                    };
                     if let Some(operation_id) = &operation_id {
                         ctx.run.finish_external_operation_with_warn(
                             ctx.journal,
@@ -236,14 +239,13 @@ pub(crate) async fn execute_direct_mcp_call(
                 };
                 let size = serde_json::to_vec(&value)?.len();
                 if size > result_limit_bytes {
-                    return Err(fail(
-                        node,
-                        format!(
-                            "MCP tool {} result exceeded {result_limit_bytes} bytes",
-                            tool_name
-                        ),
-                    ));
+                    return Err(fail(format!(
+                        "MCP tool {} result exceeded {result_limit_bytes} bytes",
+                        tool_name
+                    )));
                 }
+                let value = engine::redact_mcp_urls(value, &resume.private_urls)
+                    .map_err(|message| fail(message.into()))?;
                 if !value
                     .get("isError")
                     .is_some_and(|is_error| is_error == &Value::Bool(true))
@@ -254,20 +256,16 @@ pub(crate) async fn execute_direct_mcp_call(
                         .or_else(|| value.get("structured_content"))
                         .ok_or_else(|| {
                             fail(
-                                node,
                                 format!(
                                     "MCP tool {tool_name} declared outputSchema but omitted structuredContent"
                                 ),
                             )
                         })?;
                     if let Err(error) = validator.validate(structured) {
-                        return Err(fail(
-                            node,
-                            format!(
-                                "MCP tool {tool_name} result failed output schema at {}: {error}",
-                                error.instance_path()
-                            ),
-                        ));
+                        return Err(fail(format!(
+                            "MCP tool {tool_name} result failed output schema at {}: {error}",
+                            error.instance_path()
+                        )));
                     }
                 }
                 consume_direct_mcp_continuation(
@@ -286,16 +284,17 @@ pub(crate) async fn execute_direct_mcp_call(
                         Some(value.clone()),
                     )?;
                 }
-                return Ok(DirectMcpCallOutcome::Complete(value));
+                return Ok(DirectMcpCallOutcome::Complete { value, private_url });
             }
             McpCallOutcome::InputRequired(required) => {
                 let requester = format!("{}/{}", session.server_id(), tool_name);
                 let elicitation = if required.input_requests.is_empty() {
-                    if !url_consent {
-                        request_state = required.request_state;
+                    // Consent is per question; the URL set is invocation-wide for result scrubbing.
+                    if !resume.url_consent {
+                        resume.request_state = required.request_state;
                         continue;
                     }
-                    McpElicitation::retry(&requester)
+                    McpElicitation::retry(&requester, &resume.private_urls)
                 } else {
                     let question_id = direct_mcp_question_id(
                         &node.id,
@@ -305,7 +304,9 @@ pub(crate) async fn execute_direct_mcp_call(
                         &invocation,
                         &required,
                     );
-                    match direct_mcp_elicitation(question_id, &requester, &required) {
+                    match direct_mcp_elicitation(question_id, &requester, &required)
+                        .and_then(|elicitation| elicitation.with_private_urls(&resume.private_urls))
+                    {
                         Ok(elicitation) => elicitation,
                         Err(_) => {
                             if let Some(operation_id) = &operation_id {
@@ -353,8 +354,10 @@ pub(crate) async fn execute_direct_mcp_call(
                         .step_err(&node.id)?;
                     return Ok(DirectMcpCallOutcome::NeedsUser(elicitation.question));
                 };
-                request_state = required.request_state;
-                input_responses = Some(elicitation.responses(answer, &node.id)?);
+                // A form continuation may follow URL consent without becoming a URL-consent prompt.
+                resume.url_consent = elicitation.question.mcp_urls.is_some();
+                resume.request_state = required.request_state;
+                resume.input_responses = Some(elicitation.responses(answer, &node.id)?);
             }
         }
     }
@@ -477,9 +480,7 @@ enum DirectResumeLookup {
     Resume {
         pending_key: String,
         question_id: String,
-        request_state: Option<String>,
-        input_responses: Option<BTreeMap<String, Value>>,
-        url_consent: bool,
+        input: McpResumeInput,
     },
 }
 fn decide_direct_mcp_continuation(
@@ -539,9 +540,7 @@ fn decide_direct_mcp_continuation(
     Ok(DirectResumeLookup::Resume {
         pending_key,
         question_id: question_id.to_string(),
-        request_state: input.request_state,
-        input_responses: input.input_responses,
-        url_consent: input.url_consent,
+        input,
     })
 }
 /// Finds a journaled continuation matching this exact remote call and
@@ -577,9 +576,7 @@ fn resume_direct_mcp_continuation(
         DirectResumeLookup::Resume {
             pending_key,
             question_id,
-            request_state,
-            input_responses,
-            url_consent,
+            input,
         } => {
             ctx.journal
                 .event(
@@ -591,11 +588,7 @@ fn resume_direct_mcp_continuation(
                     }),
                 )
                 .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            Ok(ContinuationDecision::Resume(McpResumeInput {
-                request_state,
-                input_responses,
-                url_consent,
-            }))
+            Ok(ContinuationDecision::Resume(input))
         }
     }
 }
@@ -612,11 +605,11 @@ fn fail_direct_url_continuation(
             node,
             operation_id,
             engine::OperationOutcome::Indeterminate {
-                reason: "MCP URL continuation failed".into(),
+                reason: engine::MCP_URL_CONTINUATION_FAILED.into(),
             },
         );
     }
-    StepError::failed(&node.id, "MCP URL continuation failed")
+    StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
 }
 
 fn direct_mcp_error_outcome(error: &McpError) -> engine::OperationOutcome {
@@ -971,9 +964,12 @@ mod tests {
             Ok(DirectResumeLookup::Resume {
                 pending_key,
                 question_id,
-                request_state,
-                input_responses,
-                ..
+                input:
+                    McpResumeInput {
+                        request_state,
+                        input_responses,
+                        ..
+                    },
             }) => {
                 assert_eq!(pending_key, key);
                 assert_eq!(question_id, "q-1");

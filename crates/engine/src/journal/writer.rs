@@ -818,8 +818,8 @@ impl JournalWriter {
         Ok(())
     }
 
-    /// Publish a pending MCP request. For URL-mode rounds the descriptor
-    /// carries only a reference; form-only rounds retain the journal format.
+    /// Publish a pending MCP request. A round with private URL context keeps
+    /// its continuation data in the sidecar, even when its question is a form.
     pub fn mcp_input_pending(
         &self,
         mut descriptor: Value,
@@ -831,12 +831,12 @@ impl JournalWriter {
             .and_then(Value::as_str)
             .ok_or(JournalError::InvalidPayload)?;
         let question = &elicitation.question;
-        let entry = if question.mcp_urls.is_some() {
+        let url_consent = question.mcp_urls.is_some();
+        let entry = if url_consent || !elicitation.private_urls.is_empty() {
             let (pin, value) = mcp_url_pending::encode(&PrivateMcpUrl::new(
                 pending_key,
                 descriptor.get("operation_id").and_then(Value::as_str),
-                question,
-                &elicitation.requests,
+                elicitation,
                 request_state,
             ))?;
             descriptor[mcp_url_pending::PIN] = Value::String(pin);
@@ -851,7 +851,7 @@ impl JournalWriter {
             None
         };
         descriptor["question_id"] = json!(question.id);
-        descriptor["url_consent"] = json!(entry.is_some());
+        descriptor["url_consent"] = json!(url_consent);
         self.durable_event_with_private_url("mcp_input_pending", descriptor, entry)
     }
 

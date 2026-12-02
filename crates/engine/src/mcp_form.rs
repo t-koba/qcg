@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use api::{FormSpec, McpUrlAction, McpUrlRequest};
 use contract::FieldType;
@@ -29,6 +29,7 @@ pub enum McpInputMode {
 pub struct McpElicitation {
     pub question: FormSpec,
     pub requests: Vec<(String, McpInputMode)>,
+    pub(crate) private_urls: BTreeSet<String>,
 }
 
 impl McpElicitation {
@@ -42,6 +43,7 @@ impl McpElicitation {
             title: format!("MCP tool `{requester}` requires input"),
             ..Default::default()
         };
+        let mut private_urls = BTreeSet::new();
         let mut bindings = Vec::with_capacity(requests.len());
         for (index, (request_id, request)) in requests.iter().copied().enumerate() {
             let mode = mcp_input_mode(requester, request_id, request)?;
@@ -68,8 +70,16 @@ impl McpElicitation {
                                 "MCP URL elicitation requires a message",
                             )
                         })?;
-                    let url = params.get("url").and_then(Value::as_str).and_then(navigation_url)
-                        .ok_or_else(|| StepError::failed("mcp.elicitation", "MCP URL elicitation requires a valid HTTPS URL without credentials"))?;
+                    let raw = params.get("url").and_then(Value::as_str);
+                    let url = raw.and_then(navigation_url).ok_or_else(|| {
+                        StepError::failed(
+                            "mcp.elicitation",
+                            "MCP URL elicitation requires a valid HTTPS URL without credentials",
+                        )
+                    })?;
+                    // Retain the exact server spelling as well as the validated UI URL.
+                    private_urls.insert(raw.expect("validated URL").to_owned());
+                    private_urls.insert(url.to_string());
                     question
                         .mcp_urls
                         .get_or_insert_with(Vec::new)
@@ -92,10 +102,11 @@ impl McpElicitation {
         Ok(Self {
             question,
             requests: bindings,
+            private_urls,
         })
     }
 
-    pub fn retry(requester: &str) -> Self {
+    pub fn retry(requester: &str, private_urls: &BTreeSet<String>) -> Self {
         // A still-pending URL flow may resume without requestState. The empty
         // question still requires an explicit user submission, so consent is
         // neither duplicated nor bypassed.
@@ -109,7 +120,24 @@ impl McpElicitation {
                 ..Default::default()
             },
             requests: Vec::new(),
+            private_urls: private_urls.clone(),
         }
+    }
+
+    pub fn with_private_urls(mut self, prior: &BTreeSet<String>) -> Result<Self, StepError> {
+        self.private_urls.extend(prior.iter().cloned());
+        if self.question.mcp_urls.is_none() && !prior.is_empty() {
+            // A later form remains public and needs no URL consent. Its message
+            // and schema may themselves echo a link from a previous round.
+            let unsafe_form = |_| StepError::failed("mcp.elicitation", MCP_URL_CONTINUATION_FAILED);
+            let form = serde_json::to_value(&self.question).map_err(unsafe_form)?;
+            self.question =
+                serde_json::from_value(redact_mcp_urls(form, prior).map_err(|_| {
+                    StepError::failed("mcp.elicitation", MCP_URL_CONTINUATION_FAILED)
+                })?)
+                .map_err(unsafe_form)?;
+        }
+        Ok(self)
     }
 
     pub fn supplied_answer<'a>(&self, answers: &'a BTreeMap<String, Value>) -> Option<&'a Value> {
@@ -261,10 +289,84 @@ fn input_responses(
         .collect()
 }
 
+#[derive(Default, PartialEq)]
 pub struct McpResumeInput {
     pub request_state: Option<String>,
     pub input_responses: Option<BTreeMap<String, Value>>,
     pub url_consent: bool,
+    pub private_urls: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for McpResumeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpResumeInput").finish_non_exhaustive()
+    }
+}
+
+pub const MCP_URL_CONTINUATION_FAILED: &str = "MCP URL continuation failed";
+
+/// Remove exact known links from JSON strings and keys. This does not detect
+/// alternate encodings or unrelated secrets. Never return a partially scrubbed
+/// value: two keys that redact to the same name make the whole result unsafe.
+pub fn redact_mcp_urls(mut value: Value, urls: &BTreeSet<String>) -> Result<Value, &'static str> {
+    fn redact(text: &mut String, urls: &BTreeSet<String>) -> Result<(), &'static str> {
+        let mut output = String::new();
+        let mut end = 0;
+        // All validated HTTPS links start with one of these two characters.
+        // Visit every possible start so even overlapping links are covered.
+        for (start, _) in text.match_indices(['h', 'H']) {
+            let Some(len) = urls
+                .iter()
+                .filter(|url| text[start..].starts_with(url.as_str()))
+                .map(String::len)
+                .max()
+            else {
+                continue;
+            };
+            if start >= end {
+                output.push_str(&text[end..start]);
+                output.push_str("[redacted]");
+            }
+            end = end.max(start + len);
+        }
+        if end == 0 {
+            return Ok(());
+        }
+        output.push_str(&text[end..]);
+        // Even a replacement could assemble a known link across its boundary.
+        if urls.iter().any(|url| output.contains(url)) {
+            return Err(MCP_URL_CONTINUATION_FAILED);
+        }
+        *text = output;
+        Ok(())
+    }
+
+    fn visit(value: &mut Value, urls: &BTreeSet<String>) -> Result<(), &'static str> {
+        match value {
+            Value::String(text) => redact(text, urls)?,
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, urls)?;
+                }
+            }
+            Value::Object(object) => {
+                for (mut key, mut value) in std::mem::take(object) {
+                    redact(&mut key, urls)?;
+                    visit(&mut value, urls)?;
+                    if object.insert(key, value).is_some() {
+                        return Err(MCP_URL_CONTINUATION_FAILED);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    if !urls.is_empty() {
+        visit(&mut value, urls)?;
+    }
+    Ok(value)
 }
 
 pub fn mcp_resume_input(
@@ -279,9 +381,8 @@ pub fn mcp_resume_input(
         .get("url_consent")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if (url_consent && !is_mcp_url_question_id(question_id))
-        || (!url_consent && crate::mcp_url_pending::descriptor_pin(pending).is_some())
-    {
+    let pinned = pending.get(crate::mcp_url_pending::PIN).is_some();
+    if url_consent && (!is_mcp_url_question_id(question_id) || !pinned) {
         return Err("MCP continuation has an invalid consent binding".into());
     }
     let answer =
@@ -304,9 +405,9 @@ pub fn mcp_resume_input(
             "MCP continuation `{pending_key}` was already resumed for question `{question_id}`; the remote result is indeterminate after interruption"
         ));
     }
-    let (request_state, requests) = if url_consent {
+    let (request_state, requests, private_urls) = if pinned {
         let private = crate::mcp_url_pending::load(metadata, pending_key, pending, question_id)?;
-        (private.request_state, private.requests)
+        (private.request_state, private.requests, private.urls)
     } else {
         let request_state = pending
             .get("request_state")
@@ -331,7 +432,7 @@ pub fn mcp_resume_input(
             serde_json::from_value(stored.clone())
                 .map_err(|_| "stored MCP continuation has invalid input requests")?
         };
-        (request_state, requests)
+        (request_state, requests, BTreeSet::new())
     };
     if !url_consent
         && requests
@@ -349,6 +450,7 @@ pub fn mcp_resume_input(
         request_state,
         input_responses,
         url_consent,
+        private_urls,
     }))
 }
 
@@ -440,7 +542,11 @@ mod tests {
             (&"a-form".into(), &form_request),
             (&"b-url".into(), &url_request),
         ];
-        let elicitation = McpElicitation::new("q".into(), "mock/tool", &requests).unwrap();
+        let prior = "https://example.test/earlier-round";
+        let elicitation = McpElicitation::new("q".into(), "mock/tool", &requests)
+            .unwrap()
+            .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+            .unwrap();
         let urls = elicitation.question.mcp_urls.as_ref().unwrap();
         assert_eq!(
             urls.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
@@ -500,6 +606,10 @@ mod tests {
         let resume = resume(&state, &BTreeMap::new()).unwrap().unwrap();
         assert_eq!(resume.request_state.as_deref(), Some("opaque"));
         assert_eq!(
+            resume.private_urls,
+            BTreeSet::from([prior.to_owned(), urls[0].url.clone()])
+        );
+        assert_eq!(
             resume.input_responses,
             Some(elicitation.responses(&answer, "node").unwrap())
         );
@@ -511,7 +621,8 @@ mod tests {
     fn mcp_url_retry_resumes_without_request_state_with_explicit_consent() {
         // `requestState` is optional per the 2026-07-28 MRTR specification:
         // a manual retry must not reject a missing state.
-        let retry = McpElicitation::retry("mock/tool");
+        let private_urls = BTreeSet::from(["https://example.test/retry".to_string()]);
+        let retry = McpElicitation::retry("mock/tool", &private_urls);
         let urls = retry.question.mcp_urls.as_ref().unwrap();
         assert!(urls.is_empty());
         assert!(retry.requests.is_empty());
@@ -554,6 +665,7 @@ mod tests {
         assert_eq!(input.request_state, None);
         assert_eq!(input.input_responses, Some(BTreeMap::new()));
         assert!(input.url_consent);
+        assert_eq!(input.private_urls, private_urls);
         journal
             .event(
                 "mcp_continuation_resumed",
@@ -568,6 +680,28 @@ mod tests {
         );
         drop(journal);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mcp_url_redaction_covers_overlaps_nested_keys_and_values_and_rejects_collisions() {
+        let first = "https://example.test/https://other.test";
+        let second = "https://other.test/end";
+        let urls = BTreeSet::from([first.into(), second.into()]);
+        let result =
+            json!([{"prefix key": { (second): format!("☃ {first}/end twice {second}") }}, 5]);
+        assert_eq!(
+            redact_mcp_urls(result, &urls).unwrap(),
+            json!([{"prefix key":{"[redacted]":"☃ [redacted] twice [redacted]"}}, 5]),
+        );
+        assert_eq!(
+            redact_mcp_urls(
+                json!({(first): "private value", (second): "other value"}),
+                &urls
+            ),
+            Err(MCP_URL_CONTINUATION_FAILED),
+        );
+        let clean = json!({"done": true, "nested": ["another link https://unrelated.test", null]});
+        assert_eq!(redact_mcp_urls(clean.clone(), &urls), Ok(clean));
     }
 
     fn pending_url_journal(

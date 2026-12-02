@@ -277,9 +277,7 @@ pub(crate) async fn execute_mcp_tool(
     args: Value,
     call_id: &str,
 ) -> Result<AgentToolOutcome, StepError> {
-    let mut input_responses = None;
-    let mut request_state: Option<String> = None;
-    let mut url_consent = false;
+    let mut resume = McpResumeInput::default();
     // The alias-to-server mapping is resolved per execution; binding the
     // server into the key keeps a re-resolved alias from resuming a foreign
     // continuation. An undeclared alias fails here, never with a placeholder
@@ -326,9 +324,7 @@ pub(crate) async fn execute_mcp_tool(
             }
             check_resumed_mcp_destinations(&pending_key, pending, &args)
                 .map_err(|message| StepError::failed(&node.id, message))?;
-            request_state = input.request_state;
-            input_responses = input.input_responses;
-            url_consent = input.url_consent;
+            resume = input;
         }
     }
     // Fresh invocations retire superseded pendings for the same node and
@@ -340,7 +336,7 @@ pub(crate) async fn execute_mcp_tool(
     // would misread its own Started record as a refusal (E07). The resumed
     // continuation key already binds node, server, alias, call id, and
     // arguments, so a foreign resume cannot reach this path.
-    let fresh = request_state.is_none() && input_responses.is_none();
+    let fresh = resume.request_state.is_none() && resume.input_responses.is_none();
     // Journal recovery may re-enter as a fresh call when the private payload
     // is missing or invalid. Refuse placeholders before the guard can start
     // (or overwrite) an operation. Only a succeeded fresh invocation may
@@ -410,22 +406,19 @@ pub(crate) async fn execute_mcp_tool(
                 node,
                 alias,
                 args.clone(),
-                McpResumeInput {
-                    request_state: request_state.take(),
-                    input_responses: input_responses.take(),
-                    url_consent,
-                },
+                &mut resume,
                 &ctx.run.cancellation,
             )
             .await;
         let outcome = match call_result {
             Ok(outcome) => outcome,
             Err(error) => {
-                let error = if url_consent && !matches!(error, StepError::Cancelled) {
-                    StepError::failed(&node.id, "MCP URL continuation failed")
-                } else {
-                    error
-                };
+                let error =
+                    if !resume.private_urls.is_empty() && !matches!(error, StepError::Cancelled) {
+                        StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
+                    } else {
+                        error
+                    };
                 // Transport failures may have applied remote effects:
                 // indeterminate, never clean. Cancellation finishes
                 // nothing and propagates without a completion record.
@@ -461,15 +454,18 @@ pub(crate) async fn execute_mcp_tool(
             McpCallOutcome::InputRequired(required) => {
                 let requester = format!("{server}/{}", mcp.remote_name_for(alias).unwrap_or(alias));
                 let elicitation = if required.input_requests.is_empty() {
-                    if !url_consent {
-                        request_state = required.request_state;
+                    // Consent is per question; the URL set is invocation-wide for result scrubbing.
+                    if !resume.url_consent {
+                        resume.request_state = required.request_state;
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    McpElicitation::retry(&requester)
+                    McpElicitation::retry(&requester, &resume.private_urls)
                 } else {
                     let question_id = mcp_question_id(&node.id, alias, call_id, &args, &required)?;
-                    match mcp_elicitation(question_id, &requester, &required) {
+                    match mcp_elicitation(question_id, &requester, &required)
+                        .and_then(|elicitation| elicitation.with_private_urls(&resume.private_urls))
+                    {
                         Ok(elicitation) => elicitation,
                         Err(_) => {
                             if let Some(operation_id) = &operation_id {
@@ -534,8 +530,10 @@ pub(crate) async fn execute_mcp_tool(
                         .step_err(&node.id)?;
                     return Ok(AgentToolOutcome::NeedsUser(elicitation.question));
                 };
-                request_state = required.request_state;
-                input_responses = Some(elicitation.responses(answer, &node.id)?);
+                // A form continuation may follow URL consent without becoming a URL-consent prompt.
+                resume.url_consent = elicitation.question.mcp_urls.is_some();
+                resume.request_state = required.request_state;
+                resume.input_responses = Some(elicitation.responses(answer, &node.id)?);
             }
         }
     }
@@ -693,49 +691,14 @@ enum ContinuationDecision {
 /// folded state alone, without touching the journal, so the full decision
 /// matrix is unit-testable without a step harness.
 /// Debug is redacting (E09h): input responses may carry user answers.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum AgentResumeLookup {
     Absent,
     Resume {
         pending_key: String,
         question_id: String,
-        request_state: Option<String>,
-        input_responses: Option<BTreeMap<String, Value>>,
-        url_consent: bool,
+        input: McpResumeInput,
     },
-}
-
-impl std::fmt::Debug for AgentResumeLookup {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Absent => formatter.write_str("Absent"),
-            Self::Resume {
-                pending_key,
-                question_id,
-                request_state,
-                input_responses,
-                ..
-            } => {
-                use sha2::Digest as _;
-                // Display-only hash (E07): never an identity key, so the
-                // infallible-practice marker cannot alias a pending key.
-                // The marker name differs from the identity-failure markers
-                // on purpose, so even theoretical failures hash into a
-                // disjoint bucket.
-                let digest = hex::encode(sha2::Sha256::digest(
-                    serde_json::to_vec(input_responses)
-                        .unwrap_or_else(|_| Vec::from(b"{\"display_serialization_failed\":true}")),
-                ));
-                formatter
-                    .debug_struct("Resume")
-                    .field("pending_key", pending_key)
-                    .field("question_id", question_id)
-                    .field("request_state", &request_state.as_ref().map(|_| "[STATE]"))
-                    .field("input_responses_sha256", &digest)
-                    .finish()
-            }
-        }
-    }
 }
 
 fn decide_agent_mcp_continuation(
@@ -799,9 +762,7 @@ fn decide_agent_mcp_continuation(
     Ok(AgentResumeLookup::Resume {
         pending_key,
         question_id: question_id.to_string(),
-        request_state: input.request_state,
-        input_responses: input.input_responses,
-        url_consent: input.url_consent,
+        input,
     })
 }
 
@@ -827,9 +788,7 @@ fn resume_agent_mcp_continuation(
     let AgentResumeLookup::Resume {
         pending_key,
         question_id,
-        request_state,
-        input_responses,
-        url_consent,
+        input,
     } = lookup
     else {
         return Ok(ContinuationDecision::Fresh);
@@ -846,11 +805,7 @@ fn resume_agent_mcp_continuation(
             }),
         )
         .step_err(&node.id)?;
-    Ok(ContinuationDecision::Resume(McpResumeInput {
-        request_state,
-        input_responses,
-        url_consent,
-    }))
+    Ok(ContinuationDecision::Resume(input))
 }
 
 #[cfg(test)]
@@ -1009,7 +964,10 @@ mod tests {
         ]);
         match decide(&state, &both, "node", "server", "alias", &args, "call-1") {
             Ok(AgentResumeLookup::Resume {
-                input_responses, ..
+                input: McpResumeInput {
+                    input_responses, ..
+                },
+                ..
             }) => {
                 assert_eq!(
                     input_responses
@@ -1043,9 +1001,12 @@ mod tests {
             Ok(AgentResumeLookup::Resume {
                 pending_key,
                 question_id,
-                request_state,
-                input_responses,
-                ..
+                input:
+                    McpResumeInput {
+                        request_state,
+                        input_responses,
+                        ..
+                    },
             }) => {
                 assert_eq!(pending_key, key);
                 assert_eq!(question_id, "q-1");
