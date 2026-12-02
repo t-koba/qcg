@@ -81,6 +81,8 @@ pub fn ip_is_denied_when_opted_in(ip: &IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local (RFC 3879)
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] == 0x2001 && s[1] == 0x0db8)
+                // The deprecated ORCHIDv1 allocation is not globally reachable.
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
                 // IANA non-global special ranges (Globally Reachable=False):
                 // local-use translation, discard-only, dummy, benchmarking,
                 // documentation, and SRv6 SIDs. No blanket 2001::/23 deny:
@@ -92,6 +94,26 @@ pub fn ip_is_denied_when_opted_in(ip: &IpAddr) -> bool {
                 || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
                 || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
                 || s[0] == 0x5f00
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ip_is_denied_when_opted_in;
+    use std::net::IpAddr;
+
+    fn ip(address: &str) -> IpAddr {
+        address.parse().expect("valid IP address")
+    }
+
+    #[test]
+    fn deprecated_orchid_v1_is_denied_without_blocking_global_orchid_v2() {
+        for address in ["2001:10::1", "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff"] {
+            assert!(ip_is_denied_when_opted_in(&ip(address)), "{address}");
+        }
+        for address in ["2001:1::1", "2001:3::1", "2001:20::1"] {
+            assert!(!ip_is_denied_when_opted_in(&ip(address)), "{address}");
         }
     }
 }

@@ -16,7 +16,7 @@ fn runtime(url: &str, opt_in: &str) -> McpRuntime {
         auth = "oauth"
         oauth_store = "memory"
         url = "{url}"
-        allowed_hosts = ["localhost", "127.0.0.1", "[::ffff:7f00:1]"]
+        allowed_hosts = ["localhost", "127.0.0.1", "[::ffff:7f00:1]", "[2001:10::1]"]
         timeout_seconds = 2
         {opt_in}
         "#
@@ -100,6 +100,7 @@ async fn mcp_egress_blocks_dns_and_literals_in_regular_and_oauth_clients() {
         "https://localhost/mcp",
         "https://0x7f000001/mcp",
         "https://[::ffff:127.0.0.1]/mcp",
+        "https://[2001:10::1]/mcp",
     ] {
         let message =
             serde_json::from_value(serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"ping"}))

@@ -88,7 +88,8 @@ mod tests {
                 0 => Ok(public.to_vec()),
                 // The same name now has a mixed A/AAAA response. No addresses may escape.
                 1 => Ok(vec![public[0], "[fe80::1]:0".parse().unwrap()]),
-                2 => Err(io::Error::new(io::ErrorKind::TimedOut, "DNS failed")),
+                2 => Ok(vec!["[2001:10::1]:0".parse().unwrap()]),
+                3 => Err(io::Error::new(io::ErrorKind::TimedOut, "DNS failed")),
                 _ => Ok(vec![]),
             };
             std::future::ready(answer)
@@ -97,6 +98,7 @@ mod tests {
         assert_eq!(resolve().await.unwrap().collect::<Vec<_>>(), public);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         for kind in [
+            io::ErrorKind::PermissionDenied,
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::TimedOut,
             io::ErrorKind::NotFound,
