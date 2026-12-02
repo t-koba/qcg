@@ -1,6 +1,8 @@
 #[cfg(feature = "mcp-oauth")]
 use crate::bounded_http::BoundedHttpClient;
 #[cfg(feature = "mcp-oauth")]
+use crate::http_egress::{check_ip_literal, client_builder};
+#[cfg(feature = "mcp-oauth")]
 use async_trait::async_trait;
 #[cfg(feature = "mcp-oauth")]
 use reqwest::redirect::Policy;
@@ -261,11 +263,21 @@ pub(crate) struct AllowedOAuthHttpClient {
     stop_client: reqwest::Client,
     allowed_hosts: BTreeSet<String>,
     max_response_bytes: usize,
+    deny_private_ips: bool,
 }
 
 #[cfg(feature = "mcp-oauth")]
 impl AllowedOAuthHttpClient {
     pub(crate) fn new(profile: &McpProfile) -> Result<Self, McpError> {
+        Self::with_builder(profile, || {
+            client_builder(profile.spec.timeout_seconds, profile.spec.deny_private_ips)
+        })
+    }
+
+    fn with_builder(
+        profile: &McpProfile,
+        builder: impl Fn() -> reqwest::ClientBuilder,
+    ) -> Result<Self, McpError> {
         let allowed_hosts = profile
             .spec
             .allowed_hosts
@@ -273,8 +285,8 @@ impl AllowedOAuthHttpClient {
             .cloned()
             .collect::<BTreeSet<_>>();
         let redirect_hosts = allowed_hosts.clone();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(profile.spec.timeout_seconds))
+        let deny_private_ips = profile.spec.deny_private_ips;
+        let client = builder()
             .redirect(Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 5 {
                     return attempt.stop();
@@ -289,6 +301,9 @@ impl AllowedOAuthHttpClient {
                                 .last()
                                 .is_some_and(|url| url.scheme() == attempt.url().scheme()) =>
                     {
+                        if deny_private_ips && let Err(error) = check_ip_literal(attempt.url()) {
+                            return attempt.error(error);
+                        }
                         attempt.follow()
                     }
                     _ => attempt.stop(),
@@ -296,8 +311,7 @@ impl AllowedOAuthHttpClient {
             }))
             .build()
             .map_err(|error| McpError::Configuration(error.to_string()))?;
-        let stop_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(profile.spec.timeout_seconds))
+        let stop_client = builder()
             .redirect(Policy::none())
             .build()
             .map_err(|error| McpError::Configuration(error.to_string()))?;
@@ -306,7 +320,53 @@ impl AllowedOAuthHttpClient {
             stop_client,
             allowed_hosts,
             max_response_bytes: profile.spec.max_response_bytes,
+            deny_private_ips,
         })
+    }
+
+    async fn execute_request(
+        &self,
+        request: oauth2::HttpRequest,
+        redirect_policy: OAuthHttpRedirectPolicy,
+        timeout: Option<Duration>,
+    ) -> Result<oauth2::HttpResponse, rmcp::transport::auth::OAuthHttpClientError> {
+        let url = Url::parse(&request.uri().to_string())?;
+        validate_oauth_operation_url(&url)?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| "OAuth request URL omitted a host".to_string())?;
+        if !self.allowed_hosts.contains(host) {
+            return Err(format!("OAuth request host `{host}` is not allowed").into());
+        }
+        if !is_secure_remote_url(&url) {
+            return Err("OAuth request URL must use HTTPS, or HTTP on loopback".into());
+        }
+        if self.deny_private_ips {
+            check_ip_literal(&url)?;
+        }
+        let mut request = reqwest::Request::try_from(request)?;
+        if let Some(timeout) = timeout {
+            *request.timeout_mut() = Some(timeout);
+        }
+        let stop = redirect_policy == OAuthHttpRedirectPolicy::Stop;
+        let client = if stop {
+            &self.stop_client
+        } else {
+            &self.client
+        };
+        let response = client.execute(request).await?;
+        validate_oauth_operation_url(response.url())?;
+        if !stop {
+            if let Some(host) = response.url().host_str()
+                && !self.allowed_hosts.contains(host)
+            {
+                return Err(format!("OAuth redirect host `{host}` is not allowed").into());
+            }
+            if !is_secure_remote_url(response.url()) {
+                return Err("OAuth redirect URL must use HTTPS, or HTTP on loopback".into());
+            }
+        }
+        bounded_oauth_response(response, self.max_response_bytes).await
     }
 }
 
@@ -320,40 +380,8 @@ impl OAuthHttpClient for AllowedOAuthHttpClient {
                 timeout,
                 ..
             } = operation;
-            let url = Url::parse(&request.uri().to_string())?;
-            validate_oauth_operation_url(&url)?;
-            let host = url
-                .host_str()
-                .ok_or_else(|| "OAuth request URL omitted a host".to_string())?;
-            if !self.allowed_hosts.contains(host) {
-                return Err(format!("OAuth request host `{host}` is not allowed").into());
-            }
-            if !is_secure_remote_url(&url) {
-                return Err("OAuth request URL must use HTTPS, or HTTP on loopback".into());
-            }
-            let mut request = reqwest::Request::try_from(request)?;
-            if redirect_policy == OAuthHttpRedirectPolicy::Stop {
-                if let Some(timeout) = timeout {
-                    *request.timeout_mut() = Some(timeout);
-                }
-                let response = self.stop_client.execute(request).await?;
-                validate_oauth_operation_url(response.url())?;
-                return bounded_oauth_response(response, self.max_response_bytes).await;
-            }
-            if let Some(timeout) = timeout {
-                *request.timeout_mut() = Some(timeout);
-            }
-            let response = self.client.execute(request).await?;
-            validate_oauth_operation_url(response.url())?;
-            if let Some(host) = response.url().host_str()
-                && !self.allowed_hosts.contains(host)
-            {
-                return Err(format!("OAuth redirect host `{host}` is not allowed").into());
-            }
-            if !is_secure_remote_url(response.url()) {
-                return Err("OAuth redirect URL must use HTTPS, or HTTP on loopback".into());
-            }
-            bounded_oauth_response(response, self.max_response_bytes).await
+            self.execute_request(request, redirect_policy, timeout)
+                .await
         })
     }
 }
@@ -382,3 +410,6 @@ async fn bounded_oauth_response(
     }
     Ok(builder.body(body)?)
 }
+
+#[cfg(all(test, feature = "mcp-oauth"))]
+mod egress_tests;

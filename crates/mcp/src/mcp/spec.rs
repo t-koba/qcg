@@ -58,6 +58,9 @@ pub struct McpServerSpec {
     /// Allows credential-free HTTP to a literal private IP for a regular remote row.
     #[serde(default)]
     pub allow_plaintext_private_http: bool,
+    /// Require globally reachable IPs for qcg-originated HTTP and OAuth requests.
+    #[serde(default)]
+    pub deny_private_ips: bool,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
@@ -135,6 +138,7 @@ impl std::fmt::Debug for McpServerSpec {
                 "allow_plaintext_private_http",
                 &self.allow_plaintext_private_http,
             )
+            .field("deny_private_ips", &self.deny_private_ips)
             .field("command_bin", &self.command.first())
             .field("command_arg_count", &self.command.len().saturating_sub(1))
             .field("env", &self.env.keys().collect::<Vec<_>>())
@@ -190,6 +194,14 @@ impl McpServerSpec {
                 "MCP server id `{}` must contain only lowercase ASCII letters, digits, `.`, `_`, or `-`",
                 self.id
             ));
+        }
+        if self.deny_private_ips {
+            if self.origin != McpSpecOrigin::OperatorRegistry {
+                return Err("deny_private_ips requires an operator-configured MCP profile".into());
+            }
+            if self.transport != McpTransport::StreamableHttp {
+                return Err("deny_private_ips requires streamable_http transport".into());
+            }
         }
         // Reject credential configuration before general field checks can report its values.
         let opted_in_url = if self.allow_plaintext_private_http {

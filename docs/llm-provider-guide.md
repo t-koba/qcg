@@ -614,6 +614,20 @@ brackets for IPv6 literals). It is also the redirect allowlist for the OAuth
 HTTP client. The contract must list every one of these hosts in
 `[permissions].network`; the registry never grants that permission by itself.
 
+Set `deny_private_ips = true` on a Streamable HTTP profile (regular or public)
+to block qcg from connecting to non-global addresses. It defaults to `false`.
+When enabled, qcg rejects non-global IP literals, failed or empty resolution,
+and any DNS answer containing a non-global IPv4 or IPv6 address. It connects
+using only that hop's checked addresses without changing the hostname used
+for HTTP or TLS. The setting applies to the MCP session and qcg's OAuth
+requests, including each permitted OAuth redirect; ordinary MCP requests
+still do not follow redirects. It disables HTTP proxies and connection reuse
+for the profile so neither can bypass the address check. Leave it off for a
+profile that intentionally connects to a private or loopback endpoint, even
+if that endpoint otherwise passes the HTTPS/plaintext and hostname rules.
+Generator contracts and tool arguments cannot override the setting. It does
+not govern browser navigation during OAuth or server-side fetches.
+
 `allowed_destinations` is the separate operator ceiling for server-side fetch:
 whole-value absolute HTTP(S), protocol-relative `//host/path`, and schemeless
 hostname/IP targets contribute their canonical host. Ambiguous values in known

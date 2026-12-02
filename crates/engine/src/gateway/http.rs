@@ -1,5 +1,5 @@
 use contract::Permissions;
-use policy::credential_like_name;
+use policy::{credential_like_name, ip_is_denied_when_opted_in, ip_literal};
 use reqwest::{Client, Method, redirect::Policy};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -37,92 +37,6 @@ impl std::fmt::Debug for HttpGateway {
             .field("redirect_limit", &self.redirect_limit)
             .field("stub_resolver", &self.stub_resolver.is_some())
             .finish_non_exhaustive()
-    }
-}
-
-/// A non-globally-reachable address is denied when the opt-in is on.
-/// Stable-only octet/segment matching (no nightly `is_global`): loopback,
-/// private, link-local, shared, documentation, benchmark, discard-only,
-/// dummy, local-use translation, SRv6 SIDs, multicast, unspecified,
-/// broadcast, and reserved ranges are all denied; only public unicast
-/// passes. Fail-closed: any unrecognized special range added later
-/// should extend this list.
-pub fn ip_is_denied_when_opted_in(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 0
-                || o[0] == 10
-                || o[0] == 127
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 198 && (18..=19).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || o[0] >= 224
-        }
-        IpAddr::V6(v6) => {
-            // IPv4-embedded (`::ffff:10.0.0.1` mapped and `::10.0.0.5`
-            // compat) must face the same deny set as plain IPv4: an
-            // attacker literal or AAAA must not slip the V6 branch.
-            // `to_ipv4` covers both forms; `::1 -> 0.0.0.1` and
-            // `:: -> 0.0.0.0` stay denied via the V4 table.
-            if let Some(mapped) = v6.to_ipv4() {
-                return ip_is_denied_when_opted_in(&IpAddr::V4(mapped));
-            }
-            let s = v6.segments();
-            // Transition mechanisms embed an IPv4 address outside
-            // `to_ipv4` (6to4 `2002:V4::/48`, Teredo `2001::/32` with
-            // bit-flipped client, well-known NAT64 `64:ff9b::/96`).
-            // Unwrap-then-V4-table keeps public embeddings usable while
-            // a private embedding faces the same deny set as plain IPv4.
-            // Only the well-known NAT64 /96 is unwrapped; RFC 6052
-            // network-specific prefixes need explicit configuration.
-            if s[0] == 0x2002 {
-                let embedded = std::net::Ipv4Addr::new(
-                    (s[1] >> 8) as u8,
-                    (s[1] & 0xff) as u8,
-                    (s[2] >> 8) as u8,
-                    (s[2] & 0xff) as u8,
-                );
-                return ip_is_denied_when_opted_in(&IpAddr::V4(embedded));
-            }
-            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
-            {
-                let o = v6.octets();
-                let embedded = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
-                return ip_is_denied_when_opted_in(&IpAddr::V4(embedded));
-            }
-            if s[0] == 0x2001 && s[1] == 0x0000 {
-                let o = v6.octets();
-                let server = std::net::Ipv4Addr::new(o[4], o[5], o[6], o[7]);
-                let client =
-                    std::net::Ipv4Addr::new(o[12] ^ 0xff, o[13] ^ 0xff, o[14] ^ 0xff, o[15] ^ 0xff);
-                return ip_is_denied_when_opted_in(&IpAddr::V4(server))
-                    || ip_is_denied_when_opted_in(&IpAddr::V4(client));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-                // IANA non-global special ranges (Globally Reachable=False):
-                // local-use translation, discard-only, dummy, benchmarking,
-                // documentation, and SRv6 SIDs. No blanket 2001::/23 deny:
-                // global exceptions like 2001:1::1 and 2001:3::/32 stay
-                // reachable below.
-                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
-                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
-                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0x0001)
-                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
-                || (s[0] == 0x3fff && (s[1] & 0xf000) == 0)
-                || s[0] == 0x5f00
-        }
     }
 }
 
@@ -191,18 +105,10 @@ impl HttpGateway {
         self.permissions.network_deny_private_ips
     }
 
-    /// Resolve ALL addresses for `host`. IP literals short-circuit with
-    /// no DNS; otherwise the stub (tests) or `lookup_host` (production).
+    /// Resolve ALL addresses for a DNS name using the stub (tests) or
+    /// `lookup_host` (production).
     /// Single resolution per call: the caller pins this exact set.
     async fn resolve_all(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, GatewayError> {
-        // Callers pass `host_str`, which brackets IPv6 literals.
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        if let Ok(literal) = bare.parse::<IpAddr>() {
-            return Ok(vec![literal]);
-        }
         if let Some(stub) = &self.stub_resolver {
             let stub = Arc::clone(stub);
             let owned = host.to_string();
@@ -241,18 +147,11 @@ impl HttpGateway {
         })?;
         let host = parsed.host_str().unwrap_or_default().to_string();
         let port = parsed.port_or_known_default().unwrap_or(443);
-        // `host_str` brackets IPv6 literals (`[::1]` never parses as
-        // `IpAddr`), so match the parsed host: literals deny-or-pin with
-        // no DNS, and only real names reach the resolver.
-        if let Some(literal) = parsed.host().and_then(|host| match host {
-            url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
-            url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
-            _ => None,
-        }) {
-            if ip_is_denied_when_opted_in(&literal) {
+        if let Some(ip) = ip_literal(&parsed) {
+            if ip_is_denied_when_opted_in(&ip) {
                 return Err(GatewayError::NetworkIpDenied {
                     host,
-                    ip: literal.to_string(),
+                    ip: ip.to_string(),
                 });
             }
             return Ok(None);
@@ -1419,6 +1318,7 @@ mod tests {
             "::1",
             "fc00::1",
             "fe80::1",
+            "fec0::1",
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
             "::10.0.0.5",

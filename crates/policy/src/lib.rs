@@ -27,6 +27,7 @@ pub use host_cgroup::{
 pub mod credential;
 pub mod destination_decider;
 pub mod host;
+mod ip;
 pub mod limits;
 pub mod params;
 pub mod path;
@@ -53,6 +54,7 @@ pub use destination_decider::{
     decider_request_json, decider_verdict_allows, effective_decider_timeout_seconds,
 };
 pub use host::validate_host;
+pub use ip::{ip_is_denied_when_opted_in, ip_literal};
 pub use limits::{
     DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS, DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES,
     DEFAULT_GC_INTERVAL_SECS, DEFAULT_GC_KEEP, DEFAULT_GC_KEEP_FAILED,

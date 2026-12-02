@@ -1,5 +1,6 @@
 mod bounded_http;
 mod bounded_stdio;
+mod http_egress;
 mod mcp;
 
 pub use mcp::*;
@@ -17,6 +18,7 @@ mod tests {
             lifecycle: McpLifecycle::Initialize,
             url: Some("https://agent.tinyfish.ai/mcp".into()),
             allow_plaintext_private_http: false,
+            deny_private_ips: false,
             command: vec![],
             env: BTreeMap::new(),
             env_from: BTreeMap::new(),
@@ -40,6 +42,26 @@ mod tests {
             oauth_state_ttl_seconds: default_oauth_state_ttl_seconds(),
             task_poll_interval_ms: default_task_poll_interval_ms(),
         }
+    }
+
+    #[test]
+    fn mcp_egress_is_operator_profile_policy() {
+        let spec = r#"
+            id = "test"
+            url = "https://example.com/mcp"
+            allowed_hosts = ["example.com"]
+        "#;
+        let default: McpServerSpec = toml::from_str(spec).unwrap();
+        assert!(!default.deny_private_ips);
+        let opted_in: McpServerSpec =
+            toml::from_str(&format!("{spec}\ndeny_private_ips = true")).unwrap();
+        assert!(
+            McpRuntime::from_specs(vec![opted_in.clone()])
+                .unwrap_err()
+                .contains("operator-configured")
+        );
+        let runtime = McpRuntime::from_config(Some(vec![]), vec![opted_in]).unwrap();
+        assert!(runtime.resolve("test").unwrap().spec.deny_private_ips);
     }
 
     #[cfg(unix)]
@@ -1007,6 +1029,7 @@ mod tests {
             lifecycle: McpLifecycle::Initialize,
             url: None,
             allow_plaintext_private_http: false,
+            deny_private_ips: false,
             command: vec!["demo-server".into(), "--stdio".into()],
             env: BTreeMap::new(),
             env_from: BTreeMap::new(),

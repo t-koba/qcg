@@ -231,6 +231,7 @@ fn spec_with_lifecycle(id: &str, url: &str, lifecycle: mcp::McpLifecycle) -> Mcp
         lifecycle,
         url: Some(url.to_string()),
         allow_plaintext_private_http: false,
+        deny_private_ips: false,
         command: vec![],
         env: BTreeMap::new(),
         env_from: BTreeMap::new(),

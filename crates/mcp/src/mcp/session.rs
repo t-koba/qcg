@@ -547,6 +547,7 @@ pub(crate) fn mcp_http_client(profile: &McpProfile) -> Result<BoundedHttpClient,
     BoundedHttpClient::new(
         profile.spec.timeout_seconds,
         profile.spec.max_response_bytes,
+        profile.spec.deny_private_ips,
     )
     .map_err(|error| McpError::Configuration(error.to_string()))
 }

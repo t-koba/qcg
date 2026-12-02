@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 
+use crate::http_egress::{check_ip_literal, client_builder};
 use crate::mcp::validate::validate_elicitation_wire;
 
 const JSON_MIME_TYPE: &str = "application/json";
@@ -24,21 +25,31 @@ const HEADER_SESSION_ID: &str = "mcp-session-id";
 pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
     max_response_bytes: usize,
+    deny_private_ips: bool,
 }
 
 impl BoundedHttpClient {
     pub(crate) fn new(
         timeout_seconds: u64,
         max_response_bytes: usize,
+        deny_private_ips: bool,
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            inner: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(timeout_seconds))
+            inner: client_builder(timeout_seconds, deny_private_ips)
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(0)
                 .build()?,
             max_response_bytes,
+            deny_private_ips,
         })
+    }
+
+    fn check_uri(&self, uri: &str) -> std::io::Result<()> {
+        if self.deny_private_ips {
+            let url = url::Url::parse(uri).map_err(std::io::Error::other)?;
+            check_ip_literal(&url)?;
+        }
+        Ok(())
     }
 }
 
@@ -73,6 +84,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.check_uri(&uri)?;
         <reqwest::Client as StreamableHttpClient>::get_stream_with_max_sse_event_size(
             &self.inner,
             uri,
@@ -93,6 +105,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.check_uri(&uri)?;
         <reqwest::Client as StreamableHttpClient>::delete_session(
             &self.inner,
             uri,
@@ -131,6 +144,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.check_uri(&uri)?;
         let request_id = match &message {
             ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
             _ => None,

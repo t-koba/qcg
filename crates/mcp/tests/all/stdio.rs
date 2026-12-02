@@ -29,6 +29,7 @@ fn spec(id: &str, command: Vec<String>) -> McpServerSpec {
         lifecycle: mcp::McpLifecycle::Initialize,
         url: None,
         allow_plaintext_private_http: false,
+        deny_private_ips: false,
         command,
         env: BTreeMap::new(),
         env_from: BTreeMap::new(),
