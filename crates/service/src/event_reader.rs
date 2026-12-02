@@ -26,6 +26,39 @@ pub struct EventBatch {
     pub exhausted: bool,
 }
 
+/// Only the indexed metrics reader may disregard malformed route timing.
+fn validate_metrics_event(event: &mut Value) -> Result<(), String> {
+    if event["t"].as_str().is_some_and(api::is_llm_route_event)
+        && let Some(inference) = event.get_mut("inference").and_then(Value::as_object_mut)
+    {
+        let invalid_start = !inference.get("started_at").is_some_and(Value::is_string);
+        let invalid_duration = inference
+            .get("duration_ns")
+            .is_some_and(|value| !value.is_null() && value.as_u64().is_none());
+        // Substitute only for strict validation. The projection receives the original
+        // event, so a placeholder cannot become a duration or a trace timestamp.
+        let originals = [
+            ("started_at", invalid_start, Value::String(String::new())),
+            ("duration_ns", invalid_duration, Value::Null),
+        ]
+        .map(|(key, invalid, replacement)| {
+            invalid.then(|| (key, inference.insert(key.into(), replacement)))
+        });
+        let result = RunEvent::from_flat(event).map(drop);
+        for (key, original) in originals.into_iter().flatten() {
+            let inference = event["inference"].as_object_mut().unwrap();
+            if let Some(original) = original {
+                inference.insert(key.into(), original);
+            } else {
+                inference.remove(key);
+            }
+        }
+        result
+    } else {
+        RunEvent::from_flat(event).map(drop)
+    }
+}
+
 impl EventCursor {
     pub fn read(&self, directory: &Utf8Path) -> Result<EventBatch, ServiceError> {
         self.read_with_limits(directory, engine::JournalLimits::default())
@@ -101,10 +134,9 @@ impl EventCursor {
             }
         }
         drop(guard);
-        fn next(
-            reader: &mut Option<BufReader<std::io::Take<File>>>,
-            max_event: usize,
-        ) -> Result<Option<(Value, usize)>, ServiceError> {
+        let next = |reader: &mut Option<BufReader<std::io::Take<File>>>,
+                    max_event: usize|
+         -> Result<Option<(Value, usize)>, ServiceError> {
             let Some(reader) = reader else {
                 return Ok(None);
             };
@@ -120,10 +152,15 @@ impl EventCursor {
             if bytes == 0 || line.last() != Some(&b'\n') {
                 return Ok(None);
             }
-            let value: Value = serde_json::from_slice(&line)?;
-            RunEvent::from_flat(&value).map_err(ServiceError::Invalid)?;
+            let mut value: Value = serde_json::from_slice(&line)?;
+            if through_locked.is_some() {
+                validate_metrics_event(&mut value)
+            } else {
+                RunEvent::from_flat(&value).map(drop)
+            }
+            .map_err(ServiceError::Invalid)?;
             Ok(Some((value, bytes)))
-        }
+        };
         let max_event = [
             limits
                 .max_event_bytes
@@ -609,6 +646,42 @@ mod tests {
     fn record(seq: usize) -> Value {
         serde_json::json!({"t":"run_started","seq":seq,"ts":"2026-10-02T00:00:00Z","run_id":"test","trace_id":api::trace_id_for_run("test"),"span_id":api::span_id_for_seq(seq as u64),"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"schema_version":1})
     }
+    #[test]
+    fn metrics_validation_ignores_only_route_timing() {
+        use serde_json::json;
+        let valid = json!({
+            "t": "llm_route_failed", "seq": 1, "ts": "2026-01-01T00:00:01Z",
+            "run_id": "test", "trace_id": "ab".repeat(16), "span_id": api::span_id_for_seq(1),
+            "provider": "alias", "model": "test", "attempt": 1, "kind": "timed_out",
+            "inference": {"operation": "chat", "started_at": "2026-01-01T00:00:00Z", "duration_ns": 50},
+        });
+        assert!(RunEvent::from_flat(&valid).is_ok());
+        let mut untimed = valid;
+        untimed["inference"]["started_at"] = json!(false);
+        untimed["inference"]["duration_ns"] = json!(-50);
+        assert!(RunEvent::from_flat(&untimed).is_err());
+        let mut event = untimed.clone();
+        validate_metrics_event(&mut event).unwrap();
+        assert_eq!(event, untimed, "the original timing stays unmodified");
+
+        for (path, bad_value) in [
+            ("/seq", json!("1")),
+            ("/provider", Value::Null),
+            ("/kind", json!("invalid")),
+            ("/inference", json!([])),
+            ("/inference/operation", json!("invalid")),
+        ] {
+            let mut event = untimed.clone();
+            *event.pointer_mut(path).unwrap() = bad_value;
+            assert!(
+                validate_metrics_event(&mut event).is_err(),
+                "invalid {path}"
+            );
+        }
+        untimed["inference"]["extra"] = json!(true);
+        assert!(validate_metrics_event(&mut untimed).is_err());
+    }
+
     #[test]
     fn merged_batches_are_bounded_and_incomplete_lines_wait() {
         let directory = Utf8PathBuf::from_path_buf(std::env::temp_dir())

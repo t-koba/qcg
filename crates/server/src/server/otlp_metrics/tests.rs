@@ -135,29 +135,6 @@ fn maps_timed_durations_and_known_usage_to_genai_instruments() {
 }
 
 #[test]
-fn known_usage_survives_missing_or_invalid_route_timing() {
-    let mut event = genai_trace::records().remove(2);
-    let input = event["tokens"]["input"].as_u64().unwrap();
-    let mut without_duration = event.clone();
-    without_duration["inference"]["duration_ns"] = Value::Null;
-    event["inference"]["started_at"] = json!("invalid-timestamp");
-
-    let mut metrics = Metrics::new(time(FIRST), 32);
-    for event in [without_duration, event] {
-        metrics.observe(&event, time(THIRD)).unwrap();
-    }
-    assert!(metrics.durations.is_empty());
-    let payload = metrics.snapshot(time(THIRD)).unwrap();
-    let instruments = instruments(&payload);
-    assert!(!instruments.contains_key("gen_ai.client.inference.duration"));
-    let points = instruments["gen_ai.client.inference.usage.input_tokens"]["sum"]["dataPoints"]
-        .as_array()
-        .unwrap();
-    assert_eq!(points.len(), 1);
-    assert_eq!(points[0]["asInt"], (input * 2).to_string());
-}
-
-#[test]
 fn histogram_uses_exact_inclusive_seconds_bounds() {
     let mut event = genai_trace::records().remove(0);
     let mut metrics = Metrics::new(time(FIRST), 1);
@@ -292,6 +269,56 @@ fn only_one_lease_per_store_and_release_keeps_the_lock_file() {
     writer.unlock().unwrap();
     assert!(path.is_file());
     assert!(MetricsLease::acquire(alias).is_ok());
+}
+
+#[tokio::test]
+async fn indexed_usage_survives_missing_or_invalid_route_timing() {
+    let mut valid = genai_trace::records().remove(2);
+    valid["tokens"] = json!({"input": 19, "output": 7});
+    assert!(api::RunEvent::from_flat(&valid).is_ok());
+    for (field, replacement, strict_ok) in [
+        ("started_at", None, false),
+        ("duration_ns", Some(json!("500")), false),
+        ("started_at", Some(json!("invalid-timestamp")), true),
+        ("duration_ns", Some(Value::Null), true),
+    ] {
+        let mut event = valid.clone();
+        let inference = event["inference"].as_object_mut().unwrap();
+        if let Some(value) = replacement {
+            inference.insert(field.into(), value);
+        } else {
+            inference.remove(field);
+        }
+        assert_eq!(api::RunEvent::from_flat(&event).is_ok(), strict_ok);
+
+        let store = Store::new();
+        let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+        let lease = MetricsLease::acquire(&store.runs()).unwrap();
+        store.journal("run-a", &[event]);
+        fs::write(store.marker("run-a"), "3 3\n").unwrap();
+        assert_eq!(
+            service
+                .read_event_batch("run-a", EventCursor::default())
+                .await
+                .is_ok(),
+            strict_ok
+        );
+
+        let mut metrics = Metrics::new(time(FIRST), 32);
+        metrics.read_store(&service, &lease).await.unwrap();
+        let payload = metrics.snapshot(time(THIRD)).unwrap();
+        let instruments = instruments(&payload);
+        assert!(!instruments.contains_key("gen_ai.client.inference.duration"));
+        assert_eq!(instruments.len(), 2);
+        for (name, expected) in [("input_tokens", "19"), ("output_tokens", "7")] {
+            let points =
+                instruments[&format!("gen_ai.client.inference.usage.{name}")]["sum"]["dataPoints"]
+                    .as_array()
+                    .unwrap();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0]["asInt"], expected);
+        }
+    }
 }
 
 #[tokio::test]

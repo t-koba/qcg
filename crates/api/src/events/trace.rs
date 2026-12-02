@@ -2,9 +2,8 @@
 use model::LlmErrorKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 
-use super::{LlmInferenceEventData, LlmInferenceOperation, RunEventData};
+use super::{LlmInferenceOperation, RunEventData};
 
 /// OTLP timestamps are unsigned fixed-width Unix nanoseconds.
 pub fn otlp_unix_nano(timestamp: &str) -> Option<u64> {
@@ -24,7 +23,9 @@ pub fn is_llm_route_event(kind: &str) -> bool {
 pub struct LlmRouteSpan<'a> {
     provider: &'a str,
     model: &'a str,
-    inference: Cow<'a, LlmInferenceEventData>,
+    operation: LlmInferenceOperation,
+    started_at: Option<&'a str>,
+    duration_ns: Option<u64>,
     input: Option<u64>,
     output: Option<u64>,
     reasoning: Option<u64>,
@@ -34,6 +35,7 @@ pub struct LlmRouteSpan<'a> {
 }
 
 impl<'a> LlmRouteSpan<'a> {
+    /// Project an event already validated by the reader, independently of route timing.
     pub fn from_flat(kind: &str, event: &'a Value) -> Option<Self> {
         let failure = match kind {
             "llm_call" => None,
@@ -45,12 +47,13 @@ impl<'a> LlmRouteSpan<'a> {
         } else {
             &Value::Null
         };
+        let inference = event.get("inference")?;
         Some(Self {
             provider: event.get("provider")?.as_str()?,
             model: event.get("model")?.as_str()?,
-            inference: Cow::Owned(
-                LlmInferenceEventData::deserialize(event.get("inference")?).ok()?,
-            ),
+            operation: LlmInferenceOperation::deserialize(inference.get("operation")?).ok()?,
+            started_at: inference["started_at"].as_str(),
+            duration_ns: inference["duration_ns"].as_u64(),
             input: tokens["input"].as_u64(),
             output: tokens["output"].as_u64(),
             reasoning: tokens["reasoning"].as_u64(),
@@ -61,31 +64,36 @@ impl<'a> LlmRouteSpan<'a> {
     }
 
     pub fn from_typed(data: &'a RunEventData) -> Option<Self> {
-        match data {
-            RunEventData::LlmCall(call) => Some(Self {
-                provider: &call.provider,
-                model: &call.model,
-                inference: Cow::Borrowed(call.inference.as_ref()?),
-                input: Some(call.tokens.input),
-                output: Some(call.tokens.output),
-                reasoning: Some(call.tokens.reasoning),
-                cached_input: Some(call.tokens.cached_input),
-                cache_creation_input: Some(call.tokens.cache_creation_input),
-                failure: None,
-            }),
-            RunEventData::LlmRouteFailed(failure) => Some(Self {
-                provider: &failure.provider,
-                model: &failure.model,
-                inference: Cow::Borrowed(failure.inference.as_ref()?),
-                input: None,
-                output: None,
-                reasoning: None,
-                cached_input: None,
-                cache_creation_input: None,
-                failure: Some(failure.kind),
-            }),
-            _ => None,
-        }
+        let (provider, model, inference, tokens, failure) = match data {
+            RunEventData::LlmCall(call) => (
+                &call.provider,
+                &call.model,
+                call.inference.as_ref()?,
+                Some(&call.tokens),
+                None,
+            ),
+            RunEventData::LlmRouteFailed(failure) => (
+                &failure.provider,
+                &failure.model,
+                failure.inference.as_ref()?,
+                None,
+                Some(failure.kind),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            provider,
+            model,
+            operation: inference.operation,
+            started_at: Some(&inference.started_at),
+            duration_ns: inference.duration_ns,
+            input: tokens.map(|t| t.input),
+            output: tokens.map(|t| t.output),
+            reasoning: tokens.map(|t| t.reasoning),
+            cached_input: tokens.map(|t| t.cached_input),
+            cache_creation_input: tokens.map(|t| t.cache_creation_input),
+            failure,
+        })
     }
 
     /// Upgrade a generic event span, preserving its identity.
@@ -116,7 +124,7 @@ impl<'a> LlmRouteSpan<'a> {
     }
 
     pub fn attributes(&self) -> [(&'static str, &'a str); 3] {
-        let operation = match self.inference.operation {
+        let operation = match self.operation {
             LlmInferenceOperation::Chat => "chat",
             // `llm.decide` is distinct from chat; no predefined operation describes it.
             LlmInferenceOperation::Decision => "decision",
@@ -153,8 +161,8 @@ impl<'a> LlmRouteSpan<'a> {
     }
 
     pub fn time_range(&self) -> Option<(u64, u64)> {
-        let start = otlp_unix_nano(&self.inference.started_at)?;
-        Some((start, start.checked_add(self.inference.duration_ns?)?))
+        let start = otlp_unix_nano(self.started_at?)?;
+        Some((start, start.checked_add(self.duration_ns?)?))
     }
 }
 
@@ -175,4 +183,44 @@ fn error_type(kind: LlmErrorKind) -> String {
         LlmErrorKind::Other => "other",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_timing_preserves_usage_but_cannot_upgrade_a_trace() {
+        for inference in [
+            json!({"operation": "decision", "duration_ns": 500}),
+            json!({"operation": "decision", "started_at": "2026-01-01T00:00:00Z", "duration_ns": "500"}),
+        ] {
+            let event = json!({
+                "provider": "alias", "model": "test", "inference": inference,
+                "tokens": {"input": 11, "output": 2, "cached_input": 3},
+            });
+            let route = LlmRouteSpan::from_flat("llm_call", &event).unwrap();
+            assert_eq!(
+                route.attributes(),
+                [
+                    ("gen_ai.operation.name", "decision"),
+                    ("gen_ai.provider.name", "alias"),
+                    ("gen_ai.request.model", "test"),
+                ]
+            );
+            assert_eq!(
+                route.token_usage().collect::<Vec<_>>(),
+                [
+                    ("input_tokens", 11),
+                    ("output_tokens", 2),
+                    ("cache_read.input_tokens", 3),
+                ]
+            );
+            assert_eq!(route.time_range(), None);
+            let generic = json!({"name": "llm_call", "kind": 1, "attributes": []});
+            let mut span = generic.clone();
+            route.apply(&mut span);
+            assert_eq!(span, generic);
+        }
+    }
 }
