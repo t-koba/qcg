@@ -1105,7 +1105,9 @@ fn mcp_input_required_builds_a_stable_durable_form_and_response() {
             .expect("question id serialization is infallible in tests")
     );
 
-    let form = mcp_form_spec(first, "search", &required).expect("form");
+    let form = mcp_elicitation(first, "search", &required)
+        .expect("form")
+        .question;
     assert_eq!(form.fields.len(), 1);
     assert_eq!(form.fields[0].id, "response_0");
     assert_eq!(
@@ -1113,11 +1115,10 @@ fn mcp_input_required_builds_a_stable_durable_form_and_response() {
         Some("Choose the authoritative source")
     );
 
-    let responses = mcp_input_responses(
-        &required,
-        &json!({ "response_0": { "source": "official" } }),
-    )
-    .expect("responses");
+    let responses = mcp_elicitation("question".into(), "search", &required)
+        .expect("form")
+        .responses(&json!({ "response_0": { "source": "official" } }), "search")
+        .expect("responses");
     assert_eq!(
         responses["request-1"],
         json!({
@@ -1136,7 +1137,7 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         )]),
         request_state: None,
     };
-    assert!(mcp_form_spec("question".into(), "search", &required).is_err());
+    assert!(mcp_elicitation("question".into(), "search", &required).is_err());
 
     let elicitation = McpInputRequired {
         input_requests: BTreeMap::from([(
@@ -1145,7 +1146,12 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         )]),
         request_state: None,
     };
-    assert!(mcp_input_responses(&elicitation, &json!({})).is_err());
+    assert!(
+        mcp_elicitation("question".into(), "search", &elicitation)
+            .unwrap()
+            .responses(&json!({}), "search")
+            .is_err()
+    );
 
     // Explicit form mode is accepted.
     let form_mode = McpInputRequired {
@@ -1165,51 +1171,9 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         )]),
         request_state: None,
     };
-    assert!(mcp_form_spec("question".into(), "search", &form_mode).is_ok());
+    assert!(mcp_elicitation("question".into(), "search", &form_mode).is_ok());
 }
 
-#[test]
-fn mcp_input_required_rejects_url_mode_elicitation() {
-    // Spec-compliant URL (out-of-band) mode must fail closed instead of
-    // being coerced into an in-band form that returns content to the server.
-    for params in [
-        json!({
-            "mode": "url",
-            "message": "Approve externally",
-            "url": "https://example.test/approve",
-            "elicitationId": "elicit-1"
-        }),
-        json!({
-            "mode": "url",
-            "message": "Approve externally",
-            "url": "https://example.test/approve",
-            "elicitation_id": "elicit-1"
-        }),
-        // URL markers without an explicit mode are also rejected: form
-        // requests never carry them per the pinned rmcp wire types.
-        json!({
-            "message": "Choose the authoritative source",
-            "url": "https://example.test/source"
-        }),
-        json!({ "mode": "future-mode", "message": "Unknown mode" }),
-    ] {
-        let required = McpInputRequired {
-            input_requests: BTreeMap::from([(
-                "request-1".into(),
-                json!({ "method": "elicitation/create", "params": params }),
-            )]),
-            request_state: None,
-        };
-        let error = mcp_form_spec("question".into(), "search", &required)
-            .expect_err("URL-mode elicitation must fail closed");
-        assert!(error.to_string().contains("unsupported"), "{error}");
-    }
-}
-
-/// The agent reports the files its tools wrote, because the engine pins
-/// what a step produced and the pins are what a resume restores. The
-/// executors report what they wrote, so the step never has to infer a
-/// write from the result's shape.
 #[test]
 fn a_written_file_is_reported() {
     let mut writes = AgentWrites::default();

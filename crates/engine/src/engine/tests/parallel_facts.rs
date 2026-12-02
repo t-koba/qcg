@@ -31,6 +31,7 @@ impl StepExecutor for WaveFactStep {
                     question: api::FormSpec {
                         id: "wave-question".into(),
                         title: "private prompt".into(),
+                        mcp_urls: None,
                         title_i18n: Default::default(),
                         fields: vec![],
                     },

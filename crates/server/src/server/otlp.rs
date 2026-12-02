@@ -688,10 +688,20 @@ pub(super) mod tests {
                 "parent_span_id": "cd".repeat(8),
                 "node": "build",
             }),
+            json!({
+                "t": "run_waiting",
+                "seq": 3,
+                "ts": "2026-01-01T00:00:02Z",
+                "run_id": "run-1",
+                "trace_id": "ab".repeat(16),
+                "span_id": "12".repeat(8),
+                "question": {"mcp_urls":[{"url":"https://example.test/interaction?token=private"}]},
+            }),
         ];
         let payload = trace_payload("run-1", &events).expect("records should map");
         let spans = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
-        assert_eq!(spans.as_array().map(Vec::len), Some(2));
+        assert_eq!(spans.as_array().map(Vec::len), Some(3));
+        assert!(!payload.to_string().contains("example.test"));
         assert_eq!(spans[0]["name"], "event run_started");
         assert_eq!(spans[1]["parentSpanId"], "cd".repeat(8));
         assert_eq!(spans[1]["startTimeUnixNano"], "1767225601000000000");

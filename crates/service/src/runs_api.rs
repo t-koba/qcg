@@ -21,7 +21,7 @@ use api::{
 };
 use api::{RunEvent, RunEventData};
 use camino::{Utf8Path, Utf8PathBuf};
-use contract::{Contract, ContractError, validate_form_values};
+use contract::{Contract, ContractError};
 use engine::{JournalLimits, RunState};
 use futures_util::{StreamExt as _, stream::BoxStream};
 use model::{FailureCode, FailureDetail, OutputArtifact, OutputManifest};
@@ -45,6 +45,7 @@ pub(crate) struct QueueCache {
 struct SnapshotRead<'a> {
     events: &'a [RunEvent],
     state: &'a RunState,
+    include_private_question: bool,
 }
 
 /// In-memory admission state seeded from an adopted run's journal so

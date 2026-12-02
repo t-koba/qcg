@@ -91,6 +91,7 @@ impl LocalService {
             SnapshotRead {
                 events: &view.events,
                 state: &view.state,
+                include_private_question: true,
             },
             artifacts,
         )

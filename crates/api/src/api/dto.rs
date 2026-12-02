@@ -146,6 +146,26 @@ pub struct FormSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub title_i18n: BTreeMap<String, String>,
     pub fields: Vec<InputField>,
+    /// An empty list asks the user to retry a still-pending external interaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_urls: Option<Vec<McpUrlRequest>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpUrlRequest {
+    pub id: String,
+    pub requester: String,
+    pub message: String,
+    pub url: String,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum McpUrlAction {
+    Accept,
+    Decline,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

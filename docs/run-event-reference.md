@@ -221,8 +221,12 @@ or `degrade`), and `source` (`default`, `agent_default`, or
 records policy, not proof of authorization or an earlier effect.
 `mcp_input_pending` carries `node`,
 `pending_key`, `question_id`, `server`/`tool` (direct calls) or `alias`
-(agent calls), `arguments`, `request_state`, and `input_requests` so a resumed
-MCP call answers the original remote request instead of starting a new one.
+(agent calls), and redacted `arguments`. For form-only requests it also records
+`request_state` and `input_requests`. URL-mode rounds (including mixed forms
+and manual retries) carry `url_consent` and a private-payload integrity pin
+instead. Their `step_finished` and `run_waiting` records carry only a question
+placeholder. Journal downloads, SSE, and run bundles keep that placeholder;
+clients refresh the authorized run snapshot to display the pending question.
 
 ## LLM transport decisions
 

@@ -547,7 +547,7 @@ impl Engine {
         };
         replay
             .state
-            .ensure_no_fail_closed_inflight_operations()
+            .ensure_resumable_operations(&metadata_dir)
             .map_err(EngineError::Failed)?;
         let run_id = match &replay.state.run_id {
             Some(existing) if existing != &requested_run_id => {
@@ -680,7 +680,11 @@ impl Engine {
             secrets: SecretStore::try_from_env(&contract.manifest.secrets)
                 .map_err(EngineError::Failed)?,
             interactive: options.interactive,
-            answers: options.answers,
+            answers: {
+                let mut answers = options.answers;
+                answers.extend(replay.state.mcp_url_answers.clone());
+                answers
+            },
             confirmations: options.confirmations,
             llm_provider: options.llm_provider,
             llm_seed_override: options.llm_seed_override,
@@ -774,8 +778,10 @@ impl Engine {
         // Surface saved reports in owner order before re-entry; supplied answers keep direct-run behavior.
         for interaction in replay.state.pending_interactions.values() {
             match interaction {
-                crate::Interaction::Question { question } if !context.answers.contains_key(&question.id) => {
-                    return Err(EngineError::NeedsUser { question_id: question.id.clone(), question: Box::new(question.clone()) });
+                crate::Interaction::Question { question } if question.mcp_urls.is_some() || !context.answers.contains_key(&question.id) => {
+                    let question = crate::hydrate_mcp_url_question(&context.metadata, &replay.state, question)
+                        .map_err(|error| crate::JournalError::InvalidEvent(error.into()))?;
+                    return Err(EngineError::NeedsUser { question_id: question.id.clone(), question: Box::new(question) });
                 }
                 crate::Interaction::Confirmation { confirm } if !context.confirmations.contains_key(&confirm.id) => {
                     return Err(EngineError::NeedsConfirm { confirm_id: confirm.id.clone(), confirm: Box::new(confirm.clone()) });
@@ -1155,6 +1161,7 @@ impl Engine {
                                             "Resolve check failure for node `{}`",
                                             node.id
                                         ),
+                                        mcp_urls: None,
                                         title_i18n: Default::default(),
                                         fields: vec![required_input_field(
                                             "answer",
@@ -1166,7 +1173,7 @@ impl Engine {
                                     };
                                     journal.event(
                                         "step_finished",
-                                        with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": question, "findings": findings }), &failure_output, &failure_file_pins)?,
+                                        with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": crate::journal_question(&question), "findings": findings }), &failure_output, &failure_file_pins)?,
                                     )?;
                                     return Err(EngineError::NeedsUser {
                                         question_id: question.id.clone(),
@@ -1288,7 +1295,7 @@ impl Engine {
                                                 } else {
                                                     journal.event(
                                                         "step_finished",
-                                                        with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": question, "findings": findings }), &regen_output, &regen_failed_pins)?,
+                                                        with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": crate::journal_question(&question), "findings": findings }), &regen_output, &regen_failed_pins)?,
                                                     )?;
                                                     return Err(EngineError::NeedsUser {
                                                         question_id: question.id.clone(),
@@ -1308,7 +1315,7 @@ impl Engine {
                                         let file_pins = pin_attempt_files(&context, &files)?;
                                         journal.event(
                                             "step_finished",
-                                            with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": question, "files": file_pins }), &NO_OUTPUT, &[])?,
+                                            with_failed_evidence(json!({ "node": id, "status": "needs_user", "question": crate::journal_question(&question), "files": file_pins }), &NO_OUTPUT, &[])?,
                                         )?;
                                         return Err(EngineError::NeedsUser {
                                             question_id: question.id.clone(),
@@ -1348,7 +1355,7 @@ impl Engine {
                         journal.event(
                             "step_finished",
                             with_failed_evidence(
-                                json!({ "node": id, "status": "needs_user", "question": question, "files": file_pins }),
+                                json!({ "node": id, "status": "needs_user", "question": crate::journal_question(&question), "files": file_pins }),
                                 &NO_OUTPUT,
                                 &[],
                             )?,

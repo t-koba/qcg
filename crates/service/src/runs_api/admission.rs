@@ -444,6 +444,7 @@ impl LocalService {
         expected_package_sha256: Option<&str>,
     ) -> Result<String, ApiError> {
         self.ensure_running()?;
+        reject_preprovisioned_mcp_url_answers(&req.answers)?;
         let mut contract = self.load_generator(&req.generator_id)?;
         let package_sha256 = crate::package::package_identity_sha256(
             &contract.root,
@@ -889,6 +890,7 @@ impl LocalService {
         bind: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<String, ApiError> {
         self.ensure_running()?;
+        reject_preprovisioned_mcp_url_answers(&request.answers)?;
         if request.at_seq == 0 && request.reuse.is_none() {
             return Err(ApiError::invalid_field(
                 "at_seq",
@@ -1210,6 +1212,18 @@ impl LocalService {
         self.finish_prepared_admission(run_id, staged, fork_snapshot, created_fresh, queued_payload)
             .await
     }
+}
+
+fn reject_preprovisioned_mcp_url_answers(
+    answers: &BTreeMap<String, Value>,
+) -> Result<(), ApiError> {
+    if answers.keys().any(|id| engine::is_mcp_url_question_id(id)) {
+        return Err(ApiError::invalid_field(
+            "answers",
+            "MCP URL questions require an explicit answer after the run suspends",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

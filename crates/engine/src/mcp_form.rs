@@ -1,8 +1,10 @@
-use api::FormSpec;
-use contract::FieldType;
-use serde_json::Value;
+use std::collections::BTreeMap;
 
-use crate::{StepError, required_input_field};
+use api::{FormSpec, McpUrlAction, McpUrlRequest};
+use contract::FieldType;
+use serde_json::{Value, json};
+
+use crate::{RunState, StepError, required_input_field};
 
 /// Builds a fresh empty form for resuming an MCP authorization prerequisite.
 pub fn mcp_authorization_form_spec(title: String) -> FormSpec {
@@ -15,70 +17,339 @@ pub fn mcp_authorization_form_spec(title: String) -> FormSpec {
     }
 }
 
-/// Builds the user-facing form for an ordered set of MCP elicitation requests.
-/// Request identity and ordering remain the caller's responsibility.
-pub fn mcp_elicitation_form_spec(
-    question_id: String,
-    alias: &str,
-    requests: &[(&String, &Value)],
-) -> Result<FormSpec, StepError> {
-    let mut fields = Vec::with_capacity(requests.len());
-    for (index, (request_id, request)) in requests.iter().copied().enumerate() {
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if method != "elicitation/create" {
-            return Err(StepError::failed(
-                alias,
-                format!("MCP input request `{request_id}` uses unsupported method `{method}`"),
-            ));
+/// The order binds form fields and URL choices to MCP request IDs on resume.
+/// URL-mode bindings are kept with the private question.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpInputMode {
+    Form,
+    Url,
+}
+
+pub struct McpElicitation {
+    pub question: FormSpec,
+    pub requests: Vec<(String, McpInputMode)>,
+}
+
+impl McpElicitation {
+    pub fn new(
+        question_id: String,
+        requester: &str,
+        requests: &[(&String, &Value)],
+    ) -> Result<Self, StepError> {
+        let mut question = FormSpec {
+            id: question_id,
+            title: format!("MCP tool `{requester}` requires input"),
+            ..Default::default()
+        };
+        let mut bindings = Vec::with_capacity(requests.len());
+        for (index, (request_id, request)) in requests.iter().copied().enumerate() {
+            let mode = mcp_input_mode(requester, request_id, request)?;
+            let params = request.get("params").unwrap_or(request);
+            let id = format!("response_{index}");
+            let message = params.get("message").and_then(Value::as_str);
+            match mode {
+                McpInputMode::Form => {
+                    let message = message.unwrap_or("MCP tool requested structured input");
+                    question.fields.push(required_input_field(
+                        id,
+                        FieldType::Json,
+                        Some(message.to_string()),
+                        Some(message.to_string()),
+                        params.get("requestedSchema").cloned(),
+                    ));
+                }
+                McpInputMode::Url => {
+                    let message = message
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| {
+                            StepError::failed(
+                                "mcp.elicitation",
+                                "MCP URL elicitation requires a message",
+                            )
+                        })?;
+                    let url = params.get("url").and_then(Value::as_str).and_then(navigation_url)
+                        .ok_or_else(|| StepError::failed("mcp.elicitation", "MCP URL elicitation requires a valid HTTPS URL without credentials"))?;
+                    question
+                        .mcp_urls
+                        .get_or_insert_with(Vec::new)
+                        .push(McpUrlRequest {
+                            id,
+                            requester: requester.to_string(),
+                            message: message.to_string(),
+                            host: url.host_str().expect("validated host").to_string(),
+                            url: url.into(),
+                        });
+                }
+            }
+            bindings.push((request_id.clone(), mode));
         }
-        let params = request.get("params").unwrap_or(request);
-        // Only form-mode elicitation is supported. URL (out-of-band) mode
-        // must not be coerced into an in-band form: its payload must never
-        // pass through the client, and qcg has no external-navigation
-        // approval path, so fail closed. Legacy requests without a mode are
-        // treated as form, matching rmcp's LegacyForm wire handling.
-        if let Some(mode) = params.get("mode").and_then(Value::as_str)
-            && mode != "form"
-        {
-            return Err(StepError::failed(
-                alias,
-                format!(
-                    "MCP input request `{request_id}` uses unsupported elicitation mode `{mode}`"
+        if question.mcp_urls.is_some() {
+            // Each round requires its own explicit response, including when the
+            // server repeats the exact same request because it is still pending.
+            question.id = url_question_id();
+        }
+        Ok(Self {
+            question,
+            requests: bindings,
+        })
+    }
+
+    pub fn retry(requester: &str) -> Self {
+        // A still-pending URL flow may resume without requestState. The empty
+        // question still requires an explicit user submission, so consent is
+        // neither duplicated nor bypassed.
+        Self {
+            question: FormSpec {
+                id: url_question_id(),
+                title: format!(
+                    "MCP tool `{requester}` is still waiting for the external interaction"
                 ),
-            ));
+                mcp_urls: Some(Vec::new()),
+                ..Default::default()
+            },
+            requests: Vec::new(),
         }
-        if params.get("url").is_some()
-            || params.get("elicitationId").is_some()
-            || params.get("elicitation_id").is_some()
-        {
-            return Err(StepError::failed(
-                alias,
-                format!(
-                    "MCP input request `{request_id}` uses unsupported URL-mode elicitation; only form mode is supported"
-                ),
-            ));
+    }
+
+    pub fn supplied_answer<'a>(&self, answers: &'a BTreeMap<String, Value>) -> Option<&'a Value> {
+        if self.question.mcp_urls.is_some() {
+            return None;
         }
-        let message = params
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("MCP tool requested structured input");
-        fields.push(required_input_field(
-            format!("response_{index}"),
-            FieldType::Json,
-            Some(message.to_string()),
-            Some(message.to_string()),
-            params.get("requestedSchema").cloned(),
+        answers.get(&self.question.id)
+    }
+
+    pub fn responses(
+        &self,
+        answer: &Value,
+        node: &str,
+    ) -> Result<BTreeMap<String, Value>, StepError> {
+        input_responses(&self.requests, answer).map_err(|message| StepError::failed(node, message))
+    }
+}
+
+const URL_QUESTION_PREFIX: &str = "mcp-url:";
+
+pub fn is_mcp_url_question_id(id: &str) -> bool {
+    id.starts_with(URL_QUESTION_PREFIX)
+}
+
+fn url_question_id() -> String {
+    format!("{URL_QUESTION_PREFIX}{}", uuid::Uuid::now_v7())
+}
+
+fn navigation_url(raw: &str) -> Option<url::Url> {
+    // Only accept an explicit authority, with no user-info (including an empty
+    // user name). Reject browser-normalized separators instead of hiding them.
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    if url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(url)
+}
+
+fn mcp_input_mode(_requester: &str, _id: &str, request: &Value) -> Result<McpInputMode, StepError> {
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if method != "elicitation/create" {
+        return Err(StepError::failed(
+            "mcp.elicitation",
+            "MCP input request uses an unsupported method",
         ));
     }
-    Ok(FormSpec {
-        id: question_id,
-        title: format!("MCP tool `{alias}` requires input"),
-        title_i18n: Default::default(),
-        fields,
-    })
+    let params = request.get("params").unwrap_or(request);
+    let malformed = || {
+        StepError::failed(
+            "mcp.elicitation",
+            "MCP input request has invalid elicitation parameters",
+        )
+    };
+    if !params.is_object()
+        || params
+            .get("message")
+            .is_some_and(|value| !value.is_string())
+    {
+        return Err(malformed());
+    }
+    match params.get("mode").map(Value::as_str) {
+        None | Some(Some("form"))
+            if !params
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| matches!(key.as_str(), "url" | "elicitationId" | "elicitation_id")) =>
+        {
+            Ok(McpInputMode::Form)
+        }
+        Some(Some("url"))
+            if params.get("requestedSchema").is_none()
+                && params.get("elicitation_id").is_none()
+                && params.get("elicitationId").is_none_or(Value::is_string) =>
+        {
+            Ok(McpInputMode::Url)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn url_action(value: &Value) -> Result<McpUrlAction, String> {
+    serde_json::from_value(value.clone())
+        .map_err(|_| "MCP URL response must be accept, decline, or cancel".to_string())
+}
+
+/// Validate URL choices separately without changing normal form validation.
+pub fn validate_question_answer(
+    question: &FormSpec,
+    answer: &Value,
+    runtime: &contract::RuntimeLimits,
+) -> Result<(), String> {
+    let form_values;
+    let values = if let Some(urls) = &question.mcp_urls {
+        let mut fields = answer
+            .as_object()
+            .cloned()
+            .ok_or("question answer must be an object")?;
+        for request in urls {
+            url_action(
+                &fields
+                    .remove(&request.id)
+                    .ok_or("MCP URL response is required")?,
+            )?;
+        }
+        form_values = Value::Object(fields);
+        &form_values
+    } else {
+        answer
+    };
+    contract::validate_form_values(&question.fields, values, runtime)
+        .map_err(|error| error.to_string())
+}
+
+fn input_responses(
+    requests: &[(String, McpInputMode)],
+    answer: &Value,
+) -> Result<BTreeMap<String, Value>, String> {
+    let answers = answer
+        .as_object()
+        .ok_or("MCP input-required answer must be an object")?;
+    requests
+        .iter()
+        .enumerate()
+        .map(|(index, (id, mode))| {
+            let field = format!("response_{index}");
+            let value = answers
+                .get(&field)
+                .ok_or_else(|| format!("MCP answer omitted `{field}`"))?;
+            let result = match mode {
+                McpInputMode::Form => json!({"action": "accept", "content": value}),
+                McpInputMode::Url => json!({"action": url_action(value)?}),
+            };
+            Ok((id.clone(), result))
+        })
+        .collect()
+}
+
+pub struct McpResumeInput {
+    pub request_state: Option<String>,
+    pub input_responses: Option<BTreeMap<String, Value>>,
+    pub url_consent: bool,
+}
+
+pub fn mcp_resume_input(
+    state: &RunState,
+    pending_key: &str,
+    pending: &Value,
+    question_id: &str,
+    supplied_answers: &BTreeMap<String, Value>,
+    metadata: &camino::Utf8Path,
+) -> Result<Option<McpResumeInput>, String> {
+    let url_consent = pending
+        .get("url_consent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if (url_consent && !is_mcp_url_question_id(question_id))
+        || (!url_consent && crate::mcp_url_pending::descriptor_pin(pending).is_some())
+    {
+        return Err("MCP continuation has an invalid consent binding".into());
+    }
+    let answer =
+        if url_consent {
+            Some(state.mcp_url_answers.get(question_id).ok_or(
+                "MCP URL continuation requires an explicit answer to its pending question",
+            )?)
+        } else {
+            supplied_answers.get(question_id)
+        };
+    let Some(answer) = answer else {
+        return Ok(None);
+    };
+    if state
+        .mcp_resumed
+        .get(pending_key)
+        .is_some_and(|resumed| resumed == question_id)
+    {
+        return Err(format!(
+            "MCP continuation `{pending_key}` was already resumed for question `{question_id}`; the remote result is indeterminate after interruption"
+        ));
+    }
+    let (request_state, requests) = if url_consent {
+        let private = crate::mcp_url_pending::load(metadata, pending_key, pending, question_id)?;
+        (private.request_state, private.requests)
+    } else {
+        let request_state = pending
+            .get("request_state")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let stored = pending
+            .get("input_requests")
+            .ok_or("stored MCP continuation has no input requests")?;
+        let requests = if let Some(legacy) = stored.as_object() {
+            // Older descriptors stored raw requests and resumed them in key order.
+            let mut entries: Vec<_> = legacy.iter().collect();
+            entries.sort_by_key(|(id, _)| *id);
+            entries
+                .into_iter()
+                .map(|(id, request)| {
+                    let mode =
+                        mcp_input_mode("mcp", id, request).map_err(|error| error.to_string())?;
+                    Ok::<_, String>((id.clone(), mode))
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            serde_json::from_value(stored.clone())
+                .map_err(|_| "stored MCP continuation has invalid input requests")?
+        };
+        (request_state, requests)
+    };
+    if !url_consent
+        && requests
+            .iter()
+            .any(|(_, mode)| matches!(mode, McpInputMode::Url))
+    {
+        return Err("MCP URL continuation is missing its consent requirement".into());
+    }
+    let responses = input_responses(&requests, answer)?;
+    // Preserve the established state-only retry shape when requestState is
+    // present. With no state, an explicit empty map marks the URL retry as a
+    // continuation rather than a fresh invocation to the operation guard.
+    let input_responses = (!responses.is_empty() || request_state.is_none()).then_some(responses);
+    Ok(Some(McpResumeInput {
+        request_state,
+        input_responses,
+        url_consent,
+    }))
 }
 
 #[cfg(test)]
@@ -100,8 +371,9 @@ mod tests {
         });
         let requests = vec![(&second_id, &second), (&first_id, &first)];
 
-        let form = mcp_elicitation_form_spec("question".into(), "server/tool", &requests)
-            .expect("supported elicitation requests build a form");
+        let form = McpElicitation::new("question".into(), "server/tool", &requests)
+            .expect("supported elicitation requests build a form")
+            .question;
 
         assert_eq!(form.id, "question");
         assert_eq!(form.title, "MCP tool `server/tool` requires input");
@@ -115,28 +387,207 @@ mod tests {
         assert_eq!(form.fields[1].label.as_deref(), Some("First"));
         assert_eq!(form.fields[1].schema, Some(json!({ "type": "object" })));
     }
+    #[test]
+    fn mcp_url_refuses_unsafe_urls_and_shapes_without_echoing_the_url() {
+        let id = "request".to_string();
+        for url in [
+            "javascript:alert(1)",
+            "data:text/html,example",
+            "file:///tmp/example",
+            "http://example.test/private",
+            "//example.test/private",
+            "https:/example.test/private",
+            "https://user:secret@example.test/private",
+            "https://@example.test/private",
+            "https:///example.test/private",
+            "https://example.test/\\private",
+            "https://example.test/\nprivate",
+        ] {
+            let request = json!({"method":"elicitation/create", "params":{"mode":"url", "message":"Continue", "url":url}});
+            let error = McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)])
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("valid HTTPS"));
+            assert!(!error.to_string().contains(url));
+        }
+        let secret_url = "https://private.example/opaque";
+        let malformed = json!({"method":secret_url});
+        let request_id = secret_url.to_string();
+        let error = McpElicitation::new("q".into(), secret_url, &[(&request_id, &malformed)])
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains(secret_url));
+
+        for request in [
+            json!({"method":"sampling/createMessage"}),
+            json!({"method":"elicitation/create","params":[]}),
+            json!({"method":"elicitation/create","params":{"mode":false}}),
+            json!({"method":"elicitation/create","params":{"mode":"form","url":"https://example.test/"}}),
+            json!({"method":"elicitation/create","params":{"mode":"url","message":"Continue"}}),
+        ] {
+            assert!(McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)]).is_err());
+        }
+    }
 
     #[test]
-    fn elicitation_form_rejects_unsupported_shapes_with_alias_diagnostics() {
-        for (request, message) in [
-            (
-                json!({ "method": "sampling/createMessage" }),
-                "MCP input request `request-1` uses unsupported method `sampling/createMessage`",
-            ),
-            (
-                json!({ "method": "elicitation/create", "params": { "mode": "url" } }),
-                "MCP input request `request-1` uses unsupported elicitation mode `url`",
-            ),
-            (
-                json!({ "method": "elicitation/create", "params": { "url": null } }),
-                "MCP input request `request-1` uses unsupported URL-mode elicitation; only form mode is supported",
-            ),
-        ] {
-            let id = "request-1".to_string();
-            let requests = vec![(&id, &request)];
-            let error = mcp_elicitation_form_spec("question".into(), "alias", &requests)
-                .expect_err("unsupported elicitation shapes fail closed");
-            assert_eq!(error.to_string(), format!("step `alias` failed: {message}"));
+    fn mcp_url_mixed_answers_and_journal_resume_use_ordered_bindings() {
+        let url_request = json!({"method":"elicitation/create", "params":{
+            "mode":"url", "message":"<em>Sign in</em>", "url":"https://example.test:8443/path?one=1#step"
+        }});
+        let form_request = json!({"method":"elicitation/create", "params":{"message":"Name"}});
+        let requests = [
+            (&"z-url".into(), &url_request),
+            (&"a-form".into(), &form_request),
+            (&"b-url".into(), &url_request),
+        ];
+        let elicitation = McpElicitation::new("q".into(), "mock/tool", &requests).unwrap();
+        let urls = elicitation.question.mcp_urls.as_ref().unwrap();
+        assert_eq!(
+            urls.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["response_0", "response_2"]
+        );
+        assert_eq!(urls[0].requester, "mock/tool");
+        assert_eq!(urls[0].host, "example.test");
+        assert_eq!(urls[0].url, "https://example.test:8443/path?one=1#step");
+        for action in ["accept", "decline", "cancel"] {
+            let answer =
+                json!({"response_0":action,"response_1":{"name":"Ada"},"response_2":"decline"});
+            validate_question_answer(&elicitation.question, &answer, &Default::default()).unwrap();
+            let responses = elicitation.responses(&answer, "node").unwrap();
+            assert_eq!(responses["z-url"], json!({"action":action}));
+            assert_eq!(responses["b-url"], json!({"action":"decline"}));
+            assert_eq!(
+                responses["a-form"],
+                json!({"action":"accept", "content":{"name":"Ada"}})
+            );
         }
+        assert!(
+            validate_question_answer(
+                &elicitation.question,
+                &json!({"response_0":{"action":"accept","content":"secret"}}),
+                &Default::default()
+            )
+            .is_err()
+        );
+        let id = &elicitation.question.id;
+        let answer = json!({"response_0":"accept","response_1":{},"response_2":"cancel"});
+        let supplied = BTreeMap::from([(id.clone(), answer.clone())]);
+        assert!(elicitation.supplied_answer(&supplied).is_none());
+        let (directory, journal) = pending_url_journal(&elicitation, Some("opaque"));
+        let state = journal.state();
+        let resume = |state: &RunState, answers: &BTreeMap<String, Value>| {
+            mcp_resume_input(
+                state,
+                "pending",
+                &state.mcp_pending["pending"],
+                id,
+                answers,
+                &directory,
+            )
+        };
+        assert!(resume(&state, &supplied).is_err());
+        journal
+            .event("user_answered", json!({"question_id":id,"values":answer}))
+            .unwrap();
+        let state = journal.state();
+        let sidecar = directory.join("mcp-url/pending.json");
+        let saved = std::fs::read(&sidecar).unwrap();
+        std::fs::write(&sidecar, b"{invalid").unwrap();
+        assert!(resume(&state, &BTreeMap::new()).is_err());
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(resume(&state, &BTreeMap::new()).is_err());
+        std::fs::write(&sidecar, saved).unwrap();
+        let resume = resume(&state, &BTreeMap::new()).unwrap().unwrap();
+        assert_eq!(resume.request_state.as_deref(), Some("opaque"));
+        assert_eq!(
+            resume.input_responses,
+            Some(elicitation.responses(&answer, "node").unwrap())
+        );
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mcp_url_retry_resumes_without_request_state_with_explicit_consent() {
+        // `requestState` is optional per the 2026-07-28 MRTR specification:
+        // a manual retry must not reject a missing state.
+        let retry = McpElicitation::retry("mock/tool");
+        let urls = retry.question.mcp_urls.as_ref().unwrap();
+        assert!(urls.is_empty());
+        assert!(retry.requests.is_empty());
+        // An empty retry question never carries a stored answer: it always
+        // suspends for an explicit user submission.
+        assert!(
+            retry
+                .supplied_answer(&BTreeMap::from([(retry.question.id.clone(), json!({}),)]))
+                .is_none()
+        );
+        let empty = json!({});
+        assert_eq!(
+            retry.responses(&empty, "node").unwrap(),
+            BTreeMap::new(),
+            "retry without requests resumes with no input responses"
+        );
+        let id = retry.question.id.clone();
+        let (directory, journal) = pending_url_journal(&retry, None);
+        let resume = |answers: &BTreeMap<String, Value>| {
+            let state = journal.state();
+            mcp_resume_input(
+                &state,
+                "pending",
+                &state.mcp_pending["pending"],
+                &id,
+                answers,
+                &directory,
+            )
+        };
+        assert!(
+            resume(&BTreeMap::from([(id.clone(), empty.clone())]))
+                .err()
+                .unwrap()
+                .contains("requires an explicit answer")
+        );
+        journal
+            .event("user_answered", json!({"question_id":id,"values":empty}))
+            .unwrap();
+        let input = resume(&BTreeMap::new()).unwrap().unwrap();
+        assert_eq!(input.request_state, None);
+        assert_eq!(input.input_responses, Some(BTreeMap::new()));
+        assert!(input.url_consent);
+        journal
+            .event(
+                "mcp_continuation_resumed",
+                json!({"pending_key":"pending","question_id":id}),
+            )
+            .unwrap();
+        assert!(
+            resume(&BTreeMap::new())
+                .err()
+                .unwrap()
+                .contains("already resumed")
+        );
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn pending_url_journal(
+        elicitation: &McpElicitation,
+        request_state: Option<&str>,
+    ) -> (camino::Utf8PathBuf, crate::JournalWriter) {
+        let directory = camino::Utf8PathBuf::try_from(std::env::temp_dir())
+            .unwrap()
+            .join(uuid::Uuid::now_v7().to_string());
+        let journal =
+            crate::JournalWriter::create(&directory.join("journal.jsonl"), "test", false, None)
+                .unwrap();
+        journal
+            .mcp_input_pending(
+                json!({"pending_key":"pending", "node":"node", "operation_id":"operation"}),
+                elicitation,
+                request_state.map(str::to_owned),
+            )
+            .unwrap();
+        journal.event("run_waiting", json!({"node":"node","question_id":elicitation.question.id,"question":crate::journal_question(&elicitation.question)})).unwrap();
+        (directory, journal)
     }
 }

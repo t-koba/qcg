@@ -747,7 +747,7 @@ fn child_exit_is_waitable(pid: i32) -> std::io::Result<bool> {
 struct BoundedLineReader<R> {
     inner: R,
     max_line_bytes: usize,
-    current_line_bytes: usize,
+    current_line: Vec<u8>,
     failed: bool,
 }
 
@@ -756,27 +756,39 @@ impl<R> BoundedLineReader<R> {
         Self {
             inner,
             max_line_bytes,
-            current_line_bytes: 0,
+            current_line: Vec::new(),
             failed: false,
         }
     }
 
     fn observe(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        for byte in bytes {
-            if *byte == b'\n' {
-                self.current_line_bytes = 0;
-                continue;
-            }
-            self.current_line_bytes = self.current_line_bytes.saturating_add(1);
-            if self.current_line_bytes > self.max_line_bytes {
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let line_end = part.ends_with(b"\n");
+            let line = if line_end {
+                &part[..part.len() - 1]
+            } else {
+                part
+            };
+            if line.len() > self.max_line_bytes.saturating_sub(self.current_line.len()) {
                 self.failed = true;
                 return Err(std::io::Error::other(format!(
                     "MCP stdio message exceeded {} bytes",
                     self.max_line_bytes
                 )));
             }
+            self.current_line.extend_from_slice(line);
+            if line_end {
+                self.validate_line()?;
+            }
         }
         Ok(())
+    }
+
+    fn validate_line(&mut self) -> std::io::Result<()> {
+        let result = crate::mcp::validate::validate_elicitation_wire(&self.current_line);
+        self.current_line.clear();
+        self.failed = result.is_err();
+        result.map_err(std::io::Error::other)
     }
 }
 
@@ -788,7 +800,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedLineReader<R> {
     ) -> Poll<std::io::Result<()>> {
         if self.failed {
             return Poll::Ready(Err(std::io::Error::other(
-                "MCP stdio message limit was exceeded",
+                "MCP stdio rejected an invalid message",
             )));
         }
         if output.remaining() == 0 {
@@ -802,7 +814,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedLineReader<R> {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
                 let bytes = temporary.filled();
-                if let Err(error) = self.observe(bytes) {
+                let result = if bytes.is_empty() {
+                    self.validate_line()
+                } else {
+                    self.observe(bytes)
+                };
+                if let Err(error) = result {
                     return Poll::Ready(Err(error));
                 }
                 output.put_slice(bytes);
@@ -992,7 +1009,10 @@ mod tests {
 
     #[tokio::test]
     async fn line_reader_resets_the_limit_after_each_message() {
-        let input = b"12345678\nabcdefgh\n".as_slice();
+        let input = br#"{"a":12}
+{"b":34}
+"#
+        .as_slice();
         let mut reader = BoundedLineReader::new(input, 8);
         let mut output = Vec::new();
         reader
@@ -1000,6 +1020,22 @@ mod tests {
             .await
             .expect("individually bounded lines should pass");
         assert_eq!(output, input);
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_ambiguous_elicitation_even_without_final_newline() {
+        use serde_json::json;
+        let input = json!({"jsonrpc":"2.0", "id":1, "result":{"resultType":"input_required", "inputRequests":{
+            "answer":{"method":"elicitation/create", "params":{
+                "mode":"url", "message":"Sign in", "requestedSchema":{"type":"object", "properties":{}}
+            }}
+        }}}).to_string();
+        for input in [format!("{input}\n"), input] {
+            let mut reader = BoundedLineReader::new(input.as_bytes(), 1024);
+            let mut output = Vec::new();
+            let error = reader.read_to_end(&mut output).await.unwrap_err();
+            assert!(error.to_string().contains("invalid MCP input-required"));
+        }
     }
 
     #[cfg(unix)]

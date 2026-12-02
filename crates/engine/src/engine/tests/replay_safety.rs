@@ -60,6 +60,7 @@ impl StepExecutor for InterruptedIteration {
                 question: api::FormSpec {
                     id: "iteration-question".into(),
                     title: "Continue?".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },
@@ -271,6 +272,7 @@ impl StepExecutor for MixedReplayStep {
                 question: api::FormSpec {
                     id: "mixed-question".into(),
                     title: "Continue?".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },

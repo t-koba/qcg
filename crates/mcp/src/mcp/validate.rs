@@ -215,3 +215,116 @@ fn is_loopback(host: &str) -> bool {
     bare.parse::<std::net::IpAddr>()
         .is_ok_and(|address| address.is_loopback())
 }
+
+/// Check MRTR elicitation shape before rmcp deserializes it. In rmcp 3.9,
+/// its untagged legacy-form fallback can reinterpret an unknown or malformed
+/// URL mode as a form, dropping the original mode and URL.
+pub(crate) fn validate_elicitation_wire(message: &[u8]) -> Result<(), &'static str> {
+    use serde::Deserialize;
+    use serde_json::value::RawValue;
+    use std::{borrow::Cow, collections::BTreeMap};
+
+    const INVALID: &str = "unsupported or invalid MCP input-required elicitation request";
+
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        result: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResultHeader<'a> {
+        #[serde(borrow)]
+        result_type: Option<Cow<'a, str>>,
+        #[serde(borrow)]
+        input_requests: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    enum Method {
+        #[serde(rename = "elicitation/create")]
+        Elicit,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Mode {
+        #[default]
+        Form,
+        Url,
+    }
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(rename = "method")]
+        _method: Method,
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params<'a> {
+        #[serde(default)]
+        mode: Mode,
+        #[serde(borrow, rename = "message")]
+        _message: Cow<'a, str>,
+        #[serde(borrow, default, deserialize_with = "present")]
+        requested_schema: Option<&'a RawValue>,
+        #[serde(borrow, default, deserialize_with = "present")]
+        url: Option<&'a RawValue>,
+        #[serde(borrow, default, deserialize_with = "present")]
+        elicitation_id: Option<&'a RawValue>,
+        #[serde(
+            borrow,
+            default,
+            rename = "elicitation_id",
+            deserialize_with = "present"
+        )]
+        snake_case_id: Option<&'a RawValue>,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+        <&RawValue>::deserialize(d).map(Some)
+    }
+
+    let message = message.strip_prefix(b"\xef\xbb\xbf").unwrap_or(message);
+    if message.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let envelope: Envelope<'_> =
+        serde_json::from_slice(message).map_err(|_| "invalid MCP JSON-RPC response")?;
+    let Some(result) = envelope.result else {
+        return Ok(());
+    };
+    let result: ResultHeader<'_> =
+        serde_json::from_str(result.get()).map_err(|_| "invalid MCP JSON-RPC result")?;
+    if result.result_type.as_deref() != Some("input_required") {
+        return Ok(());
+    }
+    let Some(requests) = result.input_requests else {
+        return Ok(());
+    };
+    let requests: BTreeMap<String, Request<'_>> =
+        serde_json::from_str(requests.get()).map_err(|_| INVALID)?;
+    for Request { params, .. } in requests.into_values() {
+        let valid = params.snake_case_id.is_none()
+            && match params.mode {
+                Mode::Form => {
+                    params.url.is_none()
+                        && params.elicitation_id.is_none()
+                        && params
+                            .requested_schema
+                            .is_some_and(|schema| schema.get().starts_with('{'))
+                }
+                Mode::Url => {
+                    params.requested_schema.is_none()
+                        && params.url.is_some_and(is_json_string)
+                        && params.elicitation_id.is_none_or(is_json_string)
+                }
+            };
+        if !valid {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
+fn is_json_string(value: &serde_json::value::RawValue) -> bool {
+    value.get().starts_with('"')
+}

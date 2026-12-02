@@ -14,6 +14,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 
+use crate::mcp::validate::validate_elicitation_wire;
+
 const JSON_MIME_TYPE: &str = "application/json";
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
 const HEADER_SESSION_ID: &str = "mcp-session-id";
@@ -81,6 +83,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             max_sse_event_size.min(self.max_response_bytes),
         )
         .await
+        .map(|stream| stream.map(check_sse_elicitation).boxed())
     }
 
     async fn delete_session(
@@ -241,6 +244,11 @@ fn decode_json_response(
     body: &[u8],
     session_id: Option<String>,
 ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    validate_elicitation_wire(body).map_err(|message| {
+        StreamableHttpError::UnexpectedServerResponse(Cow::Owned(format!(
+            "HTTP response contained invalid JSON-RPC: {message}"
+        )))
+    })?;
     let message = serde_json::from_slice::<ServerJsonRpcMessage>(body).map_err(|error| {
         StreamableHttpError::UnexpectedServerResponse(Cow::Owned(format!(
             "HTTP response contained invalid JSON-RPC: {error}"
@@ -472,12 +480,80 @@ where
         limiter: SseEventSizeLimiter::new(limit),
         failed: false,
     })
+    .map(check_sse_elicitation)
     .boxed()
+}
+
+fn check_sse_elicitation(event: Result<Sse, SseError>) -> Result<Sse, SseError> {
+    let event = event?;
+    if matches!(event.event.as_deref(), None | Some("") | Some("message"))
+        && let Some(data) = event.data.as_deref()
+    {
+        validate_elicitation_wire(data.as_bytes())
+            .map_err(|error| SseError::Body(Box::new(std::io::Error::other(error))))?;
+    }
+    Ok(event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_elicitation_cannot_fall_back_to_form_in_json_or_sse() {
+        use serde_json::json;
+        let schema = json!({"type":"object", "properties":{}});
+        for (method, params, accepted) in [
+            (
+                "elicitation/create",
+                json!({"message":"Name", "requestedSchema":schema}),
+                true,
+            ),
+            (
+                "elicitation/create",
+                json!({"mode":"form", "message":"Name", "requestedSchema":schema}),
+                true,
+            ),
+            (
+                "elicitation/create",
+                json!({"mode":"url", "message":"Sign in", "url":"https://example.test/private"}),
+                true,
+            ),
+            (
+                "elicitation/create",
+                json!({"mode":"url", "message":"Sign in", "requestedSchema":schema}),
+                false,
+            ),
+            (
+                "elicitation/create",
+                json!({"mode":"unsupported", "message":"Name", "requestedSchema":schema}),
+                false,
+            ),
+            (
+                "elicitation/create",
+                json!({"message":"Sign in", "requestedSchema":schema, "url":"https://example.test/private"}),
+                false,
+            ),
+            (
+                "elicitation/create",
+                json!({"mode":"url", "message":"Sign in", "requestedSchema":schema, "url":"https://example.test/private"}),
+                false,
+            ),
+            ("roots/list", json!({}), false),
+        ] {
+            let body = json!({"jsonrpc":"2.0", "id":1, "result":{"resultType":"input_required", "inputRequests":{
+                "answer":{"method":method, "params":params}
+            }}}).to_string();
+            let json = decode_json_response(body.as_bytes(), None);
+            let sse = check_sse_elicitation(Ok(Sse::default().event("message").data(body)));
+            assert_eq!(json.is_ok(), accepted);
+            assert_eq!(sse.is_ok(), accepted);
+            if let Err(error) = json {
+                assert!(error.to_string().contains("invalid MCP input-required"));
+                assert!(!error.to_string().contains("example.test"));
+            }
+        }
+    }
 
     #[test]
     fn malformed_success_json_is_a_protocol_error() {

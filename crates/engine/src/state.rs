@@ -235,6 +235,9 @@ pub struct RunState {
     /// events win; consulted under the journal lock so exactly one of two
     /// racing answers is accepted per question.
     pub answers: BTreeMap<String, Value>,
+    /// Explicit answers to pending URL interactions, never admission answers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_url_answers: BTreeMap<String, Value>,
     /// Durably accepted HITL decisions by confirmation id.
     pub confirmations: BTreeMap<String, bool>,
     /// Whether any `user_cancel_requested` was journaled. Consulted under
@@ -310,6 +313,7 @@ impl Default for RunState {
             operation_records: BTreeMap::new(),
             operation_attempts: BTreeMap::new(),
             answers: BTreeMap::new(),
+            mcp_url_answers: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             cancel_requested: false,
             cancel_operations: BTreeSet::new(),
@@ -421,14 +425,34 @@ impl RunState {
     /// allowed through so the existing operation guard can re-execute it
     /// with the acknowledged double-apply risk.
     pub fn ensure_no_fail_closed_inflight_operations(&self) -> Result<(), String> {
+        self.check_reentry_operations(|_| false)
+    }
+
+    /// Same-run restart may continue a verified private MCP URL request,
+    /// never repeat it. Replay/fork/deletion gates don't get this allowance.
+    pub fn ensure_resumable_operations(&self, metadata: &Utf8Path) -> Result<(), String> {
+        if self.mcp_pending.is_empty()
+            || matches!(
+                self.terminal,
+                Some(TerminalState::Succeeded | TerminalState::Canceled | TerminalState::Failed)
+            )
+        {
+            return self.ensure_no_fail_closed_inflight_operations();
+        }
+        let resumable = crate::mcp_url_pending::resumable_operations(metadata, self)?;
+        self.check_reentry_operations(|id| resumable.contains(id))
+    }
+
+    fn check_reentry_operations(&self, can_resume: impl Fn(&str) -> bool) -> Result<(), String> {
         if let Some(name) = self.effects.keys().next() {
             return Err(format!(
                 "container effect `{name}` is unresolved; qcg has not proved that the effect stopped; reconcile the external outcome before replay"
             ));
         }
-        if let Some((id, _)) = self.operation_records.iter().find(|(_, record)| {
+        if let Some((id, _)) = self.operation_records.iter().find(|(id, record)| {
             record.status == OperationStatus::Started
                 && record.on_indeterminate == contract::RetryOnIndeterminate::Fail
+                && !can_resume(id)
         }) {
             return Err(format!(
                 "unresolved external operation `{id}` remains Started; preserve the run journal and reconcile the external outcome before recovery or deletion; qcg has not proved that the effect stopped"
@@ -1269,6 +1293,11 @@ impl RunState {
                             "user_answered values are required".into(),
                         )
                     })?;
+                    if matches!(self.pending.as_ref(), Some(Interaction::Question { question })
+                        if question.id == id && question.mcp_urls.is_some())
+                    {
+                        self.mcp_url_answers.insert(id.to_string(), values.clone());
+                    }
                     self.answers.insert(id.to_string(), values);
                 } else {
                     let approved =
@@ -1348,7 +1377,14 @@ impl RunState {
             "mcp_input_pending" => {
                 // Same filtered shape as the service-side pending reader so
                 // both paths observe identical descriptors.
-                if let Some(key) = event.get("pending_key").and_then(Value::as_str) {
+                let pending_key = event.get("pending_key").and_then(Value::as_str);
+                let url_consent = event.get("url_consent").and_then(Value::as_bool) == Some(true);
+                if url_consent && pending_key.is_none() {
+                    return Err(crate::JournalError::InvalidEvent(
+                        "MCP URL pending event has no continuation key".into(),
+                    ));
+                }
+                if let Some(key) = pending_key {
                     let mut pending = serde_json::Map::new();
                     for field in [
                         "node",
@@ -1360,19 +1396,61 @@ impl RunState {
                         "arguments",
                         "request_state",
                         "input_requests",
+                        "url_consent",
+                        "operation_id",
+                        crate::mcp_url_pending::PIN,
                     ] {
                         if let Some(value) = event.get(field).cloned() {
                             pending.insert(field.to_string(), value);
                         }
                     }
-                    self.mcp_pending
-                        .insert(key.to_string(), Value::Object(pending));
+                    if let Some(previous) = self
+                        .mcp_pending
+                        .insert(key.to_string(), Value::Object(pending))
+                        && let Some(id) = previous.get("question_id").and_then(Value::as_str)
+                        && event.get("question_id").and_then(Value::as_str) != Some(id)
+                    {
+                        self.mcp_url_answers.remove(id);
+                    }
+                }
+                if url_consent {
+                    let question_id = event
+                        .get("question_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| crate::is_mcp_url_question_id(id));
+                    let node = event.get("node").and_then(Value::as_str);
+                    if question_id.is_none()
+                        || node.is_none_or(str::is_empty)
+                        || crate::mcp_url_pending::descriptor_pin(event).is_none()
+                    {
+                        return Err(crate::JournalError::InvalidEvent(
+                            "MCP URL pending event has an invalid private question reference"
+                                .into(),
+                        ));
+                    }
+                    // This private-data reference is itself durable before the
+                    // later step_finished/run_waiting events. Publish a safe
+                    // placeholder now so a crash in between can still recover
+                    // the authorized question from the sidecar.
+                    let question = api::FormSpec {
+                        id: question_id.expect("validated question id").to_string(),
+                        title: "Private MCP URL interaction".into(),
+                        mcp_urls: Some(Vec::new()),
+                        ..Default::default()
+                    };
+                    self.install_interaction(
+                        &serde_json::json!({
+                            "node": node.expect("validated owner"),
+                            "question": question,
+                            "seq": event.get("seq"),
+                        }),
+                        false,
+                    )?;
                 }
             }
             "mcp_continuation_consumed" => {
                 if let Some(key) = event.get("pending_key").and_then(Value::as_str) {
-                    self.mcp_pending.remove(key);
-                    self.mcp_resumed.remove(key);
+                    self.retire_mcp_pending(key);
                     self.operation_records.insert(
                         format!("mcp:{key}"),
                         OperationRecord {
@@ -1559,6 +1637,15 @@ impl RunState {
     }
 
     /// Requests and suspended reports install generations; observation only projects them.
+    fn retire_mcp_pending(&mut self, key: &str) {
+        if let Some(pending) = self.mcp_pending.remove(key)
+            && let Some(id) = pending.get("question_id").and_then(Value::as_str)
+        {
+            self.mcp_url_answers.remove(id);
+        }
+        self.mcp_resumed.remove(key);
+    }
+
     fn install_interaction(
         &mut self,
         event: &Value,
@@ -1793,6 +1880,68 @@ mod tests {
                 .expect("known state-free kind");
             assert_eq!(serde_json::to_value(state).unwrap(), before, "{kind}");
         }
+    }
+
+    #[test]
+    fn mcp_url_pending_event_restores_a_safe_question_before_later_suspend_events() {
+        let id = "mcp-url:restart";
+        let mut state = RunState::default();
+        state
+            .apply(&json!({
+                "t": "mcp_input_pending",
+                "seq": 1,
+                "node": "call",
+                "pending_key": "mcp:call:continuation",
+                "question_id": id,
+                "url_consent": true,
+                "operation_id": "mcp:call:operation",
+                crate::mcp_url_pending::PIN: "0".repeat(64),
+            }))
+            .expect("private URL reference should project a safe prompt");
+
+        let Some(Interaction::Question { question }) = state.settled_pending() else {
+            panic!("pending URL request must survive a crash before run_waiting");
+        };
+        assert_eq!(question.id, id);
+        assert_eq!(question.title, "Private MCP URL interaction");
+        assert!(question.mcp_urls.as_ref().is_some_and(Vec::is_empty));
+        assert_eq!(state.pending_interactions.len(), 1);
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("https://"));
+
+        state
+            .apply(&json!({
+                "t": "user_answered",
+                "seq": 2,
+                "question_id": id,
+                "values": {"response_0": "decline"},
+            }))
+            .expect("explicit answer should be journaled");
+        assert_eq!(
+            state.mcp_url_answers.get(id),
+            Some(&json!({"response_0": "decline"}))
+        );
+        assert!(state.settled_pending().is_none());
+    }
+
+    #[test]
+    fn mcp_url_pending_event_without_private_reference_fails_closed() {
+        let mut state = RunState::default();
+        let error = state
+            .apply(&json!({
+                "t": "mcp_input_pending",
+                "seq": 1,
+                "node": "call",
+                "pending_key": "mcp:call:continuation",
+                "question_id": "mcp-url:restart",
+                "url_consent": true,
+            }))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid private question reference")
+        );
     }
 
     #[test]

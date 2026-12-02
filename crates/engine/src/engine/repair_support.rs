@@ -37,6 +37,7 @@ pub(crate) fn exhausted_question(
         title: title
             .map(str::to_string)
             .unwrap_or_else(|| format!("Resolve exhausted {phase} for node `{}`", node.id)),
+        mcp_urls: None,
         title_i18n: Default::default(),
         fields,
     }

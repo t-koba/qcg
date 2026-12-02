@@ -376,7 +376,7 @@ impl Engine {
                     journal.event("step_finished", with_failed_evidence(json!({"node": block_id, "status": "check_failed", "findings": findings, "reason": reason}), output, &file_pins)?)?;
                 }
                 StepOutcome::NeedsUser { question, .. } => {
-                    journal.event("step_finished", with_failed_evidence(json!({"node": block_id, "status": "needs_user", "question": question, "files": file_pins}), &None, &[])?)?;
+                    journal.event("step_finished", with_failed_evidence(json!({"node": block_id, "status": "needs_user", "question": crate::journal_question(question), "files": file_pins}), &None, &[])?)?;
                 }
                 StepOutcome::NeedsConfirm { confirm, .. } => {
                     journal.event(
@@ -655,6 +655,7 @@ mod tests {
         let question = api::FormSpec {
             id: "each[7]/ask.question".into(),
             title: "Child prompt must not be copied".into(),
+            mcp_urls: None,
             title_i18n: Default::default(),
             fields: vec![],
         };
@@ -946,6 +947,7 @@ mod tests {
         let question = api::FormSpec {
             id: "question-id".into(),
             title: "Do not copy this prompt".into(),
+            mcp_urls: None,
             title_i18n: Default::default(),
             fields: vec![],
         };

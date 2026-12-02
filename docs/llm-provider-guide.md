@@ -755,15 +755,32 @@ names are rejected during registry validation.
 
 Each profile chooses the `initialize` lifecycle or the 2026-07-28
 `server/discover` lifecycle. Known public profiles are pinned to the lifecycle
-verified against the real service. The client advertises
-the Tasks extension and handles multi-round-trip `input_required`
-results. Direct form elicitation requests are projected onto qcg's durable HITL form,
-and the accepted values plus opaque request state resume the original tool call.
-A task that requests input while polling fails explicitly; only direct
-elicitation suspends for input.
-Unsupported input request methods fail explicitly. Only form-mode elicitation is
-supported; URL (out-of-band) mode fails explicitly. Client sampling and roots are
-not exposed.
+verified against the real service. Both advertise the Tasks extension; only
+`server/discover` advertises form and URL elicitation for multi-round-trip
+`input_required` tool results. Legacy `initialize` profiles keep their previous
+no-elicitation advertisement.
+Both `mcp.call` steps and agent MCP tools can pause for form input or an
+external interaction. Form fields retain their normal validation. A polled
+MCP task cannot suspend for input; unsupported methods or modes fail explicitly.
+Client sampling and roots are not exposed.
+
+URL elicitation is **not MCP server OAuth**. Connections authorizes qcg to
+connect to a configured MCP server. URL elicitation is a tool's request for
+you to visit a site, which may be operated by a third party. The run question
+shows the requesting server/tool, its message, and the full HTTPS URL and host.
+qcg does not fetch, preview, or open that URL automatically. Review the
+destination and use the user-initiated link to open it in a new tab if you trust
+it. Treat the URL as private; it can contain a one-time token. Enter any requested
+credentials only on the external site, never in the qcg form. Then return,
+select **I completed the external steps**, and submit to resume the original
+tool call. You can decline or dismiss each URL request without visiting it.
+Dismissing (cancel) only closes that prompt; it does not guarantee the tool
+request itself is canceled. A URL response contains only its selected action;
+separately requested form responses retain their normal content.
+
+A run cannot pre-provision consent for URL elicitation. Pending questions
+survive a qcg restart. If the MCP server is still waiting, qcg asks for a fresh
+response or offers **Check again** rather than polling the external site.
 
 ## Declaring the model
 

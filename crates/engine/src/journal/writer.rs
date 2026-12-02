@@ -7,6 +7,8 @@ use std::fs::{File, OpenOptions};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::broadcast;
 
+use crate::mcp_url_pending::{self, PrivateMcpUrl};
+
 use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
@@ -164,7 +166,7 @@ fn clear_clean_shutdown_marker(journal_path: &Utf8Path) -> Result<(), JournalErr
 /// (file plus parent directory sync). Unix opens the directory and syncs;
 /// non-Unix has no directory handle and relies on the file sync (best
 /// effort, documented).
-pub(super) fn sync_parent_dir(journal_path: &Utf8Path) -> Result<(), JournalError> {
+pub(crate) fn sync_parent_dir(journal_path: &Utf8Path) -> Result<(), JournalError> {
     // The path feeds only the Unix directory sync below.
     #[cfg(not(unix))]
     let _ = journal_path;
@@ -581,6 +583,14 @@ impl JournalWriter {
         // observation stream alone: durable and audit seqs share one space,
         // but only audit records advance `audit_seq`.
         state.run_id = Some(run_id.clone());
+        // A crash between updating the private sidecar and committing its
+        // reference (or between retiring a reference and deleting the payload)
+        // can leave unreferenced entries. Reads still verify the exact pin.
+        if let Err(error) =
+            mcp_url_pending::recover(path.parent().unwrap_or(Utf8Path::new("")), &state)
+        {
+            tracing::warn!(%error, "could not reconcile private MCP URL metadata");
+        }
         let mut audit_seed_failed = false;
         let audit_stats = match read_journal_values(&audit_path, audit_read_limits(audit_limits)) {
             Ok(scan) => Some(scan.stats),
@@ -790,11 +800,75 @@ impl JournalWriter {
         Ok(())
     }
 
+    /// Reconcile a retained sidecar during service restart. The recovered
+    /// journal generation must still be current under the writer lock.
+    pub fn reconcile_mcp_url_pending(
+        journal_path: &Utf8Path,
+        state: &crate::RunState,
+        limits: JournalLimits,
+    ) -> Result<(), JournalError> {
+        let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
+        if !mcp_url_pending::exists(metadata)? {
+            return Ok(());
+        }
+        let _guard = acquire_journal_lock(journal_path)?;
+        if read_last_seq_from_tail(journal_path, limits)? == state.last_seq {
+            mcp_url_pending::recover(metadata, state)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a pending MCP request. For URL-mode rounds the descriptor
+    /// carries only a reference; form-only rounds retain the journal format.
+    pub fn mcp_input_pending(
+        &self,
+        mut descriptor: Value,
+        elicitation: &crate::McpElicitation,
+        request_state: Option<String>,
+    ) -> Result<(), JournalError> {
+        let pending_key = descriptor
+            .get("pending_key")
+            .and_then(Value::as_str)
+            .ok_or(JournalError::InvalidPayload)?;
+        let question = &elicitation.question;
+        let entry = if question.mcp_urls.is_some() {
+            let (pin, value) = mcp_url_pending::encode(&PrivateMcpUrl::new(
+                pending_key,
+                descriptor.get("operation_id").and_then(Value::as_str),
+                question,
+                &elicitation.requests,
+                request_state,
+            ))?;
+            descriptor[mcp_url_pending::PIN] = Value::String(pin);
+            Some((question.id.clone(), value))
+        } else {
+            descriptor
+                .as_object_mut()
+                .ok_or(JournalError::InvalidPayload)?
+                .remove("operation_id");
+            descriptor["request_state"] = serde_json::to_value(request_state)?;
+            descriptor["input_requests"] = serde_json::to_value(&elicitation.requests)?;
+            None
+        };
+        descriptor["question_id"] = json!(question.id);
+        descriptor["url_consent"] = json!(entry.is_some());
+        self.durable_event_with_private_url("mcp_input_pending", descriptor, entry)
+    }
+
     /// State-bearing forms of otherwise observational events must bypass audit filtering.
     pub(crate) fn durable_event(
         &self,
         kind: &str,
         payload: impl Serialize,
+    ) -> Result<(), JournalError> {
+        self.durable_event_with_private_url(kind, payload, None)
+    }
+
+    fn durable_event_with_private_url(
+        &self,
+        kind: &str,
+        payload: impl Serialize,
+        private_url: Option<(String, Value)>,
     ) -> Result<(), JournalError> {
         let payload = serialize_bounded(&payload, self.limits.max_event_bytes, "event")?;
         let mut value = serde_json::from_slice::<Value>(&payload)?;
@@ -943,6 +1017,20 @@ impl JournalWriter {
             let line = String::from_utf8(bytes.clone()).map_err(|error| {
                 JournalError::InvalidEvent(format!("journal event is not UTF-8: {error}"))
             })?;
+            let metadata = self.journal_path.parent().unwrap_or(Utf8Path::new(""));
+            let retires_private_url = matches!(
+                kind,
+                "mcp_input_pending" | "mcp_continuation_resumed" | "mcp_continuation_consumed"
+            ) && value
+                .get("pending_key")
+                .and_then(Value::as_str)
+                .and_then(|key| state.mcp_pending.get(key))
+                .and_then(mcp_url_pending::descriptor_pin)
+                .is_some();
+            let changes_private_url = private_url.is_some() || retires_private_url;
+            if let Some((id, entry)) = private_url {
+                mcp_url_pending::put(metadata, id, entry, &state)?;
+            }
             WriteGuard::before_append(metrics.as_ref(), seq)?;
             append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)?;
             drop(metrics);
@@ -951,10 +1039,14 @@ impl JournalWriter {
             // checkpoints, and terminal state to the journal before the
             // atomic state projection. In particular, a queued admission must
             // be durable before its caller can publish a fork to readers.
-            if event_requires_journal_sync(kind) {
+            if changes_private_url || event_requires_journal_sync(kind) {
                 sync_journal(&file, &self.journal_path)?;
             }
             *state = next_state;
+            if retires_private_url || api::is_terminal_event_kind(kind) && kind != "run_interrupted"
+            {
+                mcp_url_pending::prune(metadata, &state)?;
+            }
             crate::RunState::persist_serialized_atomic(&self.state_path, &state_bytes)?;
             self.trace_journal
                 .lock()
@@ -1237,6 +1329,9 @@ impl JournalWriter {
         // fails the batch (Q2): warn-only would leave a sealed run without
         // its shutdown claim.
         if batch_seals_run {
+            if !matches!(state.terminal, Some(crate::TerminalState::Interrupted)) {
+                mcp_url_pending::prune(journal_path.parent().unwrap_or(Utf8Path::new("")), &state)?;
+            }
             write_clean_shutdown_marker(journal_path)?;
         }
         if let Some(sender) = &event_sender {

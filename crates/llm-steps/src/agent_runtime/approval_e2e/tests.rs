@@ -4,9 +4,9 @@ use crate::agent::{LlmAgentStep, McpSuspendedCall};
 use crate::tool_events::execute_mcp_tool;
 use engine::{StepExecutor, StepOutcome};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams,
-    InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-    ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
+    ElicitRequestParams, InputRequest, InputRequiredResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -55,6 +55,70 @@ impl ServerHandler for CountingTool {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
         self.0.lock().unwrap().push(args.clone());
+        if args["no_state"] == true {
+            match (
+                request.request_state.as_deref(),
+                request.input_responses.as_ref(),
+            ) {
+                (None, None) => {
+                    let input = InputRequest::Elicitation(ElicitRequest::new(
+                        ElicitRequestParams::UrlElicitationParams {
+                            meta: None,
+                            message: "Sign in on the external site".into(),
+                            url: "https://example.test/external?step=no-state".into(),
+                            elicitation_id: String::new(),
+                        },
+                    ));
+                    return Ok(InputRequiredResult::new(
+                        Some(BTreeMap::from([("external".into(), input)])),
+                        None,
+                    )
+                    .into());
+                }
+                (None, Some(responses)) if responses.contains_key("external") => {
+                    assert_eq!(responses["external"], json!({"action":"accept"}));
+                    return Ok(InputRequiredResult::new(Some(BTreeMap::new()), None).into());
+                }
+                (None, Some(responses)) if responses.is_empty() => {
+                    return Ok(CallToolResult::structured(json!({"done": true})).into());
+                }
+                other => panic!("unexpected no-state URL continuation: {other:?}"),
+            }
+        }
+        if args["ask_external"] == true {
+            if let Some(responses) = request.input_responses.as_ref() {
+                assert_eq!(
+                    request.request_state.as_deref(),
+                    Some("synthetic-opaque-agent-state")
+                );
+                if args["reject_external"] == true {
+                    assert_eq!(responses["external"], json!({"action":"accept"}));
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "synthetic-private-server-validation-detail",
+                    )])
+                    .into());
+                }
+                assert_eq!(responses["external"], json!({"action":"decline"}));
+            } else {
+                let input = InputRequest::Elicitation(ElicitRequest::new(
+                    ElicitRequestParams::UrlElicitationParams {
+                        meta: None,
+                        message: "Sign in on the external site".into(),
+                        url: if args["unsafe"] == true {
+                            "http://example.test/unsafe?secret=1".into()
+                        } else {
+                            "https://example.test/external?token=synthetic-agent-url".into()
+                        },
+                        elicitation_id: String::new(),
+                    },
+                ));
+                return Ok(InputRequiredResult::new(
+                    Some(BTreeMap::from([("external".into(), input)])),
+                    Some("synthetic-opaque-agent-state".into()),
+                )
+                .into());
+            }
+        }
         if args["ask"] == true && request.input_responses.is_none() {
             let input = InputRequest::Elicitation(ElicitRequest::new(
                 ElicitRequestParams::FormElicitationParams {
@@ -1414,4 +1478,279 @@ for line in sys.stdin:
         assert_eq!(finishes[0]["operation_id"], launches[0]["operation_id"]);
         assert!(journal.state().ensure_no_inflight_operations().is_ok());
     }
+}
+
+#[tokio::test]
+async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
+    let harness = ApprovalHarness::setup("mcp-url-consent");
+    let mock = MockMcp::start().await;
+    let node = node();
+    let tools = tools();
+    let call = llm::ChatToolCall {
+        args: json!({"ask_external": true}),
+        ..original(false)
+    };
+    let vals = json!({"response_0":"decline"});
+    let question = {
+        let run = run(&harness, BTreeMap::new());
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+            .await
+            .unwrap();
+        let outcome = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+            .await
+            .unwrap();
+        let AgentToolOutcome::NeedsUser(question) = outcome else {
+            panic!("must wait for consent")
+        };
+        assert_eq!(
+            question.mcp_urls.as_ref().unwrap()[0].url,
+            "https://example.test/external?token=synthetic-agent-url"
+        );
+        assert_eq!(
+            crate::tool_events::question_event_result(&question).unwrap(),
+            json!({"question_id":question.id})
+        );
+        journal
+            .event(
+                "run_waiting",
+                json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
+            )
+            .unwrap();
+        let journal_text = harness.journal_text();
+        for token in [
+            "synthetic-agent-url",
+            "synthetic-opaque-agent-state",
+            "Sign in on the external site",
+        ] {
+            assert!(!journal_text.contains(token));
+        }
+        assert!(harness.root.join("meta/mcp-url/pending.json").exists());
+        question
+    };
+    let run = run(
+        &harness,
+        BTreeMap::from([(question.id.clone(), vals.clone())]),
+    );
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+        .await
+        .unwrap();
+    let error = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("requires an explicit answer"));
+    assert_eq!(mock.hits().len(), 1);
+    journal
+        .event(
+            "user_answered",
+            json!({"question_id":question.id,"values":vals}),
+        )
+        .unwrap();
+    assert!(matches!(
+        execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id)
+            .await
+            .unwrap(),
+        AgentToolOutcome::OperationResult { .. }
+    ));
+    assert_eq!(mock.hits().len(), 2);
+    assert!(!harness.root.join("meta/mcp-url/pending.json").exists());
+}
+
+#[tokio::test]
+async fn actual_agent_sanitizes_tool_error_after_mcp_url_consent() {
+    let harness = ApprovalHarness::setup("mcp-url-server-error");
+    let mock = MockMcp::start().await;
+    let node = node();
+    let tools = tools();
+    let call = llm::ChatToolCall {
+        args: json!({"ask_external": true, "reject_external": true}),
+        ..original(false)
+    };
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+        .await
+        .unwrap();
+    let AgentToolOutcome::NeedsUser(question) =
+        execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+            .await
+            .unwrap()
+    else {
+        panic!("must ask before external authorization")
+    };
+    journal
+        .event(
+            "run_waiting",
+            json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "user_answered",
+            json!({"question_id":question.id,"values":{"response_0":"accept"}}),
+        )
+        .unwrap();
+    let error = match execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id).await {
+        Err(error) => error,
+        Ok(_) => panic!("server error details must not reach the agent"),
+    };
+    assert_eq!(
+        error.to_string(),
+        "step `agent` failed: MCP URL continuation failed"
+    );
+    assert_eq!(mock.hits().len(), 2);
+    assert_eq!(
+        journal
+            .state()
+            .operation_records
+            .values()
+            .next()
+            .unwrap()
+            .status,
+        engine::OperationStatus::FailedIndeterminate
+    );
+    let text = harness.journal_text();
+    for private in [
+        "synthetic-private-server-validation-detail",
+        "synthetic-agent-url",
+        "synthetic-opaque-agent-state",
+        "Sign in on the external site",
+    ] {
+        assert!(!text.contains(private));
+    }
+}
+
+#[tokio::test]
+async fn actual_agent_rejects_unsafe_mcp_url_without_leaking_or_leaving_inflight() {
+    let harness = ApprovalHarness::setup("mcp-url-rejected");
+    let mock = MockMcp::start().await;
+    let node = node();
+    let tools = tools();
+    let call = llm::ChatToolCall {
+        args: json!({"ask_external": true, "unsafe": true}),
+        ..original(false)
+    };
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+        .await
+        .unwrap();
+    let error = match execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id).await {
+        Err(error) => error,
+        Ok(_) => panic!("unsafe MCP URL must fail closed"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("MCP elicitation could not be safely presented"),
+        "unexpected error: {error}"
+    );
+    assert!(!error.to_string().contains("http://example.test/unsafe"));
+    assert!(journal.state().mcp_pending.is_empty());
+    assert_eq!(journal.state().operation_records.len(), 1);
+    assert_eq!(
+        journal
+            .state()
+            .operation_records
+            .values()
+            .next()
+            .unwrap()
+            .status,
+        engine::OperationStatus::FailedIndeterminate,
+        "rejected server interaction must not remain in flight"
+    );
+    let journal_text = harness.journal_text();
+    assert!(!journal_text.contains("http://example.test/unsafe"));
+    assert!(!journal_text.contains("secret=1"));
+}
+
+#[tokio::test]
+async fn actual_agent_mcp_url_retry_without_request_state_sends_empty_responses() {
+    let harness = ApprovalHarness::setup("mcp-url-optional-request-state");
+    let mock = MockMcp::start().await;
+    let node = node();
+    let tools = tools();
+    let call = llm::ChatToolCall {
+        args: json!({"ask_external": true, "no_state": true}),
+        ..original(false)
+    };
+    let run = run(&harness, BTreeMap::new());
+    let mut journal_writer = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+
+    {
+        let ctx = context(&run, &journal_writer, &mut vars, &mock.runtime);
+        let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+            .await
+            .unwrap();
+        let outcome = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+            .await
+            .unwrap();
+        let AgentToolOutcome::NeedsUser(question) = outcome else {
+            panic!("must wait for explicit external-interaction consent")
+        };
+        assert_eq!(question.mcp_urls.as_ref().unwrap().len(), 1);
+        journal_writer
+            .event(
+                "run_waiting",
+                json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
+            )
+            .unwrap();
+        journal_writer
+            .event(
+                "user_answered",
+                json!({"question_id":question.id,"values":{"response_0":"accept"}}),
+            )
+            .unwrap();
+    }
+    drop(journal_writer);
+    journal_writer = journal(&harness);
+
+    {
+        let ctx = context(&run, &journal_writer, &mut vars, &mock.runtime);
+        let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+            .await
+            .unwrap();
+        let outcome = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+            .await
+            .unwrap();
+        let AgentToolOutcome::NeedsUser(question) = outcome else {
+            panic!("server still pending must ask for a manual retry")
+        };
+        assert!(question.mcp_urls.as_ref().unwrap().is_empty());
+        journal_writer
+            .event(
+                "run_waiting",
+                json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
+            )
+            .unwrap();
+        journal_writer
+            .event(
+                "user_answered",
+                json!({"question_id":question.id,"values":{}}),
+            )
+            .unwrap();
+    }
+
+    let ctx = context(&run, &journal_writer, &mut vars, &mock.runtime);
+    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
+        .await
+        .unwrap();
+    assert!(matches!(
+        execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id)
+            .await
+            .unwrap(),
+        AgentToolOutcome::OperationResult { .. }
+    ));
+    assert_eq!(mock.hits().len(), 3);
 }

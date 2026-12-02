@@ -567,6 +567,7 @@ pub(crate) fn synthetic_question() -> api::FormSpec {
     api::FormSpec {
         id: "q1".into(),
         title: "Question".into(),
+        mcp_urls: None,
         title_i18n: Default::default(),
         fields: vec![],
     }

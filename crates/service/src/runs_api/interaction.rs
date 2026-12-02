@@ -136,16 +136,40 @@ impl LocalService {
                     }
                 }
             };
-            validate_form_values(&question.fields, &answer, &record.contract.manifest.runtime)
-                .map_err(|error| {
-                    ApiError::invalid_field("values", format!("invalid form answer: {error}"))
-                })?;
             let persist = record.clone();
             let check_answer = answer.clone();
             let check_question_id = question_id.clone();
             // Bind the prompt generation as well as its id; the atomic append
             // rechecks both so a regenerated prompt cannot reuse acceptance.
             let observed = self.authoritative_state(&persist.run_dir).await?;
+            if question.mcp_urls.is_none() {
+                engine::validate_question_answer(
+                    &question,
+                    &answer,
+                    &record.contract.manifest.runtime,
+                )
+                .map_err(|error| {
+                    ApiError::invalid_field("values", format!("invalid form answer: {error}"))
+                })?;
+            } else if let Some(engine::Interaction::Question { question: pending }) =
+                observed.settled_pending()
+                && pending.id == question_id
+            {
+                let private = engine::hydrate_mcp_url_question(
+                    &run_meta_dir(&persist.run_dir),
+                    &observed,
+                    pending,
+                )
+                .map_err(api_internal)?;
+                engine::validate_question_answer(
+                    &private,
+                    &answer,
+                    &record.contract.manifest.runtime,
+                )
+                .map_err(|_| {
+                    ApiError::invalid_field("values", "invalid MCP URL interaction answer")
+                })?;
+            }
             // A stale observation still attempts the atomic write: the
             // lock-held precondition re-verifies, and classification below
             // reports the accurate outcome (terminal, answered, or gone)

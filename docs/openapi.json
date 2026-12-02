@@ -1171,6 +1171,16 @@
           "id": {
             "type": "string"
           },
+          "mcp_urls": {
+            "description": "An empty list asks the user to retry a still-pending external interaction.",
+            "items": {
+              "$ref": "#/components/schemas/McpUrlRequest"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "title": {
             "type": "string"
           },
@@ -2510,6 +2520,33 @@
           "authorized"
         ],
         "title": "McpServerSummary",
+        "type": "object"
+      },
+      "McpUrlRequest": {
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "requester": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "requester",
+          "message",
+          "url",
+          "host"
+        ],
         "type": "object"
       },
       "OutOfContractEventData": {

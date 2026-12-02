@@ -482,10 +482,18 @@ therefore leaves no recoverable secret in the journal or event stream, while
 clean streams keep incremental delivery.
 
 MCP interactive input (`InputRequired`) passes the same credential-reflection
-and size checks as completed tool results before its questions reach the UI
-or journal. A suspended MCP call records its server continuation
-(`mcp_input_pending`) so resuming answers the original remote request instead
-of starting a duplicate one.
+and size checks as completed tool results. For URL-mode interactions, the
+question (including any mixed form fields), remote request bindings, and opaque
+continuation state are stored in a bounded run metadata sidecar
+(16 MiB aggregate, owner-only on Unix, not encrypted at rest). Journals, SSE, and run bundles carry
+only references or placeholders; the authorized run query loads the full
+question. The engine resumes the original request using the private state and
+refuses to resume if it is missing or invalid. A round's private payload is
+removed when the engine durably takes the accepted answer for resume; final
+run settlement and run deletion remove any remaining entries. Form-only
+elicitation retains its journal format. Older journals that already contain
+URL-mode values are not rewritten; treat those journals and their exports as
+sensitive.
 
 MCP OAuth uses authorization-server discovery, PKCE, state validation, and
 single-use callback state. The default `oauth_store = "keyring"` keeps access

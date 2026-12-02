@@ -1256,6 +1256,7 @@ impl StepExecutor for TestNeedsUserStep {
             question: api::FormSpec {
                 id: "repair-question".into(),
                 title: "Repair needs input".into(),
+                mcp_urls: None,
                 title_i18n: Default::default(),
                 fields: vec![],
             },
@@ -1468,6 +1469,7 @@ impl StepExecutor for TestDelayedUserStep {
             question: api::FormSpec {
                 id: "delayed-question".into(),
                 title: "Delayed input".into(),
+                mcp_urls: None,
                 title_i18n: Default::default(),
                 fields: vec![],
             },
@@ -5588,6 +5590,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
                 question: api::FormSpec {
                     id: "q-fast".into(),
                     title: "fast question".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },
@@ -6478,6 +6481,7 @@ impl StepExecutor for WriteThenAskStep {
             question: api::FormSpec {
                 id: "write-then-ask".into(),
                 title: "The write happened before the question".into(),
+                mcp_urls: None,
                 title_i18n: Default::default(),
                 fields: vec![],
             },
@@ -6594,6 +6598,7 @@ async fn a_regenerated_suspension_journals_the_files_the_attempt_wrote() {
                 question: api::FormSpec {
                     id: "write-then-ask".into(),
                     title: "The write happened before the question".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },
@@ -6663,6 +6668,7 @@ async fn a_parallel_suspension_journals_the_files_the_attempt_wrote() {
                 question: api::FormSpec {
                     id: "write-then-ask".into(),
                     title: "The write happened before the question".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },
@@ -8025,6 +8031,7 @@ impl StepExecutor for EpisodeProbeStep {
                 question: api::FormSpec {
                     id: node.id.to_string(),
                     title: "Continue".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },

@@ -462,7 +462,7 @@ pub(crate) async fn execute_specialist_agent(
                         Some(agent_name),
                         mcp.server_for(&call.name),
                         &call,
-                        &serde_json::to_value(&question)?,
+                        &crate::tool_events::question_event_result(&question)?,
                         tool_call_outcome(
                             ToolCallStatus::NeedsUser,
                             ToolCallPhase::Execution,

@@ -1321,6 +1321,292 @@ mod tests {
     use super::*;
     use sha2::Digest as _;
 
+    #[tokio::test]
+    async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const URL: &str = "https://example.test/sign-in?token=synthetic-url-token";
+        const MESSAGE: &str = "synthetic-private-message";
+        const OPAQUE: &str = "synthetic-opaque-state";
+        const BINDING: &str = "synthetic-remote-binding";
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mcp = axum::Router::new().route("/mcp", axum::routing::post({
+            let calls = calls.clone();
+            move |Json(request): Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":request["params"]["protocolVersion"],
+                            "capabilities":{"tools":{}},"serverInfo":{"name":"private-mock","version":"1"}}),
+                        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                        "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+                        "tools/call" => {
+                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                assert!(request["params"]["requestState"].is_null());
+                                json!({"resultType":"input_required", "requestState":OPAQUE,
+                                    "inputRequests":{(BINDING):{"method":"elicitation/create",
+                                        "params":{"mode":"url", "message":MESSAGE, "url":URL, "elicitationId":"test"}}}})
+                            } else {
+                                assert_eq!(request["params"]["requestState"], OPAQUE);
+                                assert_eq!(request["params"]["inputResponses"][BINDING], json!({"action":"decline"}));
+                                json!({"content":[],"structuredContent":{"done":true}})
+                            }
+                        }
+                        _ => panic!("unexpected mock MCP method"),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
+        let root = camino::Utf8PathBuf::try_from(std::env::temp_dir())
+            .unwrap()
+            .join(format!("mcp-url-private-{}", uuid::Uuid::now_v7()));
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        let providers = root.join("providers.toml");
+        std::fs::create_dir_all(generators.join("url-test")).unwrap();
+        std::fs::write(
+            generators.join("url-test/qcg.toml"),
+            r#"
+[generator]
+id = "url-test"
+name = "Private interaction test"
+version = "0.1.0"
+[permissions]
+fs_read = []
+fs_write = []
+network = ["127.0.0.1"]
+commands = []
+containers = {}
+side_effects = "allowed"
+[[flow]]
+id = "call"
+type = "mcp.call"
+[flow.params]
+server = "private-mock"
+tool = "echo"
+arguments = {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &providers,
+            format!(
+                r#"
+[public_mcp_server]
+enabled = false
+[[mcp_server]]
+id = "private-mock"
+transport = "streamable_http"
+lifecycle = "initialize"
+url = "http://{addr}/mcp"
+auth = "none"
+allowed_hosts = ["127.0.0.1"]
+timeout_seconds = 3
+"#
+            ),
+        )
+        .unwrap();
+        let open = || {
+            crate::test_service(generators.clone(), runs.clone(), Some(providers.clone())).unwrap()
+        };
+        let service = open();
+        let id = service
+            .start_run(api::StartRun {
+                generator_id: "url-test".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        async fn wait_for(
+            service: &service::LocalService,
+            id: &str,
+            status: api::RunStatus,
+        ) -> api::RunSnapshot {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let snapshot = service.snapshot(id.into()).await.unwrap();
+                    if snapshot.state == status {
+                        return snapshot;
+                    }
+                    if snapshot.state.is_terminal() {
+                        let dir = service.run_dir_for(id).await.unwrap();
+                        let journal =
+                            std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+                        let reason = journal
+                            .lines()
+                            .rev()
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .find(|event| {
+                                event["t"] == "run_error" || event["t"] == "run_finished"
+                            });
+                        panic!(
+                            "unexpected terminal status: {:?}; terminal record: {reason:?}",
+                            snapshot.state
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+        let question_id = wait_for(&service, &id, api::RunStatus::Waiting)
+            .await
+            .question
+            .unwrap()
+            .id;
+        let metadata = runs.join(&id).join("meta");
+        let private = metadata.join("mcp-url/pending.json");
+        let assert_redacted = |text: &str| {
+            for token in [URL, "synthetic-url-token", MESSAGE, OPAQUE, BINDING] {
+                assert!(!text.contains(token), "private data reached a public read");
+            }
+        };
+        assert_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
+        assert_redacted(&std::fs::read_to_string(metadata.join("state.json")).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(service);
+        // Simulate a crash after the private continuation reference is durable
+        // but before step_finished/run_waiting publish the user prompt.
+        let journal = metadata.join("journal.jsonl");
+        let lines = std::fs::read_to_string(&journal).unwrap();
+        let mut retained = Vec::new();
+        let mut found_pending = false;
+        for line in lines.lines() {
+            retained.push(line);
+            if serde_json::from_str::<Value>(line).unwrap()["t"] == "mcp_input_pending" {
+                found_pending = true;
+                break;
+            }
+        }
+        assert!(
+            found_pending,
+            "private continuation must be journaled first"
+        );
+        std::fs::write(&journal, retained.join("\n") + "\n").unwrap();
+        std::fs::remove_file(metadata.join("state.json")).unwrap();
+        let staging = metadata.join("mcp-url/.pending.json.part-test");
+        std::fs::copy(&private, &staging).unwrap();
+        // Reopen the store, not just another writer sharing in-memory state.
+        let service = tokio::time::timeout(Duration::from_secs(10), async {
+            let lock = runs.join(".service.lock");
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock)
+                    .unwrap();
+                file.lock().unwrap();
+            })
+            .await
+            .unwrap();
+            open()
+        })
+        .await
+        .unwrap();
+        assert!(!staging.exists());
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let sse = run_events(State(state.clone()), Path(id.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let mut stream = sse.into_body().into_data_stream();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(bytes) = stream.next().await {
+                let bytes = bytes.unwrap();
+                let frame = std::str::from_utf8(&bytes).unwrap();
+                assert_redacted(frame);
+                if frame.contains("\"kind\":\"mcp_input_pending\"") {
+                    assert!(frame.contains(&question_id));
+                    return;
+                }
+            }
+            panic!("private continuation event was not replayed");
+        })
+        .await
+        .unwrap();
+        drop(stream);
+        let snapshot = run_snapshot(State(state.clone()), Path(id.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(snapshot.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let restored: api::RunSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let question = restored.question.unwrap();
+        assert_eq!(question.id, question_id);
+        let request = &question.mcp_urls.unwrap()[0];
+        assert_eq!(request.url, URL);
+        assert_eq!(request.message, MESSAGE);
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(OPAQUE));
+
+        let answer = api::AnswerPayload {
+            values: std::collections::BTreeMap::from([("response_0".into(), json!("decline"))]),
+        };
+        let payload = std::fs::read(&private).unwrap();
+        for corrupt in [false, true] {
+            if corrupt {
+                // Keep the JSON well formed but alter the persisted binding.
+                let altered = std::str::from_utf8(&payload)
+                    .unwrap()
+                    .replace(BINDING, "changed-binding");
+                std::fs::write(&private, altered).unwrap();
+            } else {
+                std::fs::remove_file(&private).unwrap();
+            }
+            let error = state
+                .service
+                .answer(id.clone(), question_id.clone(), answer.clone())
+                .await
+                .unwrap_err();
+            assert_redacted(&error.to_string());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        std::fs::write(&private, payload).unwrap();
+        assert!(
+            state
+                .service
+                .answer(
+                    id.clone(),
+                    question_id.clone(),
+                    api::AnswerPayload {
+                        values: Default::default()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        state
+            .service
+            .answer(id.clone(), question_id, answer)
+            .await
+            .unwrap();
+        wait_for(&state.service, &id, api::RunStatus::Succeeded).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!metadata.join("mcp-url").exists());
+        assert_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
+        mock.abort();
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn snapshot_for_etag(queue_position: Option<usize>, seq: u64) -> api::RunSnapshot {
         // E16: validator tests go through `RunSnapshot`, never ad-hoc JSON
         // bytes, so a queue-revision move is observed on the real shape.

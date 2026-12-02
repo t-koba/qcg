@@ -1546,6 +1546,7 @@ pub(crate) async fn execute_agent_tool(
             Ok(AgentToolOutcome::NeedsUser(FormSpec {
                 id: question_id,
                 title,
+                mcp_urls: None,
                 title_i18n: Default::default(),
                 fields,
             }))

@@ -293,6 +293,7 @@ impl LocalService {
                 SnapshotRead {
                     events: &journal_events,
                     state: &disk_state,
+                    include_private_question: false,
                 },
                 manifest,
             )
@@ -405,6 +406,7 @@ impl LocalService {
             SnapshotRead {
                 events: journal_events,
                 state: &view.state,
+                include_private_question: true,
             },
             artifacts,
         )
@@ -426,6 +428,7 @@ impl LocalService {
         let SnapshotRead {
             events: journal_events,
             state: disk_state,
+            include_private_question,
         } = read;
         // A journaled terminal outcome always wins over memory: acceptance
         // displays (such as `CancelRequested`) settle into their terminal
@@ -461,18 +464,37 @@ impl LocalService {
         // prompts clear it in the fold, so displaying it can neither show
         // stale work nor accept work the record cannot run: answers land
         // durably and the engine consumes them on start (E03).
-        let durable_pending = || match disk_state.settled_pending().cloned() {
+        let durable_pending = disk_state.settled_pending();
+        let durable_prompt = || match durable_pending.cloned() {
             Some(engine::Interaction::Question { question }) => (Some(question), None),
             Some(engine::Interaction::Confirmation { confirm }) => (None, Some(confirm)),
             None => (None, None),
         };
-        let (question, confirm) = match memory.as_ref() {
+        let (mut question, mut confirm) = match memory.as_ref() {
             Some(record) => match (record.question.clone(), record.confirm.clone()) {
-                (None, None) => durable_pending(),
+                (None, None) => durable_prompt(),
                 found => found,
             },
-            None => durable_pending(),
+            None => durable_prompt(),
         };
+        // Never display a private question from memory alone: a peer may
+        // already have accepted it or published a newer round.
+        if let Some(engine::Interaction::Question { question: pending }) = durable_pending
+            && pending.mcp_urls.is_some()
+        {
+            question = Some(if include_private_question {
+                engine::hydrate_mcp_url_question(&run_meta_dir(run_dir), disk_state, pending)
+                    .map_err(api_internal)?
+            } else {
+                engine::journal_question(pending).into_owned()
+            });
+            confirm = None;
+        } else if question
+            .as_ref()
+            .is_some_and(|question| question.mcp_urls.is_some())
+        {
+            (question, confirm) = durable_prompt();
+        }
         let state = if state == RunStatus::Queued {
             match (&question, &confirm) {
                 (Some(_), _) => RunStatus::Waiting,

@@ -2,7 +2,10 @@
 use crate::bounded_http::BoundedHttpClient;
 use crate::bounded_stdio::BoundedChildTransport;
 use rmcp::ClientHandler;
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, TASKS_EXTENSION_ID};
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ElicitationCapability, FormElicitationCapability,
+    Implementation, TASKS_EXTENSION_ID, UrlElicitationCapability,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 #[cfg(feature = "mcp-oauth")]
 use rmcp::transport::auth::{
@@ -32,12 +35,20 @@ use super::session::{McpSession, mcp_http_client};
 use super::spec::McpServerSpec;
 #[cfg(feature = "mcp-oauth")]
 use super::transport::OAuthCredentialStore;
-use super::transport::{McpAuth, McpTransport};
+use super::transport::{McpAuth, McpLifecycle, McpTransport};
 #[cfg(feature = "mcp-oauth")]
 use super::validate::{auth_error, is_secure_remote_url, validate_redirect_uri};
 use super::validate::{forbidden_process_env_name, required_env};
 
-pub(crate) struct McpClient;
+pub(crate) struct McpClient {
+    lifecycle: McpLifecycle,
+}
+
+impl McpClient {
+    pub(crate) fn new(lifecycle: McpLifecycle) -> Self {
+        Self { lifecycle }
+    }
+}
 
 #[cfg(not(feature = "mcp-oauth"))]
 fn oauth_feature_error(server_id: &str) -> McpError {
@@ -53,6 +64,18 @@ impl ClientHandler for McpClient {
             TASKS_EXTENSION_ID.to_string(),
             Default::default(),
         )]));
+        // URL elicitation rides the modern Discover/MRTR `input_required`
+        // path only; legacy `initialize` keeps its prior (no-elicitation)
+        // advertisement. Modern clients support both form and URL because
+        // qcg implements both modes on that lifecycle.
+        capabilities.elicitation = match self.lifecycle {
+            McpLifecycle::Discover => Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new().with_schema_validation(true))
+                    .with_url(UrlElicitationCapability::new()),
+            ),
+            McpLifecycle::Initialize => None,
+        };
         ClientConfig::new(
             capabilities,
             Implementation::new(policy::default_service_name(), env!("CARGO_PKG_VERSION")),
@@ -981,6 +1004,38 @@ mod tests {
         // Session Drop returns the count instead.
         owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn modern_discover_advertises_form_and_url_elicitation() {
+        use rmcp::ClientHandler as _;
+        let info = McpClient::new(McpLifecycle::Discover).get_info();
+        let elicitation = info
+            .capabilities
+            .elicitation
+            .expect("modern Discover advertises elicitation");
+        assert_eq!(
+            elicitation
+                .form
+                .expect("modern Discover advertises form mode")
+                .schema_validation,
+            Some(true),
+            "modern Discover validates form responses against requested schemas"
+        );
+        assert!(
+            elicitation.url.is_some(),
+            "modern Discover supports URL mode on the MRTR path"
+        );
+    }
+
+    #[test]
+    fn legacy_initialize_keeps_prior_no_elicitation_advertisement() {
+        use rmcp::ClientHandler as _;
+        let info = McpClient::new(McpLifecycle::Initialize).get_info();
+        assert!(
+            info.capabilities.elicitation.is_none(),
+            "legacy initialize behavior is unchanged: no URL elicitation"
+        );
     }
 
     #[test]

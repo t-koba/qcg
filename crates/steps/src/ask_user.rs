@@ -230,6 +230,7 @@ impl StepExecutor for AskUserStep {
                     title,
                     title_i18n,
                     fields: fields_for_id,
+                    mcp_urls: None,
                 },
                 files: Vec::new(),
             });

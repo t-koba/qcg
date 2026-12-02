@@ -111,7 +111,7 @@ impl McpSession {
             _ = cancellation.cancelled() => return Err(McpError::Canceled),
             result = tokio::time::timeout(
                 Duration::from_secs(seconds),
-                McpClient.serve_with_lifecycle(
+                McpClient::new(profile.spec.lifecycle).serve_with_lifecycle(
                     transport,
                     client_lifecycle_mode(profile.spec.lifecycle),
                 ),

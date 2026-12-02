@@ -31,7 +31,7 @@ const SNAPSHOT_REFRESH_EVENT_KINDS = new Set([
   "run_queued",
   "run_started",
   "run_resumed",
-  "run_waiting",
+  "run_waiting", // MCP URL questions are redacted on the stream; fetch the authorized snapshot.
   "confirm_request",
 ]);
 const RETRYABLE_STREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -635,18 +635,20 @@ export class RunStore {
     }
   }
 
-  async answerQuestion(overrideValues?: Record<string, unknown>): Promise<void> {
+  async answerQuestion(urlChoices: Record<string, unknown> = {}): Promise<void> {
     const tab = this.currentTab();
     if (!tab || !this.question || tab.pendingAction) return;
-    const values = overrideValues || Object.fromEntries(this.question.fields.map((field: FormSpec["fields"][number]) => {
+    const { id, fields } = this.question;
+    const formValues = Object.fromEntries(fields.map((field) => {
       const value = this.values[`question:${field.id}`];
       return [field.id, value === undefined ? field.default : value];
     }));
-    const key = await sha256Hex(canonicalJson({ run: tab.runId, question: this.question.id, values }));
+    const values = { ...formValues, ...urlChoices };
     const { op, version } = this.beginTabOp(tab, "answering");
     try {
+      const key = await sha256Hex(canonicalJson({ run: tab.runId, question: id, values }));
       const snapshot = await this.api.put<RunSnapshot>(
-        `/api/runs/${encodeURIComponent(tab.runId)}/questions/${encodeURIComponent(this.question.id)}`,
+        `/api/runs/${encodeURIComponent(tab.runId)}/questions/${encodeURIComponent(id)}`,
         { values },
         key,
       );

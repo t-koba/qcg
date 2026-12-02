@@ -19,6 +19,7 @@ async fn parallel_fact_payloads_reference_only_typed_interactions_and_agent_owne
     let question = api::FormSpec {
         id: "question".into(),
         title: "private prompt".into(),
+        mcp_urls: None,
         title_i18n: Default::default(),
         fields: vec![],
     };

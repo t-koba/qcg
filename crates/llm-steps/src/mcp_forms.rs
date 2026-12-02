@@ -1,9 +1,7 @@
-use api::FormSpec;
-use engine::StepError;
+use engine::{McpElicitation, StepError};
 use mcp::McpInputRequired;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 pub(crate) fn mcp_question_id(
     node_id: &str,
@@ -52,37 +50,12 @@ pub(crate) fn mcp_question_id(
     Ok(format!("{node_id}:mcp:{alias}:{digest}"))
 }
 
-pub(crate) fn mcp_form_spec(
+pub(crate) fn mcp_elicitation(
     question_id: String,
-    alias: &str,
+    requester: &str,
     required: &McpInputRequired,
-) -> Result<FormSpec, StepError> {
-    let requests = stable_mcp_input_requests(required);
-    engine::mcp_elicitation_form_spec(question_id, alias, &requests)
-}
-
-pub(crate) fn mcp_input_responses(
-    required: &McpInputRequired,
-    answer: &Value,
-) -> Result<BTreeMap<String, Value>, StepError> {
-    let answers = answer
-        .as_object()
-        .ok_or_else(|| StepError::failed("mcp", "MCP input-required answer must be an object"))?;
-    stable_mcp_input_requests(required)
-        .into_iter()
-        .enumerate()
-        .map(|(index, (request_id, _request))| {
-            let field = format!("response_{index}");
-            let content = answers
-                .get(&field)
-                .cloned()
-                .ok_or_else(|| StepError::failed("mcp", format!("MCP answer omitted `{field}`")))?;
-            Ok((
-                request_id.clone(),
-                json!({ "action": "accept", "content": content }),
-            ))
-        })
-        .collect()
+) -> Result<McpElicitation, StepError> {
+    McpElicitation::new(question_id, requester, &stable_mcp_input_requests(required))
 }
 
 pub(crate) fn stable_mcp_input_requests(required: &McpInputRequired) -> Vec<(&String, &Value)> {

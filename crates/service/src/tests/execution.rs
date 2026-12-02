@@ -8,6 +8,24 @@ use policy::DEFAULT_MAX_TRACKED_RUNS;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[tokio::test]
+async fn start_run_rejects_preprovisioned_mcp_url_consent() {
+    let service = test_service(vec![], temp_run_dir("mcp-url-consent"));
+    let error = service
+        .start_run(StartRun {
+            generator_id: "unused".into(),
+            answers: BTreeMap::from([("mcp-url:reserved".into(), json!({"response_0":"accept"}))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("MCP URL questions require an explicit answer")
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once() {
@@ -2738,6 +2756,84 @@ fn rehydrated_live_events_use_the_configured_channel_capacity() {
     )
     .expect("rehydrate should succeed");
     assert_capacity(&default[&run_id], policy::LIVE_EVENT_CHANNEL_CAPACITY);
+}
+
+#[tokio::test]
+async fn mcp_url_bundle_excludes_live_private_question_and_state() {
+    use std::io::Read as _;
+
+    let root = temp_run_dir("mcp-url-bundle");
+    let id = uuid::Uuid::now_v7().to_string();
+    let record = synthetic_hitl_record(&root, &id);
+    let meta = run_meta_dir(&record.run_dir);
+    let path = meta.join("journal.jsonl");
+    let private = meta.join("mcp-url/pending.json");
+    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
+    let request = json!({"method":"elicitation/create","params":{
+        "mode":"url", "message":"synthetic-bundle-message",
+        "url":"https://example.test/?token=synthetic-bundle-url",
+    }});
+    let elicitation = engine::McpElicitation::new(
+        "unused".into(),
+        "server/tool",
+        &[(&"synthetic-bundle-binding".into(), &request)],
+    )
+    .unwrap();
+    journal
+        .mcp_input_pending(
+            json!({"pending_key":"test-pending","node":"ask"}),
+            &elicitation,
+            Some("synthetic-bundle-state".into()),
+        )
+        .unwrap();
+    journal
+        .event(
+            "run_waiting",
+            json!({"node":"ask", "question_id":elicitation.question.id,
+        "question":engine::journal_question(&elicitation.question)}),
+        )
+        .unwrap();
+    drop(journal);
+
+    let service = test_service(vec![], root.join("runs"));
+    let question = service
+        .snapshot(id.clone())
+        .await
+        .unwrap()
+        .question
+        .unwrap();
+    assert!(
+        question.mcp_urls.unwrap()[0]
+            .url
+            .contains("synthetic-bundle-url")
+    );
+    assert!(private.exists());
+    let limits = ArtifactZipLimits::default();
+    let parts = service.run_bundle_parts(&id, &limits).await.unwrap();
+    let mut bundle = Vec::new();
+    write_run_bundle_stream_with_limits(&parts, &mut bundle, &limits).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle)).unwrap();
+    for entry in 0..archive.len() {
+        let mut file = archive.by_index(entry).unwrap();
+        assert!(!file.name().unwrap().contains("mcp-url/"));
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        assert!(!content.contains("synthetic-bundle-"));
+        if file.name().unwrap() == "snapshot.json" {
+            assert!(content.contains(&elicitation.question.id));
+        }
+    }
+    // Cancellation must clear an unanswered private interaction too.
+    write_run_event(
+        &record,
+        "run_canceled",
+        json!({"reason":model::FailureDetail::new(
+        model::FailureCode::Canceled, "test canceled") }),
+    )
+    .unwrap();
+    assert!(!private.exists());
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

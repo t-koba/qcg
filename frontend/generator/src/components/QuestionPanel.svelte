@@ -7,6 +7,15 @@
   let heading = $state<HTMLElement>();
   $effect(() => { if (store.question) queueMicrotask(() => heading?.focus()); });
 
+  function externalHref(raw: string, host: string): string | null {
+    try {
+      const url = new URL(raw);
+      if (url.protocol === "https:" && url.href === raw && url.hostname === host
+          && !url.username && !url.password) return url.href;
+    } catch { /* No link for invalid or non-canonical URLs. */ }
+    return null;
+  }
+
   function submitAnswer(event: SubmitEvent): void {
     event.preventDefault();
     const form = event.currentTarget;
@@ -14,7 +23,9 @@
       if (form instanceof HTMLFormElement) form.reportValidity();
       return;
     }
-    void store.withError(() => store.answerQuestion());
+    const data = new FormData(form);
+    const choices = Object.fromEntries((store.question?.mcp_urls ?? []).map(({ id }) => [id, data.get(`mcp-url:${id}`)]));
+    void store.withError(() => store.answerQuestion(choices));
   }
 </script>
 
@@ -26,11 +37,28 @@
         {localizedText(store.question.title || humanizeIdentifier(store.question.id), store.question.title_i18n, language)}
       </h2>
     </div>
+    {#key store.question.id}
     <form
       class="answer-form"
       aria-busy={store.pendingAction === "answering"}
       onsubmit={submitAnswer}
     >
+      {#each store.question.mcp_urls ?? [] as request (request.id)}
+        {@const href = externalHref(request.url, request.host)}
+        <fieldset class="external-request" dir="ltr">
+          <legend>{request.requester}</legend>
+          <p><bdi>{request.message}</bdi></p>
+          <p><strong>{request.host}</strong><br /><code>{request.url}</code></p>
+          {#if href}
+            <p><a href={href} target="_blank" rel="noopener noreferrer">{messages.mcpExternalOpen}</a></p>
+            <label><input type="radio" name={`mcp-url:${request.id}`} value="accept" required /> {messages.mcpExternalAccept}</label>
+          {:else}
+            <p>{messages.mcpExternalUnsafe}</p>
+          {/if}
+          <label><input type="radio" name={`mcp-url:${request.id}`} value="decline" required /> {messages.mcpExternalDecline}</label>
+          <label><input type="radio" name={`mcp-url:${request.id}`} value="cancel" required /> {messages.mcpExternalCancel}</label>
+        </fieldset>
+      {/each}
       <div class="field-grid">
         {#each store.question.fields as field}
           {@const answer = store.values[`question:${field.id}`]}
@@ -46,9 +74,12 @@
         {/each}
       </div>
       <button class="primary-btn" type="submit" disabled={store.pendingAction !== null}>
-        {store.pendingAction === "answering" ? messages.answering : messages.answer}
+        {store.pendingAction === "answering" ? messages.answering
+          : store.question.mcp_urls == null ? messages.answer
+          : store.question.mcp_urls.length === 0 ? messages.mcpExternalRetry : messages.mcpExternalSubmit}
       </button>
     </form>
+    {/key}
   </section>
 {/if}
 
@@ -85,6 +116,15 @@
     height: 28px;
     justify-content: center;
     width: 28px;
+  }
+
+  .external-request {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .external-request label {
+    display: block;
   }
 
   .answer-form .primary-btn {

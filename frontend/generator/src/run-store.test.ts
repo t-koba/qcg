@@ -338,3 +338,58 @@ describe("continuing a failed run", () => {
     expect(continueRun).not.toHaveBeenCalled();
   });
 });
+
+it("refreshes the authorized question after a redacted waiting event", async () => {
+  const store = new RunStore();
+  store.applySnapshot(snapshot(1, "running"));
+  store.currentRun = "test";
+  const question = {
+    id: "mcp-url:example",
+    title: "Sign in",
+    fields: [],
+    mcp_urls: [{ id: "response_0", requester: "server/tool", message: "Open the site", host: "example.test", url: "https://example.test/?token=synthetic" }],
+  };
+  const get = vi.fn().mockResolvedValue({ ...snapshot(2, "waiting"), question });
+  store.api.get = get as typeof store.api.get;
+  store.api.events = vi.fn(async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
+        seq: 2, kind: "run_waiting", data: { question_id: question.id, question: { id: question.id, title: "Private MCP URL interaction", fields: [], mcp_urls: [] } },
+      })}\n\n`));
+    },
+  }))) as typeof store.api.events;
+  store.ensureSubscribed("test");
+  try {
+    await vi.waitFor(() => expect(store.question?.mcp_urls?.[0].url).toBe(question.mcp_urls[0].url));
+    expect(get).toHaveBeenCalledWith("/api/runs/test", expect.any(AbortSignal));
+  } finally {
+    store.closeTab("test");
+  }
+});
+
+it("answers restored mixed elicitation, then retries only on explicit submission", async () => {
+  const store = new RunStore();
+  const pending = {
+    ...snapshot(1, "waiting"),
+    question: {
+      id: "mcp-url:first",
+      title: "External steps",
+      fields: [{ id: "response_0", default: "in-band value" } as FormSpec["fields"][number]],
+      mcp_urls: [{ id: "response_1", requester: "server/tool", message: "Sign in", host: "example.test", url: "https://example.test/" }],
+    },
+  };
+  const retry = { ...snapshot(2, "waiting"), question: { id: "mcp-url:retry", title: "Waiting", fields: [], mcp_urls: [] } };
+  const put = vi.fn().mockResolvedValueOnce(retry).mockResolvedValueOnce(snapshot(3, "succeeded"));
+  store.api.put = put as unknown as typeof store.api.put;
+  store.currentRun = "test";
+  store.applySnapshot(pending);
+  expect(put).not.toHaveBeenCalled();
+
+  await store.answerQuestion({ response_1: "accept" });
+  expect(put).toHaveBeenNthCalledWith(1, "/api/runs/test/questions/mcp-url%3Afirst",
+    { values: { response_0: "in-band value", response_1: "accept" } }, expect.any(String));
+  expect(store.question?.id).toBe(retry.question.id);
+  expect(put).toHaveBeenCalledTimes(1);
+  await store.answerQuestion();
+  expect(put).toHaveBeenNthCalledWith(2, "/api/runs/test/questions/mcp-url%3Aretry", { values: {} }, expect.any(String));
+});

@@ -424,7 +424,7 @@ impl Engine {
                     let file_pins = pin_attempt_files(context.as_ref(), &files)?;
                     journal.event(
                         "step_finished",
-                        with_failed_evidence(json!({ "node": node.id, "status": "needs_user", "question": question, "files": file_pins, "parallel": true }), &NO_OUTPUT, &[])?,
+                        with_failed_evidence(json!({ "node": node.id, "status": "needs_user", "question": crate::journal_question(&question), "files": file_pins, "parallel": true }), &NO_OUTPUT, &[])?,
                     )?;
                     terminal_errors.push(EngineError::NeedsUser {
                         question_id: question.id.clone(),

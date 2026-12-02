@@ -948,8 +948,8 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
   refusal as authorization. Every disposition retains the exact
   completed result in the operation replay state and a bounded event result
   (`[audit].max_tool_value_bytes`, 64 KiB default for direct calls,
-  `truncated` flag), and retains the exact `mcp_input_pending` continuation
-  when the tool asked for input. Fail-fast does not turn a
+  `truncated` flag), and retains the exact continuation when the tool asked
+  for input (`mcp_input_pending` references private run metadata for URL mode). Fail-fast does not turn a
   completed tool call into an execution failure or erase its pending question.
   The external-operation guard reuses completed results rather than
   redispatching the remote effect.
@@ -4884,15 +4884,15 @@ well as the LLM loop.
 
 Each MCP profile explicitly selects the `initialize` lifecycle or the 2026-07-28
 `server/discover` lifecycle. Custom profiles default to `discover`, while known
-public profiles are pinned to their verified lifecycle. The client advertises the
-Tasks extension and supports multi-round-trip
-`input_required` tool results. Direct MCP elicitation requests become runtime-generated
-forms on the ordinary durable DAG pause/resume boundary; answers and the opaque
-request state are returned to the original tool call. Task-based input requests
-fail explicitly instead: a polled task never suspends for input. Unsupported input request
-methods fail explicitly. Only form-mode elicitation is supported: URL
-(out-of-band) mode and other modes fail explicitly instead of being coerced
-into an in-band form. Client sampling and roots are not exposed.
+public profiles are pinned to their verified lifecycle. Both advertise the Tasks
+extension; only `server/discover` advertises form and URL elicitation because
+URL requests use MRTR `input_required` results. Form and URL elicitation use the
+ordinary durable pause/resume boundary, including in agent MCP tools. URL
+requests require a live user choice and are never fetched or opened automatically
+by qcg. The original tool call receives the elicitation responses and any opaque
+request state. Polled tasks cannot suspend for input. Other methods and modes
+fail explicitly; client sampling and roots are not exposed. See the
+[LLM provider guide](llm-provider-guide.md) for the consent flow.
 Side-effect journals contain only argument names, encoded size, the argument
 digest, and the extracted destination hosts — never raw MCP argument values.
 

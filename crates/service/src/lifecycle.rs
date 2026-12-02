@@ -1491,7 +1491,7 @@ impl LocalService {
                     service.mark_spawn_failed(&run_id).await;
                     return;
                 }
-                if let Err(error) = state.ensure_no_fail_closed_inflight_operations() {
+                if let Err(error) = state.ensure_resumable_operations(&run_meta_dir(&run_dir)) {
                     if state.terminal.is_none()
                         && let Err(append_error) = engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
@@ -2255,7 +2255,7 @@ impl LocalService {
                 Interaction::Question { question } => crate::run_dirs::write_run_event_if(
                     record,
                     "run_waiting",
-                    json!({"question_id": question.id, "question": question}),
+                    json!({"question_id": question.id, "question": engine::journal_question(question)}),
                     |state| {
                         if state.answers.contains_key(&question.id) {
                             Err(engine::JournalError::PreconditionFailed(
@@ -2278,9 +2278,11 @@ impl LocalService {
             tracing::error!(%run_id, %error, "suspension publication failed; memory stays unadvanced");
         } else {
             (record.state, record.question, record.confirm) = match interaction {
-                Interaction::Question { question } => {
-                    (RunStatus::Waiting, Some(question.clone()), None)
-                }
+                Interaction::Question { question } => (
+                    RunStatus::Waiting,
+                    Some(engine::journal_question(question).into_owned()),
+                    None,
+                ),
                 Interaction::Confirmation { confirm } => {
                     (RunStatus::Confirming, None, Some(confirm.clone()))
                 }

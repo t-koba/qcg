@@ -66,6 +66,7 @@ impl StepExecutor for MixedChild {
                 question: api::FormSpec {
                     id: "shared-id".into(),
                     title: "private prompt".into(),
+                    mcp_urls: None,
                     title_i18n: Default::default(),
                     fields: vec![],
                 },

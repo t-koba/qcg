@@ -51,6 +51,7 @@ pub(crate) fn enforce_out_of_contract_policy(
                 // AskUser answers across tools (E08).
                 id: format!("{}:out_of_contract", node.id),
                 title: "Clarify out-of-contract LLM response".into(),
+                mcp_urls: None,
                 title_i18n: Default::default(),
                 fields: vec![InputField {
                     id: "answer".into(),

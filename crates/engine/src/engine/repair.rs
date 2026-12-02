@@ -82,7 +82,7 @@ impl Engine {
                         // files the attempt produced (E06).
                         env.journal.event(
                             "repair_attempt_finished",
-                            json!({ "node": failed_node.id, "attempt": attempt, "status": "needs_user", "question": question }),
+                            json!({ "node": failed_node.id, "attempt": attempt, "status": "needs_user", "question": crate::journal_question(&question) }),
                         )?;
                         return Err(EngineError::NeedsUser {
                             question_id: question.id.clone(),
@@ -159,7 +159,7 @@ impl Engine {
                     // files the attempt produced (E06).
                     env.journal.event(
                         "repair_attempt_finished",
-                        json!({ "node": failed_node.id, "attempt": attempt, "status": "needs_user", "question": question }),
+                        json!({ "node": failed_node.id, "attempt": attempt, "status": "needs_user", "question": crate::journal_question(&question) }),
                     )?;
                     return Err(EngineError::NeedsUser {
                         question_id: question.id.clone(),
@@ -442,7 +442,7 @@ impl Engine {
                 env.journal.event(
                     "step_finished",
                     with_failed_evidence(
-                        json!({ "node": node.id, "status": "needs_user", "question": question, "files": file_pins }),
+                        json!({ "node": node.id, "status": "needs_user", "question": crate::journal_question(question), "files": file_pins }),
                         &NO_OUTPUT,
                         &[],
                     )?,

@@ -8,9 +8,10 @@ use sha2::Digest;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::mcp_forms::{mcp_form_spec, mcp_input_responses, mcp_question_id};
+use crate::mcp_forms::{mcp_elicitation, mcp_question_id};
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
 use crate::prompting::utf8_head;
+use engine::{McpElicitation, McpResumeInput};
 
 pub(crate) struct ToolCallEventOutcome {
     pub(crate) status: ToolCallStatus,
@@ -31,6 +32,14 @@ pub(crate) fn tool_call_outcome(
         error,
         duration: started.elapsed(),
     }
+}
+
+pub(crate) fn question_event_result(question: &api::FormSpec) -> Result<Value, serde_json::Error> {
+    if question.mcp_urls.is_some() {
+        // The durable question is the only user-facing copy of the URL.
+        return Ok(json!({"question_id": question.id}));
+    }
+    serde_json::to_value(question)
 }
 
 pub(crate) fn tool_call_event(
@@ -270,6 +279,7 @@ pub(crate) async fn execute_mcp_tool(
 ) -> Result<AgentToolOutcome, StepError> {
     let mut input_responses = None;
     let mut request_state: Option<String> = None;
+    let mut url_consent = false;
     // The alias-to-server mapping is resolved per execution; binding the
     // server into the key keeps a re-resolved alias from resuming a foreign
     // continuation. An undeclared alias fails here, never with a placeholder
@@ -288,10 +298,7 @@ pub(crate) async fn execute_mcp_tool(
     mcp.authorize_destinations(ctx, node, alias, &args).await?;
     match resume_agent_mcp_continuation(ctx, node, server, alias, &args, call_id)? {
         ContinuationDecision::Fresh => {}
-        ContinuationDecision::Resume {
-            request_state: resumed_state,
-            input_responses: resumed_responses,
-        } => {
+        ContinuationDecision::Resume(input) => {
             // E07 guard verification on continuation resume: recompute the
             // canonical (redacted) args and compare against the stored
             // descriptor before resuming. A mismatch (tampered or
@@ -319,8 +326,9 @@ pub(crate) async fn execute_mcp_tool(
             }
             check_resumed_mcp_destinations(&pending_key, pending, &args)
                 .map_err(|message| StepError::failed(&node.id, message))?;
-            request_state = resumed_state;
-            input_responses = resumed_responses;
+            request_state = input.request_state;
+            input_responses = input.input_responses;
+            url_consent = input.url_consent;
         }
     }
     // Fresh invocations retire superseded pendings for the same node and
@@ -402,14 +410,22 @@ pub(crate) async fn execute_mcp_tool(
                 node,
                 alias,
                 args.clone(),
-                input_responses.take(),
-                request_state.take(),
+                McpResumeInput {
+                    request_state: request_state.take(),
+                    input_responses: input_responses.take(),
+                    url_consent,
+                },
                 &ctx.run.cancellation,
             )
             .await;
         let outcome = match call_result {
             Ok(outcome) => outcome,
             Err(error) => {
+                let error = if url_consent && !matches!(error, StepError::Cancelled) {
+                    StepError::failed(&node.id, "MCP URL continuation failed")
+                } else {
+                    error
+                };
                 // Transport failures may have applied remote effects:
                 // indeterminate, never clean. Cancellation finishes
                 // nothing and propagates without a completion record.
@@ -443,18 +459,38 @@ pub(crate) async fn execute_mcp_tool(
                 });
             }
             McpCallOutcome::InputRequired(required) => {
-                let loop_state = required.request_state.clone();
-                if required.input_requests.is_empty() {
-                    request_state = loop_state;
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                let question_id = mcp_question_id(&node.id, alias, call_id, &args, &required)?;
-                // Fail closed: only the full per-call question id is
-                // honored. Legacy bare `node:alias` answers never complete
-                // a new question (E08/Q1).
-                let answer = ctx.run.answers.get(&question_id);
-                let Some(answer) = answer else {
+                let requester = format!("{server}/{}", mcp.remote_name_for(alias).unwrap_or(alias));
+                let elicitation = if required.input_requests.is_empty() {
+                    if !url_consent {
+                        request_state = required.request_state;
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    McpElicitation::retry(&requester)
+                } else {
+                    let question_id = mcp_question_id(&node.id, alias, call_id, &args, &required)?;
+                    match mcp_elicitation(question_id, &requester, &required) {
+                        Ok(elicitation) => elicitation,
+                        Err(_) => {
+                            if let Some(operation_id) = &operation_id {
+                                ctx.run.finish_external_operation_with_warn(
+                                    ctx.journal,
+                                    node,
+                                    operation_id,
+                                    engine::OperationOutcome::Indeterminate {
+                                        reason: "MCP elicitation could not be safely presented"
+                                            .into(),
+                                    },
+                                );
+                            }
+                            return Err(StepError::failed(
+                                &node.id,
+                                "MCP elicitation could not be safely presented",
+                            ));
+                        }
+                    }
+                };
+                let Some(answer) = elicitation.supplied_answer(&ctx.run.answers) else {
                     // Journaled MCP arguments never carry plaintext
                     // secrets (E09): the stored descriptor keeps the
                     // canonical (redacted) form only, and the pending key
@@ -481,30 +517,25 @@ pub(crate) async fn execute_mcp_tool(
                             .collect(),
                     );
                     ctx.journal
-                        .event(
-                            "mcp_input_pending",
+                        .mcp_input_pending(
                             json!({
                                 "node": node.id,
+                                "operation_id": operation_id,
                                 "pending_key": pending_key_for_agent_mcp(&node.id, server, alias, call_id, &args)?,
-                                "question_id": question_id,
                                 "server": server,
                                 "alias": alias,
                                 "call_id": call_id,
                                 "arguments": journal_args,
                                 "destinations": journal_destinations,
-                                "request_state": required.request_state,
-                                "input_requests": required.input_requests,
                             }),
+                            &elicitation,
+                            required.request_state,
                         )
                         .step_err(&node.id)?;
-                    return Ok(AgentToolOutcome::NeedsUser(mcp_form_spec(
-                        question_id,
-                        alias,
-                        &required,
-                    )?));
+                    return Ok(AgentToolOutcome::NeedsUser(elicitation.question));
                 };
-                request_state = loop_state;
-                input_responses = Some(mcp_input_responses(&required, answer)?);
+                request_state = required.request_state;
+                input_responses = Some(elicitation.responses(answer, &node.id)?);
             }
         }
     }
@@ -655,10 +686,7 @@ fn consume_agent_mcp_continuation(
 /// crash mid-remote-call with an indeterminate remote outcome.
 enum ContinuationDecision {
     Fresh,
-    Resume {
-        request_state: Option<String>,
-        input_responses: Option<BTreeMap<String, Value>>,
-    },
+    Resume(McpResumeInput),
 }
 
 /// Pure lookup half of [`resume_agent_mcp_continuation`]: decides from
@@ -672,7 +700,8 @@ enum AgentResumeLookup {
         pending_key: String,
         question_id: String,
         request_state: Option<String>,
-        input_responses: BTreeMap<String, Value>,
+        input_responses: Option<BTreeMap<String, Value>>,
+        url_consent: bool,
     },
 }
 
@@ -685,6 +714,7 @@ impl std::fmt::Debug for AgentResumeLookup {
                 question_id,
                 request_state,
                 input_responses,
+                ..
             } => {
                 use sha2::Digest as _;
                 // Display-only hash (E07): never an identity key, so the
@@ -709,7 +739,7 @@ impl std::fmt::Debug for AgentResumeLookup {
 }
 
 fn decide_agent_mcp_continuation(
-    state: &engine::RunState,
+    (state, metadata): (&engine::RunState, &camino::Utf8Path),
     answers: &BTreeMap<String, Value>,
     node_id: &str,
     server: &str,
@@ -761,57 +791,17 @@ fn decide_agent_mcp_continuation(
     // The pending continuation is bound to its question: an answer for
     // a different question never resumes this request. Legacy bare keys
     // never resume (E08/Q1).
-    let Some(answer) = answers.get(question_id) else {
+    let Some(input) =
+        engine::mcp_resume_input(state, &pending_key, pending, question_id, answers, metadata)?
+    else {
         return Ok(AgentResumeLookup::Absent);
     };
-    // A prior resume of this same pending question proves the remote call
-    // was already re-entered once; seeing the pending again means a crash
-    // mid-call with an unknowable remote outcome. Fail for human triage
-    // instead of replaying blindly.
-    if state
-        .mcp_resumed
-        .get(&pending_key)
-        .is_some_and(|resumed| resumed == question_id)
-    {
-        return Err(format!(
-            "MCP continuation `{pending_key}` was already resumed for question `{question_id}`; the remote result is indeterminate after interruption"
-        ));
-    }
-    let request_state = pending
-        .get("request_state")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    // Fail closed on a missing descriptor field (G-1): a pending
-    // continuation without `input_requests` is corrupt; defaulting to
-    // empty would resume with no inputs instead of refusing.
-    let Some(input_requests) = pending
-        .get("input_requests")
-        .and_then(Value::as_object)
-        .cloned()
-    else {
-        return Err(format!(
-            "MCP continuation `{pending_key}` has no input requests; refusing resume"
-        ));
-    };
-    let values = answer
-        .as_object()
-        .ok_or_else(|| "MCP input-required answer must be an object".to_string())?;
-    let mut sorted_ids: Vec<&String> = input_requests.keys().collect();
-    sorted_ids.sort();
-    let mut responses = BTreeMap::new();
-    for (index, id) in sorted_ids.into_iter().enumerate() {
-        let field = format!("response_{index}");
-        let value = values
-            .get(&field)
-            .cloned()
-            .ok_or_else(|| format!("MCP answer omitted `{field}`"))?;
-        responses.insert(id.clone(), json!({ "action": "accept", "content": value }));
-    }
     Ok(AgentResumeLookup::Resume {
         pending_key,
         question_id: question_id.to_string(),
-        request_state,
-        input_responses: responses,
+        request_state: input.request_state,
+        input_responses: input.input_responses,
+        url_consent: input.url_consent,
     })
 }
 
@@ -825,7 +815,7 @@ fn resume_agent_mcp_continuation(
 ) -> Result<ContinuationDecision, StepError> {
     let state = ctx.journal.state();
     let lookup = decide_agent_mcp_continuation(
-        &state,
+        (&state, &ctx.run.metadata),
         &ctx.run.answers,
         &node.id,
         server,
@@ -839,6 +829,7 @@ fn resume_agent_mcp_continuation(
         question_id,
         request_state,
         input_responses,
+        url_consent,
     } = lookup
     else {
         return Ok(ContinuationDecision::Fresh);
@@ -855,10 +846,11 @@ fn resume_agent_mcp_continuation(
             }),
         )
         .step_err(&node.id)?;
-    Ok(ContinuationDecision::Resume {
+    Ok(ContinuationDecision::Resume(McpResumeInput {
         request_state,
-        input_responses: Some(input_responses),
-    })
+        input_responses,
+        url_consent,
+    }))
 }
 
 #[cfg(test)]
@@ -908,7 +900,15 @@ mod tests {
         args: &Value,
         call_id: &str,
     ) -> Result<AgentResumeLookup, String> {
-        decide_agent_mcp_continuation(state, answers, node, server, alias, args, call_id)
+        decide_agent_mcp_continuation(
+            (state, camino::Utf8Path::new("")),
+            answers,
+            node,
+            server,
+            alias,
+            args,
+            call_id,
+        )
     }
 
     #[test]
@@ -1013,6 +1013,8 @@ mod tests {
             }) => {
                 assert_eq!(
                     input_responses
+                        .as_ref()
+                        .expect("answered continuation has responses")
                         .get("only")
                         .and_then(|response| response.get("content"))
                         .cloned(),
@@ -1043,12 +1045,15 @@ mod tests {
                 question_id,
                 request_state,
                 input_responses,
+                ..
             }) => {
                 assert_eq!(pending_key, key);
                 assert_eq!(question_id, "q-1");
                 assert_eq!(request_state.as_deref(), Some("state-1"));
                 assert_eq!(
                     input_responses
+                        .as_ref()
+                        .expect("answered continuation has responses")
                         .get("only")
                         .and_then(|response| response.get("content"))
                         .cloned(),

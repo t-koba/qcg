@@ -1,6 +1,6 @@
 use api::{ConfirmSpec, FormSpec};
 use contract::{CommandIsolation, NodeDef, ToolDecl};
-use engine::{StepContext, StepError};
+use engine::{McpResumeInput, StepContext, StepError};
 use llm::{LlmRuntime, ToolSpec};
 use mcp::{
     McpAccess, McpCallOutcome, McpCommandAccess, McpCommandIsolation, McpContainerRuntime,
@@ -153,6 +153,10 @@ async fn close_and_settle_sessions(
 impl McpAgentTools {
     pub(crate) fn server_for(&self, alias: &str) -> Option<&str> {
         self.tools.get(alias).map(|tool| tool.server.as_str())
+    }
+
+    pub(crate) fn remote_name_for(&self, alias: &str) -> Option<&str> {
+        self.tools.get(alias).map(|tool| tool.remote_name.as_str())
     }
 
     /// Fail-closed destination-policy gate for server->destination reach:
@@ -736,10 +740,14 @@ impl McpAgentTools {
         node: &NodeDef,
         alias: &str,
         args: Value,
-        input_responses: Option<BTreeMap<String, Value>>,
-        request_state: Option<String>,
+        resume: McpResumeInput,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<McpCallOutcome, StepError> {
+        let McpResumeInput {
+            input_responses,
+            request_state,
+            url_consent,
+        } = resume;
         let tool = self.tools.get(alias).ok_or_else(|| {
             StepError::failed(
                 &node.id,
@@ -767,8 +775,19 @@ impl McpAgentTools {
                 request_state,
             ) => result,
         };
-        let result = agent_mcp_result(outcome)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+        let result = match outcome {
+            Err(McpError::ToolFailed { .. }) if url_consent => {
+                return Err(StepError::failed(&node.id, "MCP URL continuation failed"));
+            }
+            result => agent_mcp_result(result)
+                .map_err(|error| StepError::failed(&node.id, error.to_string()))?,
+        };
+        if url_consent
+            && matches!(&result, McpCallOutcome::Complete(value)
+                if value.get("isError").and_then(Value::as_bool) == Some(true))
+        {
+            return Err(StepError::failed(&node.id, "MCP URL continuation failed"));
+        }
         let McpCallOutcome::Complete(value) = &result else {
             return Ok(result);
         };
