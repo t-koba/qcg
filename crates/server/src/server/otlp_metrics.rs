@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -9,7 +10,9 @@ use serde_json::{Value, json};
 use service::{EventCursor, LocalService, MetricsIndexLease, MetricsPendingRuns};
 
 use super::config::AppState;
-use super::otlp::{OtlpConfig, parse_rejections, post_json, string_attribute};
+use super::otlp::{
+    EXPORT_FAILURES, OtlpConfig, PostError, parse_rejections, post_json, string_attribute,
+};
 
 const BOUNDS: [f64; 12] = [
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60.,
@@ -351,22 +354,31 @@ impl Metrics {
         if self.pending.is_none() {
             self.pending = self.snapshot(end);
         }
-        if let Some(snapshot) = &self.pending {
-            let body = post_json(client, endpoint, snapshot.clone()).await?;
-            let (rejected, message) =
-                parse_rejections(&body, ["rejectedDataPoints", "rejected_data_points"])?;
-            if rejected > 0 || !message.is_empty() {
-                // OTLP requires clients not to retry partial-success
-                // responses. The free-form message can echo input, so expose
-                // only the rejection count and whether a warning was given.
-                tracing::warn!(
-                    rejected_data_points = rejected,
-                    message_present = !message.is_empty(),
-                    "OTLP metrics collector reported partial success; request will not be retried"
-                );
+        let Some(snapshot) = &self.pending else {
+            return Ok(());
+        };
+        match post_json(client, endpoint, snapshot.clone()).await {
+            Ok(body) => {
+                let (rejected, message) =
+                    parse_rejections(&body, ["rejectedDataPoints", "rejected_data_points"])?;
+                if rejected > 0 || !message.is_empty() {
+                    // The free-form message can echo input. Report only the
+                    // rejection count and whether a warning was given.
+                    tracing::warn!(
+                        rejected_data_points = rejected,
+                        message_present = !message.is_empty(),
+                        "OTLP metrics collector reported partial success; request will not be retried"
+                    );
+                }
             }
-            self.pending = None;
+            Err(PostError::Retry(error)) => return Err(error),
+            Err(PostError::Discard(reason)) => {
+                EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%reason, "OTLP metrics snapshot discarded; response is not retryable");
+            }
         }
+        // Finalize only the wire snapshot; the cumulative observations remain.
+        self.pending = None;
         Ok(())
     }
 }

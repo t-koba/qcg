@@ -28,7 +28,11 @@ pub struct OtlpConfig {
 
 impl OtlpConfig {
     pub fn redacted_endpoint(&self) -> String {
-        policy::redact_urls_in_text(&self.endpoint)
+        // Normalize URL syntax before redacting (for example, an uppercase scheme).
+        url::Url::parse(&self.endpoint).map_or_else(
+            |_| "[invalid URL]".into(),
+            |url| policy::redact_all_query_values(url.as_str()),
+        )
     }
 }
 
@@ -325,7 +329,8 @@ fn unix_nano(timestamp: &str) -> Result<u64, String> {
 }
 
 /// Resident export loop. Each tick exports only records after the per-run
-/// cursor; a rejected POST leaves the cursor unchanged so the batch retries.
+/// cursor. Transient failures keep the cursor unchanged; non-retryable
+/// responses discard only that batch and advance the cursor.
 pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -395,12 +400,10 @@ pub(super) async fn export_cycle(
                         .read_event_batch(&run, cursor)
                         .await
                         .map_err(|error| error.to_string())?;
-                    let outcome = if batch.events.is_empty() {
-                        None
-                    } else {
-                        Some(export_batch(client, endpoint, &run, &batch.events).await?)
-                    };
-                    Ok::<_, String>((batch.cursor, outcome))
+                    if !batch.events.is_empty() {
+                        export_batch(client, endpoint, &run, &batch.events).await?;
+                    }
+                    Ok::<_, String>(batch.cursor)
                 }
                 .await;
                 (run, result)
@@ -413,13 +416,7 @@ pub(super) async fn export_cycle(
             break;
         };
         match result {
-            Ok((cursor, outcome)) => {
-                if let Some(outcome) = outcome {
-                    REJECTED_SPANS.fetch_add(outcome.rejected_spans as u64, Ordering::Relaxed);
-                    if outcome.rejected_spans > 0 || !outcome.error_message.is_empty() {
-                        tracing::warn!(run_id=%run,rejected_spans=outcome.rejected_spans,error_message=%outcome.error_message,"OTLP partial success advances accepted spans without full resend");
-                    }
-                }
+            Ok(cursor) => {
                 cursors.insert(run, cursor);
             }
             Err(error) => {
@@ -430,50 +427,104 @@ pub(super) async fn export_cycle(
     }
 }
 
-/// Outcome of one collector POST (F11-03). A 2xx with `partial_success`
-/// rejections still advances the cursor for accepted spans (no blind full
-/// resend per the OTLP spec) but reports the rejection so monitoring does
-/// not mistake it for full success.
+/// Outcome reported by a 2xx response (F11-03). `partial_success` is
+/// final for the whole batch, but its rejections are not deliveries.
 #[derive(Debug)]
 pub struct ExportOutcome {
     pub rejected_spans: i64,
     pub error_message: String,
 }
 
-/// Posts one batch. Non-2xx responses and transport errors are reported so
-/// the caller can retry without advancing the cursor. A 2xx body is read
-/// bounded and inspected for OTLP `partial_success`: rejections are
-/// reported via [`ExportOutcome`] instead of being treated as full success.
+/// An `Ok` result finalizes the batch (including discards), allowing the
+/// caller to advance its cursor. An error leaves the batch eligible to retry.
 async fn export_batch(
     client: &reqwest::Client,
     endpoint: &str,
     run_id: &str,
     events: &[Value],
-) -> Result<ExportOutcome, String> {
+) -> Result<(), String> {
     let payload = trace_payload(run_id, events)?;
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    parse_partial_success(&post_json(client, endpoint, encoded).await?)
+    match post_json(client, endpoint, encoded).await {
+        Ok(body) => {
+            let outcome = parse_partial_success(&body)?;
+            REJECTED_SPANS.fetch_add(outcome.rejected_spans as u64, Ordering::Relaxed);
+            if outcome.rejected_spans > 0 || !outcome.error_message.is_empty() {
+                tracing::warn!(
+                    run_id,
+                    rejected_spans = outcome.rejected_spans,
+                    message_present = !outcome.error_message.is_empty(),
+                    "OTLP trace collector reported partial success; batch will not be retried"
+                );
+            }
+        }
+        Err(PostError::Retry(error)) => return Err(error),
+        Err(PostError::Discard(reason)) => {
+            EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
+            REJECTED_SPANS.fetch_add(events.len() as u64, Ordering::Relaxed);
+            tracing::warn!(
+                run_id,
+                %reason,
+                rejected_spans = events.len(),
+                "OTLP trace batch discarded; response is not retryable"
+            );
+        }
+    }
+    Ok(())
 }
+
+#[derive(Debug)]
+pub(super) enum PostError {
+    Retry(String),
+    Discard(String),
+}
+
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub(super) async fn post_json(
     client: &reqwest::Client,
     endpoint: &str,
     encoded: impl Into<reqwest::Body>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, PostError> {
     let response = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(encoded)
         .send()
         .await
-        .map_err(|error| error.without_url().to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "collector rejected the payload: {}",
-            response.status()
-        ));
+        .map_err(|error| PostError::Retry(error.without_url().to_string()))?;
+    let status = response.status();
+    if status.is_success() {
+        return read_response_body(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| match error {
+                BodyError::Read(message) => PostError::Retry(message),
+                overflow @ BodyError::TooLarge(_) => PostError::Discard(overflow.into_message()),
+            });
     }
-    read_bounded_body(response, 64 * 1024).await
+    // Of HTTP 4xx/5xx responses, OTLP/HTTP permits retrying only these
+    // statuses. Never read or log rejection bodies, which may echo payload
+    // data or credentials.
+    let status = status.as_u16();
+    let message = format!("collector returned HTTP {status}");
+    match status {
+        429 | 502 | 503 | 504 => Err(PostError::Retry(message)),
+        _ => Err(PostError::Discard(message)),
+    }
+}
+
+enum BodyError {
+    TooLarge(usize),
+    Read(String),
+}
+
+impl BodyError {
+    fn into_message(self) -> String {
+        match self {
+            Self::TooLarge(limit) => format!("collector response exceeded {limit} bytes"),
+            Self::Read(message) => message,
+        }
+    }
 }
 
 /// Reads a collector response body with an explicit bound (F11) so a
@@ -482,11 +533,23 @@ pub async fn read_bounded_body(
     response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    read_response_body(response, limit)
+        .await
+        .map_err(BodyError::into_message)
+}
+
+async fn read_response_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BodyError> {
     let mut body = Vec::new();
-    let mut response = response;
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| BodyError::Read(error.without_url().to_string()))?
+    {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(format!("collector response exceeded {limit} bytes"));
+            return Err(BodyError::TooLarge(limit));
         }
         body.extend_from_slice(&chunk);
     }
@@ -590,6 +653,21 @@ pub(super) mod tests {
             Duration::from_secs(5)
         );
         assert!(resolve(Some("https://collector.example/v1/traces"), Some("99")).is_err());
+    }
+
+    #[test]
+    fn endpoint_diagnostics_redact_credentials_after_url_normalization() {
+        let (trace, _) = resolve_otlp_config_values(
+            Some("HTTPS://example-user:example-password@collector.example/v1/traces?token=example-token".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            trace.unwrap().redacted_endpoint(),
+            "https://collector.example/v1/traces?token=[REDACTED]"
+        );
     }
 
     #[test]
@@ -956,11 +1034,17 @@ pub(super) mod tests {
         }
     }
 
-    /// Minimal collector double: serves one scripted response per test.
     pub(in crate::server) fn serve_collector_once(
         status: u16,
         body: &'static [u8],
-    ) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    ) -> (String, std::thread::JoinHandle<[Vec<u8>; 1]>) {
+        serve_collector(move |_, _| (status, body))
+    }
+
+    /// Loopback collector with a bounded number of requests and scripted replies.
+    pub(in crate::server) fn serve_collector<const N: usize>(
+        mut reply: impl FnMut(usize, &[u8]) -> (u16, &'static [u8]) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<[Vec<u8>; N]>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback should bind");
         listener.set_nonblocking(true).unwrap();
@@ -968,7 +1052,7 @@ pub(super) mod tests {
             "http://{}/v1/traces",
             listener.local_addr().expect("address")
         );
-        let handle = std::thread::spawn(move || {
+        let receive = move |index| {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut stream = loop {
                 match listener.accept() {
@@ -1001,22 +1085,24 @@ pub(super) mod tests {
                         .then(|| value.trim().parse::<usize>().ok())?
                 })
                 .unwrap_or(0);
-            let mut drained = vec![0u8; length];
-            stream.read_exact(&mut drained).unwrap();
+            let mut request = vec![0u8; length];
+            stream.read_exact(&mut request).unwrap();
+            let (status, body) = reply(index, &request);
             if status == 0 {
-                return drained; // Transport error: close without a response.
+                return request; // Transport error: close without a response.
             }
             let reason = if status == 200 { "OK" } else { "Error" };
             let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                )
-                .as_bytes(),
-            );
+            format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
             let _ = stream.write_all(body);
-            drained
-        });
+            request
+        };
+        let handle = std::thread::spawn(move || std::array::from_fn(receive));
         (endpoint, handle)
     }
 
@@ -1111,55 +1197,100 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn collector_outcomes_follow_the_defined_policy() {
-        // F11-03: full success advances silently, partial success reports
-        // rejections without blindly resending, HTTP rejection retries
-        // without advancing, and a dead collector errors instead of
-        // advancing.
+    async fn collector_http_errors_follow_otlp_retry_statuses() {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
             .build()
-            .expect("client should build");
-        // Full success: empty body, no rejections.
-        let (endpoint, handle) = serve_collector_once(200, b"{}");
-        let outcome = export_batch(&client, &endpoint, "run-1", &sample_events())
-            .await
-            .expect("full success must not error");
-        assert_eq!(outcome.rejected_spans, 0);
-        handle.join().expect("collector should finish");
-        // Partial success: rejections observed, still Ok (accepted spans
-        // advance; no blind full resend).
-        let (endpoint, handle) = serve_collector_once(
-            200,
-            br#"{"partialSuccess":{"rejectedSpans":2,"errorMessage":"quota"}}"#,
-        );
-        let outcome = export_batch(&client, &endpoint, "run-1", &sample_events())
-            .await
-            .expect("partial success must not error");
-        assert_eq!(outcome.rejected_spans, 2);
-        assert_eq!(outcome.error_message, "quota");
-        handle.join().expect("collector should finish");
-        // Rejection: non-2xx errors so the caller retries with the cursor
-        // unchanged.
-        let (endpoint, handle) = serve_collector_once(500, b"boom");
-        let error = export_batch(&client, &endpoint, "run-1", &sample_events())
-            .await
-            .expect_err("rejection must error");
-        assert!(error.contains("500"), "{error}");
-        handle.join().expect("collector should finish");
-        // Disconnect: a dead collector errors instead of advancing.
-        let dead_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("loopback should bind");
-        let dead_port = dead_listener.local_addr().expect("address").port();
-        drop(dead_listener);
-        let error = export_batch(
-            &client,
-            &format!("http://127.0.0.1:{dead_port}/v1/traces"),
-            "run-1",
-            &sample_events(),
+            .unwrap();
+        for (status, retryable) in [
+            (302, false),
+            (400, false),
+            (429, true),
+            (500, false),
+            (502, true),
+            (503, true),
+            (504, true),
+        ] {
+            let (endpoint, collector) = serve_collector_once(status, b"not a success response");
+            let error = post_json(&client, &endpoint, "{}").await.unwrap_err();
+            match error {
+                PostError::Retry(error) => {
+                    assert!(retryable, "HTTP {status} must not retry");
+                    assert!(error.contains(&status.to_string()));
+                    assert!(!error.contains("not a success response"));
+                }
+                PostError::Discard(reason) => {
+                    assert!(!retryable, "HTTP {status} must retry");
+                    assert_eq!(reason, format!("collector returned HTTP {status}"));
+                }
+            }
+            collector.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_cursor_retries_transient_batch_and_skips_permanent_rejection() {
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-otlp-rejected-{}", uuid::Uuid::now_v7()));
+        let service = crate::tests::single_run_service(root.join("generators"), root.join("runs"));
+        let run = "run-1";
+        let journal = engine::JournalWriter::create(
+            &root.join("runs/run-1/meta/journal.jsonl"),
+            run,
+            false,
+            None,
         )
-        .await
-        .expect_err("disconnect must error");
-        assert!(!error.is_empty());
+        .unwrap();
+        journal
+            .event("budget_charged", json!({"amount": 1}))
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut cursors = BTreeMap::new();
+        // An oversized 2xx is final too, even though its body cannot be parsed.
+        let oversized = &[b'x'; MAX_RESPONSE_BYTES + 1];
+        let (endpoint, collector) = serve_collector::<4>(|index, _| match index {
+            0 => (503, b""),
+            1 => (400, b""),
+            2 => (200, oversized),
+            _ => (200, b""),
+        });
+        let config = OtlpConfig {
+            endpoint,
+            interval: Duration::from_millis(100),
+        };
+
+        export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+        assert!(!cursors.contains_key(run));
+        export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+        assert!(cursors.contains_key(run));
+        journal
+            .event("budget_charged", json!({"amount": 2}))
+            .unwrap();
+        export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+        journal
+            .event("budget_charged", json!({"amount": 3}))
+            .unwrap();
+        export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+
+        let [first, retried, oversized_response, later] = collector.join().unwrap();
+        assert_eq!(first, retried);
+        for (request, seq) in [(first, 1), (oversized_response, 2), (later, 3)] {
+            let payload: Value = serde_json::from_slice(&request).unwrap();
+            let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0]["spanId"], api::span_id_for_seq(seq));
+        }
+        drop(journal);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

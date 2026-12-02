@@ -1,7 +1,7 @@
 use super::*;
 use crate::server::otlp::{
     export_cycle,
-    tests::{genai_trace, serve_collector_once},
+    tests::{genai_trace, serve_collector, serve_collector_once},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use std::fs;
@@ -349,7 +349,7 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
             interval: Duration::from_millis(100),
         };
         export_cycle(&service, &client, &trace, &mut trace_cursors, &shutdown).await;
-        assert!(!collector.join().unwrap().is_empty());
+        assert!(!collector.join().unwrap()[0].is_empty());
         assert!(trace_cursors.is_empty());
         metrics.read_store(&service, &lease).await.unwrap();
         assert_eq!(counts(&metrics), (1, 19));
@@ -369,7 +369,7 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
 }
 
 #[tokio::test]
-async fn retries_failed_posts_but_not_partial_success() {
+async fn retries_disconnect_but_not_partial_success() {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -379,21 +379,14 @@ async fn retries_failed_posts_but_not_partial_success() {
     let mut metrics = Metrics::new(time(FIRST), 32);
     metrics.observe(&event, time(THIRD)).unwrap();
     let original = metrics.snapshot(time(THIRD)).unwrap();
-    for (i, (status, body, error)) in [
-        (0, b"".as_slice(), "error sending request"),
-        (503, b"".as_slice(), "503"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (endpoint, collector) = serve_collector_once(status, body);
-        let result = metrics
-            .export(&client, &endpoint, time(THIRD) + i as u64)
-            .await;
-        assert!(result.unwrap_err().contains(error));
-        assert_eq!(collector.join().unwrap(), original);
-        assert_eq!(metrics.pending.as_ref(), Some(&original));
-    }
+    let (endpoint, collector) = serve_collector_once(0, b"");
+    let error = metrics
+        .export(&client, &endpoint, time(THIRD))
+        .await
+        .unwrap_err();
+    assert!(error.contains("error sending request"));
+    assert_eq!(collector.join().unwrap()[0], original);
+    assert_eq!(metrics.pending.as_ref(), Some(&original));
 
     let (endpoint, collector) =
         serve_collector_once(200, br#"{"partialSuccess":{"rejectedDataPoints":"3"}}"#);
@@ -401,7 +394,7 @@ async fn retries_failed_posts_but_not_partial_success() {
         .export(&client, &endpoint, time(THIRD) + 3)
         .await
         .unwrap();
-    assert_eq!(collector.join().unwrap(), original);
+    assert_eq!(collector.join().unwrap()[0], original);
     assert!(metrics.pending.is_none());
 
     // The next cumulative snapshot contains the new observation. A warning-only
@@ -415,12 +408,66 @@ async fn retries_failed_posts_but_not_partial_success() {
         .export(&client, &endpoint, time(THIRD) + 10)
         .await
         .unwrap();
-    let updated = instruments(&collector.join().unwrap());
+    let updated = instruments(&collector.join().unwrap()[0]);
     let point = &updated["gen_ai.client.inference.usage.input_tokens"]["sum"]["dataPoints"][0];
     assert_eq!(point["asInt"], "2");
     assert_eq!(point["startTimeUnixNano"], time(FIRST).to_string());
     assert_eq!(point["timeUnixNano"], (time(THIRD) + 10).to_string());
     assert!(metrics.pending.is_none());
+}
+
+#[tokio::test]
+async fn permanent_http_rejection_drops_only_the_pending_metrics_snapshot() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let mut event = genai_trace::records().remove(2);
+    let mut metrics = Metrics::new(time(FIRST), 32);
+    metrics.observe(&event, time(THIRD)).unwrap();
+    let original = metrics.snapshot(time(THIRD)).unwrap();
+    let old_snapshot = original.clone();
+    let (endpoint, collector) = serve_collector::<3>(move |index, request| match index {
+        0 => (503, b""),
+        _ if request == old_snapshot.as_ref() => (400, b"invalid snapshot"),
+        _ => (200, b"{}"),
+    });
+
+    let error = metrics
+        .export(&client, &endpoint, time(THIRD))
+        .await
+        .unwrap_err();
+    assert!(error.contains("503"));
+    assert_eq!(metrics.pending.as_ref(), Some(&original));
+
+    // Accumulate while the old bytes are pending. The collector will keep
+    // rejecting those bytes even after newer observations are available.
+    let later = "2026-01-01T00:00:04Z";
+    event["ts"] = json!(later);
+    event["tokens"]["input"] = json!(4);
+    metrics.observe(&event, time(later)).unwrap();
+    metrics
+        .export(&client, &endpoint, time(later))
+        .await
+        .unwrap();
+    assert!(metrics.pending.is_none());
+    metrics
+        .export(&client, &endpoint, time(later))
+        .await
+        .unwrap();
+    assert!(metrics.pending.is_none());
+
+    let [first, rejected, accepted] = collector.join().unwrap();
+    assert_eq!(first, original);
+    assert_eq!(rejected, original);
+    let instruments = instruments(&accepted);
+    let histogram = &instruments["gen_ai.client.inference.duration"]["histogram"]["dataPoints"][0];
+    let usage = &instruments["gen_ai.client.inference.usage.input_tokens"]["sum"]["dataPoints"][0];
+    assert_eq!(histogram["count"], "2");
+    assert_eq!(usage["asInt"], "5");
+    assert_eq!(usage["startTimeUnixNano"], time(FIRST).to_string());
+    assert_eq!(usage["timeUnixNano"], time(later).to_string());
 }
 
 fn route(index: usize) -> Value {

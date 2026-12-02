@@ -1242,6 +1242,13 @@ Unattended limits:
   details where applicable. `qcg runs trace` also synthesizes a run span and
   per-node step spans for offline inspection; the resident exporter does not.
   An OK event span does not mean the enclosing run or step succeeded.
+- For resident OTLP delivery, transport and response-read failures are
+  retried. Among HTTP 4xx and 5xx responses, only 429, 502, 503 and 504
+  are retryable. Non-retryable responses, including 2xx responses with
+  bodies larger than 64 KiB, cause the batch to be logged as discarded and
+  counted in `otlp_export_failures_total`. For traces, discarded spans also
+  count toward `otlp_rejected_spans_total`, and that run's cursor advances
+  so later events can export.
 - When a provider route has dispatch evidence and timing, both exporters map
   its event to a `CLIENT` inference span using the OpenTelemetry GenAI semantic
   conventions (**Development**). One span covers the route including same-route
@@ -1294,10 +1301,11 @@ metadata cannot contribute either instrument. Aggregation is cumulative from
 exporter start: only events
 journaled at or after that start are eligible, even when the reader replays
 old journals. Restart resets the start time, totals and metrics stream ID.
-Delivery is best effort: transport errors and non-2xx responses retry the
-same cumulative snapshot without re-counting usage. A collector partial-success
-response is final for that request, as required by OTLP; rejected-point counts
-are logged, and the next interval sends the current cumulative snapshot.
+Delivery is best effort: retryable failures retain the exact pending snapshot
+without re-counting usage. A non-retryable response discards only that snapshot,
+not the cumulative observations. A partial-success response is also final for
+that request, and rejected-point counts are logged. After either final
+response, the next interval sends the current cumulative snapshot.
 
 `OTLP_METRICS_SERIES_LIMIT` (positive integer, default 4096, requires the
 metrics endpoint) bounds the number of instrument/attribute combinations for
