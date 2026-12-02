@@ -465,10 +465,12 @@ impl FsGateway {
 
     /// Opens a diagnostic input below a separately source-bound root (the
     /// workspace or a bound package root) with the same verification.
-    /// Unix uses the no-follow handle walk; Windows re-opens the canonical
-    /// root and each descendant while refusing reparse points, preserving
-    /// `NotFound` only for a genuinely missing leaf; remaining platforms
-    /// retain the best-effort canonicalize-and-containment fallback (E13).
+    /// Unix uses the no-follow handle walk; Windows accepts an explicitly
+    /// configured root junction after canonicalizing it, then verifies that
+    /// root and each descendant without following child reparse points,
+    /// preserving `NotFound` only for a genuinely missing leaf. Remaining
+    /// platforms retain the best-effort canonicalize-and-containment fallback
+    /// (E13).
     pub(crate) fn open_diagnostic_read_under_root(
         root: &Utf8Path,
         path: &str,

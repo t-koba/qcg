@@ -1428,6 +1428,55 @@ async fn host_cgroup_applies_to_all_trusted_host_payload_launch_paths() {
 
 #[cfg(windows)]
 #[test]
+fn windows_workspace_root_junction_supports_evidence_and_diagnostic_replay() {
+    use std::io::Read as _;
+
+    fn assert_bytes(mut file: std::fs::File, expected: &[u8]) {
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    let base = temp_workspace().join(format!("evidence-root-{}", uuid::Uuid::now_v7()));
+    let workspace = base.join("workspace");
+    let junction = base.join("configured-workspace");
+    let source = "data/source.json";
+    let bytes = b"{ \"root\": true }\r\n";
+    std::fs::create_dir_all(workspace.join("data")).unwrap();
+    std::fs::write(workspace.join(source), bytes).unwrap();
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(&base)
+        .args([
+            "/D",
+            "/C",
+            "mklink",
+            "/J",
+            "configured-workspace",
+            "workspace",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink failed: {output:?}");
+
+    let mut permissions = Permissions::default();
+    permissions.fs_read.push("workspace".into());
+    let fs = FsGateway::new(junction.clone(), &permissions);
+    let resolved = fs.resolve_read(source).unwrap();
+    let (captured, key) = fs.open_evidence_read_resolved(&resolved).unwrap();
+    assert_eq!(key, source);
+    assert_bytes(captured, bytes);
+    assert_bytes(fs.open_diagnostic_read(&key).unwrap(), bytes);
+    assert_bytes(
+        FsGateway::open_diagnostic_read_under_root(&junction, &key).unwrap(),
+        bytes,
+    );
+
+    std::fs::remove_dir(&junction).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_workspace_evidence_refuses_replaced_parent_even_with_matching_bytes() {
     use std::io::{ErrorKind, Read as _};
 

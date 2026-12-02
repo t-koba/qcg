@@ -22,9 +22,17 @@ pub(super) struct Root {
 
 impl Root {
     pub(super) fn open(configured: &Utf8Path) -> io::Result<Self> {
-        // A missing or unopenable root is ambiguous, not a missing input.
-        let handle = open_entry(configured, true).map_err(io::Error::other)?;
-        let path = Utf8PathBuf::from_path_buf(final_path(&handle)?)
+        // The configured root may intentionally be a directory junction. Resolve
+        // that trust-boundary choice first, then open and verify the ordinary
+        // canonical directory rather than rejecting the root reparse point.
+        let canonical = Utf8PathBuf::from_path_buf(dunce::canonicalize(configured)?)
+            .map_err(|_| io::Error::other("non-UTF-8 workspace root"))?;
+        let handle = open_entry(&canonical, true).map_err(io::Error::other)?;
+        let opened = final_path(&handle)?;
+        if dunce::simplified(&opened) != dunce::simplified(canonical.as_std_path()) {
+            return Err(io::Error::other("workspace root changed while opening"));
+        }
+        let path = Utf8PathBuf::from_path_buf(opened)
             .map_err(|_| io::Error::other("non-UTF-8 workspace root"))?;
         Ok(Self {
             path,
