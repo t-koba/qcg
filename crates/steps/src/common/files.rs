@@ -11,7 +11,8 @@ pub(crate) async fn bounded_transform_text(
 }
 
 /// Optional evidence covers exactly the buffer decoded and parsed by the
-/// caller, never a second pathname read. Evidence failure does not alter I/O.
+/// caller, never a second pathname read. Failure to retain evidence does not
+/// change the result of a safe read.
 pub(crate) fn captured_transform_text(
     fs: &engine::FsGateway,
     path: &camino::Utf8Path,
@@ -19,13 +20,23 @@ pub(crate) fn captured_transform_text(
     reads: Option<&contract::ReadRecorder>,
 ) -> Result<String, String> {
     let result = (|| {
-        let file = fs
-            .open_read_resolved(path)
-            .map_err(|error| error.to_string())?;
-        let regular = reads.is_some() && file.metadata().is_ok_and(|meta| meta.is_file());
+        let open = || fs.open_read_resolved(path).map(|file| (file, None));
+        #[cfg(windows)]
+        let opened = if reads.is_some() {
+            fs.open_evidence_read_resolved(path)
+                .map(|(file, key)| (file, Some(key)))
+        } else {
+            open()
+        };
+        #[cfg(not(windows))]
+        let opened = open();
+        let (file, key) = opened.map_err(|error| error.to_string())?;
+        let regular =
+            reads.is_some() && (key.is_some() || file.metadata().is_ok_and(|m| m.is_file()));
         let bytes = read_opened_bounded(file, limit, "transform input")?;
         if let Some(reads) = reads {
-            if let Some(key) = fs.workspace_relative_key(path).ok().filter(|_| regular) {
+            let key = key.or_else(|| fs.workspace_relative_key(path).ok());
+            if let Some(key) = key.filter(|_| regular) {
                 if reads.is_recording() {
                     reads.record(
                         &key.split('/').map(str::to_owned).collect::<Vec<_>>(),

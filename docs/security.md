@@ -161,9 +161,13 @@ the run metadata; the external tool process reads the snapshot, never the
 live workspace, so a parent swapped after validation cannot redirect it
 (E13). The synchronous `files` helper writes trusted
 internal paths (run metadata, artifacts) with the same handle-relative
-staging and replace on Unix. Windows keeps canonicalize-based checks;
+staging and replace on Unix. Windows evidence capture and diagnostic replay
+verify the opened file's normalized path against the exact expected path
+under the canonical source root (workspace or bound package root), refusing
+reparse points in that walk. Other
+Windows workspace operations keep canonicalize-based checks;
 non-cooperative concurrent modification of the workspace by another process
-with the same OS user remains outside the guaranteed boundary there. The same
+with the same OS user remains outside the general boundary there. The same
 boundary applies to a container workload writing the mounted workspace while
 host steps write the same paths: flows must not parallelize container and host
 writes to overlapping paths (E13). Acceptance scope: container/host

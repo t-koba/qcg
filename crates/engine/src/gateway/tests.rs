@@ -1425,3 +1425,75 @@ async fn host_cgroup_applies_to_all_trusted_host_payload_launch_paths() {
     // Explicitly authorized trusted-host payloads must use it (and fail closed).
     assert!(gateway.run(&argv).await.is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_workspace_evidence_refuses_replaced_parent_even_with_matching_bytes() {
+    use std::io::{ErrorKind, Read as _};
+
+    fn read_all(mut file: std::fs::File, bytes: &[u8]) {
+        let mut actual = Vec::new();
+        file.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+    }
+
+    let workspace = temp_workspace().join(format!("evidence-{}", uuid::Uuid::now_v7()));
+    let parent = workspace.join("data");
+    let replacement = workspace.join("replacement");
+    let source = "data/source.json";
+    let bytes = b"{ \"x\": 1 }\r\n";
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(workspace.join(source), bytes).unwrap();
+    let mut permissions = Permissions::default();
+    permissions.fs_read.push("workspace".into());
+    let fs = FsGateway::new(workspace.clone(), &permissions);
+    let resolved = fs.resolve_read(source).unwrap();
+    let (captured, key) = fs.open_evidence_read_resolved(&resolved).unwrap();
+    assert_eq!(key, source);
+    read_all(captured, bytes);
+    // Both the workspace diagnostic and the shared source-bound diagnostic
+    // (used for workspace and package-root replay) must verify the same
+    // handle before any bytes are read.
+    for file in [
+        fs.open_diagnostic_read(&key).unwrap(),
+        FsGateway::open_diagnostic_read_under_root(&workspace, &key).unwrap(),
+    ] {
+        read_all(file, bytes);
+    }
+
+    std::fs::rename(&parent, &replacement).unwrap();
+    // A genuinely missing leaf stays `NotFound` on both diagnostic paths so
+    // the planner can classify it as confirmed missing.
+    for result in [
+        fs.open_diagnostic_read(&key),
+        FsGateway::open_diagnostic_read_under_root(&workspace, &key),
+    ] {
+        assert!(
+            matches!(result, Err(GatewayError::Io(error)) if error.kind() == ErrorKind::NotFound),
+            "missing leaf must stay NotFound",
+        );
+    }
+    // Replace the resolved parent with a junction. It requires no symlink
+    // privilege and exposes the same file at a different in-workspace path.
+    let output = std::process::Command::new("cmd.exe")
+        .current_dir(&workspace)
+        .args(["/D", "/C", "mklink", "/J", "data", "replacement"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "mklink failed: {output:?}");
+    assert_eq!(std::fs::read(&resolved).unwrap(), bytes);
+    assert!(fs.open_evidence_read_resolved(&resolved).is_err());
+    // A reparse redirect must not read as missing: it fails closed with a
+    // non-`NotFound` I/O error on both diagnostic paths.
+    for result in [
+        fs.open_diagnostic_read(&key),
+        FsGateway::open_diagnostic_read_under_root(&workspace, &key),
+    ] {
+        assert!(
+            matches!(result, Err(GatewayError::Io(error)) if error.kind() != ErrorKind::NotFound),
+            "reparse redirect must not read as missing",
+        );
+    }
+    std::fs::remove_dir(&parent).unwrap();
+    std::fs::remove_dir_all(&workspace).unwrap();
+}

@@ -56,7 +56,8 @@ fn patch_commit_recheck_bytes() -> usize {
     policy::operational_limits().patch_target_bytes
 }
 
-// Workspace filesystem isolation boundary (E13).
+// Workspace filesystem isolation boundary (E13). The specialized Windows
+// evidence opener below is not the general filesystem gateway boundary.
 //
 // Unix: handle-relative traversal with `O_NOFOLLOW` at every component,
 // parent identity (`dev`/`ino`) re-verified before commit, staging at
@@ -428,9 +429,33 @@ impl FsGateway {
         std::fs::File::open(target).map_err(GatewayError::Io)
     }
 
-    /// Private diagnostic read: no workspace creation, no symlink following,
-    /// and no blocking on special files. Only a missing descendant of a known
-    /// source root can be classified as confirmed missing by the planner.
+    /// Opens a resolved Windows source for evidence capture. The returned
+    /// key is relative to the same canonical root that verified the handle.
+    #[cfg(windows)]
+    pub fn open_evidence_read_resolved(
+        &self,
+        target: &Utf8Path,
+    ) -> Result<(std::fs::File, String), GatewayError> {
+        if !self.can_read_workspace {
+            return Err(GatewayError::FsReadDenied);
+        }
+        let root = super::windows_evidence::Root::open(&self.workspace)?;
+        // Do not re-canonicalize the resolved target or rebase it onto a
+        // changed workspace root: either can silently change its identity.
+        let relative = root
+            .relative_target(target)
+            .ok_or_else(|| GatewayError::PathDenied {
+                path: target.to_path_buf(),
+                workspace: self.workspace.clone(),
+            })?;
+        let file = root.open_file(relative)?;
+        Ok((file, policy::portable_relative_path(relative)))
+    }
+
+    /// Private workspace diagnostic read. Only a missing descendant of a
+    /// known source root can be classified as confirmed missing by the planner.
+    /// This routes through the shared source-bound diagnostic path so the
+    /// workspace root gets the same verification as a package root.
     pub(crate) fn open_diagnostic_read(&self, path: &str) -> Result<std::fs::File, GatewayError> {
         if !self.can_read_workspace {
             return Err(GatewayError::FsReadDenied);
@@ -438,10 +463,12 @@ impl FsGateway {
         Self::open_diagnostic_read_under_root(&self.workspace, path)
     }
 
-    /// Opens a diagnostic input below a separately source-bound root, using
-    /// the same no-follow handle walk as workspace diagnostics. Non-Unix
-    /// builds use the documented best-effort canonicalize-and-containment
-    /// fallback (E13); callers still verify the file's digest.
+    /// Opens a diagnostic input below a separately source-bound root (the
+    /// workspace or a bound package root) with the same verification.
+    /// Unix uses the no-follow handle walk; Windows re-opens the canonical
+    /// root and each descendant while refusing reparse points, preserving
+    /// `NotFound` only for a genuinely missing leaf; remaining platforms
+    /// retain the best-effort canonicalize-and-containment fallback (E13).
     pub(crate) fn open_diagnostic_read_under_root(
         root: &Utf8Path,
         path: &str,
@@ -461,36 +488,33 @@ impl FsGateway {
                 .map_err(|_| std::io::Error::other("source root unavailable"))?;
             super::handle::open_diagnostic_read(&root, path).map_err(GatewayError::Io)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let relative = Self::diagnostic_relative(root, path)?;
+            let root = super::windows_evidence::Root::open(root)?;
+            root.open_file(relative).map_err(GatewayError::Io)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let target = Self::resolve_diagnostic_read(root, path)?;
             std::fs::File::open(target).map_err(GatewayError::Io)
         }
     }
 
-    /// Best-effort diagnostic path resolution for platforms without
-    /// handle-relative opens (E13). Path spelling is validated before
+    /// Best-effort diagnostic path resolution for remaining platforms without
+    /// handle verification (E13). Path spelling is validated before
     /// resolution, the target is canonicalized and must stay below the
     /// canonical root, and a missing leaf remains a NotFound so callers can
     /// distinguish absence from an I/O failure. Unlike the Unix handle walk
-    /// this cannot close the resolve/open race; callers verify content.
-    #[cfg_attr(unix, allow(dead_code))]
+    /// and the Windows verified reopening this cannot close the resolve/open
+    /// race; callers verify content.
+    #[cfg_attr(any(unix, windows), allow(dead_code))]
     fn resolve_diagnostic_read(root: &Utf8Path, path: &str) -> Result<Utf8PathBuf, GatewayError> {
         let denied = || GatewayError::PathDenied {
             path: Utf8PathBuf::from(path),
             workspace: root.to_path_buf(),
         };
-        let relative = Utf8Path::new(path);
-        if path.contains('\0')
-            || path.contains('\\')
-            || relative.is_absolute()
-            || path.split('/').any(|part| part.is_empty())
-            || relative
-                .components()
-                .any(|component| !matches!(component, camino::Utf8Component::Normal(_)))
-        {
-            return Err(denied());
-        }
+        let relative = Self::diagnostic_relative(root, path)?;
         let root = dunce::canonicalize(root).map_err(|_| denied())?;
         if !root.is_dir() {
             return Err(denied());
@@ -508,6 +532,27 @@ impl FsGateway {
             return Err(denied());
         }
         Ok(target)
+    }
+
+    fn diagnostic_relative<'a>(
+        root: &Utf8Path,
+        path: &'a str,
+    ) -> Result<&'a Utf8Path, GatewayError> {
+        let relative = Utf8Path::new(path);
+        if path.contains('\0')
+            || path.contains('\\')
+            || relative.is_absolute()
+            || path.split('/').any(|part| part.is_empty())
+            || relative
+                .components()
+                .any(|component| !matches!(component, camino::Utf8Component::Normal(_)))
+        {
+            return Err(GatewayError::PathDenied {
+                path: relative.to_path_buf(),
+                workspace: root.to_path_buf(),
+            });
+        }
+        Ok(relative)
     }
 
     pub fn resolve_read(&self, path: &str) -> Result<Utf8PathBuf, GatewayError> {

@@ -763,10 +763,10 @@ through the gateway's opened handle and passed to the parser. `check.schema`
 also records the requested package-schema path and SHA-256 of the exact raw
 bytes read through its no-follow package handle and parsed; currentness checks
 reopen that exact file under the bound package root. These file dependencies
-are distinct from expression/template value reads. Unavailable, unsafe, or
-unretainable file evidence makes the owner's evidence incomplete, without
-changing the step's ordinary result. Paths and digests stay in private traces,
-not public events or `state.json` (existing step output is unchanged).
+are distinct from expression/template value reads. Evidence that cannot be
+retained makes the owner's evidence incomplete without changing the result
+of a safe read. An unsafe open is refused. Paths and digests stay in private
+traces, not public events or `state.json`.
 Private trace format/checksum v3 binds each read owner to the executing
 registry entry's type ID, semantics-version token, effect safety and read
 coverage. V1/v2 evidence cannot establish this proof. Attestations share the
@@ -795,8 +795,12 @@ closed, even with complete coverage; custom executors default to unsupported.
 The bounded, redacted diagnostic classifies failed retry roots, stale successful
 outcomes and unchanged successful outcomes, preserving the exact inherited budget. Unsupported history, state, budget or ambiguous I/O
 refuses analysis. Workspace-file rechecks require an explicit
-`runtime.file_input_limit_bytes` and Unix handle-relative reads; they refuse on
-other platforms.
+`runtime.file_input_limit_bytes`. Unix uses handle-relative reads. Windows
+checks the normalized path of each opened handle against the expected path
+under the canonical source root (workspace or bound package root) and refuses
+reparse points in that walk. The same Windows check applies to new workspace
+evidence capture before any bytes are read. Replay compares the existing
+path-and-digest evidence; it does not attest how a historical read was opened.
 Checkpoint forks optionally project private traces from the selected durable
 source journal, excluding records past the cutoff. Each record must match exactly
 one source event; audit-only records cannot supply evidence, even at a shared

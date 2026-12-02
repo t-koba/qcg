@@ -8,6 +8,8 @@ mod http;
 mod patch_lock;
 mod process;
 mod staging;
+#[cfg(windows)]
+mod windows_evidence;
 
 pub use command::*;
 pub use decider::*;
