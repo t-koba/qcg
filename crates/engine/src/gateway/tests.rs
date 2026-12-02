@@ -1435,7 +1435,7 @@ fn windows_missing_evidence_root_is_not_classified_as_missing_leaf() {
     let result = FsGateway::open_diagnostic_read_under_root(&root, "missing.json");
     assert!(
         matches!(result, Err(GatewayError::Io(error)) if error.kind() == ErrorKind::Other),
-        "an unavailable source root must not look like a missing leaf: {result:?}",
+        "an unavailable source root must not look like a missing leaf",
     );
 }
 
