@@ -1947,13 +1947,10 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
         .expect("runs dir should be readable")
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        // Idempotency bookkeeping and all coordination locks are not runs.
-        .filter(|name| {
-            name != "idempotency"
-                && name != ".service.lock"
-                && name != ".maintenance.lock"
-                && !name.starts_with(".admission-")
-        })
+        // Idempotency bookkeeping and every hidden coordination entry are not runs.
+        // Keep this aligned with service::run_dirs::is_store_coordination_name so new
+        // store metadata (including the metrics-index lock) cannot look like a run.
+        .filter(|name| name != "idempotency" && !name.starts_with('.'))
         .collect();
     let created: Vec<_> = after.difference(&before).collect();
     assert_eq!(
