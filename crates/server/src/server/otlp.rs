@@ -577,27 +577,18 @@ pub(super) fn parse_rejections(
     } else {
         serde_json::from_slice(body).map_err(|e| format!("invalid OTLP response: {e}"))?
     };
-    let fields = value.as_object().ok_or("OTLP response must be an object")?;
-    if fields
-        .keys()
-        .any(|key| !matches!(key.as_str(), "partialSuccess" | "partial_success"))
-    {
-        return Err("unrecognized OTLP response field".into());
+    // OTLP/JSON receivers must ignore unknown message fields for forward
+    // compatibility, while keeping the known response envelope object-shaped.
+    if !value.is_object() {
+        return Err("OTLP response must be an object".into());
     }
     let (mut rejected, mut message_text) = (0, String::new());
     if let Some(partial) = value
         .get("partialSuccess")
         .or_else(|| value.get("partial_success"))
     {
-        let fields = partial
-            .as_object()
-            .ok_or("OTLP partialSuccess must be an object")?;
-        if fields.keys().any(|key| {
-            key != camel
-                && key != snake
-                && !matches!(key.as_str(), "errorMessage" | "error_message")
-        }) {
-            return Err("unrecognized OTLP partialSuccess field".into());
+        if !partial.is_object() {
+            return Err("OTLP partialSuccess must be an object".into());
         }
         if let Some(count) = partial.get(camel).or_else(|| partial.get(snake)) {
             rejected = count
@@ -1020,6 +1011,12 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(outcome.rejected_spans, 3);
         assert_eq!(outcome.error_message, "quota");
+        let extended = parse_partial_success(
+            br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedSpans":"4","errorMessage":"quota","futureReason":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(extended.rejected_spans, 4);
+        assert_eq!(extended.error_message, "quota");
         let full = parse_partial_success(b"").unwrap();
         assert_eq!(full.rejected_spans, 0);
         let snake = parse_partial_success(br#"{"partial_success":{"rejected_spans":2}}"#).unwrap();
@@ -1164,7 +1161,10 @@ pub(super) mod tests {
                 assert_eq!(batch.events.len(), 1, "new journal event must be readable");
                 trace_payload(&id, &batch.events).expect("the test event must map to a trace");
                 let (endpoint, collector) =
-                    serve_collector_once(200, br#"{"partialSuccess":{"rejectedSpans":1}}"#);
+                    serve_collector_once(
+                        200,
+                        br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedSpans":1,"futureReason":true}}"#,
+                    );
                 let config = OtlpConfig {
                     endpoint,
                     interval: Duration::from_millis(100),

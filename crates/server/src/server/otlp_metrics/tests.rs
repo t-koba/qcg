@@ -389,7 +389,10 @@ async fn retries_disconnect_but_not_partial_success() {
     assert_eq!(metrics.pending.as_ref(), Some(&original));
 
     let (endpoint, collector) =
-        serve_collector_once(200, br#"{"partialSuccess":{"rejectedDataPoints":"3"}}"#);
+        serve_collector_once(
+            200,
+            br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedDataPoints":"3","futureReason":true}}"#,
+        );
     metrics
         .export(&client, &endpoint, time(THIRD) + 3)
         .await
