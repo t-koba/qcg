@@ -84,6 +84,7 @@
   "McpCleanupSettlement",
   "McpServerList",
   "McpServerSummary",
+  "McpUrlRequest",
   "OutOfContractEventData",
   "OutputArtifact",
   "OutputManifest",
