@@ -25,8 +25,11 @@ impl Root {
         // The configured root may intentionally be a directory junction. Resolve
         // that trust-boundary choice first, then open and verify the ordinary
         // canonical directory rather than rejecting the root reparse point.
-        let canonical = Utf8PathBuf::from_path_buf(dunce::canonicalize(configured)?)
-            .map_err(|_| io::Error::other("non-UTF-8 workspace root"))?;
+        let canonical = Utf8PathBuf::from_path_buf(
+            dunce::canonicalize(configured)
+                .map_err(|_| io::Error::other("source evidence root unavailable"))?,
+        )
+        .map_err(|_| io::Error::other("non-UTF-8 workspace root"))?;
         let handle = open_entry(&canonical, true).map_err(io::Error::other)?;
         let opened = final_path(&handle)?;
         if dunce::simplified(&opened) != dunce::simplified(canonical.as_std_path()) {

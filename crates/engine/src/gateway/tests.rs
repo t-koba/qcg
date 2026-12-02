@@ -1428,6 +1428,19 @@ async fn host_cgroup_applies_to_all_trusted_host_payload_launch_paths() {
 
 #[cfg(windows)]
 #[test]
+fn windows_missing_evidence_root_is_not_classified_as_missing_leaf() {
+    use std::io::ErrorKind;
+
+    let root = temp_workspace().join(format!("missing-evidence-root-{}", uuid::Uuid::now_v7()));
+    let result = FsGateway::open_diagnostic_read_under_root(&root, "missing.json");
+    assert!(
+        matches!(result, Err(GatewayError::Io(error)) if error.kind() == ErrorKind::Other),
+        "an unavailable source root must not look like a missing leaf: {result:?}",
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_workspace_root_junction_supports_evidence_and_diagnostic_replay() {
     use std::io::Read as _;
 
