@@ -78,14 +78,30 @@ impl ServerHandler for CountingTool {
                                 elicitation_id: String::new(),
                             },
                         ));
+                        let form = InputRequest::Elicitation(ElicitRequest::new(
+                            ElicitRequestParams::FormElicitationParams {
+                                meta: None,
+                                message: "Provide the reference".into(),
+                                requested_schema: serde_json::from_value(json!({
+                                    "type":"object", "properties":{"reference":{"type":"string"}}, "required":["reference"]
+                                })).unwrap(),
+                            },
+                        ));
                         return Ok(InputRequiredResult::new(
-                            Some(BTreeMap::from([("external".into(), input)])),
+                            Some(BTreeMap::from([
+                                ("external".into(), input),
+                                ("form".into(), form),
+                            ])),
                             None,
                         )
                         .into());
                     }
                     (None, Some(responses)) if responses.contains_key("external") => {
                         assert_eq!(responses["external"], json!({"action":"accept"}));
+                        assert_eq!(
+                            responses["form"],
+                            json!({"action":"accept","content":{"reference":NO_STATE_URL}})
+                        );
                         return Ok(InputRequiredResult::new(Some(BTreeMap::new()), None).into());
                     }
                     (None, Some(responses)) if responses.is_empty() => {
@@ -937,7 +953,10 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
         let args = json!({"ask":"no-state","invalid":invalid});
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
         for (links, answer) in [
-            (Some(1), json!({"response_0":"accept"})),
+            (
+                Some(1),
+                json!({"response_0":"accept","response_1":{"reference":NO_STATE_URL}}),
+            ),
             (Some(0), json!({})),
             (None, json!({"response_0":{"name":"Ada"}})),
         ] {
@@ -977,7 +996,9 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
                     json!({"question_id":question.id.clone(),"values":answer.clone()}),
                 )
                 .unwrap();
-            harness.run.answers.insert(question.id, answer);
+            let projection = journal.state().answers.remove(&question.id).unwrap();
+            assert!(!projection.to_string().contains(NO_STATE_URL));
+            harness.run.answers.insert(question.id, projection);
         }
         let journal = harness.journal();
         let ctx = StepContext {

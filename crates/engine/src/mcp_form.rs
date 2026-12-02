@@ -413,15 +413,22 @@ pub fn mcp_resume_input(
     if url_consent && (!is_mcp_url_question_id(question_id) || !pinned) {
         return Err("MCP continuation has an invalid consent binding".into());
     }
-    let answer =
+    let public_answer =
         if url_consent {
             Some(state.mcp_url_answers.get(question_id).ok_or(
                 "MCP URL continuation requires an explicit answer to its pending question",
             )?)
         } else {
-            supplied_answers.get(question_id)
+            if state
+                .private_mcp_answer_commitments
+                .contains_key(question_id)
+            {
+                state.answers.get(question_id)
+            } else {
+                supplied_answers.get(question_id)
+            }
         };
-    let Some(answer) = answer else {
+    let Some(public_answer) = public_answer else {
         return Ok(None);
     };
     if state
@@ -433,9 +440,15 @@ pub fn mcp_resume_input(
             "MCP continuation `{pending_key}` was already resumed for question `{question_id}`; the remote result is indeterminate after interruption"
         ));
     }
-    let (request_state, requests, private_urls) = if pinned {
-        let private = crate::mcp_url_pending::load(metadata, pending_key, pending, question_id)?;
-        (private.request_state, private.requests, private.urls)
+    let private;
+    let (request_state, requests, private_urls, answer) = if pinned {
+        private = crate::mcp_url_pending::load(metadata, pending_key, pending, question_id)?;
+        (
+            private.request_state.clone(),
+            private.requests.clone(),
+            private.urls.clone(),
+            private.accepted_values(state)?.unwrap_or(public_answer),
+        )
     } else {
         let request_state = pending
             .get("request_state")
@@ -460,7 +473,7 @@ pub fn mcp_resume_input(
             serde_json::from_value(stored.clone())
                 .map_err(|_| "stored MCP continuation has invalid input requests")?
         };
-        (request_state, requests, BTreeSet::new())
+        (request_state, requests, BTreeSet::new(), public_answer)
     };
     if !url_consent
         && requests
@@ -723,6 +736,8 @@ mod tests {
             .event("user_answered", json!({"question_id":id,"values":answer}))
             .unwrap();
         let state = journal.state();
+        assert_eq!(&state.answers[id], &answer);
+        assert!(state.private_mcp_answer_commitments.is_empty());
         let sidecar = directory.join("mcp-url/pending.json");
         let saved = std::fs::read(&sidecar).unwrap();
         std::fs::write(&sidecar, b"{invalid").unwrap();
@@ -740,6 +755,90 @@ mod tests {
             resume.input_responses,
             Some(elicitation.responses(&answer, "node").unwrap())
         );
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mcp_url_answer_recovery_reconciles_staged_and_committed_values() {
+        use crate::mcp_url_pending::{prepare_answer, write};
+
+        let target = "https://example.test/external?token=synthetic-recovery";
+        let url = json!({"method":"elicitation/create","params":{"mode":"url","message":"Consent","url":target}});
+        let form =
+            json!({"method":"elicitation/create","params":{"requestedSchema":{"type":"object"}}});
+        let elicitation = McpElicitation::new(
+            "unused".into(),
+            "mock/tool",
+            &[(&"url".into(), &url), (&"form".into(), &form)],
+        )
+        .unwrap();
+        let id = &elicitation.question.id;
+        let original = json!({"response_0":"accept", "response_1":{"name":target}});
+        let (directory, journal) = pending_url_journal(&elicitation, None);
+        let path = directory.join("journal.jsonl");
+        let sidecar = directory.join("mcp-url/pending.json");
+        let before = std::fs::read(&sidecar).unwrap();
+        let pending = journal.state();
+        let stage = |values: Value| {
+            let mut event = json!({"question_id":id,"values":values});
+            let staged = prepare_answer(&directory, &pending, &mut event)
+                .unwrap()
+                .unwrap();
+            write(&directory, &staged).unwrap();
+        };
+        // Stop after atomic sidecar replacement but before journal append.
+        stage(original.clone());
+        assert_ne!(std::fs::read(&sidecar).unwrap(), before);
+        drop(journal);
+        let reopen = || crate::JournalWriter::create(&path, "test", false, None).unwrap();
+        let journal = reopen();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+        assert!(!journal.state().answers.contains_key(id));
+        journal
+            .event("user_answered", json!({"question_id":id,"values":original}))
+            .unwrap();
+        drop(journal);
+        let committed = std::fs::read(&sidecar).unwrap();
+        let journal = reopen();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), committed);
+        let state = journal.state();
+        assert_eq!(state.answers[id]["response_1"]["name"], "[redacted]");
+        for path in [&path, &directory.join("state.json")] {
+            assert!(!std::fs::read_to_string(path).unwrap().contains(target));
+        }
+        let resume = || {
+            mcp_resume_input(
+                &state,
+                "pending",
+                &state.mcp_pending["pending"],
+                id,
+                &BTreeMap::new(),
+                &directory,
+            )
+        };
+        std::fs::write(&sidecar, &before).unwrap();
+        assert!(
+            resume().is_err(),
+            "a committed answer must not resume without its values"
+        );
+        // Different answer, intact question pin, mismatched event commitment.
+        stage(json!({"response_0":"decline","response_1":{"name":target}}));
+        assert!(resume().is_err());
+        std::fs::write(&sidecar, &committed).unwrap();
+        let input = resume().unwrap().unwrap();
+        assert_eq!(
+            input.input_responses,
+            Some(elicitation.responses(&original, "node").unwrap())
+        );
+        journal
+            .event(
+                "mcp_continuation_resumed",
+                json!({"pending_key":"pending","question_id":id}),
+            )
+            .unwrap();
+        assert!(!sidecar.exists());
+        assert_eq!(journal.state().answer_matches(id, &original), Some(true));
         drop(journal);
         std::fs::remove_dir_all(directory).unwrap();
     }

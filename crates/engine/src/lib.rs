@@ -25,7 +25,9 @@ pub use journal::*;
 pub(crate) use llm_gateway::release_terminal_reservations;
 pub use llm_gateway::*;
 pub use mcp_form::*;
-pub use mcp_url_pending::{hydrate_mcp_url_question, journal_question};
+pub use mcp_url_pending::{
+    hydrate_mcp_url_question, journal_question, validate_pending_question_answer,
+};
 pub use resource::*;
 pub use secret::*;
 pub use sources::*;

@@ -212,8 +212,12 @@ Engine-written `run_started` and `run_resumed` events may carry `step_budget_bas
 
 The following journal records are not typed `RunEvent` variants; they travel
 as opaque `Unknown` kinds and exist so restarts and shared-store peers resume
-identical work. `user_answered` carries `question_id` and `values`,
-`user_confirmed` carries `confirmation_id` and `approved`, and
+identical work. `user_answered` carries `question_id` and `values`. If an
+accepted MCP URL answer contains an exact known URL, `values` is the redacted public projection
+and `private_mcp_answer_commitment` binds exact retries; the original answer
+stays in private run metadata only until resume consumes it. Safe mixed-answer
+fields remain in the projection. `user_confirmed` carries `confirmation_id`
+and `approved`, and
 `user_cancel_requested` carries `run_id`. `mcp_authorization_required` carries
 `node`, `server`, `phase` (`connect` or `discovery`), `action` (`fail`, `wait`,
 or `degrade`), and `source` (`default`, `agent_default`, or

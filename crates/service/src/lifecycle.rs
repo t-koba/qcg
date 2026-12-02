@@ -879,7 +879,7 @@ impl LocalService {
                 },
             );
             match result {
-                Ok(()) => {
+                Ok(_) => {
                     if !consume_cancel_control(run_dir, &operation_id) {
                         tracing::warn!(run_id = %run_id, operation_id = %operation_id, "cancel control phantom: removal failed after journaling");
                     }
@@ -2265,7 +2265,7 @@ impl LocalService {
                             Ok(())
                         }
                     },
-                ),
+                ).map(drop),
                 // The engine already journaled the confirmation and its pins.
                 Interaction::Confirmation { .. } => Ok(()),
             }

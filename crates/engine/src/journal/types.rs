@@ -84,6 +84,8 @@ pub enum JournalError {
     /// caller maps this to Conflict; it is never a corruption signal.
     #[error("journal precondition failed: {0}")]
     PreconditionFailed(String),
+    #[error("invalid form answer: {0}")]
+    InvalidAnswer(String),
     #[error("journal {resource} exceeds {limit} bytes (attempted {actual})")]
     LimitExceeded {
         resource: &'static str,

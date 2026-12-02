@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use api::FormSpec;
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{JournalError, McpInputMode, RunState, is_mcp_url_question_id};
@@ -16,6 +16,8 @@ const SIDECAR: &str = "pending.json";
 // Use the same bounded metadata read ceiling as the service's journal state.
 const MAX_BYTES: usize = policy::DEFAULT_MAX_STATE_BYTES;
 pub(crate) const PIN: &str = "private_url_sha256";
+pub(crate) const ANSWER_COMMITMENT: &str = "private_mcp_answer_commitment";
+const ANSWER: &str = "answer";
 const UNAVAILABLE: &str = "private MCP URL interaction is missing or invalid";
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +31,42 @@ pub(crate) struct PrivateMcpUrl {
     pub(crate) requests: Vec<(String, McpInputMode)>,
     pub(crate) request_state: Option<String>,
     pub(crate) urls: BTreeSet<String>,
+    // Mutable data lives beside the pinned question, not inside its pin.
+    #[serde(skip)]
+    answer: Option<Value>,
+}
+
+fn new_salt() -> [uuid::Uuid; 2] {
+    // Independent randomness, not the shared monotonic counter used by the
+    // adjacent public question ID.
+    [(); 2].map(|()| uuid::Uuid::new_v7(uuid::Timestamp::now(uuid::NoContext)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AnswerCommitment {
+    // Public so exact retry matching still works after private data is retired.
+    salt: [uuid::Uuid; 2],
+    sha256: String,
+}
+
+impl AnswerCommitment {
+    fn new(id: &str, values: &Value) -> Self {
+        let mut commitment = Self {
+            salt: new_salt(),
+            sha256: String::new(),
+        };
+        commitment.sha256 = commitment.digest(id, values);
+        commitment
+    }
+
+    fn digest(&self, id: &str, values: &Value) -> String {
+        pin(&json!(["qcg/private-mcp-answer", self.salt, id, values]))
+    }
+
+    pub(crate) fn matches(&self, id: &str, values: &Value) -> bool {
+        self.sha256 == self.digest(id, values)
+    }
 }
 
 impl PrivateMcpUrl {
@@ -39,16 +77,27 @@ impl PrivateMcpUrl {
         request_state: Option<String>,
     ) -> Self {
         Self {
-            // Independent randomness, not the shared monotonic counter
-            // used by the adjacent public question ID.
-            salt: [(); 2].map(|()| uuid::Uuid::new_v7(uuid::Timestamp::now(uuid::NoContext))),
+            salt: new_salt(),
             pending_key: pending_key.into(),
             operation_id: operation_id.map(str::to_owned),
             question: elicitation.question.clone(),
             requests: elicitation.requests.clone(),
             request_state,
             urls: elicitation.private_urls.clone(),
+            answer: None,
         }
+    }
+
+    pub(crate) fn accepted_values(&self, state: &RunState) -> Result<Option<&Value>, &'static str> {
+        let id = &self.question.id;
+        let Some(commitment) = state.private_mcp_answer_commitments.get(id) else {
+            return Ok(None);
+        };
+        self.answer
+            .as_ref()
+            .filter(|values| commitment.matches(id, values))
+            .map(Some)
+            .ok_or(UNAVAILABLE)
     }
 }
 
@@ -74,7 +123,7 @@ fn read(metadata: &Utf8Path) -> Result<Entries, &'static str> {
     }
 }
 
-fn write(metadata: &Utf8Path, entries: &Entries) -> Result<(), JournalError> {
+pub(crate) fn write(metadata: &Utf8Path, entries: &Entries) -> Result<(), JournalError> {
     if entries.is_empty() {
         return remove(metadata);
     }
@@ -164,7 +213,17 @@ pub(crate) fn prune(metadata: &Utf8Path, state: &RunState) -> Result<(), Journal
     let mut entries = read(metadata).map_err(|error| JournalError::InvalidEvent(error.into()))?;
     let before = entries.len();
     retain_pending(&mut entries, state);
-    if entries.is_empty() || entries.len() != before {
+    let mut changed = entries.len() != before;
+    for (id, entry) in &mut entries {
+        if !state.private_mcp_answer_commitments.contains_key(id)
+            && let Some(entry) = entry.as_object_mut()
+        {
+            // An interrupted append can leave an answer beside a live
+            // question, but only the journal can make that answer accepted.
+            changed |= entry.remove(ANSWER).is_some();
+        }
+    }
+    if entries.is_empty() || changed {
         write(metadata, &entries)?;
     }
     Ok(())
@@ -181,6 +240,60 @@ fn retain_pending(entries: &mut Entries, state: &RunState) {
         })
         .collect();
     entries.retain(|id, _| active.contains(id.as_str()));
+}
+
+pub(crate) fn active_descriptor<'a>(state: &'a RunState, id: &str) -> Option<(&'a str, &'a Value)> {
+    state.mcp_pending.iter().find_map(|(key, descriptor)| {
+        (descriptor.get("question_id").and_then(Value::as_str) == Some(id)
+            && descriptor_pin(descriptor).is_some()
+            && state.mcp_resumed.get(key).map(String::as_str) != Some(id))
+        .then_some((key.as_str(), descriptor))
+    })
+}
+
+/// Prepare the public event and any sidecar replacement under the journal
+/// lock. Write the replacement before appending the event that authorizes it.
+pub(crate) fn prepare_answer(
+    metadata: &Utf8Path,
+    state: &RunState,
+    event: &mut Value,
+) -> Result<Option<Entries>, JournalError> {
+    let invalid = || JournalError::InvalidEvent(UNAVAILABLE.into());
+    if event.get(ANSWER_COMMITMENT).is_some() {
+        return Err(invalid());
+    }
+    let Some(id) = event.get("question_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if state.private_mcp_answer_commitments.contains_key(id) {
+        return Err(JournalError::PreconditionFailed(
+            "question was already answered".into(),
+        ));
+    }
+    let Some((key, descriptor)) = active_descriptor(state, id) else {
+        return Ok(None);
+    };
+    if state.answers.contains_key(id) {
+        return Err(JournalError::PreconditionFailed(
+            "question was already answered".into(),
+        ));
+    }
+    let mut entries = read(metadata).map_err(|_| invalid())?;
+    let entry = entries.get_mut(id).ok_or_else(invalid)?;
+    let private = decode(entry.clone(), key, descriptor, id).map_err(|_| invalid())?;
+    let entry = entry.as_object_mut().ok_or_else(invalid)?;
+    let values = event.get("values").ok_or_else(invalid)?;
+    // Key collisions cannot be represented faithfully in public JSON; in
+    // that case project no values rather than declining a valid interaction.
+    let redacted = crate::redact_mcp_urls(values.clone(), &private.urls);
+    if redacted.as_ref() == Ok(values) {
+        return Ok(entry.remove(ANSWER).is_some().then_some(entries));
+    }
+    let commitment = AnswerCommitment::new(id, values);
+    entry.insert(ANSWER.into(), values.clone());
+    event["values"] = redacted.unwrap_or_else(|_| json!({}));
+    event[ANSWER_COMMITMENT] = serde_json::to_value(commitment)?;
+    Ok(Some(entries))
 }
 
 pub(crate) fn encode(entry: &PrivateMcpUrl) -> Result<(String, Value), JournalError> {
@@ -208,16 +321,18 @@ pub(crate) fn load(
 }
 
 fn decode(
-    value: Value,
+    mut value: Value,
     pending_key: &str,
     descriptor: &Value,
     id: &str,
 ) -> Result<PrivateMcpUrl, &'static str> {
     let expected = descriptor_pin(descriptor).ok_or(UNAVAILABLE)?;
+    let answer = value.as_object_mut().ok_or(UNAVAILABLE)?.remove(ANSWER);
     if pin(&value) != expected {
         return Err(UNAVAILABLE);
     }
-    let entry: PrivateMcpUrl = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
+    let mut entry: PrivateMcpUrl = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
+    entry.answer = answer;
     let url_consent = descriptor.get("url_consent").and_then(Value::as_bool);
     if entry.pending_key != pending_key
         || entry.question.id != id
@@ -279,7 +394,8 @@ pub(crate) fn resumable_operations<'a>(
             Some(entries) => entries,
             slot @ None => slot.insert(read(metadata)?),
         };
-        decode(entries.remove(id).ok_or(UNAVAILABLE)?, key, descriptor, id)?;
+        decode(entries.remove(id).ok_or(UNAVAILABLE)?, key, descriptor, id)?
+            .accepted_values(state)?;
         resumable.insert(operation_id);
     }
     Ok(resumable)
@@ -308,15 +424,36 @@ pub fn hydrate_mcp_url_question(
     state: &RunState,
     question: &FormSpec,
 ) -> Result<FormSpec, &'static str> {
-    if question.mcp_urls.is_none() {
-        return Ok(question.clone());
+    match active_descriptor(state, &question.id) {
+        Some((key, pending)) => Ok(load(metadata, key, pending, &question.id)?.question),
+        None if question.mcp_urls.is_none() => Ok(question.clone()),
+        None => Err(UNAVAILABLE),
     }
-    let (key, pending) = state
-        .mcp_pending
-        .iter()
-        .find(|(_, pending)| {
-            pending.get("question_id").and_then(Value::as_str) == Some(&question.id)
+}
+
+/// Validate the original schema at acceptance without exposing private
+/// schema or instance values in diagnostics.
+pub fn validate_pending_question_answer(
+    metadata: &Utf8Path,
+    state: &RunState,
+    question: &FormSpec,
+    values: &Value,
+    runtime: &contract::RuntimeLimits,
+) -> Result<(), JournalError> {
+    let private = question.mcp_urls.is_some() || active_descriptor(state, &question.id).is_some();
+    let question = if private {
+        std::borrow::Cow::Owned(
+            hydrate_mcp_url_question(metadata, state, question)
+                .map_err(|error| JournalError::InvalidEvent(error.into()))?,
+        )
+    } else {
+        std::borrow::Cow::Borrowed(question)
+    };
+    crate::validate_question_answer(&question, values, runtime).map_err(|error| {
+        JournalError::InvalidAnswer(if private {
+            "invalid MCP URL interaction answer".into()
+        } else {
+            error
         })
-        .ok_or(UNAVAILABLE)?;
-    Ok(load(metadata, key, pending, &question.id)?.question)
+    })
 }

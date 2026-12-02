@@ -2837,6 +2837,147 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
 }
 
 #[tokio::test]
+async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
+    let target = "https://example.test/external?token=synthetic-same-round";
+    let root = temp_run_dir("mcp-mixed-answer");
+    let id = uuid::Uuid::now_v7().to_string();
+    let record = synthetic_hitl_record(&root, &id);
+    let meta = run_meta_dir(&record.run_dir);
+    let path = meta.join("journal.jsonl");
+    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
+    let url = json!({"method":"elicitation/create","params":{"mode":"url","message":"Consent","url":target}});
+    let form = json!({"method":"elicitation/create","params":{"requestedSchema":{"type":"object", "required":["chosen"],
+        "properties":{"chosen":{"const":target}}}}});
+    let elicitation = engine::McpElicitation::new(
+        "unused".into(),
+        "server/tool",
+        &[(&"url".into(), &url), (&"form".into(), &form)],
+    )
+    .unwrap();
+    let qid = elicitation.question.id.clone();
+    journal
+        .mcp_input_pending(
+            json!({"pending_key":"pending", "node":"ask"}),
+            &elicitation,
+            None,
+        )
+        .unwrap();
+    drop(journal);
+    let runs_dir = root.join("runs");
+    let service = test_service(vec![], runs_dir.clone());
+    let question = service
+        .snapshot(id.clone())
+        .await
+        .unwrap()
+        .question
+        .unwrap();
+    assert_eq!(question.mcp_urls.unwrap()[0].url, target);
+    assert_eq!(
+        question.fields[0].schema.as_ref().unwrap()["properties"]["chosen"]["const"],
+        target
+    );
+    let payload = |chosen: &str| AnswerPayload {
+        values: BTreeMap::from([
+            ("response_0".into(), json!("accept")),
+            ("response_1".into(), json!({"chosen":chosen})),
+        ]),
+    };
+    let error = service
+        .answer(id.clone(), qid.clone(), payload("not the required value"))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid MCP URL interaction answer")
+    );
+    assert!(!error.to_string().contains(target));
+
+    // Hold dispatch while inspecting the accepted event and replay state.
+    let _lease = crate::run_dirs::try_lock_run_execution(&record.run_dir)
+        .unwrap()
+        .unwrap();
+    let mut events = service.inner.runs.read().await[&id].events.subscribe();
+    let answering = tokio::spawn({
+        let (service, id, qid, payload) =
+            (service.clone(), id.clone(), qid.clone(), payload(target));
+        async move { service.answer(id, qid, payload).await }
+    });
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.kind, "user_answered");
+    assert!(!serde_json::to_string(&event).unwrap().contains(target));
+    let state = engine::RunState::fold_journal(&path).unwrap();
+    for file in [&path, &meta.join("state.json")] {
+        assert!(!std::fs::read_to_string(file).unwrap().contains(target));
+    }
+    assert_eq!(state.answers[&qid]["response_1"]["chosen"], "[redacted]");
+    let resumed = engine::mcp_resume_input(
+        &state,
+        "pending",
+        &state.mcp_pending["pending"],
+        &qid,
+        &state.answers,
+        &meta,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        resumed.input_responses.unwrap()["form"]["content"],
+        json!({"chosen":target})
+    );
+    service
+        .answer(id.clone(), qid.clone(), payload(target))
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .answer(id.clone(), qid.clone(), payload("[redacted]"))
+            .await,
+        Err(api::ApiError::Conflict { .. })
+    ));
+
+    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
+    journal
+        .event(
+            "mcp_continuation_consumed",
+            json!({"pending_key":"pending"}),
+        )
+        .unwrap();
+    assert!(!meta.join("mcp-url").exists());
+    write_run_event(
+        &record,
+        "run_canceled",
+        json!({"reason":model::FailureDetail::new(model::FailureCode::Canceled, "test settled")}),
+    )
+    .unwrap();
+    service.inner.runs.read().await[&id].cancellation.cancel();
+    answering.await.unwrap().unwrap();
+    drop(service);
+    let restarted = test_service(vec![], runs_dir);
+    assert!(!restarted.inner.runs.read().await.contains_key(&id));
+    restarted
+        .answer(id.clone(), qid.clone(), payload(target))
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.answer(id, qid, payload("[redacted]")).await,
+        Err(api::ApiError::Conflict { .. })
+    ));
+    assert_eq!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .matches("\"t\":\"user_answered\"")
+            .count(),
+        1
+    );
+    drop(restarted);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn mcp_pending_continuation_roundtrips_through_journal() {
     let root = temp_run_dir("mcp-pending");
     let _ = std::fs::remove_dir_all(&root);

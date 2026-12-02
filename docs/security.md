@@ -515,9 +515,16 @@ would change a requested validation schema, qcg refuses the form generically
 before delivery rather than validating or dispatching an answer against a
 rewritten schema. In a mixed round, the current URL target remains visible for
 its explicit consent prompt while prior-link echoes elsewhere are redacted.
-Resume refuses missing or invalid private data. A round's private payload is
-removed when the engine durably takes the answer for resume; final run settlement
-and deletion remove any remaining entries.
+When an accepted same-round form answer contains an exact known URL, qcg
+validates it against the original schema, then redacts exact matches from the
+durable public answer/state projection. The original answer stays in the private
+sidecar only until the engine durably takes it for resume; safe mixed-answer
+fields remain available in the public projection. An answer commitment supports
+exact retries without putting the URL in the answer event. This covers exact
+known URLs only, not alternate encodings or unrelated secrets. Resume refuses
+missing or invalid private data. A round's private payload is removed when the
+engine durably takes the answer for resume; final run settlement and deletion
+remove any remaining entries.
 
 MCP validates the original remote result against the server's output schema
 before redaction. While private URL context is active, response and schema

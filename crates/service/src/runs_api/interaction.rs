@@ -1,6 +1,16 @@
 //! Interaction operations.
 use super::*;
 
+fn answer_retry(matches: bool, question_id: &str) -> Result<(), ApiError> {
+    if matches {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict {
+            detail: format!("question `{question_id}` was already answered with different values"),
+        })
+    }
+}
+
 /// Lock-held acceptance check shared by answers and confirmations: the run is
 /// live, no cancel was accepted, the pending prompt is the expected one at the
 /// observed generation, and `decided` has not already recorded a response.
@@ -53,29 +63,17 @@ impl LocalService {
             let run_dir = self.run_dir_for(&id).await?;
             let state = self.authoritative_state(&run_dir).await?;
             if state.terminal.is_some() {
-                return match state.answers.get(&question_id) {
-                    Some(existing) if existing == &answer => Ok(()),
-                    Some(_) => Err(ApiError::Conflict {
-                        detail: format!(
-                            "question `{question_id}` was already answered with different values"
-                        ),
-                    }),
+                return match state.answer_matches(&question_id, &answer) {
+                    Some(matches) => answer_retry(matches, &question_id),
                     None => Err(ApiError::invalid(format!(
                         "run `{id}` is not waiting for user input"
                     ))),
                 };
             }
         }
-        // Memory fast paths first; durable acceptance is decided atomically
-        // under the journal lock below, so racing peers serialize and exactly
-        // one conflicting acceptance wins (A02). Durable acceptance precedes
-        // the success report, so a restart before the engine consumes the
-        // queue still resumes with the same values.
-        //
-        // The write guard never spans an await: rejection classification
-        // takes run-map locks, so awaiting it under the guard would deadlock
-        // the runs map against itself (B01). The guard returns a decision;
-        // classification and spawning happen outside.
+        // Peers serialize under the journal lock so only one answer is
+        // accepted. Classify races and schedule execution after dropping the
+        // run-map guard; both can take that lock again.
         enum AnswerDecision {
             Spawn(Box<crate::lifecycle::SpawnRun>),
             Reject(crate::types::ServiceError),
@@ -89,128 +87,74 @@ impl LocalService {
             let record = runs
                 .get_mut(&id)
                 .ok_or_else(|| ApiError::not_found(format!("run `{id}` was not found")))?;
-            if let Some(existing) = record.answers.get(&question_id) {
-                return if existing == &answer {
-                    // Idempotent replay: the first call already journaled and
-                    // scheduled the engine, so report success without duplicating.
-                    Ok(())
-                } else {
-                    Err(ApiError::Conflict {
-                        detail: format!(
-                            "question `{question_id}` was already answered with different values"
-                        ),
-                    })
-                };
+            // Only durable state can distinguish an exact private answer
+            // retry from its redacted projection in the memory record.
+            let observed = self.authoritative_state(&record.run_dir).await?;
+            if let Some(matches) = observed.answer_matches(&question_id, &answer) {
+                return answer_retry(matches, &question_id);
             }
-            // Resolve the prompt from memory, falling back to the durable
-            // pending interaction when the record has none yet. An
-            // adopting record whose engine has not re-issued its prompt
-            // still carries the journaled question (same id, journaled
-            // continuation): refusing the answer would force clients to
-            // poll until the engine starts, and the journal precondition
-            // below still verifies id and generation atomically (E03).
-            let question = match (&record.state, record.question.clone()) {
-                (RunStatus::Waiting, Some(question)) if question.id == question_id => question,
-                _ => {
-                    let observed = self.authoritative_state(&record.run_dir).await?;
-                    match observed.pending {
-                        Some(engine::Interaction::Question { question })
-                            if question.id == question_id =>
-                        {
-                            question
-                        }
-                        _ => {
-                            if record.state != RunStatus::Waiting {
-                                return Err(ApiError::invalid(format!(
-                                    "run `{id}` is not waiting for user input"
-                                )));
-                            }
-                            let question = record.question.clone().ok_or_else(|| {
-                                ApiError::invalid(format!("run `{id}` has no question"))
-                            })?;
-                            return Err(ApiError::invalid(format!(
-                                "answer was for `{}`, but run is waiting for `{}`",
-                                question_id, question.id
-                            )));
-                        }
-                    }
-                }
+            let Some(engine::Interaction::Question { question }) = observed.pending else {
+                return Err(ApiError::invalid(format!(
+                    "run `{id}` is not waiting for user input"
+                )));
             };
-            let persist = record.clone();
-            let check_answer = answer.clone();
-            let check_question_id = question_id.clone();
-            // Bind the prompt generation as well as its id; the atomic append
-            // rechecks both so a regenerated prompt cannot reuse acceptance.
-            let observed = self.authoritative_state(&persist.run_dir).await?;
-            if question.mcp_urls.is_none() {
-                engine::validate_question_answer(
-                    &question,
-                    &answer,
-                    &record.contract.manifest.runtime,
-                )
-                .map_err(|error| {
-                    ApiError::invalid_field("values", format!("invalid form answer: {error}"))
-                })?;
-            } else if let Some(engine::Interaction::Question { question: pending }) =
-                observed.settled_pending()
-                && pending.id == question_id
-            {
-                let private = engine::hydrate_mcp_url_question(
-                    &run_meta_dir(&persist.run_dir),
-                    &observed,
-                    pending,
-                )
-                .map_err(api_internal)?;
-                engine::validate_question_answer(
-                    &private,
-                    &answer,
-                    &record.contract.manifest.runtime,
-                )
-                .map_err(|_| {
-                    ApiError::invalid_field("values", "invalid MCP URL interaction answer")
-                })?;
+            if question.id != question_id {
+                return Err(ApiError::invalid(format!(
+                    "answer was for `{}`, but run is waiting for `{}`",
+                    question_id, question.id
+                )));
             }
-            // A stale observation still attempts the atomic write: the
-            // lock-held precondition re-verifies, and classification below
-            // reports the accurate outcome (terminal, answered, or gone)
-            // instead of this spot guessing from possibly old data.
-            let check_pending_seq = match &observed.pending {
-                Some(engine::Interaction::Question { question }) if question.id == question_id => {
-                    observed.pending_seq
-                }
-                _ => None,
-            };
-            let check_run_dir = persist.run_dir.clone();
+            let check = prompt_precondition(
+                record.run_dir.clone(),
+                observed.pending_seq,
+                ("question", "question was already answered"),
+                |interaction| {
+                    matches!(interaction, engine::Interaction::Question { question }
+                    if question.id == question_id)
+                },
+                |state| state.answers.contains_key(&question_id),
+            );
             // One durable timestamp shared by the journal event and the
             // memory record so restarts observe the same requeue order.
             let queued_now = chrono::Utc::now();
             let accepted = crate::run_dirs::write_run_event_if(
-                &persist,
+                record,
                 "user_answered",
                 json!({
-                    "question_id": check_question_id,
-                    "values": check_answer,
+                    "question_id": question_id,
+                    "values": answer,
                     "queued_at": queued_now.to_rfc3339(),
                 }),
-                prompt_precondition(
-                    check_run_dir,
-                    check_pending_seq,
-                    ("question", "question was already answered"),
-                    |interaction| {
-                        matches!(interaction, engine::Interaction::Question { question }
-                            if question.id == check_question_id)
-                    },
-                    |state| state.answers.contains_key(&check_question_id),
-                ),
+                |state| {
+                    check(state)?;
+                    let Some(engine::Interaction::Question { question }) = state.settled_pending()
+                    else {
+                        return Err(engine::JournalError::PreconditionFailed(
+                            "question no longer pending".into(),
+                        ));
+                    };
+                    engine::validate_pending_question_answer(
+                        &run_meta_dir(&record.run_dir),
+                        state,
+                        question,
+                        &answer,
+                        &record.contract.manifest.runtime,
+                    )
+                },
             );
             match accepted {
                 // The rejection already happened atomically; re-fold outside
                 // the guard only to classify which error to report.
                 Err(error) => AnswerDecision::Reject(error),
-                Ok(()) => {
-                    // Continuations live in the typed journal store now, so only
-                    // the user answer joins the memory map.
-                    record.answers.insert(question_id.clone(), answer.clone());
+                Ok(event) => {
+                    // Memory and replay carry the same public projection;
+                    // only MCP resume accesses the original private values.
+                    let api::RunEventData::Unknown(mut data) = event.data else {
+                        return Err(ApiError::internal("invalid accepted answer event"));
+                    };
+                    record
+                        .answers
+                        .insert(question_id.clone(), data["values"].take());
                     record.state = RunStatus::Queued;
                     record.queued_at = Some(queued_now);
                     record.clear_prompt();
@@ -476,10 +420,13 @@ impl LocalService {
         error: crate::types::ServiceError,
     ) -> Result<(), ApiError> {
         if !matches!(error, crate::types::ServiceError::PreconditionFailed(_)) {
-            return Err(api_internal(error));
+            return Err(error.into());
         }
         let run_dir = self.run_dir_for(id).await?;
         let state = self.authoritative_state(&run_dir).await?;
+        if let Some(matches) = state.answer_matches(question_id, answer) {
+            return answer_retry(matches, question_id);
+        }
         if state.terminal.is_some() {
             return Err(ApiError::Conflict {
                 detail: format!("run `{id}` is already terminal; answer was rejected"),
@@ -490,27 +437,9 @@ impl LocalService {
                 "run `{id}` is not waiting for user input; a cancel was accepted"
             )));
         }
-        match state.answers.get(question_id) {
-            Some(existing) if existing == answer => {
-                // A peer accepted the identical answer first. Adopt it so
-                // this process observes the same durable acceptance.
-                let mut runs = self.inner.runs.write().await;
-                if let Some(record) = runs.get_mut(id) {
-                    record
-                        .answers
-                        .insert(question_id.to_string(), answer.clone());
-                }
-                Ok(())
-            }
-            Some(_) => Err(ApiError::Conflict {
-                detail: format!(
-                    "question `{question_id}` was already answered with different values"
-                ),
-            }),
-            None => Err(ApiError::invalid(format!(
-                "run `{id}` is not waiting for user input"
-            ))),
-        }
+        Err(ApiError::invalid(format!(
+            "run `{id}` is not waiting for user input"
+        )))
     }
 
     /// Classifies an atomically rejected confirmation the same way.

@@ -120,6 +120,8 @@ pub enum ServiceError {
     /// journal failures for a lost race.
     #[error("journal precondition failed: {0}")]
     PreconditionFailed(String),
+    #[error("invalid form answer: {0}")]
+    InvalidAnswer(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -139,6 +141,9 @@ impl From<ServiceError> for ApiError {
                 actual_bytes: actual,
                 limit_bytes: limit,
             },
+            ServiceError::InvalidAnswer(detail) => {
+                Self::invalid_field("values", format!("invalid form answer: {detail}"))
+            }
             ServiceError::ArtifactEntries => {
                 Self::invalid_field("artifacts", "artifact count exceeds limit")
             }

@@ -1008,6 +1008,12 @@ impl JournalWriter {
                     Value::String(api::span_id_for_scope(&event_run_id, &parent_scope)),
                 );
             }
+            let metadata = self.journal_path.parent().unwrap_or(Utf8Path::new(""));
+            let private_answer = if kind == "user_answered" {
+                mcp_url_pending::prepare_answer(metadata, &state, &mut value)?
+            } else {
+                None
+            };
             let event = RunEvent::from_flat(&value).map_err(JournalError::InvalidEvent)?;
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             let mut next_state = state.clone();
@@ -1017,7 +1023,6 @@ impl JournalWriter {
             let line = String::from_utf8(bytes.clone()).map_err(|error| {
                 JournalError::InvalidEvent(format!("journal event is not UTF-8: {error}"))
             })?;
-            let metadata = self.journal_path.parent().unwrap_or(Utf8Path::new(""));
             let retires_private_url = matches!(
                 kind,
                 "mcp_input_pending" | "mcp_continuation_resumed" | "mcp_continuation_consumed"
@@ -1027,7 +1032,11 @@ impl JournalWriter {
                 .and_then(|key| state.mcp_pending.get(key))
                 .and_then(mcp_url_pending::descriptor_pin)
                 .is_some();
-            let changes_private_url = private_url.is_some() || retires_private_url;
+            let changes_private_url =
+                private_url.is_some() || private_answer.is_some() || retires_private_url;
+            if let Some(entries) = private_answer {
+                mcp_url_pending::write(metadata, &entries)?;
+            }
             if let Some((id, entry)) = private_url {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
@@ -1303,12 +1312,22 @@ impl JournalWriter {
                 let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
                 stamp_event(object, kind, seq, &event_run_id);
             }
+            let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
+            let private_answer = if kind == "user_answered" {
+                mcp_url_pending::prepare_answer(metadata, &state, &mut value)?
+            } else {
+                None
+            };
             let event = RunEvent::from_flat(&value).map_err(JournalError::InvalidEvent)?;
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
             if relevant {
                 WriteGuard::before_append(metrics.as_ref(), seq)?;
+            }
+            if let Some(entries) = private_answer {
+                mcp_url_pending::write(metadata, &entries)?;
+                needs_sync = true;
             }
             append_serialized_json_line(&mut file, bytes, &mut stats, limits)?;
             super::counters::observe(kind, &value, first_queued);

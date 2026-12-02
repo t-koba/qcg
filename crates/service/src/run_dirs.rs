@@ -116,7 +116,7 @@ pub(crate) fn write_run_event(
     kind: &str,
     payload: Value,
 ) -> Result<(), ServiceError> {
-    write_run_event_if(record, kind, payload, |_| Ok(()))
+    write_run_event_if(record, kind, payload, |_| Ok(())).map(drop)
 }
 
 /// Check-and-append variant of [`write_run_event`]: `check` observes the
@@ -127,7 +127,7 @@ pub(crate) fn write_run_event_if(
     kind: &str,
     payload: Value,
     check: impl FnOnce(&RunState) -> Result<(), JournalError>,
-) -> Result<(), ServiceError> {
+) -> Result<api::RunEvent, ServiceError> {
     let (run_id, journal_path, limits) = journal_target(record)?;
     JournalWriter::append_single_event_if(
         &journal_path,
@@ -140,9 +140,9 @@ pub(crate) fn write_run_event_if(
     )
     .map_err(|error| match error {
         JournalError::PreconditionFailed(detail) => ServiceError::PreconditionFailed(detail),
+        JournalError::InvalidAnswer(detail) => ServiceError::InvalidAnswer(detail),
         error => ServiceError::Invalid(error.to_string()),
-    })?;
-    Ok(())
+    })
 }
 
 /// The caller holds admission ownership. Acquire execution before writing,

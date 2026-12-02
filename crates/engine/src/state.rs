@@ -238,6 +238,10 @@ pub struct RunState {
     /// Explicit answers to pending URL interactions, never admission answers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_url_answers: BTreeMap<String, Value>,
+    /// Commitments survive continuation retirement for exact answer retries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) private_mcp_answer_commitments:
+        BTreeMap<String, crate::mcp_url_pending::AnswerCommitment>,
     /// Durably accepted HITL decisions by confirmation id.
     pub confirmations: BTreeMap<String, bool>,
     /// Whether any `user_cancel_requested` was journaled. Consulted under
@@ -314,6 +318,7 @@ impl Default for RunState {
             operation_attempts: BTreeMap::new(),
             answers: BTreeMap::new(),
             mcp_url_answers: BTreeMap::new(),
+            private_mcp_answer_commitments: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             cancel_requested: false,
             cancel_operations: BTreeSet::new(),
@@ -459,6 +464,17 @@ impl RunState {
             ));
         }
         Ok(())
+    }
+
+    /// Whether a submission is an exact retry of a recorded answer. For a
+    /// private answer, the redacted projection is never an exact retry.
+    pub fn answer_matches(&self, id: &str, values: &Value) -> Option<bool> {
+        self.answers.get(id).map(|public| {
+            self.private_mcp_answer_commitments.get(id).map_or_else(
+                || public == values,
+                |commitment| commitment.matches(id, values),
+            )
+        })
     }
 
     /// An active episode may emit a prompt before its cleanup has finished.
@@ -1293,7 +1309,30 @@ impl RunState {
                             "user_answered values are required".into(),
                         )
                     })?;
-                    if matches!(self.pending.as_ref(), Some(Interaction::Question { question })
+                    use crate::mcp_url_pending::{ANSWER_COMMITMENT, active_descriptor};
+                    let private = active_descriptor(self, id);
+                    let url_consent =
+                        private.is_some_and(|(_, descriptor)| descriptor["url_consent"] == true);
+                    if let Some(commitment) = event.get(ANSWER_COMMITMENT) {
+                        let invalid = || {
+                            crate::JournalError::InvalidEvent(
+                                "invalid private MCP answer commitment".into(),
+                            )
+                        };
+                        if private.is_none() || self.answers.contains_key(id) {
+                            return Err(invalid());
+                        }
+                        self.private_mcp_answer_commitments.insert(
+                            id.to_owned(),
+                            serde_json::from_value(commitment.clone()).map_err(|_| invalid())?,
+                        );
+                    } else if self.private_mcp_answer_commitments.contains_key(id) {
+                        return Err(crate::JournalError::InvalidEvent(
+                            "cannot replace private MCP answer".into(),
+                        ));
+                    }
+                    if url_consent
+                        || matches!(self.pending.as_ref(), Some(Interaction::Question { question })
                         if question.id == id && question.mcp_urls.is_some())
                     {
                         self.mcp_url_answers.insert(id.to_string(), values.clone());
