@@ -499,8 +499,12 @@ impl Mutation {
     }
 }
 
-#[tokio::test]
-async fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
+#[test]
+fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
+    run_with_bounded_stack(initial_mutation_snapshots);
+}
+
+async fn initial_mutation_snapshots() {
     let (guard, generators, mut state, _) = setup().await;
     for route in ["answer", "confirm", "cancel"] {
         let unkeyed = Mutation::new(&state, route).await;
