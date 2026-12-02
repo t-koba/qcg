@@ -126,16 +126,44 @@ impl McpElicitation {
 
     pub fn with_private_urls(mut self, prior: &BTreeSet<String>) -> Result<Self, StepError> {
         self.private_urls.extend(prior.iter().cloned());
-        if self.question.mcp_urls.is_none() && !prior.is_empty() {
-            // A later form remains public and needs no URL consent. Its message
-            // and schema may themselves echo a link from a previous round.
-            let unsafe_form = |_| StepError::failed("mcp.elicitation", MCP_URL_CONTINUATION_FAILED);
-            let form = serde_json::to_value(&self.question).map_err(unsafe_form)?;
-            self.question =
-                serde_json::from_value(redact_mcp_urls(form, prior).map_err(|_| {
-                    StepError::failed("mcp.elicitation", MCP_URL_CONTINUATION_FAILED)
-                })?)
-                .map_err(unsafe_form)?;
+        if !prior.is_empty() {
+            // Prior links are display data to redact, but a requested schema is
+            // executable validation policy. Refuse a form rather than silently
+            // changing that policy. A repeated current target is restored only
+            // in its consent entry; known prior-link echoes are redacted elsewhere.
+            let unsafe_form = || StepError::failed("mcp.elicitation", MCP_URL_CONTINUATION_FAILED);
+            let original_schemas = self
+                .question
+                .fields
+                .iter()
+                .map(|field| field.schema.clone())
+                .collect::<Vec<_>>();
+            let current_urls = self.question.mcp_urls.clone();
+            let form = serde_json::to_value(&self.question).map_err(|_| unsafe_form())?;
+            let form = redact_mcp_urls(form, prior).map_err(|_| unsafe_form())?;
+            let mut question: FormSpec = serde_json::from_value(form).map_err(|_| unsafe_form())?;
+            if question.fields.len() != original_schemas.len()
+                || question
+                    .fields
+                    .iter()
+                    .zip(original_schemas)
+                    .any(|(field, schema)| field.schema != schema)
+            {
+                return Err(unsafe_form());
+            }
+            match (current_urls, question.mcp_urls.as_mut()) {
+                (Some(original), Some(redacted)) if original.len() == redacted.len() => {
+                    for (original, redacted) in original.iter().zip(redacted) {
+                        // This target is deliberately shown for the current
+                        // explicit consent question, even if the same link was
+                        // requested in an earlier round.
+                        redacted.url.clone_from(&original.url);
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(unsafe_form()),
+            }
+            self.question = question;
         }
         Ok(self)
     }
@@ -489,6 +517,105 @@ mod tests {
         assert_eq!(form.fields[1].label.as_deref(), Some("First"));
         assert_eq!(form.fields[1].schema, Some(json!({ "type": "object" })));
     }
+    #[test]
+    fn follow_on_form_redacts_display_echo_without_changing_its_schema() {
+        let prior = "https://example.test/private";
+        let id = "form".to_string();
+        let request = json!({
+            "method": "elicitation/create",
+            "params": {
+                "message": format!("Continue after {prior}"),
+                "requestedSchema": {"type": "string", "enum": ["approved"]}
+            }
+        });
+        let elicitation = McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)])
+            .unwrap()
+            .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+            .unwrap();
+        let field = &elicitation.question.fields[0];
+        assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
+        assert_eq!(
+            field.schema,
+            Some(json!({"type":"string", "enum":["approved"]}))
+        );
+        let public = serde_json::to_string(&elicitation.question).unwrap();
+        assert!(!public.contains(prior));
+        validate_question_answer(
+            &elicitation.question,
+            &json!({"response_0":"approved"}),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(
+            validate_question_answer(
+                &elicitation.question,
+                &json!({"response_0":"[redacted]"}),
+                &Default::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn follow_on_form_refuses_to_redact_a_requested_validation_schema() {
+        let prior = "https://example.test/private";
+        let form_id = "form".to_string();
+        let form = json!({
+            "method": "elicitation/create",
+            "params": {
+                "message": "Choose the requested value",
+                "requestedSchema": {"type":"string", "enum":[prior], "const":prior}
+            }
+        });
+        let url_id = "url".to_string();
+        let url = json!({"method":"elicitation/create", "params":{
+            "mode":"url", "message":"Open the approved destination", "url":"https://new.example.test/consent"
+        }});
+        for requests in [
+            vec![(&form_id, &form)],
+            vec![(&form_id, &form), (&url_id, &url)],
+        ] {
+            let error = McpElicitation::new("q".into(), "mock/tool", &requests)
+                .unwrap()
+                .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+                .err()
+                .expect("rewriting a validation schema must refuse the form");
+            assert!(error.to_string().contains(MCP_URL_CONTINUATION_FAILED));
+            assert!(!error.to_string().contains(prior));
+        }
+    }
+
+    #[test]
+    fn mixed_follow_on_form_scrubs_prior_display_but_keeps_current_consent_target() {
+        let prior = "https://example.test/private";
+        let form_id = "form".to_string();
+        let form = json!({"method":"elicitation/create", "params":{
+            "message":format!("Continue after {prior}"),
+            "requestedSchema":{"type":"string", "enum":["approved"]}
+        }});
+        let url_id = "url".to_string();
+        let url = json!({"method":"elicitation/create", "params":{
+            "mode":"url", "message":format!("Confirm destination after {prior}"), "url":prior
+        }});
+        let elicitation = McpElicitation::new(
+            "q".into(),
+            "mock/tool",
+            &[(&form_id, &form), (&url_id, &url)],
+        )
+        .unwrap()
+        .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+        .unwrap();
+        let field = &elicitation.question.fields[0];
+        assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
+        assert_eq!(
+            field.schema,
+            Some(json!({"type":"string", "enum":["approved"]}))
+        );
+        let request = &elicitation.question.mcp_urls.as_ref().unwrap()[0];
+        assert_eq!(request.url, prior);
+        assert_eq!(request.message, "Confirm destination after [redacted]");
+    }
+
     #[test]
     fn mcp_url_refuses_unsafe_urls_and_shapes_without_echoing_the_url() {
         let id = "request".to_string();

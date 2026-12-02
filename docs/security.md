@@ -505,11 +505,15 @@ question (including any mixed form fields), exact validated URLs, remote
 request bindings, and opaque continuation state are stored in a bounded run
 metadata sidecar (16 MiB aggregate, owner-only on Unix, not encrypted at rest).
 Journals, SSE, and run bundles carry only references or placeholders; the
-authorized run query loads the full URL question. A later form-only question
-remains a normal form, but its continuation data and the earlier URLs stay
-private. Resume refuses missing or invalid private data. A round's private
-payload is removed when the engine durably takes the answer for resume; final
-run settlement and deletion remove any remaining entries.
+authorized run query loads the full URL question. A later form remains a normal
+form, but exact known earlier URLs are redacted from its display fields. If that
+would change a requested validation schema, qcg refuses the form generically
+before delivery rather than validating or dispatching an answer against a
+rewritten schema. In a mixed round, the current URL target remains visible for
+its explicit consent prompt while prior-link echoes elsewhere are redacted.
+Resume refuses missing or invalid private data. A round's private payload is
+removed when the engine durably takes the answer for resume; final run settlement
+and deletion remove any remaining entries.
 
 MCP validates the original remote result against the server's output schema
 before redaction. While private URL context is active, response and schema

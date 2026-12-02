@@ -774,8 +774,12 @@ verified against the real service. Both advertise the Tasks extension; only
 `input_required` tool results. Legacy `initialize` profiles keep their previous
 no-elicitation advertisement.
 Both `mcp.call` steps and agent MCP tools can pause for form input or an
-external interaction. Form fields retain their normal validation. A polled
-MCP task cannot suspend for input; unsupported methods or modes fail explicitly.
+external interaction. Form fields retain their original validation. After URL
+consent, exact known earlier URLs are redacted from later display text; qcg
+refuses a form generically if that redaction would alter its requested
+validation schema. A URL target remains visible in its explicit consent entry.
+A polled MCP task cannot suspend for input; unsupported methods or modes fail
+explicitly.
 Client sampling and roots are not exposed.
 
 URL elicitation is **not MCP server OAuth**. Connections authorizes qcg to
