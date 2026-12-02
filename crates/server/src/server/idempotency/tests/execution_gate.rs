@@ -1638,7 +1638,9 @@ async fn start_process_crash_before_admission_retries_reserved_run_to_ready() {
 
 #[tokio::test]
 async fn fork_process_crash_before_admission_retries_reserved_run_to_ready() {
-    creation_process_crash("fork_run").await;
+    // This broad restart scenario exceeds the Windows test harness thread's
+    // stack budget when its async state machine is kept inline.
+    Box::pin(creation_process_crash("fork_run")).await;
 }
 
 #[tokio::test]
