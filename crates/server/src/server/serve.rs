@@ -98,8 +98,9 @@ pub struct ResolvedServerPolicy {
     pub rate_limit: Option<RateLimitPolicy>,
     /// Deployment audit floor resolved at boot (E04 freeze).
     pub audit_floor: policy::AuditFloor,
-    /// Frozen resident OTLP export; `None` disables it.
+    /// Frozen resident OTLP traces and (independently) metrics settings.
     pub otlp: Option<super::otlp::OtlpConfig>,
+    pub otlp_metrics: Option<super::otlp_metrics::OtlpMetricsConfig>,
     /// Retention sweep policy resolved at boot (E04 freeze).
     pub gc_keep: usize,
     pub gc_keep_failed: usize,
@@ -231,7 +232,7 @@ pub fn resolve_server_policy_with_container_timeouts(
         .map_err(|detail| format!("invalid rate limit configuration: {detail}"))?;
     let metrics_policy = super::middleware::resolve_metrics_policy()
         .map_err(|detail| format!("invalid metrics configuration: {detail}"))?;
-    let otlp = super::otlp::resolve_otlp_config()?;
+    let (otlp, otlp_metrics) = super::otlp::resolve_otlp_config()?;
     // Bounded store knobs: strict positive integers, resolved once. The live
     // channel capacity shares its resolver with the CLI startup path.
     let live_event_channel_capacity = service::ServiceDeploymentPolicy::default()
@@ -417,6 +418,7 @@ pub fn resolve_server_policy_with_container_timeouts(
         rate_limit,
         audit_floor,
         otlp,
+        otlp_metrics,
         gc_keep: retention.keep,
         gc_keep_failed: retention.keep_failed,
         gc_interval_secs,
@@ -532,6 +534,7 @@ pub(crate) async fn serve_with_resolved_policy_and_deadline(
         preemption_queue_position,
         rate_limit,
         otlp,
+        otlp_metrics,
         shutdown_drain,
         shutdown_task_grace,
         ..
@@ -566,6 +569,15 @@ pub(crate) async fn serve_with_resolved_policy_and_deadline(
             .unwrap_or_default(),
         "effective server policy",
     );
+    // Refuse a second exporter before recovery starts. Shared peers can
+    // still serve this store as long as they do not enable metrics export.
+    let otlp_metrics = otlp_metrics
+        .map(|config_policy| {
+            super::otlp_metrics::MetricsLease::acquire(&config.runs_dir)
+                .map(|lease| (config_policy, lease))
+        })
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let (oauth_origin, oauth_allowed_origins, oauth_callback_url) =
         oauth_state_for_listener(actual_addr, oauth_public_origin.as_deref());
     // One shutdown token for both the server surface and the service
@@ -641,6 +653,15 @@ pub(crate) async fn serve_with_resolved_policy_and_deadline(
     // every other resident (F01).
     if let Some(otlp) = otlp {
         tasks.spawn_otlp(super::otlp::run_exporter(Arc::clone(&state), otlp));
+    }
+    if let Some((config, lease)) = otlp_metrics {
+        let export_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            super::otlp_metrics::run_exporter(export_state, config, lease).await;
+            Ok(())
+        });
+        tasks.abort_handles.push(handle.abort_handle());
+        tasks.handles.push(handle);
     }
     tracing::info!(service = %policy::default_service_name(), %actual_addr, "server listening");
     // Single shutdown initiation (E05): every path below converges on

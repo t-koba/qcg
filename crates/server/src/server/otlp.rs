@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::config::AppState;
+use super::otlp_metrics::OtlpMetricsConfig;
 
 /// Boot-frozen OTLP configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,46 +32,39 @@ impl OtlpConfig {
     }
 }
 
-/// Resolves `OTLP_ENDPOINT` / `OTLP_INTERVAL_MS`. Unset endpoint
-/// disables export; a lone interval or an invalid value refuses boot instead
-/// of silently degrading.
-pub(crate) fn resolve_otlp_config() -> Result<Option<OtlpConfig>, String> {
+const DEFAULT_METRICS_SERIES_LIMIT: usize = 4096;
+
+type OtlpConfigs = (Option<OtlpConfig>, Option<OtlpMetricsConfig>);
+
+/// Resolve the independent endpoints and their shared cadence once at boot.
+pub(crate) fn resolve_otlp_config() -> Result<OtlpConfigs, String> {
+    fn optional_env(name: &str) -> Result<Option<String>, String> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be Unicode")),
+        }
+    }
     resolve_otlp_config_values(
-        std::env::var("OTLP_ENDPOINT").ok(),
-        std::env::var("OTLP_INTERVAL_MS").ok(),
+        optional_env("OTLP_ENDPOINT")?,
+        optional_env("OTLP_METRICS_ENDPOINT")?,
+        optional_env("OTLP_INTERVAL_MS")?,
+        optional_env("OTLP_METRICS_SERIES_LIMIT")?,
     )
 }
 
 fn resolve_otlp_config_values(
-    endpoint: Option<String>,
+    traces: Option<String>,
+    metrics: Option<String>,
     interval: Option<String>,
-) -> Result<Option<OtlpConfig>, String> {
-    let endpoint = match endpoint {
-        None => {
-            if interval.is_some() {
-                return Err(
-                    "OTLP_INTERVAL_MS is set without OTLP_ENDPOINT; set both or neither"
-                        .to_string(),
-                );
-            }
-            return Ok(None);
-        }
-        Some(value) => {
-            let parsed = url::Url::parse(&value)
-                .map_err(|error| format!("invalid OTLP_ENDPOINT `{value}`: {error}"))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(format!(
-                    "invalid OTLP_ENDPOINT `{value}`: scheme must be http or https"
-                ));
-            }
-            if parsed.host_str().is_none() {
-                return Err(format!(
-                    "invalid OTLP_ENDPOINT `{value}`: a host is required"
-                ));
-            }
-            value
-        }
-    };
+    series_limit: Option<String>,
+) -> Result<OtlpConfigs, String> {
+    if traces.is_none() && metrics.is_none() && interval.is_some() {
+        return Err("OTLP_INTERVAL_MS requires OTLP_ENDPOINT or OTLP_METRICS_ENDPOINT".into());
+    }
+    if metrics.is_none() && series_limit.is_some() {
+        return Err("OTLP_METRICS_SERIES_LIMIT requires OTLP_METRICS_ENDPOINT".into());
+    }
     let interval = match interval {
         None => Duration::from_secs(5),
         Some(value) => match value.parse::<u64>() {
@@ -82,7 +76,38 @@ fn resolve_otlp_config_values(
             }
         },
     };
-    Ok(Some(OtlpConfig { endpoint, interval }))
+    let resolve_endpoint = |name, endpoint: Option<String>| {
+        endpoint
+            .map(|endpoint| {
+                let parsed = url::Url::parse(&endpoint)
+                    .map_err(|error| format!("invalid {name}: {error}"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(format!("invalid {name}: scheme must be http or https"));
+                }
+                if parsed.host_str().is_none() {
+                    return Err(format!("invalid {name}: a host is required"));
+                }
+                Ok(OtlpConfig { endpoint, interval })
+            })
+            .transpose()
+    };
+    let traces = resolve_endpoint("OTLP_ENDPOINT", traces)?;
+    let metrics = resolve_endpoint("OTLP_METRICS_ENDPOINT", metrics)?;
+    let series_limit = match series_limit {
+        None => DEFAULT_METRICS_SERIES_LIMIT,
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("OTLP_METRICS_SERIES_LIMIT must be a positive integer")?,
+    };
+    Ok((
+        traces,
+        metrics.map(|export| OtlpMetricsConfig {
+            export,
+            series_limit,
+        }),
+    ))
 }
 
 /// Builds one OTLP resourceSpans payload for a batch of flat records. Pure so
@@ -185,7 +210,7 @@ pub(crate) fn trace_payload(run_id: &str, events: &[Value]) -> Result<Value, Str
     }))
 }
 
-fn string_attribute(key: &str, value: &str) -> Value {
+pub(super) fn string_attribute(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
 
@@ -336,7 +361,7 @@ pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
 }
 
 // One independently testable observation cycle. Execution never depends on it.
-async fn export_cycle(
+pub(super) async fn export_cycle(
     service: &service::LocalService,
     client: &reqwest::Client,
     config: &OtlpConfig,
@@ -427,21 +452,28 @@ async fn export_batch(
 ) -> Result<ExportOutcome, String> {
     let payload = trace_payload(run_id, events)?;
     let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    parse_partial_success(&post_json(client, endpoint, encoded).await?)
+}
+
+pub(super) async fn post_json(
+    client: &reqwest::Client,
+    endpoint: &str,
+    encoded: impl Into<reqwest::Body>,
+) -> Result<Vec<u8>, String> {
     let response = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(encoded)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!(
             "collector rejected the payload: {}",
             response.status()
         ));
     }
-    let body = read_bounded_body(response, 64 * 1024).await?;
-    parse_partial_success(&body)
+    read_bounded_body(response, 64 * 1024).await
 }
 
 /// Reads a collector response body with an explicit bound (F11) so a
@@ -465,6 +497,18 @@ pub async fn read_bounded_body(
 /// full success. Malformed nonempty bodies fail as protocol errors; rejection counts
 /// must be nonnegative integers.
 pub fn parse_partial_success(body: &[u8]) -> Result<ExportOutcome, String> {
+    let (rejected_spans, error_message) =
+        parse_rejections(body, ["rejectedSpans", "rejected_spans"])?;
+    Ok(ExportOutcome {
+        rejected_spans,
+        error_message,
+    })
+}
+
+pub(super) fn parse_rejections(
+    body: &[u8],
+    [camel, snake]: [&str; 2],
+) -> Result<(i64, String), String> {
     let value: Value = if body.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {
@@ -477,10 +521,7 @@ pub fn parse_partial_success(body: &[u8]) -> Result<ExportOutcome, String> {
     {
         return Err("unrecognized OTLP response field".into());
     }
-    let mut outcome = ExportOutcome {
-        rejected_spans: 0,
-        error_message: String::new(),
-    };
+    let (mut rejected, mut message_text) = (0, String::new());
     if let Some(partial) = value
         .get("partialSuccess")
         .or_else(|| value.get("partial_success"))
@@ -489,44 +530,46 @@ pub fn parse_partial_success(body: &[u8]) -> Result<ExportOutcome, String> {
             .as_object()
             .ok_or("OTLP partialSuccess must be an object")?;
         if fields.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "rejectedSpans" | "rejected_spans" | "errorMessage" | "error_message"
-            )
+            key != camel
+                && key != snake
+                && !matches!(key.as_str(), "errorMessage" | "error_message")
         }) {
             return Err("unrecognized OTLP partialSuccess field".into());
         }
-        if let Some(count) = partial
-            .get("rejectedSpans")
-            .or_else(|| partial.get("rejected_spans"))
-        {
-            outcome.rejected_spans = count
+        if let Some(count) = partial.get(camel).or_else(|| partial.get(snake)) {
+            rejected = count
                 .as_i64()
                 .or_else(|| count.as_str().and_then(|s| s.parse().ok()))
                 .filter(|count| *count >= 0)
-                .ok_or("invalid OTLP rejectedSpans")?;
+                .ok_or_else(|| format!("invalid OTLP {camel}"))?;
         }
         if let Some(message) = partial
             .get("errorMessage")
             .or_else(|| partial.get("error_message"))
         {
-            outcome.error_message = message
+            message_text = message
                 .as_str()
                 .ok_or("invalid OTLP errorMessage")?
                 .to_owned();
         }
     }
-    Ok(outcome)
+    Ok((rejected, message_text))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
     fn endpoint_and_interval_are_resolved_strictly() {
         let resolve = |endpoint: Option<&str>, interval: Option<&str>| {
-            resolve_otlp_config_values(endpoint.map(str::to_owned), interval.map(str::to_owned))
+            resolve_otlp_config_values(
+                endpoint.map(str::to_owned),
+                None,
+                interval.map(str::to_owned),
+                None,
+            )
+            .map(|(trace, _)| trace)
         };
         assert_eq!(resolve(None, None).unwrap(), None);
         assert!(
@@ -549,7 +592,62 @@ mod tests {
         assert!(resolve(Some("https://collector.example/v1/traces"), Some("99")).is_err());
     }
 
-    mod genai_trace {
+    #[test]
+    fn metrics_endpoint_is_independent_and_series_limit_is_strict() {
+        let trace_url = "https://collector.example/v1/traces";
+        let metrics_url = "http://collector.example/v1/metrics";
+        let resolve = |traces: Option<&str>,
+                       metrics: Option<&str>,
+                       interval: Option<&str>,
+                       limit: Option<&str>| {
+            resolve_otlp_config_values(
+                traces.map(str::to_owned),
+                metrics.map(str::to_owned),
+                interval.map(str::to_owned),
+                limit.map(str::to_owned),
+            )
+        };
+        let (traces, metrics) = resolve(None, Some(metrics_url), None, None).unwrap();
+        assert!(traces.is_none());
+        let metrics = metrics.unwrap();
+        assert_eq!(metrics.export.endpoint, metrics_url);
+        assert_eq!(metrics.export.interval, Duration::from_secs(5));
+        assert_eq!(metrics.series_limit, 4096);
+
+        let (traces, metrics) =
+            resolve(Some(trace_url), Some(metrics_url), Some("100"), Some("7")).unwrap();
+        let traces = traces.unwrap();
+        let metrics = metrics.unwrap();
+        assert_eq!(traces.endpoint, trace_url);
+        assert_eq!(metrics.export.interval, Duration::from_millis(100));
+        assert_eq!(traces.interval, metrics.export.interval);
+        assert_eq!(metrics.series_limit, 7);
+        assert!(
+            resolve(Some(trace_url), None, None, None)
+                .unwrap()
+                .1
+                .is_none()
+        );
+
+        for endpoint in ["", "missing-scheme", "https://", "ftp://collector/metrics"] {
+            assert!(
+                resolve(None, Some(endpoint), None, None)
+                    .unwrap_err()
+                    .contains("OTLP_METRICS_ENDPOINT")
+            );
+        }
+        for limit in ["", "0", "-1", "many"] {
+            assert!(
+                resolve(None, Some(metrics_url), None, Some(limit))
+                    .unwrap_err()
+                    .contains("OTLP_METRICS_SERIES_LIMIT")
+            );
+        }
+        assert!(resolve(None, Some(metrics_url), Some("99"), None).is_err());
+        assert!(resolve(Some(trace_url), None, None, Some("3")).is_err());
+    }
+
+    pub(in crate::server) mod genai_trace {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/integration/support/genai_trace.rs"
@@ -849,10 +947,10 @@ mod tests {
     }
 
     /// Minimal collector double: serves one scripted response per test.
-    fn serve_collector_once(
+    pub(in crate::server) fn serve_collector_once(
         status: u16,
         body: &'static [u8],
-    ) -> (String, std::thread::JoinHandle<()>) {
+    ) -> (String, std::thread::JoinHandle<Vec<u8>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback should bind");
         listener.set_nonblocking(true).unwrap();
@@ -894,7 +992,10 @@ mod tests {
                 })
                 .unwrap_or(0);
             let mut drained = vec![0u8; length];
-            let _ = stream.read_exact(&mut drained);
+            stream.read_exact(&mut drained).unwrap();
+            if status == 0 {
+                return drained; // Transport error: close without a response.
+            }
             let reason = if status == 200 { "OK" } else { "Error" };
             let _ = stream.write_all(
                 format!(
@@ -904,6 +1005,7 @@ mod tests {
                 .as_bytes(),
             );
             let _ = stream.write_all(body);
+            drained
         });
         (endpoint, handle)
     }

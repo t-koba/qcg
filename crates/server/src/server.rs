@@ -7,6 +7,7 @@ pub use idempotency::config::IdempotencyTiming;
 mod mcp;
 mod middleware;
 mod otlp;
+mod otlp_metrics;
 mod rate_limit;
 mod run_detail;
 mod runs;
@@ -18,6 +19,7 @@ pub use middleware::MetricsPolicy;
 #[cfg(test)]
 pub(crate) use middleware::*;
 pub use otlp::{ExportOutcome, OtlpConfig, parse_partial_success, read_bounded_body};
+pub use otlp_metrics::OtlpMetricsConfig;
 pub use rate_limit::{RateLimitOverflow, RateLimitPolicy};
 #[cfg(test)]
 pub(crate) use run_detail::*;

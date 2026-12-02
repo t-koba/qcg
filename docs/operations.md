@@ -1229,11 +1229,11 @@ Unattended limits:
   `increase()` work and a restart resets them. With several processes on a
   shared store each instance reports its own activity; nothing is aggregated
   across processes, and a run resumed by another instance counts there.
-  Latency histograms, error rates, queue dwell, preemption totals, and GC
-  deletion or failure counts are not exported; alert thresholds live outside.
-- OTLP export exists in implementation (`OTLP_ENDPOINT`,
-  `OTLP_INTERVAL_MS`, best-effort) and `qcg runs trace` builds
-  hierarchical spans, but no SLO is defined here. With `--otlp-endpoint`,
+  The Prometheus scrape does not include latency histograms, error rates,
+  queue dwell, preemption totals, or GC deletion or failure counts. Alert
+  thresholds live outside qcg.
+- Set `OTLP_ENDPOINT` to enable resident OTLP traces. `qcg runs trace` builds
+  hierarchical spans for a run. With `--otlp-endpoint`,
   `qcg runs trace` reads the collector's 2xx body with the resident exporter's
   bounded parser: rejected spans fail the command without a resend, warnings
   are printed, and malformed replies fail closed. Both exporters emit one
@@ -1244,16 +1244,75 @@ Unattended limits:
   An OK event span does not mean the enclosing run or step succeeded.
 - When a provider route has dispatch evidence and timing, both exporters map
   its event to a `CLIENT` inference span using the OpenTelemetry GenAI semantic
-  conventions (**Development**). These are **spans, not metrics**. One span
-  covers the route including same-route retries and backoff, and each observed
-  fallback route has its own outcome. Successful inference leaves status unset;
+  conventions (**Development**). One span covers the route including same-route
+  retries and backoff, and each observed fallback route has its own outcome.
+  Successful inference leaves status unset;
   failed inference sets `ERROR`. The spans include the logical operation (`chat`
   or the qcg-specific `decision`), request model, and known input/output token
   totals plus non-zero reasoning/cache breakdowns. `gen_ai.provider.name` is the
-  configured provider ID as observed by qcg, not a canonical vendor name. Inference spans omit prompts, completions,
-  credentials, citations, raw bodies and free-form event data. Legacy events
-  and failures without established dispatch or usable timing stay generic.
+  configured provider ID, not a canonical vendor name. Inference spans omit
+  prompts, completions, credentials, citations, raw bodies and free-form event
+  data. Legacy events and failures without established dispatch or usable
+  timing stay generic.
   Normal audit policy still determines which observation records are available.
+
+### Resident OTLP GenAI metrics
+
+Set `OTLP_METRICS_ENDPOINT` to the full collector URL (for example,
+`http://localhost:4318/v1/metrics`) to send OTLP/HTTP JSON `resourceMetrics`.
+Metrics and traces are independently opt-in. Both endpoints require `http` or
+`https` and a host. They share `OTLP_INTERVAL_MS` (default 5000, minimum 100);
+setting only the interval without either endpoint is an error.
+
+The exporter implements the OpenTelemetry GenAI client-inference
+**Development** subset. `gen_ai.client.inference.duration` is a seconds
+histogram, with bounds `0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30,
+60`. The `gen_ai.client.inference.usage.input_tokens`,
+`gen_ai.client.inference.usage.output_tokens`,
+`gen_ai.client.inference.usage.cache_read.input_tokens`,
+`gen_ai.client.inference.usage.cache_write.input_tokens`, and
+`gen_ai.client.inference.usage.reasoning.output_tokens` are monotonic sums in
+`{token}`. Only known positive usage contributes. Input, output, and cache
+counters use `gen_ai.token.modality=unknown` because qcg has no reliable
+modality breakdown; the reasoning counter has no modality dimension in the
+current convention.
+Metrics use the same operation, configured provider ID and request model as
+the inference spans, with `error.type` on failed-route durations. Failed
+routes do not supply token usage. Metrics omit prompts, completions,
+credentials, citations and provider payloads.
+
+Metrics are **not sampled** or dependent on trace delivery. They count each
+eligible durable route observation once, including timed fallback routes;
+same-route retries and backoff are included in the route's duration, not
+counted as separate calls. Audit policy still determines which records
+exist. Invalid or future journal timestamps exclude a route observation and
+are included in exporter warnings.
+The duration histogram excludes routes with missing or invalid timing; if
+operation/provider/model and positive token usage are still known, usage
+counters include those contributions. Legacy routes without operation
+metadata cannot contribute either instrument. Aggregation is cumulative from
+exporter start: only events
+journaled at or after that start are eligible, even when the reader replays
+old journals. Restart resets the start time, totals and metrics stream ID.
+Delivery is best effort: transport errors and non-2xx responses retry the
+same cumulative snapshot without re-counting usage. A collector partial-success
+response is final for that request, as required by OTLP; rejected-point counts
+are logged, and the next interval sends the current cumulative snapshot.
+
+`OTLP_METRICS_SERIES_LIMIT` (positive integer, default 4096, requires the
+metrics endpoint) bounds the number of instrument/attribute combinations for
+the exporter's lifetime. A route that would exceed the limit contributes
+nothing; existing series are not evicted. The server logs the number of
+rejected route observations and warns that totals are incomplete.
+
+**Enable only one exporter per shared run store.** An exclusive advisory
+lock on the stable `.otlp-metrics.lock` file in the runs directory refuses a
+second configured exporter at startup, regardless of its collector URL.
+Do not remove the lock file; the filesystem must honor cross-process locks
+on all participating hosts. Keep peer clocks synchronized for the journal
+timestamp cutoff. The exporter aggregates eligible observations from the
+whole store, including events written by peers. The metrics stream ID
+identifies the exporter lifetime, not the process that made a provider call.
 
 ## Priority scheduling and preemption
 

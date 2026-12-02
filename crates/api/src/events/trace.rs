@@ -93,55 +93,66 @@ impl<'a> LlmRouteSpan<'a> {
         let Some((start, end)) = self.time_range() else {
             return;
         };
-        let operation = match self.inference.operation {
-            LlmInferenceOperation::Chat => "chat",
-            // `llm.decide` is a distinct typed operation, not chat completion.
-            // This documented qcg-specific value is used because no predefined
-            // GenAI operation describes it.
-            LlmInferenceOperation::Decision => "decision",
-        };
-        span["name"] = json!(format!("{operation} {}", self.model));
+        let [(_, operation), _, (_, model)] = self.attributes();
+        span["name"] = json!(format!("{operation} {model}"));
         span["kind"] = json!(3); // SPAN_KIND_CLIENT
         span["startTimeUnixNano"] = json!(start.to_string());
         span["endTimeUnixNano"] = json!(end.to_string());
         span["status"] = json!({"code": if self.failure.is_some() { 2 } else { 0 }});
         if let Some(attributes) = span["attributes"].as_array_mut() {
             attributes.retain(|attribute| attribute["key"] != "error.type");
-            for (key, value) in [
-                ("gen_ai.operation.name", operation),
-                // The configured provider identity, not a vendor guess.
-                ("gen_ai.provider.name", self.provider),
-                ("gen_ai.request.model", self.model),
-            ] {
+            for (key, value) in self.attributes() {
                 attributes.push(string_attribute(key, value));
             }
-            for (key, count) in [
-                ("gen_ai.usage.input_tokens", self.input),
-                ("gen_ai.usage.output_tokens", self.output),
-            ] {
-                if let Some(count) = count.and_then(|n| i64::try_from(n).ok()) {
-                    attributes.push(json!({"key": key, "value": {"intValue": count.to_string()}}));
+            for (name, count) in self.token_usage() {
+                if let Ok(count) = i64::try_from(count) {
+                    attributes.push(json!({"key": format!("gen_ai.usage.{name}"), "value": {"intValue": count.to_string()}}));
                 }
             }
-            for (key, count) in [
-                ("gen_ai.usage.reasoning.output_tokens", self.reasoning),
-                ("gen_ai.usage.cache_read.input_tokens", self.cached_input),
-                (
-                    "gen_ai.usage.cache_write.input_tokens",
-                    self.cache_creation_input,
-                ),
-            ] {
-                if let Some(count) = count.filter(|n| *n > 0).and_then(|n| i64::try_from(n).ok()) {
-                    attributes.push(json!({"key": key, "value": {"intValue": count.to_string()}}));
-                }
-            }
-            if let Some(failure) = self.failure {
-                attributes.push(string_attribute("error.type", &error_type(failure)));
+            if let Some(failure) = self.error_type() {
+                attributes.push(string_attribute("error.type", &failure));
             }
         }
     }
 
-    fn time_range(&self) -> Option<(u64, u64)> {
+    pub fn attributes(&self) -> [(&'static str, &'a str); 3] {
+        let operation = match self.inference.operation {
+            LlmInferenceOperation::Chat => "chat",
+            // `llm.decide` is distinct from chat; no predefined operation describes it.
+            LlmInferenceOperation::Decision => "decision",
+        };
+        [
+            ("gen_ai.operation.name", operation),
+            // The configured provider identity, not a vendor guess.
+            ("gen_ai.provider.name", self.provider),
+            ("gen_ai.request.model", self.model),
+        ]
+    }
+
+    pub fn error_type(&self) -> Option<String> {
+        self.failure.map(error_type)
+    }
+
+    /// Instrument suffixes and observed usage; only totals can be explicitly zero.
+    pub fn token_usage(&self) -> impl Iterator<Item = (&'static str, u64)> + use<> {
+        [
+            ("input_tokens", self.input),
+            ("output_tokens", self.output),
+            ("reasoning.output_tokens", self.reasoning.filter(|n| *n > 0)),
+            (
+                "cache_read.input_tokens",
+                self.cached_input.filter(|n| *n > 0),
+            ),
+            (
+                "cache_write.input_tokens",
+                self.cache_creation_input.filter(|n| *n > 0),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, count)| Some((name, count?)))
+    }
+
+    pub fn time_range(&self) -> Option<(u64, u64)> {
         let start = otlp_unix_nano(&self.inference.started_at)?;
         Some((start, start.checked_add(self.inference.duration_ns?)?))
     }
