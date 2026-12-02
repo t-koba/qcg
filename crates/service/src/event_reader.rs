@@ -2,10 +2,12 @@
 use crate::{LocalService, ServiceError, run_meta_dir};
 use api::{ApiError, RunEvent};
 use camino::Utf8Path;
+use engine::metrics_index as index;
 use serde_json::Value;
 use std::{
-    fs::File,
+    fs::{self, File, ReadDir},
     io::{BufRead, BufReader, Read, Seek},
+    sync::Arc,
 };
 
 pub const EVENT_BATCH_COUNT: usize = 256;
@@ -33,13 +35,26 @@ impl EventCursor {
         directory: &Utf8Path,
         limits: engine::JournalLimits,
     ) -> Result<EventBatch, ServiceError> {
+        self.read_boundary(directory, limits, None)
+    }
+
+    fn read_boundary(
+        &self,
+        directory: &Utf8Path,
+        limits: engine::JournalLimits,
+        through_locked: Option<u64>,
+    ) -> Result<EventBatch, ServiceError> {
         let mut cursor = self.clone();
         let paths = [
             run_meta_dir(directory).join("journal.jsonl"),
             run_meta_dir(directory).join("audit.jsonl"),
         ];
-        // Capture both streams under the writer lock; parse only after releasing it.
-        let guard = engine::acquire_journal_read_lock(&paths[0])?;
+        // Ordinary readers pin both file boundaries, then parse outside the
+        // lock. Metrics already holds the lock through parsing and ack.
+        let guard = through_locked
+            .is_none()
+            .then(|| engine::acquire_journal_read_lock(&paths[0]))
+            .transpose()?;
         let mut readers = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let file = match File::open(path) {
@@ -121,6 +136,7 @@ impl EventCursor {
         ];
         let mut events = Vec::new();
         let mut bytes = 0;
+        let mut count = 0;
         while heads.iter().any(Option::is_some) {
             let index = match (&heads[0], &heads[1]) {
                 (Some((a, _)), Some((b, _))) => {
@@ -137,9 +153,12 @@ impl EventCursor {
                 _ => 1,
             };
             let (value, size) = heads[index].take().unwrap();
-            if !events.is_empty()
-                && (events.len() >= EVENT_BATCH_COUNT || bytes + size > EVENT_BATCH_BYTES)
-            {
+            let seq = value["seq"].as_u64().unwrap();
+            if through_locked.is_some_and(|through| seq > through) {
+                heads = [None, None];
+                break;
+            }
+            if count > 0 && (count >= EVENT_BATCH_COUNT || bytes + size > EVENT_BATCH_BYTES) {
                 heads[index] = Some((value, size));
                 break;
             }
@@ -158,17 +177,21 @@ impl EventCursor {
                     "journal exceeds event count limit".into(),
                 ));
             }
-            let seq = value["seq"].as_u64().unwrap();
             if seq <= cursor.stream_seq[index] {
                 return Err(ServiceError::Invalid(
                     "journal seq is not strictly increasing".into(),
                 ));
             }
             cursor.stream_seq[index] = seq;
+            bytes += size;
+            count += 1;
             if seq > cursor.last_seq {
                 cursor.last_seq = seq;
-                bytes += size;
                 events.push(value);
+            }
+            if through_locked == Some(seq) {
+                heads = [None, None];
+                break;
             }
             heads[index] = next(&mut readers[index], max_event[index])?;
         }
@@ -179,7 +202,147 @@ impl EventCursor {
         })
     }
 }
+/// Resumes an index traversal across intervals so continuously updated
+/// entries cannot monopolize the first page. Never enumerates the run store.
+#[derive(Default)]
+pub struct MetricsPendingRuns(Option<ReadDir>);
+
+const METRICS_PENDING_BATCH: usize = 32;
+
+fn run_exists(directory: &Utf8Path) -> Result<bool, ServiceError> {
+    match index::require_directory(directory) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl LocalService {
+    pub async fn pending_metrics_runs(
+        &self,
+        traversal: &mut MetricsPendingRuns,
+        active: Vec<String>,
+    ) -> Result<(Vec<String>, Vec<String>), ApiError> {
+        let root = self.inner.runs_dir.clone();
+        let prior = traversal.0.take();
+        let (next, pending, deleted) = self
+            .blocking_read(move || {
+                let directory = root.join(index::DIRECTORY);
+                index::require_directory(&directory)?;
+                let mut entries = match prior {
+                    Some(entries) => entries,
+                    None => fs::read_dir(&directory)?,
+                };
+                let mut exhausted = false;
+                let mut pending = std::collections::BTreeSet::new();
+                for _ in 0..METRICS_PENDING_BATCH {
+                    let Some(entry) = entries.next() else {
+                        exhausted = true;
+                        break;
+                    };
+                    let name = entry?.file_name();
+                    let name = name.to_str().ok_or_else(|| {
+                        ServiceError::Invalid("non-UTF-8 OTLP metrics index entry".into())
+                    })?;
+                    pending.insert(index::entry_id(name)?.to_owned());
+                }
+                let mut deleted = Vec::new();
+                for id in active {
+                    if !policy::is_safe_path_component(&id) {
+                        return Err(ServiceError::Invalid(
+                            "invalid active metrics run ID".into(),
+                        ));
+                    }
+                    if !run_exists(&root.join(&id))? {
+                        deleted.push(id);
+                    }
+                }
+                Ok((
+                    (!exhausted).then_some(entries),
+                    pending.into_iter().collect(),
+                    deleted,
+                ))
+            })
+            .await?;
+        traversal.0 = next;
+        Ok((pending, deleted))
+    }
+
+    pub async fn read_pending_metrics_events(
+        &self,
+        id: &str,
+        cursor: EventCursor,
+        lease: Arc<index::Lease>,
+    ) -> Result<Option<(EventBatch, u64)>, ApiError> {
+        let root = self.inner.runs_dir.clone();
+        let id = id.to_owned();
+        self.blocking_read(move || {
+            let _lease = lease; // Detached blocking work must not outlive its lease.
+            let marker = index::Marker::new(&root, &id)?;
+            let directory = root.join(&id);
+            // Admission/retention share this stable shard. Without it, deletion
+            // and recreation could split the journal lock across two inodes.
+            let _admission =
+                crate::run_dirs::try_lock_run_admission(&directory)?.ok_or_else(|| {
+                    ServiceError::Invalid("OTLP metrics run admission is busy; retry".into())
+                })?;
+            if !run_exists(&directory)? {
+                // No writer can publish for this absent run while the shard is held.
+                marker.read()?;
+                marker.clear_staged()?;
+                marker.acknowledge()?;
+                return Ok(None);
+            }
+            let meta = run_meta_dir(&directory);
+            let journal = meta.join("journal.jsonl");
+            if crate::run_dirs::fork_admission_pending(&directory)?
+                || !crate::run_dirs::is_regular_file(&engine::journal_lock_path(&journal))?
+            {
+                return Err(ServiceError::Invalid(format!(
+                    "invalid journal lock for OTLP metrics run {id}"
+                )));
+            }
+            let _journal = engine::acquire_journal_read_lock(&journal)?;
+            let range = marker.read()?;
+            marker.clear_staged()?;
+            let Some(range) = range else { return Ok(None) };
+            if !crate::run_dirs::is_regular_file(&journal)? {
+                return Err(ServiceError::Invalid(format!(
+                    "invalid journal for OTLP metrics run {id}"
+                )));
+            }
+            let audit = meta.join("audit.jsonl");
+            match fs::symlink_metadata(&audit) {
+                Ok(info) if info.is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    return Err(ServiceError::Invalid(format!(
+                        "{audit} is not a plain file"
+                    )));
+                }
+            }
+            let mut batch = cursor.read_boundary(
+                &directory,
+                engine::JournalLimits::default(),
+                Some(*range.end()),
+            )?;
+            batch.events.retain(|event| {
+                range.contains(&event["seq"].as_u64().unwrap())
+                    && index::relevant(event["t"].as_str().unwrap())
+            });
+            let observed_at = index::Lease::now()?;
+            if batch.exhausted {
+                // Either reached the high water, or proved the remaining
+                // append never committed by reading both streams to their
+                // complete-line boundaries while no writer can proceed.
+                marker.acknowledge()?;
+            }
+            Ok(Some((batch, observed_at)))
+        })
+        .await
+    }
+
     /// Export enumerates without folding; read_event_batch isolates damaged journals.
     pub async fn observable_run_ids(&self) -> Result<Vec<String>, ApiError> {
         let root = self.inner.runs_dir.clone();

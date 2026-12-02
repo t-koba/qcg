@@ -9,8 +9,11 @@ mod artifacts;
 mod effects;
 mod event_reader;
 mod file_info;
+pub use engine::metrics_index::Lease as MetricsIndexLease;
 pub use engine::run_counters;
-pub use event_reader::{EVENT_BATCH_BYTES, EVENT_BATCH_COUNT, EventBatch, EventCursor};
+pub use event_reader::{
+    EVENT_BATCH_BYTES, EVENT_BATCH_COUNT, EventBatch, EventCursor, MetricsPendingRuns,
+};
 mod catalog;
 mod idempotency_refs;
 mod invalidation;

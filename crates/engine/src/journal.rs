@@ -1,4 +1,5 @@
 mod counters;
+pub mod metrics_index;
 mod read;
 mod serialize;
 pub(crate) mod traces;

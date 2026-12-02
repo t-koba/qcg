@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::broadcast;
 
+use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
 use super::types::{JournalError, JournalLimits, JournalWriter};
@@ -662,13 +663,30 @@ impl JournalWriter {
             value = audit_digest(&value)?;
         }
         let journal_guard = acquire_journal_lock(&self.journal_path)?;
+        let metrics = if metrics_index::relevant(kind) {
+            WriteGuard::acquire(&self.journal_path, &self.run_id)?
+        } else {
+            None
+        };
         repair_truncated_tail_locked(&self.audit_path, self.limits)?;
         let mut outcome = Ok(());
         let event = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let seq = state
-                .last_seq
-                .max(state.audit_seq)
+            // A route marker must refer to a unique sequence even when a
+            // control append or another route writer advanced either stream.
+            let mut tail = state.last_seq.max(state.audit_seq);
+            if matches!(metrics.as_ref(), Some(WriteGuard::Indexed(_))) {
+                tail = tail
+                    .max(read_last_seq_from_file_tail(
+                        &self.journal_path,
+                        self.limits,
+                    )?)
+                    .max(read_last_seq_from_file_tail(
+                        &self.audit_path,
+                        audit_read_limits(self.audit_limits),
+                    )?);
+            }
+            let seq = tail
                 .checked_add(1)
                 .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))?;
             let event_run_id = self.run_id.clone();
@@ -713,6 +731,7 @@ impl JournalWriter {
                     .audit_stats
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                WriteGuard::before_append(metrics.as_ref(), seq)?;
                 let mut stats = audit_stats.take().unwrap_or_default();
                 let limits = audit_append_limits(self.audit_limits);
                 let file = audit_file.as_mut().ok_or(JournalError::InvalidPayload)?;
@@ -729,6 +748,7 @@ impl JournalWriter {
         // Release the journal lock before any degradation record: the
         // durable path takes it again, and a lock held on one descriptor
         // blocks a second acquisition even in the same thread.
+        drop(metrics);
         drop(journal_guard);
         if outcome.is_ok() {
             // No state.json persist per observation record: the audit seq is
@@ -804,6 +824,11 @@ impl JournalWriter {
         // Cross-process serialization: hold the journal lock while
         // resynchronizing seq, appending, and persisting state.json.
         let _journal_guard = acquire_journal_lock(&self.journal_path)?;
+        let metrics = if metrics_index::relevant(kind) {
+            WriteGuard::acquire(&self.journal_path, &self.run_id)?
+        } else {
+            None
+        };
         // Repair a torn tail under the same lock before assigning seq so a
         // crash fragment can never fuse with the next append into an
         // InvalidLine. The file handle uses O_APPEND, so truncation remains
@@ -918,7 +943,9 @@ impl JournalWriter {
             let line = String::from_utf8(bytes.clone()).map_err(|error| {
                 JournalError::InvalidEvent(format!("journal event is not UTF-8: {error}"))
             })?;
+            WriteGuard::before_append(metrics.as_ref(), seq)?;
             append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)?;
+            drop(metrics);
             super::counters::observe(kind, &value, first_queued);
             // Q2: commit admission, effect/operation mappings, scheduler
             // checkpoints, and terminal state to the journal before the
@@ -1163,7 +1190,13 @@ impl JournalWriter {
         let event_run_id = run_id.to_string();
         let mut appended = Vec::with_capacity(normalized.len());
         let mut needs_sync = false;
+        // One shared lease probe for the whole relevant portion of the batch.
+        let mut metrics = None;
         for (kind, mut value) in normalized {
+            let relevant = metrics_index::relevant(kind);
+            if relevant && metrics.is_none() {
+                metrics = WriteGuard::acquire(journal_path, run_id)?;
+            }
             // Reject duplicate or out-of-order service writes instead of
             // silently keeping last-writer-wins state. The observation
             // stream shares this seq space, so the next seq clears both
@@ -1182,6 +1215,9 @@ impl JournalWriter {
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
+            if relevant {
+                WriteGuard::before_append(metrics.as_ref(), seq)?;
+            }
             append_serialized_json_line(&mut file, bytes, &mut stats, limits)?;
             super::counters::observe(kind, &value, first_queued);
             needs_sync |= event_requires_journal_sync(kind);
@@ -1189,6 +1225,7 @@ impl JournalWriter {
                 appended.push(event);
             }
         }
+        drop(metrics);
         if needs_sync {
             sync_journal(&file, journal_path)?;
         }

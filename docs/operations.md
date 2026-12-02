@@ -1314,6 +1314,15 @@ timestamp cutoff. The exporter aggregates eligible observations from the
 whole store, including events written by peers. The metrics stream ID
 identifies the exporter lifetime, not the process that made a provider call.
 
+While the exporter holds the lease, journal writers record pending route and
+terminal sequence ranges in `.otlp-metrics-pending/`. Use index-aware qcg
+writers on every peer. The index contains no event payloads. The exporter
+reads bounded batches of changed journals, independent of the run directory
+scan limit; on idle intervals it only checks for pending markers and prunes
+cursors for deleted active runs. A busy backlog can span multiple intervals.
+An index or journal read error skips that interval's export and is retried.
+Do not alter the pending directory or its entries while the exporter is active.
+
 ## Priority scheduling and preemption
 
 `POST /api/runs` and `POST /api/runs/{id}/fork` accept an optional integer

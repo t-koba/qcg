@@ -215,8 +215,30 @@ impl Store {
         Self(path)
     }
 
+    fn runs(&self) -> Utf8PathBuf {
+        self.0.join("runs")
+    }
+
+    fn index(&self) -> Utf8PathBuf {
+        self.runs().join(engine::metrics_index::DIRECTORY)
+    }
+
+    fn marker(&self, run_id: &str) -> Utf8PathBuf {
+        self.index().join(format!("{run_id}.pending"))
+    }
+
+    fn writer(&self, id: &str) -> engine::JournalWriter {
+        engine::JournalWriter::create(
+            &self.runs().join(id).join("meta/journal.jsonl"),
+            id,
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
     fn journal(&self, run_id: &str, events: &[Value]) -> Utf8PathBuf {
-        let meta = self.0.join("runs").join(run_id).join("meta");
+        let meta = self.runs().join(run_id).join("meta");
         fs::create_dir_all(&meta).unwrap();
         fs::write(meta.join(".journal.lock"), []).unwrap();
         let journal = meta.join("journal.jsonl");
@@ -249,8 +271,26 @@ fn only_one_lease_per_store_and_release_keeps_the_lock_file() {
             .unwrap()
             .contains("already has an OTLP metrics exporter")
     );
+    let in_flight = Arc::clone(&lease.lock);
     drop(lease);
-    assert!(store.0.join(".otlp-metrics.lock").is_file());
+    assert!(MetricsLease::acquire(alias).is_err());
+    drop(in_flight);
+
+    let path = store.0.join(".otlp-metrics.lock");
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    writer.try_lock_shared().unwrap();
+    assert!(
+        MetricsLease::acquire(alias)
+            .err()
+            .unwrap()
+            .contains("busy with journal writers")
+    );
+    writer.unlock().unwrap();
+    assert!(path.is_file());
     assert!(MetricsLease::acquire(alias).is_ok());
 }
 
@@ -260,10 +300,12 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
     let service =
         crate::tests::single_run_service(store.0.join("generators"), store.0.join("runs"));
     let mut events = genai_trace::records();
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
     let historical = events.remove(0);
     let mut current = events.remove(0);
     current["tokens"] = json!({"input": 19, "output": 0});
-    store.journal("run-a", &[historical.clone(), current.clone()]);
+    store.journal("run-a", &[historical, current.clone()]);
+    fs::write(store.marker("run-a"), "1 2\n").unwrap();
 
     let mut metrics = Metrics::new(time(SECOND), 32);
     let mut trace_cursors = BTreeMap::new();
@@ -282,7 +324,7 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
         export_cycle(&service, &client, &trace, &mut trace_cursors, &shutdown).await;
         assert!(!collector.join().unwrap().is_empty());
         assert!(trace_cursors.is_empty());
-        metrics.read_store(&service).await.unwrap();
+        metrics.read_store(&service, &lease).await.unwrap();
         assert_eq!(counts(&metrics), (1, 19));
     }
 
@@ -291,18 +333,12 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
     store.journal("run-a", std::slice::from_ref(&current));
     current["ts"] = json!(THIRD);
     store.journal("run-b", &[current]);
-    metrics.read_store(&service).await.unwrap();
+    for run in ["run-a", "run-b"] {
+        fs::write(store.marker(run), "2 2\n").unwrap();
+    }
+    metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (2, 38));
-    let mut restarted = Metrics::new(time(THIRD), 32);
-    restarted.read_store(&service).await.unwrap();
-    assert_eq!(counts(&restarted), (1, 19));
-    let body = restarted.snapshot(time(THIRD) + 1).unwrap();
-    let points = instruments(&body);
-    assert_eq!(
-        points["gen_ai.client.inference.duration"]["histogram"]["dataPoints"][0]["startTimeUnixNano"],
-        time(THIRD).to_string()
-    );
-    assert_ne!(metrics.instance, restarted.instance);
+    assert_eq!(metrics.journal_reads, 3);
 }
 
 #[tokio::test]
@@ -358,4 +394,233 @@ async fn retries_failed_posts_but_not_partial_success() {
     assert_eq!(point["startTimeUnixNano"], time(FIRST).to_string());
     assert_eq!(point["timeUnixNano"], (time(THIRD) + 10).to_string());
     assert!(metrics.pending.is_none());
+}
+
+fn route(index: usize) -> Value {
+    let mut event = genai_trace::records().remove(index);
+    event.as_object_mut().unwrap().remove("run_id");
+    event
+}
+
+#[tokio::test]
+async fn journal_reads_scale_with_pending_runs_not_retained_runs() {
+    let store = Store::new();
+    let service = LocalService::with_generator_roots_policy_and_store_mode(
+        vec![store.0.join("generators")],
+        store.runs(),
+        None,
+        1,
+        policy::DEFAULT_MAX_TRACKED_RUNS,
+        service::RunStoreMode::Exclusive,
+        service::ServiceDeploymentPolicy {
+            max_directory_scan_entries: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let retained = genai_trace::records().remove(2);
+    for i in 0..128 {
+        store.journal(&format!("history-{i}"), std::slice::from_ref(&retained));
+    }
+    assert!(service.observable_run_ids().await.is_err());
+
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let writer = store.writer("changed");
+    writer.event("llm_call", route(2)).unwrap();
+    let mut metrics = Metrics::new(lease.start, 32);
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (1, 1));
+    assert_eq!(metrics.journal_reads, 1);
+    assert_eq!(metrics.cursors.len(), 1);
+    assert!(!store.marker("changed").exists());
+    for _ in 0..4 {
+        metrics.read_store(&service, &lease).await.unwrap();
+    }
+    assert_eq!(
+        metrics.journal_reads, 1,
+        "idle intervals do not open journals"
+    );
+    drop(writer);
+    fs::remove_dir_all(store.runs().join("changed")).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.cursors.is_empty());
+    assert_eq!(metrics.journal_reads, 1);
+}
+
+#[tokio::test]
+async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_recount() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let id = "run.with-dots";
+    let writer = store.writer(id);
+    writer.event("llm_call", route(2)).unwrap();
+    assert!(!store.index().exists(), "disabled exporter leaves no index");
+    let peer = store.writer(id);
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    writer.event("audit_degraded", json!({})).unwrap();
+    assert!(!store.marker(id).exists());
+    peer.event("llm_route_failed", route(0)).unwrap(); // Audit stream, stale writer state.
+    assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "3 3\n");
+    writer.event("llm_call", route(2)).unwrap(); // Durable stream.
+    assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "3 4\n");
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (2, 1));
+    assert!(!store.marker(id).exists());
+    assert!(metrics.cursors.contains_key(id));
+
+    let journal = store.runs().join(id).join("meta/journal.jsonl");
+    engine::JournalWriter::append_single_event(
+        &journal,
+        id,
+        "run_interrupted",
+        json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        engine::JournalLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "5 5\n");
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.cursors.is_empty());
+    assert!(!store.marker(id).exists());
+
+    // Continuing after a terminal record must not replay the observed prefix.
+    writer.event("llm_call", route(2)).unwrap();
+    writer
+        .event(
+            "run_interrupted",
+            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "6 7\n");
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (3, 2));
+    assert!(metrics.cursors.is_empty());
+}
+
+#[tokio::test]
+async fn bounded_index_and_event_batches_resume_without_early_ack() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    for i in 0..33 {
+        fs::write(store.marker(&format!("marker-{i}")), "1 1\n").unwrap();
+    }
+    let mut traversal = MetricsPendingRuns::default();
+    for size in [32, 1, 32] {
+        let (batch, _) = service
+            .pending_metrics_runs(&mut traversal, vec![])
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), size);
+    }
+    // Drain the deleted/aborted runs' orphan markers in bounded pages.
+    let mut metrics = Metrics::new(0, 32);
+    for _ in 0..2 {
+        metrics.read_store(&service, &lease).await.unwrap();
+    }
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+
+    let id = "long-run";
+    let mut seed = genai_trace::records().remove(2);
+    seed["t"] = json!("audit_degraded");
+    let mut events: Vec<_> = (1..=service::EVENT_BATCH_COUNT)
+        .map(|seq| {
+            seed["seq"] = json!(seq);
+            seed.clone()
+        })
+        .collect();
+    let seq = events.len() + 1;
+    let mut indexed = genai_trace::records().remove(2);
+    indexed["seq"] = json!(seq);
+    events.push(indexed);
+    store.journal(id, &events);
+    fs::write(store.marker(id), format!("{seq} {seq}\n")).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (0, 0));
+    assert!(store.marker(id).exists());
+    store.writer(id).event("llm_call", route(2)).unwrap();
+    assert_eq!(
+        fs::read_to_string(store.marker(id)).unwrap(),
+        format!("{seq} {}\n", seq + 1)
+    );
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (2, 2));
+    assert!(!store.marker(id).exists());
+}
+
+#[tokio::test]
+async fn broken_index_and_journal_fail_closed_and_retry() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let id = "broken";
+    let journal = store.journal(id, &[]);
+    let bad_name = store.index().join("unexpected");
+    fs::write(&bad_name, "").unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    fs::remove_file(bad_name).unwrap();
+    let marker = store.marker(id);
+    fs::write(&marker, "not a sequence").unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(marker.exists());
+    fs::write(&marker, "1 1\n").unwrap();
+    fs::write(&journal, "malformed journal\n").unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(marker.exists());
+    assert_eq!(counts(&metrics), (0, 0));
+
+    let mut event = genai_trace::records().remove(2);
+    event["seq"] = json!(1);
+    store.journal(id, &[event]);
+    // Marker 2 was published, but its journal record was torn before commit.
+    fs::write(&marker, "1 2\n").unwrap();
+    use std::io::Write as _;
+    write!(
+        fs::OpenOptions::new().append(true).open(journal).unwrap(),
+        "{{\"seq\":2"
+    )
+    .unwrap();
+    fs::write(store.index().join(format!("{id}.staged")), "torn marker").unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (1, 1));
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+    fs::remove_dir(store.index()).unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    let writer = store.writer("blocked");
+    assert!(writer.event("llm_call", route(2)).is_err());
+    assert_eq!(
+        fs::metadata(store.runs().join("blocked/meta/journal.jsonl"))
+            .unwrap()
+            .len(),
+        0
+    );
+    fs::write(store.index(), "not a directory").unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert_eq!(counts(&metrics), (1, 1));
+}
+
+#[tokio::test]
+async fn a_bad_pending_marker_does_not_starve_other_changed_runs() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+
+    store.journal("a-broken", &[]);
+    fs::write(store.marker("a-broken"), "invalid\n").unwrap();
+    let mut event = route(2);
+    event["seq"] = json!(1);
+    store.journal("z-good", std::slice::from_ref(&event));
+    fs::write(store.marker("z-good"), "1 1\n").unwrap();
+
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert_eq!(counts(&metrics), (1, 1));
+    assert!(store.marker("a-broken").exists());
+    assert!(!store.marker("z-good").exists());
+
+    fs::remove_file(store.marker("a-broken")).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (1, 1));
 }

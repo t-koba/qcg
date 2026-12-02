@@ -1,13 +1,12 @@
 //! Cumulative GenAI metrics over durable route observations in a run store.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use serde_json::{Value, json};
-use service::{EventCursor, LocalService};
+use service::{EventCursor, LocalService, MetricsIndexLease, MetricsPendingRuns};
 
 use super::config::AppState;
 use super::otlp::{OtlpConfig, parse_rejections, post_json, string_attribute};
@@ -26,33 +25,17 @@ pub struct OtlpMetricsConfig {
 /// Stable run-store metadata, not part of any deletable journal. Never unlink
 /// the lock file: peers must always contend on the same inode.
 pub(super) struct MetricsLease {
-    file: File,
+    lock: Arc<MetricsIndexLease>,
     start: u64,
 }
 
 impl MetricsLease {
     pub(super) fn acquire(runs_dir: &camino::Utf8Path) -> Result<Self, String> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(runs_dir.join(".otlp-metrics.lock"))
-            .map_err(|error| format!("cannot open OTLP metrics store lock: {error}"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { file, start: now()? }),
-            Err(TryLockError::WouldBlock) => Err("run store already has an OTLP metrics exporter; configure OTLP_METRICS_ENDPOINT on only one server per store".into()),
-            Err(TryLockError::Error(error)) => Err(format!("cannot acquire OTLP metrics store lock: {error}")),
-        }
-    }
-}
-
-impl Drop for MetricsLease {
-    fn drop(&mut self) {
-        // A concurrent fork can keep the descriptor alive until exec.
-        if let Err(error) = self.file.unlock() {
-            tracing::warn!(%error, "could not explicitly release OTLP metrics store lock");
-        }
+        let lock = Arc::new(MetricsIndexLease::acquire(runs_dir)?);
+        Ok(Self {
+            lock,
+            start: MetricsIndexLease::now().map_err(|error| error.to_string())?,
+        })
     }
 }
 
@@ -91,8 +74,8 @@ pub(super) async fn run_exporter(
             biased;
             _ = state.shutdown.cancelled() => return,
             result = async {
-                metrics.read_store(&state.service).await?;
-                metrics.export(&client, &config.export.endpoint, now()?).await
+                metrics.read_store(&state.service, &lease).await?;
+                metrics.export(&client, &config.export.endpoint, MetricsIndexLease::now().map_err(|error| error.to_string())?).await
             } => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "OTLP metrics cycle failed; pending snapshot will retry");
@@ -100,14 +83,6 @@ pub(super) async fn run_exporter(
             }
         }
     }
-}
-
-fn now() -> Result<u64, String> {
-    SystemTime::UNIX_EPOCH
-        .elapsed()
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
-        .ok_or_else(|| "clock is outside OTLP timestamp range".into())
 }
 
 type Route = [(&'static str, String); 3];
@@ -119,16 +94,25 @@ struct Histogram {
     buckets: [u64; BOUNDS.len() + 1],
 }
 
+#[derive(Clone, Default)]
+struct RunCursor {
+    events: EventCursor,
+    active: bool,
+}
+
 struct Metrics {
     start: u64,
     instance: String,
     series_limit: usize,
     durations: BTreeMap<(Route, Option<String>), Histogram>,
     usage: BTreeMap<&'static str, BTreeMap<Route, i64>>,
-    // EventCursor enforces the per-run sequence high-water mark, including
-    // on journal replacement. Commit it on observation, never on a POST.
-    cursors: BTreeMap<String, EventCursor>,
+    // Retain only active route cursors and temporary progress through a
+    // multi-batch marker. Commit on observation, never on a POST.
+    cursors: BTreeMap<String, RunCursor>,
+    pending_runs: MetricsPendingRuns,
     pending: Option<Bytes>,
+    #[cfg(test)]
+    journal_reads: usize,
 }
 
 impl Metrics {
@@ -140,41 +124,75 @@ impl Metrics {
             durations: BTreeMap::new(),
             usage: BTreeMap::new(),
             cursors: BTreeMap::new(),
+            pending_runs: MetricsPendingRuns::default(),
             pending: None,
+            #[cfg(test)]
+            journal_reads: 0,
         }
     }
 
-    async fn read_store(&mut self, service: &LocalService) -> Result<(), String> {
-        let runs = match service.observable_run_ids().await {
-            Ok(runs) => runs,
-            Err(error) => {
-                tracing::warn!(%error, "OTLP metrics exporter could not list runs");
-                return Ok(()); // Still retry/ship the cumulative snapshot.
-            }
-        };
-        self.cursors
-            .retain(|run, _| runs.binary_search(run).is_ok());
+    async fn read_store(
+        &mut self,
+        service: &LocalService,
+        lease: &MetricsLease,
+    ) -> Result<(), String> {
+        let (runs, deleted) = service
+            .pending_metrics_runs(
+                &mut self.pending_runs,
+                self.cursors.keys().cloned().collect(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for run in deleted {
+            self.cursors.remove(&run);
+        }
         let (mut over_limit, mut out_of_range, mut invalid_timestamps, mut future_timestamps) =
             (0u64, 0u64, 0u64, 0u64);
+        let mut index_errors = 0usize;
         for run in runs {
-            let cursor = self.cursors.get(&run).cloned().unwrap_or_default();
-            match service.read_event_batch(&run, cursor).await {
-                Ok(batch) => {
-                    let observed_at = now()?;
-                    for event in batch.events {
-                        match self.observe(&event, observed_at) {
-                            Ok(()) => {}
-                            Err(Rejection::SeriesLimit) => over_limit += 1,
-                            Err(Rejection::OutOfRange) => out_of_range += 1,
-                            Err(Rejection::InvalidTimestamp) => invalid_timestamps += 1,
-                            Err(Rejection::FutureTimestamp) => future_timestamps += 1,
-                        }
-                    }
-                    self.cursors.insert(run, batch.cursor);
-                }
+            #[cfg(test)]
+            {
+                self.journal_reads += 1;
+            }
+            let RunCursor { events, mut active } =
+                self.cursors.get(&run).cloned().unwrap_or_default();
+            let (batch, observed_at) = match service
+                .read_pending_metrics_events(&run, events, Arc::clone(&lease.lock))
+                .await
+            {
+                Ok(Some(batch)) => batch,
+                Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(run_id = %run, %error, "OTLP metrics exporter could not read run events")
+                    tracing::warn!(run_id = %run, %error, "OTLP metrics could not read an indexed run");
+                    index_errors += 1;
+                    continue;
                 }
+            };
+            for event in batch.events {
+                let kind = event["t"].as_str().unwrap();
+                if api::is_terminal_event_kind(kind) {
+                    active = false;
+                    continue;
+                }
+                active = true;
+                match self.observe(&event, observed_at) {
+                    Ok(()) => {}
+                    Err(Rejection::SeriesLimit) => over_limit += 1,
+                    Err(Rejection::OutOfRange) => out_of_range += 1,
+                    Err(Rejection::InvalidTimestamp) => invalid_timestamps += 1,
+                    Err(Rejection::FutureTimestamp) => future_timestamps += 1,
+                }
+            }
+            if active || !batch.exhausted {
+                self.cursors.insert(
+                    run,
+                    RunCursor {
+                        events: batch.cursor,
+                        active,
+                    },
+                );
+            } else {
+                self.cursors.remove(&run);
             }
         }
         if over_limit > 0 || out_of_range > 0 || invalid_timestamps > 0 || future_timestamps > 0 {
@@ -186,6 +204,11 @@ impl Metrics {
                 series_limit = self.series_limit,
                 "OTLP metrics rejected route observations; cumulative totals are incomplete"
             );
+        }
+        if index_errors > 0 {
+            return Err(format!(
+                "OTLP metrics could not read {index_errors} indexed run(s); export skipped"
+            ));
         }
         Ok(())
     }
