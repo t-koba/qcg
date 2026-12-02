@@ -2,26 +2,32 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Collect test names from modules unavailable on the Windows test target.
-// The win32 gate omits tests only when their stacked cfg predicates are false
-// for Windows. It evaluates all/any/not with unix=false and windows=true;
-// unknown predicates are not grounds for exemption. Gated modules are
-// brace-matched after strings, chars, raw strings and comments are stripped.
-export function unixGatedTests(rootDir) {
+// Only the platforms in the CI matrix have known Rust cfg families here.
+function windowsTarget(platform) {
+  if (platform === "win32") return true;
+  if (platform === "linux" || platform === "darwin") return false;
+}
+
+export function platformGatedTests(rootDir, platform) {
   const found = new Set();
+  if (windowsTarget(platform) === undefined) return found;
   const walk = (dir) => {
     for (const entry of readdirSync(dir)) {
       const path = join(dir, entry);
       if (statSync(path).isDirectory()) {
         walk(path);
       } else if (entry.endsWith(".rs")) {
-        for (const name of unixGatedInFile(readFileSync(path, "utf8")))
+        for (const name of platformGatedInFile(readFileSync(path, "utf8"), platform))
           found.add(name);
       }
     }
   };
   walk(rootDir);
   return found;
+}
+
+export function unixGatedTests(rootDir) {
+  return platformGatedTests(rootDir, "win32");
 }
 
 function stripRustNoise(source) {
@@ -154,15 +160,16 @@ function splitCfgArguments(expression) {
   return args;
 }
 
-function windowsCfgValue(expression) {
+// Unknown atoms remain unknown unless a known operand determines the value.
+function cfgValue(expression, windows) {
   const predicate = expression.trim();
-  if (predicate === "unix") return false;
-  if (predicate === "windows") return true;
+  if (predicate === "unix") return !windows;
+  if (predicate === "windows") return windows;
   const call = /^(all|any|not)\s*\(([\s\S]*)\)$/.exec(predicate);
   if (!call) return null;
   const args = splitCfgArguments(call[2]);
   if (!args) return null;
-  const values = args.map(windowsCfgValue);
+  const values = args.map((arg) => cfgValue(arg, windows));
   if (call[1] === "not") {
     if (values.length !== 1 || values[0] === null) return null;
     return !values[0];
@@ -175,22 +182,25 @@ function windowsCfgValue(expression) {
   return values.every((value) => value === false) ? false : null;
 }
 
-function cfgFalseOnWindows(attribute) {
+function cfgFalseOnTarget(attribute, windows) {
   const closing = /\)\s*\]$/.exec(attribute);
   if (!closing) return false;
-  return windowsCfgValue(attribute.slice("#[cfg(".length, closing.index)) === false;
+  return cfgValue(attribute.slice("#[cfg(".length, closing.index), windows) === false;
 }
 
-export function unixGatedInFile(source) {
+// Stacked cfgs are a conjunction: at least one must be known false to exempt
+// the item. Brace-match gated modules after removing Rust literals/comments.
+export function platformGatedInFile(source, platform) {
+  const found = new Set();
+  const windows = windowsTarget(platform);
+  if (windows === undefined) return found;
   const clean = stripRustNoise(source);
   const lines = clean.split("\n");
-  const found = new Set();
   for (let i = 0; i < lines.length; i++) {
     const parsed = cfgAttributeAt(lines, i);
     if (!parsed) continue;
     const { attributes, end: attrEnd } = parsed;
-    const excludedOnWindows = attributes.some(cfgFalseOnWindows);
-    if (!excludedOnWindows) {
+    if (!attributes.some((attribute) => cfgFalseOnTarget(attribute, windows))) {
       i = attrEnd;
       continue;
     }
@@ -201,8 +211,7 @@ export function unixGatedInFile(source) {
       lines[j]?.trim() ?? "",
     );
     if (!modMatch) {
-      // A directly gated test function (no enclosing gated module):
-      // `#[cfg(unix)]` above `#[test]` + `fn`, or directly above the fn.
+      // A directly gated test function (cfg above the test attribute).
       // Match only attributes and the declaration of the item immediately
       // after cfg; never scan past an ordinary helper to a later test.
       const rest = lines.slice(j, j + 3).join("\n");
@@ -243,6 +252,10 @@ export function unixGatedInFile(source) {
     i = k;
   }
   return found;
+}
+
+export function unixGatedInFile(source) {
+  return platformGatedInFile(source, "win32");
 }
 
 function escapeRegExp(value) {
@@ -358,6 +371,7 @@ export function verify(
   platform = process.platform,
   unixGated = new Set(),
   rootDir = join(dirname(fileURLToPath(import.meta.url)), ".."),
+  windowsGated = new Set(),
 ) {
   const registered = new Set(
     [...listing.matchAll(/^(.+): test$/gm)].map((m) => m[1].split("::").at(-1)),
@@ -371,12 +385,10 @@ export function verify(
     [...row.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]),
   );
   if (!names.length && !scriptCount) throw new Error("matrix names no tests");
+  const windows = windowsTarget(platform);
+  const unavailable = windows === true ? unixGated : windows === false ? windowsGated : undefined;
   for (const name of names) {
-    // Unix file-semantics guarantees (F06/G02/G06 rows) live in Unix-only
-    // test modules and never register on Windows; every other platform
-    // still demands them, and Windows still demands everything else.
-    if (platform === "win32" && unixGated.has(name)) continue;
-    if (!registered.has(name))
+    if (!registered.has(name) && !unavailable?.has(name))
       throw new Error(`test is not registered in this build: ${name}`);
   }
   return names.length + scriptCount;
@@ -390,12 +402,15 @@ if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
     const [, , matrix, listing, crates] = process.argv;
     const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
     const cratesDir = crates ?? join(dirname(matrix ?? "docs/capability-matrix.md"), "..", "crates");
+    const windows = windowsTarget(process.platform);
+    const unavailable = platformGatedTests(cratesDir, process.platform);
     const references = verify(
       readFileSync(matrix, "utf8"),
       readFileSync(listing, "utf8"),
       process.platform,
-      unixGatedTests(cratesDir),
+      windows === true ? unavailable : undefined,
       repoRoot,
+      windows === false ? unavailable : undefined,
     );
     console.log(`capability matrix mapping passed (${references} references)`);
   }

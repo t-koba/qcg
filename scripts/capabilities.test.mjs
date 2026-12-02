@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import {
   verify,
   verifyObservedMarkers,
+  platformGatedInFile,
+  platformGatedTests,
   unixGatedInFile,
   unixGatedTests,
 } from "./check-capabilities.mjs";
@@ -68,8 +70,7 @@ fn plain_test() {}
     ["brace_in_string", "direct_gated_test", "unix_test"],
   );
 });
-test("win32 scan exempts only cfg predicates false on Windows", () => {
-  const source = `#[cfg(not(unix))]
+const platformSource = `#[cfg(not(unix))]
 mod non_unix {
     #[test]
     fn windows_test() {}
@@ -89,8 +90,57 @@ mod unknown_target {
     #[test]
     fn unknown_test() {}
 }
+#[cfg(test)] #[cfg(windows)]
+#[test]
+fn windows_direct_test() {}
+#[cfg(unix)]
+#[cfg(test)]
+#[tokio::test]
+async fn unix_direct_test() {}
+#[cfg(any(windows, feature = "optional"))]
+#[test]
+fn unknown_windows_test() {}
+#[cfg(not(feature = "optional"))]
+#[test]
+fn unknown_negated_test() {}
 `;
-  assert.deepEqual([...unixGatedInFile(source)], ["unix_only_test"]);
+const unixOnly = ["unix_only_test", "unix_direct_test"];
+const windowsOnly = ["windows_test", "windows_direct_test"];
+
+test("scan exempts direct tests and modules only when cfg is false on the target", () => {
+  assert.deepEqual(platformGatedInFile(platformSource, "win32"), new Set(unixOnly));
+  for (const platform of ["linux", "darwin"])
+    assert.deepEqual(platformGatedInFile(platformSource, platform), new Set(windowsOnly));
+  assert.deepEqual(platformGatedInFile(platformSource, "aix"), new Set());
+});
+
+test("verify requires all claims not proved unavailable on the target", () => {
+  const shared = ["portable_test", "unknown_test", "unknown_windows_test", "unknown_negated_test"];
+  const names = [...unixOnly, ...windowsOnly, ...shared];
+  const matrix = names.map((name) => `| C | guarantee | \`${name}\` |`).join("\n");
+  const unixGated = platformGatedInFile(platformSource, "win32");
+  const windowsGated = platformGatedInFile(platformSource, "linux");
+  const verifyListing = (platform, listed) => verify(
+    matrix,
+    listed.map((name) => `module::${name}: test`).join("\n"),
+    platform,
+    unixGated,
+    undefined,
+    windowsGated,
+  );
+  for (const [platform, required] of [
+    ["win32", [...windowsOnly, ...shared]],
+    ["linux", [...unixOnly, ...shared]],
+    ["darwin", [...unixOnly, ...shared]],
+    ["aix", names],
+  ]) {
+    assert.equal(verifyListing(platform, required), names.length);
+    for (const missing of required)
+      assert.throws(
+        () => verifyListing(platform, required.filter((name) => name !== missing)),
+        new RegExp(`test is not registered in this build: ${missing}$`),
+      );
+  }
 });
 test("win32 scan binds a direct cfg only to its annotated test item", () => {
   const source = `#[cfg(unix)]
@@ -227,7 +277,7 @@ mod local { #[test] fn local_test() {} } #[test] fn portable_test() {}
   );
 });
 
-test("live tree exposes every unix-only matrix claim to the gate", () => {
+test("live tree exposes platform-gated matrix claims to the gate", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "crates");
   const gated = unixGatedTests(root);
   assert.ok(
@@ -246,6 +296,9 @@ test("live tree exposes every unix-only matrix claim to the gate", () => {
     "g06_rejected_patch_leaves_content_and_mode_untouched",
   ])
     assert.ok(gated.has(name), `${name} must be unix-gated`);
+  const windowsTest = "windows_workspace_evidence_refuses_replaced_parent_even_with_matching_bytes";
+  assert.ok(!gated.has(windowsTest), `${windowsTest} must remain required on Windows`);
+  assert.ok(platformGatedTests(root, "linux").has(windowsTest), `${windowsTest} must be Windows-only`);
 });
 
 const pythonPath = "scripts/sdk-behavior/test_sse_behavior.py";
