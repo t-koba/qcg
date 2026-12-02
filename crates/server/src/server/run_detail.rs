@@ -2360,8 +2360,10 @@ timeout_seconds = 3
             "#,
         );
         let mut previous = "write_answer".to_string();
-        // `write_answer` plus one step per channel slot guarantees overflow.
-        for index in 0..policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY {
+        // Each successful write emits `step_started` and `step_finished`;
+        // half the channel capacity in additional writes guarantees overflow
+        // while keeping this durable fixture small on slower filesystems.
+        for index in 0..policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY / 2 {
             let id = format!("write_{index:02}");
             contract.push_str(&format!(
                 r#"
