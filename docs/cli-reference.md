@@ -204,9 +204,11 @@ JSON event output go to stdout.
   comparison never implies that an external effect stopped. It compares what
   was recorded, not unobserved execution behavior.
   Observations show only safe event metadata. For a differing observation,
-  `payload_changed` is `true` in JSON only if both sides have a comparable
-  payload and those payloads differ; text reports `Payload changed (values
-  redacted)` in that case. Neither format prints payload fingerprints or raw
+  `payload_changed` is `true` in JSON only if both sides have the same event
+  kind, comparable payloads, and those payloads differ; lifecycle-kind changes
+  remain visible as metadata but do not claim a payload change. Text reports
+  `Payload changed (values redacted)` in that case. Neither format prints
+  payload fingerprints or raw
   inputs, outputs, answers, errors, or tool payloads. Timing and cost fields
   are ignored. JSON includes `reference` and `candidate` run IDs, statuses,
   and `unresolved_effect` flags, `comparable`, `reasons`, `first_divergence`

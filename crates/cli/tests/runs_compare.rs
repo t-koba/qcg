@@ -284,6 +284,49 @@ fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
 }
 
 #[test]
+fn lifecycle_kind_divergence_does_not_claim_payload_change() {
+    let runs = Runs::new();
+    runs.seed(
+        REFERENCE,
+        identity(),
+        &[started("write", 1)],
+        Some("success"),
+    );
+    runs.seed(
+        CANDIDATE,
+        identity(),
+        &[finished("write", OUTPUT)],
+        Some("success"),
+    );
+
+    for (output, cohort) in [
+        (runs.compare(CANDIDATE, true), false),
+        (runs.compare_set(&[CANDIDATE], true), true),
+    ] {
+        let stdout = safe_report(output);
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        let row = if cohort {
+            &report["candidates"][0]
+        } else {
+            &report
+        };
+        let first = &row["first_divergence"];
+        assert_eq!(row["comparable"], true);
+        assert_eq!(first["node"], "write");
+        assert_eq!(first["observation"], 1);
+        assert_eq!(first["payload_changed"], false);
+        assert_eq!(first["reference"]["kind"], "step_started");
+        assert_eq!(first["candidate"]["kind"], "step_finished");
+    }
+    for output in [
+        runs.compare(CANDIDATE, false),
+        runs.compare_set(&[CANDIDATE], false),
+    ] {
+        assert!(!safe_report(output).contains("Payload changed"));
+    }
+}
+
+#[test]
 fn reports_no_payload_change_when_payloads_match_or_one_is_absent() {
     let runs = Runs::new();
     runs.seed(

@@ -753,13 +753,18 @@ fn first_node_divergence<'a>(
                 .unwrap_or(u64::MAX);
             let key = (seq, node, index);
             if first.as_ref().is_none_or(|(earliest, _)| key < *earliest) {
-                let payload_changed = matches!(
-                    (
-                        before.and_then(|o| o.payload_fingerprint.as_ref()),
-                        after.and_then(|o| o.payload_fingerprint.as_ref()),
-                    ),
-                    (Some(a), Some(b)) if a != b
-                );
+                let payload_changed = match (before, after) {
+                    (Some(before), Some(after)) if before.metadata.kind == after.metadata.kind => {
+                        matches!(
+                            (
+                                before.payload_fingerprint.as_ref(),
+                                after.payload_fingerprint.as_ref(),
+                            ),
+                            (Some(a), Some(b)) if a != b
+                        )
+                    }
+                    _ => false,
+                };
                 first = Some((
                     key,
                     Divergence::NodeObservation {
