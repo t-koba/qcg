@@ -166,6 +166,11 @@ class QcgClient:
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = dict(extra or {})
         if self.token:
+            headers = {
+                key: value
+                for key, value in headers.items()
+                if key.lower() != "authorization"
+            }
             headers["authorization"] = f"Bearer {self.token}"
         return headers
 

@@ -430,6 +430,43 @@ function redirectResponse(location) {
   check("G07-05 headers preserved", requests[0].probe === "kept", JSON.stringify(requests[0]));
 }
 
+// G08: a configured bearer token replaces every case variant of per-operation
+// Authorization, while a custom Authorization header remains usable without it.
+{
+  const seen = [];
+  const mock = async (_url, init) => {
+    seen.push(new Headers(init.headers).get("authorization"));
+    return new Response("{}", { status: 201 });
+  };
+  const headers = [
+    { authorization: "Bearer lower" },
+    { Authorization: "Bearer upper" },
+    { authorization: "Bearer lower", Authorization: "Bearer upper" },
+    { Authorization: "Bearer upper", authorization: "Bearer lower" },
+  ];
+  for (const extra of headers) {
+    const client = new QcgClient({ baseUrl: "http://sdk.test", token: "configured", fetch: mock });
+    await client.startRun({}, { headers: extra });
+  }
+  check(
+    "G08-01 configured token wins case-insensitively",
+    seen.length === headers.length && seen.every((value) => value === "Bearer configured"),
+    JSON.stringify(seen),
+  );
+}
+{
+  let auth;
+  const client = new QcgClient({
+    baseUrl: "http://sdk.test",
+    fetch: async (_url, init) => {
+      auth = new Headers(init.headers).get("authorization");
+      return new Response("{}", { status: 201 });
+    },
+  });
+  await client.startRun({}, { headers: { Authorization: "Bearer custom" } });
+  check("G08-02 custom authorization without configured token", auth === "Bearer custom", String(auth));
+}
+
 // G07-04: typed response readers over mocked fetch.
 {
   const mock = async (url) => {

@@ -401,11 +401,10 @@ export class QcgClient {
     return \`\${this.baseUrl}\${path}\${suffix}\`;
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
-    return {
-      ...(this.token ? { authorization: \`Bearer \${this.token}\` } : {}),
-      ...extra,
-    };
+  private headers(extra?: Record<string, string>): Headers {
+    const headers = new Headers(extra);
+    if (this.token) headers.set("authorization", \`Bearer \${this.token}\`);
+    return headers;
   }
 
   private withIdempotency(
@@ -804,6 +803,11 @@ class QcgClient:
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = dict(extra or {})
         if self.token:
+            headers = {
+                key: value
+                for key, value in headers.items()
+                if key.lower() != "authorization"
+            }
             headers["authorization"] = f"Bearer {self.token}"
         return headers
 
@@ -1074,7 +1078,9 @@ typechecking (using the existing frontend TypeScript compiler), and
 \`scripts/check-sdk-behavior.sh\` proves runtime behavior (SSE delivery and
 framing, redirect bounds, typed readers, HTTP problem errors). Both clients
 send the bearer token only as an Authorization header and never place it
-in a URL.
+in a URL. When configured, the bearer token takes precedence over a
+per-operation \`Authorization\` header, case-insensitively. Without a configured
+token, callers may provide their own \`Authorization\` header.
 Authenticated redirects strip the bearer cross-origin and on TLS
 downgrades; path wildcards encode segment by segment.
 

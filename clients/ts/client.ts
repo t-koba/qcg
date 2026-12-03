@@ -77,11 +77,10 @@ export class QcgClient {
     return `${this.baseUrl}${path}${suffix}`;
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
-    return {
-      ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
-      ...extra,
-    };
+  private headers(extra?: Record<string, string>): Headers {
+    const headers = new Headers(extra);
+    if (this.token) headers.set("authorization", `Bearer ${this.token}`);
+    return headers;
   }
 
   private withIdempotency(

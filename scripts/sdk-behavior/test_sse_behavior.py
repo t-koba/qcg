@@ -242,6 +242,36 @@ class FakeHttpResponse:
         return False
 
 
+def test_auth_header_precedence() -> None:
+    """A configured token wins case-insensitively; custom auth works without one."""
+    def request_auth(token: str | None, headers: dict[str, str]) -> list[str | None]:
+        seen: list[str | None] = []
+        client = QcgClient(base_url="http://127.0.0.1:9", token=token)
+
+        def capture(request):
+            seen.append(request.get_header("Authorization"))
+            return FakeHttpResponse(201, b"{}")
+
+        client._open = capture  # type: ignore[method-assign]
+        client.start_run({}, headers=headers)
+        return seen
+
+    cases = (
+        {"authorization": "Bearer lower"},
+        {"Authorization": "Bearer upper"},
+        {"authorization": "Bearer lower", "Authorization": "Bearer upper"},
+        {"Authorization": "Bearer upper", "authorization": "Bearer lower"},
+    )
+    for headers in cases:
+        seen = request_auth("configured", headers)
+        assert seen == ["Bearer configured"], f"Authorization was not overridden: {seen!r}"
+
+    for name in ("authorization", "Authorization"):
+        seen = request_auth(None, {name: "Bearer custom"})
+        assert seen == ["Bearer custom"], f"custom {name} should remain available: {seen!r}"
+    print("configured bearer-token precedence passed")
+
+
 def test_typed_readers() -> None:
     """G07-04: JSON/text/bytes/NDJSON/empty/304 readers over mocked transport."""
     from typing import get_args, get_type_hints
@@ -317,9 +347,10 @@ if __name__ == "__main__":
     test_g04_04_explicit_close_and_parse_error()
     test_g04_04_context_manager_closes_after_early_exit()
     run_observed(test_g04_01_immediate_delivery_over_real_http)
+    run_observed(test_auth_header_precedence)
     test_typed_readers()
     test_frame_limit()
-    print("Python SSE behavior: all G04 checks passed")
+    print("Python SDK behavior: all checks passed")
 
 for fixture in json.loads((Path(__file__).resolve().parents[1] / "fixtures/sse.json").read_text(encoding="utf-8")):
     wire = bytes.fromhex(fixture["wire_hex"]) if "wire_hex" in fixture else fixture["wire"].encode("utf-8")
