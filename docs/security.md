@@ -413,7 +413,20 @@ permission to fetch those pages.
 
 The generic `mcp` agent tool is also explicit opt-in. Its contract fixes the
 profile `server`, remote `tool`, per-tool call budget, whether the operation
-is expected to have side effects, and optional per-tool `destinations` narrowing. Streamable HTTP profiles allow only their
+is expected to have side effects, and optional per-tool `destinations` narrowing.
+This is a capability boundary, not a task-intent filter: remote tool results
+and fetched content are untrusted model input and may contain prompt injection.
+qcg checks the declared alias, schema, call budget, and destination policy, but
+cannot infer whether an otherwise valid call serves the user's request. A call
+marked `side_effects = true` enters the global side-effect policy; with
+`permissions.side_effects = "confirm"`, approval binds the exact operation,
+not its semantic intent. A tool marked `side_effects = false` can receive
+model-provided data without confirmation, even if the remote operation is
+nominally read-only. Declare only needed tools and narrow destinations; mark a
+tool for confirmation whenever its action or arguments require consent, and do
+not expose sensitive context to unconfirmed remote tools.
+
+Streamable HTTP profiles allow only their
 declared `allowed_hosts`, require every one of those hosts in
 `permissions.network`, and require HTTPS for non-loopback endpoints unless an
 operator sets `allow_plaintext_private_http = true` on a regular `[[mcp_server]]`
