@@ -3,8 +3,8 @@
 #![cfg(feature = "mcp-test-server")]
 
 use mcp::{
-    McpAccess, McpAuth, McpCallOutcome, McpError, McpLifecycle, McpRuntime, McpServerSpec,
-    McpSession, McpTaskHandle, McpTransport, OAuthCredentialStore,
+    McpAccess, McpAuth, McpCallInput, McpCallOutcome, McpError, McpLifecycle, McpRuntime,
+    McpServerSpec, McpSession, McpTaskHandle, McpTransport, OAuthCredentialStore,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
@@ -182,7 +182,7 @@ async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
         .await
         .unwrap();
     let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input("elicit", json!({}), None, None, None, None)
+        .call_tool_with_input("elicit", json!({}), McpCallInput::default())
         .await
         .unwrap()
     else {
@@ -194,13 +194,14 @@ async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
         .call_tool_with_input(
             "elicit",
             json!({}),
-            Some(BTreeMap::from([(
-                "profile".into(),
-                json!({"action":"accept","content":{"name":"Ada"}}),
-            )])),
-            required.request_state,
-            None,
-            None,
+            McpCallInput {
+                input_responses: Some(BTreeMap::from([(
+                    "profile".into(),
+                    json!({"action":"accept","content":{"name":"Ada"}}),
+                )])),
+                request_state: required.request_state,
+                ..Default::default()
+            },
         )
         .await
         .unwrap()
@@ -894,6 +895,8 @@ async fn streamable_http_task_poll_honors_cancellation_near_deadline() {
 enum TaskMode {
     Completes,
     RequiresInput,
+    EmptyInput,
+    InterruptedInput,
     ChangesUrl,
     ChangesForm,
     Expired,
@@ -1022,7 +1025,13 @@ impl ServerHandler for ResumableTaskServer {
             TaskMode::ChangesUrl | TaskMode::ChangesForm => TaskPayload::InputRequired {
                 input_requests: changed_task_inputs(self.mode, !first_get),
             },
-            TaskMode::RequiresInput if !update_visible => TaskPayload::InputRequired {
+            TaskMode::EmptyInput => TaskPayload::InputRequired {
+                input_requests: BTreeMap::new(),
+            },
+            TaskMode::InterruptedInput if *events == ["call", "get", "get"] => TaskPayload::InputRequired {
+                input_requests: BTreeMap::new(),
+            },
+            TaskMode::RequiresInput | TaskMode::InterruptedInput if !update_visible => TaskPayload::InputRequired {
                 input_requests: BTreeMap::from([(
                     "profile".into(),
                     InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
@@ -1084,9 +1093,12 @@ impl TaskFixture {
                 .await
                 .unwrap();
         });
+        let mut profile = spec("tasks", &format!("http://{address}/mcp"));
+        if matches!(mode, TaskMode::EmptyInput) {
+            profile.timeout_seconds = 1;
+        }
         Self {
-            runtime: McpRuntime::from_specs(vec![spec("tasks", &format!("http://{address}/mcp"))])
-                .unwrap(),
+            runtime: McpRuntime::from_specs(vec![profile]).unwrap(),
             access: McpAccess {
                 network_hosts: BTreeSet::from(["127.0.0.1".into()]),
                 commands: vec![],
@@ -1120,7 +1132,7 @@ impl Drop for TaskFixture {
 async fn start_remote_task(session: &McpSession) -> McpTaskHandle {
     assert_eq!(session.supports_tasks(), Some(true));
     let McpCallOutcome::TaskStarted(handle) = session
-        .call_tool_with_input("task", json!({}), None, None, None, None)
+        .call_tool_with_input("task", json!({}), McpCallInput::default())
         .await
         .unwrap()
     else {
@@ -1141,7 +1153,14 @@ async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
     let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
     let session = fixture.connect().await;
     let McpCallOutcome::Complete(result) = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
     else {
@@ -1157,7 +1176,14 @@ async fn streamable_http_task_rejects_a_repointed_profile_before_polling() {
     let session = original.connect().await;
     let handle = start_remote_task(&session).await;
     let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
     else {
@@ -1175,10 +1201,12 @@ async fn streamable_http_task_rejects_a_repointed_profile_before_polling() {
         .call_tool_with_input(
             "task",
             json!({}),
-            Some(BTreeMap::from([("profile".into(), task_answer())])),
-            None,
-            Some(&handle),
-            Some(&required.input_requests),
+            McpCallInput {
+                input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
+                task: Some(&handle),
+                task_input_requests: Some(&required.input_requests),
+                ..Default::default()
+            },
         )
         .await;
     replacement.assert_events(&[]);
@@ -1193,7 +1221,7 @@ async fn streamable_http_unadvertised_task_fails_without_polling_or_replay() {
     let fixture = TaskFixture::start(TaskMode::Unadvertised).await;
     let session = fixture.connect().await;
     let error = session
-        .call_tool_with_input("task", json!({}), None, None, None, None)
+        .call_tool_with_input("task", json!({}), McpCallInput::default())
         .await
         .unwrap_err();
     assert!(matches!(error, McpError::TaskUnrecoverable));
@@ -1214,7 +1242,14 @@ async fn streamable_http_task_rejects_empty_and_unbound_resumed_handles_without_
     for value in [empty, unbound] {
         let handle = serde_json::from_value(value).unwrap();
         let result = session
-            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+            )
             .await;
         fixture.assert_events(&["call"]);
         assert!(matches!(result, Err(McpError::TaskUnrecoverable)));
@@ -1227,7 +1262,14 @@ async fn streamable_http_task_failure_does_not_expose_private_remote_details() {
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
     let error = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .expect_err("failed task must be reported");
     assert!(matches!(error, McpError::TaskFailed));
@@ -1243,7 +1285,14 @@ async fn streamable_http_completed_task_error_details_stay_private() {
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
     let error = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .expect_err("tool errors inside a completed task remain private");
     assert!(matches!(error, McpError::TaskFailed));
@@ -1258,7 +1307,14 @@ async fn streamable_http_task_rejects_its_private_handle_in_tool_output() {
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
     let error = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("private handle"));
@@ -1272,7 +1328,14 @@ async fn streamable_http_task_resumes_input_through_update() {
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
     let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
     else {
@@ -1288,10 +1351,12 @@ async fn streamable_http_task_resumes_input_through_update() {
             .call_tool_with_input(
                 "task",
                 json!({}),
-                Some(responses),
-                None,
-                Some(&handle),
-                Some(&required.input_requests),
+                McpCallInput {
+                    input_responses: Some(responses),
+                    task: Some(&handle),
+                    task_input_requests: Some(&required.input_requests),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap(),
@@ -1301,13 +1366,100 @@ async fn streamable_http_task_resumes_input_through_update() {
 }
 
 #[tokio::test]
+async fn streamable_http_task_empty_input_surfaces_for_consent_and_otherwise_times_out() {
+    let fixture = TaskFixture::start(TaskMode::EmptyInput).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let McpCallOutcome::InputRequired(required) = session
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the caller still needs to surface URL consent");
+    };
+    assert!(required.input_requests.is_empty());
+    fixture.assert_events(&["call", "get"]);
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        session.call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                poll_empty_task_input: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the configured MCP timeout must bound task polling");
+    assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+}
+
+#[tokio::test]
+async fn streamable_http_task_empty_input_does_not_reuse_a_stale_answer() {
+    let fixture = TaskFixture::start(TaskMode::InterruptedInput).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let McpCallOutcome::InputRequired(original) = session
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                poll_empty_task_input: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("task must request input");
+    };
+    let McpCallOutcome::InputRequired(current) = session
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
+                task: Some(&handle),
+                task_input_requests: Some(&original.input_requests),
+                poll_empty_task_input: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the request must be shown again after the empty status");
+    };
+    assert_eq!(current.input_requests, original.input_requests);
+    fixture.assert_events(&["call", "get", "get", "get"]);
+}
+
+#[tokio::test]
 async fn streamable_http_task_update_refuses_changed_same_id_requests() {
     for mode in [TaskMode::ChangesUrl, TaskMode::ChangesForm] {
         let fixture = TaskFixture::start(mode).await;
         let session = fixture.connect().await;
         let handle = start_remote_task(&session).await;
         let McpCallOutcome::InputRequired(original) = session
-            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
         else {
@@ -1329,10 +1481,13 @@ async fn streamable_http_task_update_refuses_changed_same_id_requests() {
             .call_tool_with_input(
                 "task",
                 json!({}),
-                Some(BTreeMap::from([("approval".into(), response)])),
-                None,
-                Some(&handle),
-                Some(&original.input_requests),
+                McpCallInput {
+                    input_responses: Some(BTreeMap::from([("approval".into(), response)])),
+                    task: Some(&handle),
+                    task_input_requests: Some(&original.input_requests),
+                    poll_empty_task_input: true,
+                    ..Default::default()
+                },
             )
             .await
             .unwrap()
@@ -1362,7 +1517,14 @@ async fn streamable_http_task_update_refuses_missing_request_binding() {
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
     let McpCallOutcome::InputRequired(original) = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap()
     else {
@@ -1372,10 +1534,11 @@ async fn streamable_http_task_update_refuses_missing_request_binding() {
         .call_tool_with_input(
             "task",
             json!({}),
-            Some(BTreeMap::from([("profile".into(), task_answer())])),
-            None,
-            Some(&handle),
-            None,
+            McpCallInput {
+                input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
+                task: Some(&handle),
+                ..Default::default()
+            },
         )
         .await
         .unwrap()
@@ -1397,10 +1560,11 @@ async fn streamable_http_task_expiry_does_not_restart_or_update() {
             .call_tool_with_input(
                 "task",
                 json!({}),
-                Some(responses),
-                None,
-                Some(&handle),
-                None
+                McpCallInput {
+                    input_responses: Some(responses),
+                    task: Some(&handle),
+                    ..Default::default()
+                },
             )
             .await
             .is_err()

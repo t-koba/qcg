@@ -3,8 +3,8 @@ use contract::{CommandIsolation, NodeDef, ToolDecl};
 use engine::{McpResumeInput, StepContext, StepError};
 use llm::{LlmRuntime, ToolSpec};
 use mcp::{
-    McpAccess, McpCallOutcome, McpCommandAccess, McpCommandIsolation, McpContainerRuntime,
-    McpError, McpSession, McpTaskHandle,
+    McpAccess, McpCallInput, McpCallOutcome, McpCommandAccess, McpCommandIsolation,
+    McpContainerRuntime, McpError, McpSession, McpTaskHandle,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -788,10 +788,13 @@ impl McpAgentTools {
             result = entry.session.call_tool_with_input(
                 &tool.remote_name,
                 args,
-                resume.input_responses.take(),
-                resume.request_state.take(),
-                resume.task.as_ref(),
-                resume.task_input_requests.as_ref(),
+                McpCallInput {
+                    input_responses: resume.input_responses.take(),
+                    request_state: resume.request_state.take(),
+                    task: resume.task.as_ref(),
+                    task_input_requests: resume.task_input_requests.as_ref(),
+                    poll_empty_task_input: !resume.url_consent,
+                },
             ) => result,
         };
         let private = !resume.private_urls.is_empty();

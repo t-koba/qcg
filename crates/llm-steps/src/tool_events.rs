@@ -449,25 +449,10 @@ pub(crate) async fn execute_mcp_tool(
             }
             McpCallOutcome::InputRequired(required) => {
                 rounds += 1;
-                if required.input_requests.is_empty() && !resume.url_consent {
-                    if resume.task.is_some() {
-                        let input_requests = BTreeMap::new();
-                        if ctx
-                            .run
-                            .store_pending_mcp_task_input(
-                                ctx.journal,
-                                node,
-                                &binding,
-                                &args,
-                                input_requests.clone(),
-                                None,
-                            )
-                            .is_err()
-                        {
-                            return Err(fail_task());
-                        }
-                        resume.task_input_requests = Some(input_requests);
-                    }
+                if resume.task.is_none()
+                    && required.input_requests.is_empty()
+                    && !resume.url_consent
+                {
                     resume.request_state = required.request_state;
                     tokio::task::yield_now().await;
                     continue;

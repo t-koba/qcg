@@ -28,6 +28,8 @@ fn task(status: TaskStatus) -> Task {
     .with_poll_interval_ms(1)
 }
 
+const EMPTY_TASK_POLLS: usize = 10;
+
 const NO_STATE_URL: &str = "https://example.test/external?step=synthetic-agent-no-state";
 
 #[derive(Clone)]
@@ -272,10 +274,11 @@ impl ServerHandler for CountingTool {
                 TaskPayload::Working,
             )));
         }
-        let first_empty = empty_input && !events.contains(&"get-empty");
+        let pending_empty = empty_input
+            && events.iter().filter(|&&event| event == "get-empty").count() < EMPTY_TASK_POLLS;
         let complete = empty_input || events.contains(&"update") || pre_input_restart;
-        events.push(if first_empty { "get-empty" } else { "get" });
-        let payload = if first_empty {
+        events.push(if pending_empty { "get-empty" } else { "get" });
+        let payload = if pending_empty {
             TaskPayload::InputRequired {
                 input_requests: BTreeMap::new(),
             }
@@ -2553,10 +2556,10 @@ async fn agent_session_bound_task(empty_input: bool) {
             panic!("must complete the live task without asking for user input");
         };
         assert_eq!(value, json!({"done": true}));
-        assert_eq!(
-            *mock.task_events.lock().unwrap(),
-            ["call", "get-empty", "get"]
-        );
+        let mut expected = vec!["call"];
+        expected.extend(["get-empty"; EMPTY_TASK_POLLS]);
+        expected.push("get");
+        assert_eq!(*mock.task_events.lock().unwrap(), expected);
     } else {
         assert!(matches!(
             result,

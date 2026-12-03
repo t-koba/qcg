@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use mcp::{
-    McpAccess, McpCallOutcome, McpError, McpRuntime, McpSession, McpTool, shipped_public_profiles,
+    McpAccess, McpCallInput, McpCallOutcome, McpError, McpRuntime, McpSession, McpTool,
+    shipped_public_profiles,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -186,7 +187,7 @@ async fn call(
     stage: &'static str,
 ) -> Check<Value> {
     let result = match session
-        .call_tool_with_input(&tool.name, args, None, None, None, None)
+        .call_tool_with_input(&tool.name, args, McpCallInput::default())
         .await
         .map_err(|error| classify_call_error(error, stage))?
     {

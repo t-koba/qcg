@@ -6,7 +6,7 @@ use engine::{
     McpElicitation, McpResumeInput, McpTaskBinding, PendingMcpTask, ResultExt, RunContext,
     StepContext, StepError, tool_call_sources,
 };
-use mcp::{McpCallOutcome, McpError, McpInputRequired, McpSession};
+use mcp::{McpCallInput, McpCallOutcome, McpError, McpInputRequired, McpSession};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -182,10 +182,13 @@ pub(crate) async fn execute_direct_mcp_call(
                 session.call_tool_with_input(
                     tool_name,
                     arguments.clone(),
-                    resume.input_responses.take(),
-                    resume.request_state.take(),
-                    resume.task.as_ref(),
-                    resume.task_input_requests.as_ref(),
+                    McpCallInput {
+                        input_responses: resume.input_responses.take(),
+                        request_state: resume.request_state.take(),
+                        task: resume.task.as_ref(),
+                        task_input_requests: resume.task_input_requests.as_ref(),
+                        poll_empty_task_input: !resume.url_consent,
+                    },
                 ),
             ) => outcome,
         };
@@ -349,25 +352,10 @@ pub(crate) async fn execute_direct_mcp_call(
                 if resume.check_task_privacy(&node.id, &required).is_err() {
                     return Err(fail_task());
                 }
-                if required.input_requests.is_empty() && !resume.url_consent {
-                    if resume.task.is_some() {
-                        let input_requests = BTreeMap::new();
-                        if ctx
-                            .run
-                            .store_pending_mcp_task_input(
-                                ctx.journal,
-                                node,
-                                &binding,
-                                &arguments,
-                                input_requests.clone(),
-                                None,
-                            )
-                            .is_err()
-                        {
-                            return Err(fail_task());
-                        }
-                        resume.task_input_requests = Some(input_requests);
-                    }
+                if resume.task.is_none()
+                    && required.input_requests.is_empty()
+                    && !resume.url_consent
+                {
                     resume.request_state = required.request_state;
                     continue;
                 }

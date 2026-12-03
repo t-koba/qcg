@@ -34,6 +34,8 @@ fn task(status: TaskStatus) -> Task {
     .with_poll_interval_ms(1)
 }
 
+const EMPTY_TASK_POLLS: usize = 10;
+
 const NO_STATE_URL: &str = "HTTPS://EXAMPLE.TEST/external?step=synthetic-direct-no-state";
 
 #[derive(Clone)]
@@ -254,9 +256,10 @@ impl ServerHandler for CountingTool {
         assert_eq!(request.task_id, PRIVATE_TASK);
         let empty_input = self.hits.lock().unwrap().last().unwrap()["empty_input"] == true;
         let mut events = self.task_events.lock().unwrap();
-        let first_empty = empty_input && !events.contains(&"get-empty");
-        events.push(if first_empty { "get-empty" } else { "get" });
-        let payload = if first_empty {
+        let pending_empty = empty_input
+            && events.iter().filter(|&&event| event == "get-empty").count() < EMPTY_TASK_POLLS;
+        events.push(if pending_empty { "get-empty" } else { "get" });
+        let payload = if pending_empty {
             TaskPayload::InputRequired {
                 input_requests: BTreeMap::new(),
             }
@@ -1732,7 +1735,9 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
             panic!("must complete the live task without asking for user input");
         };
         assert_eq!(value["result"]["structuredContent"], json!({"done": true}));
-        assert_eq!(*mock.task_events.lock().unwrap(), ["get-empty", "get"]);
+        let mut expected = vec!["get-empty"; EMPTY_TASK_POLLS];
+        expected.push("get");
+        assert_eq!(*mock.task_events.lock().unwrap(), expected);
     } else {
         assert!(matches!(
             outcome,

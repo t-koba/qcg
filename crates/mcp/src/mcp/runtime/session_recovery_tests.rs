@@ -1,6 +1,7 @@
 use super::super::error::McpCallOutcome;
 use super::super::oauth_transport::OAuthTransportClient;
 use super::*;
+use crate::McpCallInput;
 use axum::response::IntoResponse;
 use axum::{
     Json, Router,
@@ -372,10 +373,12 @@ async fn oauth_update_and_cancel_404s_are_not_retried() {
         .call_tool_with_input(
             "start_task",
             json!({}),
-            Some(responses.clone()),
-            None,
-            Some(&handle),
-            Some(&required.input_requests),
+            McpCallInput {
+                input_responses: Some(responses.clone()),
+                task: Some(&handle),
+                task_input_requests: Some(&required.input_requests),
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -514,7 +517,7 @@ async fn start_task(session: &McpSession) -> McpTaskHandle {
 
 async fn start_task_with_args(session: &McpSession, arguments: Value) -> McpTaskHandle {
     let McpCallOutcome::TaskStarted(handle) = session
-        .call_tool_with_input("start_task", arguments, None, None, None, None)
+        .call_tool_with_input("start_task", arguments, McpCallInput::default())
         .await
         .unwrap()
     else {
@@ -528,6 +531,13 @@ async fn resume_task(
     handle: &McpTaskHandle,
 ) -> Result<McpCallOutcome, McpError> {
     session
-        .call_tool_with_input("start_task", json!({}), None, None, Some(handle), None)
+        .call_tool_with_input(
+            "start_task",
+            json!({}),
+            McpCallInput {
+                task: Some(handle),
+                ..Default::default()
+            },
+        )
         .await
 }

@@ -276,17 +276,7 @@ impl McpSession {
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
         match self
-            .call_tool_inner(
-                name,
-                arguments,
-                ToolCallInput {
-                    input_responses: None,
-                    request_state: None,
-                    task: None,
-                    task_input_requests: None,
-                },
-                true,
-            )
+            .call_tool_inner(name, arguments, McpCallInput::default(), true)
             .await?
         {
             McpCallOutcome::Complete(value) => Ok(value),
@@ -309,37 +299,24 @@ impl McpSession {
         &self,
         name: &str,
         arguments: Value,
-        input_responses: Option<InputResponses>,
-        request_state: Option<String>,
-        task: Option<&McpTaskHandle>,
-        task_input_requests: Option<&BTreeMap<String, Value>>,
+        input: McpCallInput<'_>,
     ) -> Result<McpCallOutcome, McpError> {
-        self.call_tool_inner(
-            name,
-            arguments,
-            ToolCallInput {
-                input_responses,
-                request_state,
-                task,
-                task_input_requests,
-            },
-            false,
-        )
-        .await
+        self.call_tool_inner(name, arguments, input, false).await
     }
 
     async fn call_tool_inner(
         &self,
         name: &str,
         arguments: Value,
-        input: ToolCallInput<'_>,
+        input: McpCallInput<'_>,
         drive_task: bool,
     ) -> Result<McpCallOutcome, McpError> {
-        let ToolCallInput {
+        let McpCallInput {
             input_responses,
             request_state,
             task,
             task_input_requests,
+            poll_empty_task_input,
         } = input;
         if let Some(handle) = task
             && (handle.task_id().is_empty()
@@ -354,7 +331,12 @@ impl McpSession {
             if let Some(handle) = task {
                 self.check_tool_response(handle, "task handle", &sensitive_values)?;
                 return self
-                    .poll_task(handle, input_responses, task_input_requests)
+                    .poll_task(
+                        handle,
+                        input_responses,
+                        task_input_requests,
+                        poll_empty_task_input,
+                    )
                     .await;
             }
             let arguments = arguments.as_object().cloned().ok_or_else(|| {
@@ -380,7 +362,7 @@ impl McpSession {
                             self.best_effort_cancel_task(&handle);
                             return Err(McpError::TaskUnrecoverable);
                         }
-                        let result = self.poll_task(&handle, None, None).await?;
+                        let result = self.poll_task(&handle, None, None, false).await?;
                         if matches!(result, ToolCallResult::InputRequired(_)) {
                             self.best_effort_cancel_task(&handle);
                         }
@@ -533,6 +515,7 @@ impl McpSession {
         handle: &McpTaskHandle,
         mut input_responses: Option<InputResponses>,
         expected_input_requests: Option<&BTreeMap<String, Value>>,
+        poll_empty_task_input: bool,
     ) -> Result<ToolCallResult, McpError> {
         let peer = self.client.as_ref().expect("active MCP client").peer();
         let task_id = handle.task_id();
@@ -593,6 +576,12 @@ impl McpSession {
                             "input request",
                             &current_sensitive_values,
                         )?;
+                        if poll_empty_task_input && input.input_requests.is_empty() {
+                            // The old request is no longer current. Never apply its
+                            // answer if the server asks the same question again.
+                            input_responses = None;
+                            continue;
+                        }
                         if input_responses.is_some()
                             && expected_input_requests != Some(&input.input_requests)
                         {
@@ -855,11 +844,16 @@ fn sanitize_task_error(error: McpError, task_id: &str) -> McpError {
     }
 }
 
-struct ToolCallInput<'a> {
-    input_responses: Option<InputResponses>,
-    request_state: Option<String>,
-    task: Option<&'a McpTaskHandle>,
-    task_input_requests: Option<&'a BTreeMap<String, Value>>,
+/// Continuation state for a resumable MCP tool call.
+#[derive(Default)]
+pub struct McpCallInput<'a> {
+    pub input_responses: Option<InputResponses>,
+    pub request_state: Option<String>,
+    pub task: Option<&'a McpTaskHandle>,
+    pub task_input_requests: Option<&'a BTreeMap<String, Value>>,
+    /// Continue polling on empty task input within the call timeout. Enable
+    /// only when the caller does not need to surface URL-consent retries.
+    pub poll_empty_task_input: bool,
 }
 
 enum ToolCallResult {
@@ -1072,7 +1066,7 @@ mod tests {
         let (issuer, issuer_peer) = connect_task_stdio(profile.clone()).await;
         let (other, other_peer) = connect_task_stdio(profile).await;
         let McpCallOutcome::TaskStarted(handle) = issuer
-            .call_tool_with_input("task", json!({}), None, None, None, None)
+            .call_tool_with_input("task", json!({}), McpCallInput::default())
             .await
             .unwrap()
         else {
@@ -1085,7 +1079,14 @@ mod tests {
         );
         let unbound = serde_json::from_value(serialized).unwrap();
         let McpCallOutcome::InputRequired(required) = issuer
-            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
         else {
@@ -1101,10 +1102,12 @@ mod tests {
                     .call_tool_with_input(
                         "task",
                         json!({}),
-                        Some(responses.clone()),
-                        None,
-                        Some(handle),
-                        Some(&required.input_requests),
+                        McpCallInput {
+                            input_responses: Some(responses.clone()),
+                            task: Some(handle),
+                            task_input_requests: Some(&required.input_requests),
+                            ..Default::default()
+                        },
                     )
                     .await,
                 Err(McpError::TaskUnrecoverable)
@@ -1114,10 +1117,12 @@ mod tests {
             .call_tool_with_input(
                 "task",
                 json!({}),
-                Some(responses),
-                None,
-                Some(&handle.clone()),
-                Some(&required.input_requests),
+                McpCallInput {
+                    input_responses: Some(responses),
+                    task: Some(&handle.clone()),
+                    task_input_requests: Some(&required.input_requests),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap()
