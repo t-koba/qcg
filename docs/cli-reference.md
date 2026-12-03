@@ -211,6 +211,24 @@ JSON event output go to stdout.
   are ignored. JSON includes `reference` and `candidate` run IDs, statuses,
   and `unresolved_effect` flags, `comparable`, `reasons`, `first_divergence`
   (null when none), and `later_divergences`.
+- `qcg runs compare-set <reference-id> <candidate-id>... [--runs-dir DIR] [--json]`
+  applies the same read-only comparison independently to each candidate. Supply
+  at least one candidate and use distinct IDs. Only the named runs are read;
+  repeated IDs and missing, unreadable, or nonterminal runs fail the command
+  without a partial report. Incomparable candidates are reported with reasons
+  and do not prevent the remaining comparisons.
+  Candidates are listed by ID. Each comparable candidate with a divergence
+  contributes once to `patterns`, grouped by the first divergence's node path
+  and the reference and candidate observation kinds and statuses (including a
+  missing observation). Run-status-only divergences are grouped by the two
+  terminal statuses. Groups are listed by node path and then by the two sides'
+  kinds and statuses, followed by run-status groups ordered by the two statuses.
+  Each group's `count` includes all candidates in that group, even singletons;
+  matching and incomparable candidates contribute nothing. Observation numbers,
+  payload changes, and later divergences do not split groups.
+  JSON contains `reference`, `candidates` (the pairwise report fields without
+  the shared `reference`), and `patterns`. Text shows the same comparisons and
+  counts. Neither format includes private continuation state or recommendations.
 - `qcg runs costs [--runs-dir dir] [--state <s>] [--generator <id>]
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
   `--by-model` adds a provider/model breakdown with tokens, calls, the

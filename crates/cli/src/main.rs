@@ -20,7 +20,9 @@ use cli::new::new_generator;
 use cli::package_cmd::{package, sha256_file};
 use cli::plan::print_run_plan;
 use cli::replay::{ReplayRequest, export_run_trace, replay_run};
-use cli::runs_cli::{compare_runs, directory_scan_limit, list_runs, show_costs, show_run};
+use cli::runs_cli::{
+    compare_run_set, compare_runs, directory_scan_limit, list_runs, show_costs, show_run,
+};
 use cli::setup::{bundled_generators_root, init_tracing};
 use service::app_registry_with_providers as app_registry;
 
@@ -386,6 +388,12 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 runs_dir,
                 json,
             } => compare_runs(&runs_dir, &reference_id, &candidate_id, json)?,
+            RunsCommand::CompareSet {
+                reference_id,
+                candidate_ids,
+                runs_dir,
+                json,
+            } => compare_run_set(&runs_dir, &reference_id, &candidate_ids, json)?,
             RunsCommand::Costs {
                 runs_dir,
                 state,

@@ -7,10 +7,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use service::{
     RunSummary, list_run_summaries, load_run_contract, read_run_events, resolve_run_dir,
-    run_summary,
+    run_summary, terminal_run_summary,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 pub(crate) fn directory_scan_limit() -> Result<usize> {
     policy::retention::directory_scan_limit_from_env().map_err(anyhow::Error::msg)
@@ -142,51 +143,169 @@ pub(crate) fn compare_runs(
     candidate_id: &str,
     json_output: bool,
 ) -> Result<()> {
-    let (reference, reference_events) = read_completed_run(runs_dir, reference_id, "reference")?;
-    let (candidate, candidate_events) = read_completed_run(runs_dir, candidate_id, "candidate")?;
-    let reasons = comparability_reasons(&reference_events, &candidate_events);
-    let comparable = reasons.is_empty();
-    let reference_nodes;
-    let candidate_nodes;
-    let (mut first, later) = if comparable {
-        reference_nodes = node_observations(&reference_events)?;
-        candidate_nodes = node_observations(&candidate_events)?;
-        first_node_divergence(&reference_nodes, &candidate_nodes)
+    let reference = read_completed_run(runs_dir, reference_id, "reference")?;
+    let candidate = read_completed_run(runs_dir, candidate_id, "candidate")?;
+    let comparison = compare_completed(&reference, &candidate, &mut None)?;
+    if json_output {
+        let mut report = serde_json::to_value(comparison)?;
+        report["reference"] = json!(RunReport::from(&reference.summary));
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        (None, 0)
-    };
-    if comparable && first.is_none() && reference.status != candidate.status {
-        first = Some(Divergence::RunStatus {
-            reference: &reference.status,
-            candidate: &candidate.status,
-        });
+        let mut out = io::stdout().lock();
+        let reference = RunReport::from(&reference.summary);
+        write_run_report(&mut out, "reference", reference)?;
+        write_run_report(&mut out, "candidate", comparison.candidate)?;
+        write_effect_warning(&mut out, "reference", reference)?;
+        write_effect_warning(&mut out, "candidate", comparison.candidate)?;
+        write_comparison(&mut out, &comparison)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn compare_run_set(
+    runs_dir: &Utf8Path,
+    reference_id: &str,
+    candidate_ids: &[String],
+    json_output: bool,
+) -> Result<()> {
+    let mut ids = BTreeSet::new();
+    for id in candidate_ids.iter().map(String::as_str) {
+        anyhow::ensure!(
+            id != reference_id && ids.insert(id),
+            "repeated run ID {id:?}"
+        );
+    }
+    let reference = read_completed_run(runs_dir, reference_id, "reference")?;
+    let reference_report = RunReport::from(&reference.summary);
+    let mut reference_nodes = None;
+    let mut candidates = Vec::new();
+    let mut pattern_counts = BTreeMap::<_, usize>::new();
+    // Buffer only redacted reports, so an invalid member cannot leave a partial report.
+    let mut text = Vec::new();
+    if !json_output {
+        write_run_report(&mut text, "reference", reference_report)?;
+        write_effect_warning(&mut text, "reference", reference_report)?;
+    }
+    for id in ids {
+        let candidate = read_completed_run(runs_dir, id, "candidate")?;
+        let comparison = compare_completed(&reference, &candidate, &mut reference_nodes)?;
+        if let Some(first) = &comparison.first_divergence {
+            *pattern_counts.entry(Pattern::from(first)).or_default() += 1;
+        }
+        if json_output {
+            candidates.push(serde_json::to_value(comparison)?);
+        } else {
+            writeln!(text)?;
+            write_run_report(&mut text, "candidate", comparison.candidate)?;
+            write_effect_warning(&mut text, "candidate", comparison.candidate)?;
+            write_comparison(&mut text, &comparison)?;
+        }
     }
     if json_output {
+        let patterns: Vec<_> = pattern_counts
+            .into_iter()
+            .map(|(pattern, count)| PatternCount { pattern, count })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "reference": {"run_id": reference.run_id, "status": reference.status,
-                    "unresolved_effect": reference.unresolved_effect},
-                "candidate": {"run_id": candidate.run_id, "status": candidate.status,
-                    "unresolved_effect": candidate.unresolved_effect},
-                "comparable": comparable,
-                "reasons": reasons,
-                "first_divergence": first,
-                "later_divergences": later,
+                "reference": reference_report, "candidates": candidates, "patterns": patterns,
             }))?
         );
-        return Ok(());
+    } else {
+        writeln!(text, "\nFirst divergence patterns (candidate count):")?;
+        if pattern_counts.is_empty() {
+            writeln!(text, "  None")?;
+        }
+        for (pattern, count) in pattern_counts {
+            writeln!(text, "  {count}\t{}", serde_json::to_string(&pattern)?)?;
+        }
+        io::stdout().lock().write_all(&text)?;
     }
-    println!("reference: {:?} ({})", reference.run_id, reference.status);
-    println!("candidate: {:?} ({})", candidate.run_id, candidate.status);
-    for (label, summary) in [("reference", &reference), ("candidate", &candidate)] {
-        if summary.unresolved_effect {
-            println!(
-                "warning: {label} run has an unresolved external effect; qcg has not proved that the effect stopped"
-            );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct RunReport<'a> {
+    run_id: &'a str,
+    status: &'a str,
+    unresolved_effect: bool,
+}
+
+impl<'a> From<&'a RunSummary> for RunReport<'a> {
+    fn from(summary: &'a RunSummary) -> Self {
+        Self {
+            run_id: &summary.run_id,
+            status: &summary.status,
+            unresolved_effect: summary.unresolved_effect,
         }
     }
-    match first {
+}
+
+#[derive(Serialize)]
+struct Comparison<'a> {
+    candidate: RunReport<'a>,
+    comparable: bool,
+    reasons: Vec<&'static str>,
+    first_divergence: Option<Divergence<'a>>,
+    later_divergences: usize,
+}
+
+struct CompletedRun {
+    summary: RunSummary,
+    events: Vec<RunEvent>,
+}
+
+fn compare_completed<'a, 'r: 'a>(
+    reference: &'r CompletedRun,
+    candidate: &'a CompletedRun,
+    reference_nodes: &mut Option<NodeObservations<'r>>,
+) -> Result<Comparison<'a>> {
+    let reasons = comparability_reasons(&reference.events, &candidate.events);
+    let comparable = reasons.is_empty();
+    let (mut first, later) = if comparable {
+        let reference_nodes = match reference_nodes {
+            Some(nodes) => nodes,
+            None => reference_nodes.insert(node_observations(&reference.events)?),
+        };
+        let candidate_nodes = node_observations(&candidate.events)?;
+        first_node_divergence(reference_nodes, &candidate_nodes)
+    } else {
+        (None, 0)
+    };
+    if comparable && first.is_none() && reference.summary.status != candidate.summary.status {
+        first = Some(Divergence::RunStatus {
+            reference: &reference.summary.status,
+            candidate: &candidate.summary.status,
+        });
+    }
+    Ok(Comparison {
+        candidate: RunReport::from(&candidate.summary),
+        comparable,
+        reasons,
+        first_divergence: first,
+        later_divergences: later,
+    })
+}
+
+fn write_run_report(out: &mut impl Write, label: &str, run: RunReport<'_>) -> Result<()> {
+    writeln!(out, "{label}: {:?} ({})", run.run_id, run.status)?;
+    Ok(())
+}
+
+fn write_effect_warning(out: &mut impl Write, label: &str, run: RunReport<'_>) -> Result<()> {
+    if run.unresolved_effect {
+        writeln!(
+            out,
+            "warning: {label} run has an unresolved external effect; qcg has not proved that the effect stopped"
+        )?;
+    }
+    Ok(())
+}
+
+fn write_comparison(out: &mut impl Write, comparison: &Comparison<'_>) -> Result<()> {
+    let later = comparison.later_divergences;
+    match &comparison.first_divergence {
         Some(Divergence::NodeObservation {
             node,
             observation,
@@ -194,51 +313,50 @@ pub(crate) fn compare_runs(
             reference,
             candidate,
         }) => {
-            println!(
+            writeln!(
+                out,
                 "First divergence at node {:?}, observation {observation}:",
                 node.as_str()
-            );
+            )?;
             for (label, side) in [("reference", reference), ("candidate", candidate)] {
                 match side {
-                    Some(side) => println!("  {label}: {}", serde_json::to_string(side)?),
-                    None => println!("  {label}: no observation"),
+                    Some(side) => writeln!(out, "  {label}: {}", serde_json::to_string(side)?)?,
+                    None => writeln!(out, "  {label}: no observation")?,
                 }
             }
-            if payload_changed {
-                println!("  Payload changed (values redacted)");
+            if *payload_changed {
+                writeln!(out, "  Payload changed (values redacted)")?;
             }
-            println!("Later divergences: {later}");
+            writeln!(out, "Later divergences: {later}")?;
         }
         Some(Divergence::RunStatus {
             reference,
             candidate,
         }) => {
-            println!("First divergence: run status ({reference} vs {candidate})");
-            println!("Later divergences: {later}");
+            writeln!(
+                out,
+                "First divergence: run status ({reference} vs {candidate})"
+            )?;
+            writeln!(out, "Later divergences: {later}")?;
         }
-        None if comparable => println!("Observed step behavior matches."),
+        None if comparison.comparable => writeln!(out, "Observed step behavior matches.")?,
         None => {
-            println!("Runs are incomparable:");
-            for reason in reasons {
-                println!("  - {reason}");
+            writeln!(out, "Runs are incomparable:")?;
+            for reason in &comparison.reasons {
+                writeln!(out, "  - {reason}")?;
             }
         }
     }
     Ok(())
 }
 
-fn read_completed_run(
-    runs_dir: &Utf8Path,
-    id: &str,
-    side: &str,
-) -> Result<(RunSummary, Vec<RunEvent>)> {
+fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<CompletedRun> {
     // Do not surface reader errors verbatim: malformed values can appear in them.
     let dir = resolve_run_dir(runs_dir, id)
         .map_err(|_| anyhow::anyhow!("cannot resolve {side} run {id:?}"))?;
-    let events =
-        read_run_events(&dir).map_err(|_| anyhow::anyhow!("cannot read {side} run journal"))?;
-    // Avoid run_summary's execution-owner probe on nonterminal direct runs:
-    // that probe can create a lock file. Require settlement in this event view.
+    let events = read_run_events(&dir)
+        .map_err(|_| anyhow::anyhow!("cannot read {side} run journal for {id:?}"))?;
+    // Require settlement in both the merged event view and the durable state.
     let terminal = events.iter().rev().find(|event| {
         api::is_terminal_event_kind(&event.kind)
             || event.data.run_started().is_some()
@@ -251,15 +369,10 @@ fn read_completed_run(
         terminal.is_some_and(|event| api::is_terminal_event_kind(&event.kind)),
         "{side} run {id:?} must be terminal"
     );
-    let summary = run_summary(&dir).map_err(|_| anyhow::anyhow!("cannot summarize {side} run"))?;
-    anyhow::ensure!(
-        matches!(
-            summary.status.as_str(),
-            "success" | "failed" | "canceled" | "interrupted"
-        ),
-        "{side} run {id:?} must be terminal"
-    );
-    Ok((summary, events))
+    let summary = terminal_run_summary(&dir)
+        .map_err(|_| anyhow::anyhow!("cannot summarize {side} run {id:?}"))?
+        .with_context(|| format!("{side} run {id:?} must be terminal"))?;
+    Ok(CompletedRun { summary, events })
 }
 
 fn admissions(events: &[RunEvent]) -> impl Iterator<Item = &RunStartedEventData> {
@@ -388,8 +501,15 @@ fn comparability_reasons(reference: &[RunEvent], candidate: &[RunEvent]) -> Vec<
 
 type NodeObservations<'a> = BTreeMap<NodePath, Vec<(u64, Observation<'a>)>>;
 
-#[derive(Default, PartialEq, Serialize)]
+#[derive(PartialEq)]
 struct Observation<'a> {
+    metadata: ObservationMetadata<'a>,
+    // A fingerprint of a low-entropy payload can reveal its value.
+    payload_fingerprint: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+struct ObservationMetadata<'a> {
     kind: &'a str,
     #[serde(skip_serializing_if = "Value::is_null")]
     status: Value,
@@ -399,9 +519,6 @@ struct Observation<'a> {
     provider: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
-    // A fingerprint of a low-entropy payload can reveal its value.
-    #[serde(skip)]
-    payload_fingerprint: Option<[u8; 32]>,
 }
 
 fn failure_payload(reason: &model::FailureDetail) -> Value {
@@ -422,19 +539,19 @@ fn retry_payload(decisions: &[model::RetryDecision]) -> Vec<Value> {
 
 fn node_observation(event: &RunEvent) -> Result<Option<Observation<'_>>> {
     use RunEventData::*;
-    let mut observation = Observation {
+    let mut metadata = ObservationMetadata {
         kind: &event.kind,
-        ..Observation::default()
+        ..ObservationMetadata::default()
     };
     // Only selected behavioral fields enter the digest. No envelopes, metrics,
     // free-standing audit evidence, generated call IDs or continuation records.
     let mut payload = match &event.data {
         StepStarted(data) => {
-            observation.attempt = Some(data.attempt as usize);
+            metadata.attempt = Some(data.attempt as usize);
             json!({"step_type": data.step_type, "parallel": data.parallel})
         }
         StepFinished(data) => {
-            observation.status = json!(data.status);
+            metadata.status = json!(data.status);
             json!({"output": data.output, "output_name": data.output_name, "failed_output": data.failed_output,
                 "files": data.files, "failed_files": data.failed_files, "to": data.to,
                 "findings": data.findings, "reason": data.reason.as_ref().map(failure_payload), "answer": data.answer,
@@ -442,47 +559,47 @@ fn node_observation(event: &RunEvent) -> Result<Option<Observation<'_>>> {
         }
         StepSkipped(data) => failure_payload(&data.reason),
         StepReplayed(data) => {
-            observation.status = json!(data.status);
+            metadata.status = json!(data.status);
             Value::Null
         }
         StepRetry(data) => {
-            observation.attempt = Some(data.attempt as usize);
+            metadata.attempt = Some(data.attempt as usize);
             json!({"error": data.error, "max_attempts": data.max_attempts})
         }
         ForeachIteration(_) => Value::Null, // Index is part of the projected path.
         ForeachBudgetExhausted(data) => json!(data),
         RepairAttemptStarted(data) => {
-            observation.attempt = Some(data.attempt as usize);
+            metadata.attempt = Some(data.attempt as usize);
             json!({"repair": data.repair, "recheck": data.recheck, "max_attempts": data.max_attempts})
         }
         RegenerateAttemptStarted(data) => {
-            observation.attempt = Some(data.attempt as usize);
+            metadata.attempt = Some(data.attempt as usize);
             json!(data.max_attempts)
         }
         RepairAttemptFinished(data) | RegenerateAttemptFinished(data) => {
-            observation.status = json!(data.status);
-            observation.attempt = Some(data.attempt as usize);
+            metadata.status = json!(data.status);
+            metadata.attempt = Some(data.attempt as usize);
             json!({"reason": data.reason.as_ref().map(failure_payload), "findings": data.findings,
                 "question": data.question, "confirm": data.confirm})
         }
         LlmCall(data) => {
-            observation.provider = Some(&data.provider);
-            observation.model = Some(&data.model);
-            observation.attempt = Some(data.attempt);
+            metadata.provider = Some(&data.provider);
+            metadata.model = Some(&data.model);
+            metadata.attempt = Some(data.attempt);
             json!({"stop_reason": data.stop_reason, "retries": retry_payload(&data.retry_decisions)})
         }
         LlmRouteFailed(data) => {
-            observation.provider = Some(&data.provider);
-            observation.model = Some(&data.model);
-            observation.attempt = Some(data.attempt);
+            metadata.provider = Some(&data.provider);
+            metadata.model = Some(&data.model);
+            metadata.attempt = Some(data.attempt);
             json!({"kind": data.kind, "fallback_taken": data.fallback_taken, "retries": retry_payload(&data.retry_decisions)})
         }
         LlmValidationFailed(data) => {
-            observation.attempt = Some(data.attempt);
+            metadata.attempt = Some(data.attempt);
             json!(data.message)
         }
         ToolCall(data) | McpCleanupSettled(data) => {
-            observation.status = json!(data.status);
+            metadata.status = json!(data.status);
             json!({"server": data.server, "tool": data.tool, "phase": data.phase,
                 "error": data.error, "cleanup_error": data.cleanup_error, "cleanup_settlement": data.cleanup_settlement,
                 "arguments": data.arguments, "result": data.result, "sources": data.sources, "truncated": data.truncated})
@@ -491,12 +608,16 @@ fn node_observation(event: &RunEvent) -> Result<Option<Observation<'_>>> {
         Unknown(data) if event.kind == "step_timeout" => json!(data.get("during")),
         _ => return Ok(None),
     };
-    if !payload.is_null() {
+    let payload_fingerprint = if payload.is_null() {
+        None
+    } else {
         payload.sort_all_objects();
-        observation.payload_fingerprint =
-            Some(Sha256::digest(serde_json::to_vec(&payload)?).into());
-    }
-    Ok(Some(observation))
+        Some(Sha256::digest(serde_json::to_vec(&payload)?).into())
+    };
+    Ok(Some(Observation {
+        metadata,
+        payload_fingerprint,
+    }))
 }
 
 fn node_observations(events: &[RunEvent]) -> Result<NodeObservations<'_>> {
@@ -525,11 +646,11 @@ fn node_observations(events: &[RunEvent]) -> Result<NodeObservations<'_>> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Divergence<'a> {
     NodeObservation {
-        node: &'a NodePath,
+        node: NodePath,
         observation: usize,
         payload_changed: bool,
-        reference: Option<&'a Observation<'a>>,
-        candidate: Option<&'a Observation<'a>>,
+        reference: Option<ObservationMetadata<'a>>,
+        candidate: Option<ObservationMetadata<'a>>,
     },
     RunStatus {
         reference: &'a str,
@@ -537,9 +658,72 @@ enum Divergence<'a> {
     },
 }
 
+// Only kinds and statuses participate in grouping. An ordinal or payload
+// difference can identify a candidate's first divergence, but not split a group.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Pattern {
+    NodeObservation {
+        node: NodePath,
+        reference: Option<ObservationKind>,
+        candidate: Option<ObservationKind>,
+    },
+    RunStatus {
+        reference: String,
+        candidate: String,
+    },
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct ObservationKind {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+}
+
+impl From<&ObservationMetadata<'_>> for ObservationKind {
+    fn from(observation: &ObservationMetadata<'_>) -> Self {
+        Self {
+            kind: observation.kind.to_owned(),
+            status: observation.status.as_str().map(str::to_owned),
+        }
+    }
+}
+
+impl From<&Divergence<'_>> for Pattern {
+    fn from(divergence: &Divergence<'_>) -> Self {
+        match divergence {
+            Divergence::NodeObservation {
+                node,
+                reference,
+                candidate,
+                ..
+            } => Self::NodeObservation {
+                node: node.clone(),
+                reference: reference.as_ref().map(ObservationKind::from),
+                candidate: candidate.as_ref().map(ObservationKind::from),
+            },
+            Divergence::RunStatus {
+                reference,
+                candidate,
+            } => Self::RunStatus {
+                reference: (*reference).to_owned(),
+                candidate: (*candidate).to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PatternCount {
+    #[serde(flatten)]
+    pattern: Pattern,
+    count: usize,
+}
+
 fn first_node_divergence<'a>(
-    reference: &'a NodeObservations<'a>,
-    candidate: &'a NodeObservations<'a>,
+    reference: &NodeObservations<'a>,
+    candidate: &NodeObservations<'a>,
 ) -> (Option<Divergence<'a>>, usize) {
     let mut first = None;
     let mut count: usize = 0;
@@ -579,11 +763,11 @@ fn first_node_divergence<'a>(
                 first = Some((
                     key,
                     Divergence::NodeObservation {
-                        node,
+                        node: node.clone(),
                         observation: index + 1,
                         payload_changed,
-                        reference: before,
-                        candidate: after,
+                        reference: before.map(|o| o.metadata.clone()),
+                        candidate: after.map(|o| o.metadata.clone()),
                     },
                 ));
             }

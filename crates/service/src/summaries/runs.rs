@@ -50,19 +50,37 @@ pub fn run_summary_with_seq(run_dir: &Utf8Path) -> Result<(RunSummary, u64), Ser
     Ok((summary, state.last_seq))
 }
 
+/// Return a summary only for a settled run, without probing execution ownership.
+pub fn terminal_run_summary(run_dir: &Utf8Path) -> Result<Option<RunSummary>, ServiceError> {
+    let (events, state) = read_summary_state(run_dir)?;
+    if state.terminal.is_none() {
+        return Ok(None);
+    }
+    let mut summary = run_summary_from_state(run_dir, &events, &state)?;
+    summary.invalidation = crate::invalidation::read_invalidation(run_dir)?;
+    Ok(Some(summary))
+}
+
 /// Journal-derived summary without auxiliary invalidation metadata, used by
 /// retention so a broken invalidation sidecar cannot change expiry behavior.
 pub(super) fn run_summary_core_with_state(
     run_dir: &Utf8Path,
 ) -> Result<(RunSummary, engine::RunState), ServiceError> {
+    let (events, state) = read_summary_state(run_dir)?;
+    let summary = run_summary_from_state(run_dir, &events, &state)?;
+    Ok((summary, state))
+}
+
+fn read_summary_state(
+    run_dir: &Utf8Path,
+) -> Result<(Vec<RunEvent>, engine::RunState), ServiceError> {
     let values = read_journal_events(run_dir)?;
     let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
     let events = values
         .iter()
         .map(|event| RunEvent::from_flat(event).map_err(ServiceError::Invalid))
         .collect::<Result<Vec<_>, _>>()?;
-    let summary = run_summary_from_state(run_dir, &events, &state)?;
-    Ok((summary, state))
+    Ok((events, state))
 }
 
 /// Minimal journal projection for run-reference selector discovery. It does

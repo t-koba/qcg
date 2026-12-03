@@ -48,11 +48,22 @@ impl Runs {
     }
 
     fn compare(&self, candidate: &str, json_output: bool) -> Output {
+        self.run_compare("compare", &[candidate], json_output)
+    }
+
+    fn compare_set(&self, candidates: &[&str], json_output: bool) -> Output {
+        self.run_compare("compare-set", candidates, json_output)
+    }
+
+    fn run_compare(&self, command: &str, candidates: &[&str], json_output: bool) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_qcg"));
-        cmd.args(["runs", "compare", REFERENCE, candidate, "--runs-dir"])
+        cmd.args(["runs", command, REFERENCE])
+            .args(candidates)
+            .arg("--runs-dir")
             .arg(&self.0)
-            // Comparison does not even need to read provider configuration.
-            .env("PROVIDERS", self.0.join("nonexistent.toml"));
+            // Neither comparison needs provider configuration or a store census.
+            .env("PROVIDERS", self.0.join("nonexistent.toml"))
+            .env("MAX_DIRECTORY_SCAN_ENTRIES", "1");
         if json_output {
             cmd.arg("--json");
         }
@@ -226,28 +237,48 @@ fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
     let runs = Runs::new();
     let pins = ["0137", "9126"];
     for (id, pin) in [REFERENCE, CANDIDATE].into_iter().zip(pins) {
-        runs.seed(id, identity(), &[finished("pin", pin)], Some("success"));
+        runs.seed(
+            id,
+            identity(),
+            &[
+                finished("pin", pin),
+                (
+                    "mcp_continuation_consumed",
+                    json!({"node": "pin", "ignored": PRIVATE}),
+                ),
+            ],
+            Some("success"),
+        );
     }
     let hex_digest = regex::Regex::new(r"[[:xdigit:]]{64}").unwrap();
     for json_output in [true, false] {
-        let output = runs.compare(CANDIDATE, json_output);
-        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
-        let stdout = safe_report(output);
-        for stream in [&stdout, &stderr] {
-            assert!(!hex_digest.is_match(stream), "leaked a payload fingerprint");
-            assert!(!pins.iter().any(|pin| stream.contains(pin)), "leaked a PIN");
-        }
-        if json_output {
-            let report: Value = serde_json::from_str(&stdout).unwrap();
-            assert_eq!(
-                report["first_divergence"],
-                json!({"kind": "node_observation", "node": "pin", "observation": 1,
-                    "payload_changed": true,
-                    "reference": {"kind": "step_finished", "status": "success"},
-                    "candidate": {"kind": "step_finished", "status": "success"}})
-            );
-        } else {
-            assert!(stdout.contains("Payload changed (values redacted)"));
+        for (output, cohort) in [
+            (runs.compare(CANDIDATE, json_output), false),
+            (runs.compare_set(&[CANDIDATE], json_output), true),
+        ] {
+            let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+            let stdout = safe_report(output);
+            for stream in [&stdout, &stderr] {
+                assert!(!hex_digest.is_match(stream), "leaked a payload fingerprint");
+                assert!(!pins.iter().any(|pin| stream.contains(pin)), "leaked a PIN");
+            }
+            if json_output {
+                let report: Value = serde_json::from_str(&stdout).unwrap();
+                let row = if cohort {
+                    &report["candidates"][0]
+                } else {
+                    &report
+                };
+                assert_eq!(
+                    row["first_divergence"],
+                    json!({"kind": "node_observation", "node": "pin", "observation": 1,
+                        "payload_changed": true,
+                        "reference": {"kind": "step_finished", "status": "success"},
+                        "candidate": {"kind": "step_finished", "status": "success"}})
+                );
+            } else {
+                assert!(stdout.contains("Payload changed (values redacted)"));
+            }
         }
     }
 }
@@ -509,4 +540,147 @@ fn falls_back_to_run_status_and_rejects_an_unsettled_direct_run_without_writing(
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("must be terminal"));
     assert!(!lock.exists());
+}
+
+#[test]
+fn cohort_counts_only_first_divergences_in_stable_order() {
+    let runs = Runs::new();
+    // Journal order is z-first then a-last, even though pattern order is alphabetical.
+    let events = |result, output| [tool(1, "call", result), finished("a-last", output)];
+    runs.seed(
+        REFERENCE,
+        identity(),
+        &events(RESULT, OUTPUT),
+        Some("success"),
+    );
+    let mut different = identity();
+    different["inputs"]["source"] = json!(PRIVATE);
+    for (id, start, result, output, status) in [
+        (
+            "b-repeat",
+            identity(),
+            "different result",
+            "different output",
+            "success",
+        ),
+        ("e-repeat", identity(), "another result", OUTPUT, "success"),
+        (
+            "f-output",
+            identity(),
+            RESULT,
+            "different output",
+            "success",
+        ),
+        ("c-status", identity(), RESULT, OUTPUT, "failed"),
+        ("a-match", identity(), RESULT, OUTPUT, "success"),
+        (
+            "d-incompatible",
+            different,
+            "another result",
+            OUTPUT,
+            "failed",
+        ),
+    ] {
+        runs.seed(id, start, &events(result, output), Some(status));
+    }
+    // A different observation status at the same node is a separate group.
+    let mut changed = events(RESULT, OUTPUT);
+    changed[0].1["status"] = json!("succeeded");
+    runs.seed("g-tool-status", identity(), &changed, Some("success"));
+    runs.seed("h-missing", identity(), &[], Some("success"));
+
+    let ids = [
+        "e-repeat",
+        "d-incompatible",
+        "f-output",
+        "b-repeat",
+        "c-status",
+        "a-match",
+        "h-missing",
+        "g-tool-status",
+    ];
+    let mut sorted_ids = ids;
+    sorted_ids.sort_unstable();
+    let json = safe_report(runs.compare_set(&ids, true));
+    assert_eq!(json, safe_report(runs.compare_set(&sorted_ids, true)));
+    let text = safe_report(runs.compare_set(&ids, false));
+    assert_eq!(text, safe_report(runs.compare_set(&sorted_ids, false)));
+    assert!(text.contains("Runs are incomparable:\n  - Recorded inputs differ."));
+    assert!(text.contains("First divergence patterns (candidate count):"));
+
+    let report: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["reference"]["run_id"], REFERENCE);
+    let rows = report["candidates"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["candidate"]["run_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        sorted_ids
+    );
+    assert!(rows[0]["first_divergence"].is_null());
+    assert_eq!(rows[0]["comparable"], true);
+    assert_eq!(rows[1]["first_divergence"]["node"], "z-first");
+    assert_eq!(rows[1]["later_divergences"], 1);
+    assert_incomparable(&rows[3], "Recorded inputs differ.");
+
+    let step = json!({"kind": "step_finished", "status": "success"});
+    let failed = json!({"kind": "tool_call", "status": "failed"});
+    assert_eq!(
+        report["patterns"],
+        json!([
+            {"kind": "node_observation", "node": "a-last", "reference": step, "candidate": step, "count": 1},
+            {"kind": "node_observation", "node": "z-first", "reference": failed, "candidate": null, "count": 1},
+            {"kind": "node_observation", "node": "z-first", "reference": failed, "candidate": failed, "count": 2},
+            {"kind": "node_observation", "node": "z-first", "reference": failed, "candidate": {"kind": "tool_call", "status": "succeeded"}, "count": 1},
+            {"kind": "run_status", "reference": "success", "candidate": "failed", "count": 1},
+        ])
+    );
+}
+
+#[test]
+fn cohort_rejects_invalid_members_without_partial_output_or_writes() {
+    let runs = Runs::new();
+    for id in [REFERENCE, CANDIDATE, "unreadable"] {
+        runs.seed(id, identity(), &[], Some("success"));
+    }
+    let meta = |id| runs.0.join(id).join("meta");
+    std::fs::write(
+        meta("unreadable").join("journal.jsonl"),
+        format!("{PRIVATE}\n"),
+    )
+    .unwrap();
+    let direct = format!("direct-{}", "d".repeat(64));
+    let mut admission = identity();
+    admission["package_sha256"] = Value::Null;
+    runs.seed(&direct, admission, &[], None);
+    // Even when the merged audit view shows settlement, durable nonterminal state
+    // must not trigger an execution-lock probe.
+    let path = meta(CANDIDATE).join("journal.jsonl");
+    let journal = std::fs::read_to_string(&path).unwrap();
+    let mut terminal: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    terminal["run_id"] = json!(&direct);
+    std::fs::write(meta(&direct).join("audit.jsonl"), format!("{terminal}\n")).unwrap();
+    for (ids, error) in [
+        (&[][..], "CANDIDATE_ID"),
+        (&[CANDIDATE, CANDIDATE][..], "repeated run ID \"candidate\""),
+        (&[REFERENCE][..], "repeated run ID \"reference\""),
+        (
+            &[CANDIDATE, "missing"][..],
+            "cannot resolve candidate run \"missing\"",
+        ),
+        (
+            &[CANDIDATE, "unreadable"][..],
+            "cannot read candidate run journal for \"unreadable\"",
+        ),
+        (&[CANDIDATE, direct.as_str()][..], "must be terminal"),
+    ] {
+        let output = runs.compare_set(ids, false);
+        assert!(!output.status.success(), "accepted {ids:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{ids:?}: {stderr}");
+        assert!(!stderr.contains(PRIVATE));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), journal);
+    assert!(!meta(&direct).join("execution.lock").exists());
 }

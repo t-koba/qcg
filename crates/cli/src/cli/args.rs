@@ -357,6 +357,16 @@ pub(crate) enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Compare explicit terminal runs against one reference and count first divergences.
+    CompareSet {
+        reference_id: String,
+        #[arg(required = true, value_name = "CANDIDATE_ID")]
+        candidate_ids: Vec<String>,
+        #[arg(long = "runs-dir", default_value = ".data/runs")]
+        runs_dir: Utf8PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     Replay {
         id: String,
         generator: Option<Utf8PathBuf>,
