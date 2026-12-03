@@ -215,7 +215,8 @@ discovered schema plus structural complexity limits. MCP side effects use the sa
 `dry_run_first`, and `allowed` policy as other agent tools; confirmation pauses
 the run and releases its execution slot. qcg advertises the current MCP Tasks
 extension and polls accepted tasks within the profile timeout. Multi-round-trip
-`input_required` responses use the durable generator HITL boundary. Direct elicitation resumes
+`input_required` responses that need user input or URL consent use the durable
+generator HITL boundary when the receiver supports it. Direct elicitation resumes
 the original call with its request state. To resume a task across sessions,
 qcg requires an exact match to the saved endpoint and credential identity. For
 stdio and OAuth, qcg has no stable recipient identity: only the live session

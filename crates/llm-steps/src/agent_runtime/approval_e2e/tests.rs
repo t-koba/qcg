@@ -4,10 +4,10 @@ use crate::agent::{LlmAgentStep, McpSuspendedCall};
 use crate::tool_events::execute_mcp_tool;
 use engine::{StepExecutor, StepOutcome};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult,
-    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, InputRequest,
-    InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams,
+    GetTaskResult, InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -255,6 +255,7 @@ impl ServerHandler for CountingTool {
             }),
             "the handle must be durable before every tasks/get"
         );
+        let empty_input = self.hits.lock().unwrap().last().unwrap()["empty_input"] == true;
         let mut events = self.task_events.lock().unwrap();
         if events.contains(&"expire") {
             events.push("get");
@@ -271,9 +272,14 @@ impl ServerHandler for CountingTool {
                 TaskPayload::Working,
             )));
         }
-        let complete = events.contains(&"update") || pre_input_restart;
-        events.push("get");
-        let payload = if complete {
+        let first_empty = empty_input && !events.contains(&"get-empty");
+        let complete = empty_input || events.contains(&"update") || pre_input_restart;
+        events.push(if first_empty { "get-empty" } else { "get" });
+        let payload = if first_empty {
+            TaskPayload::InputRequired {
+                input_requests: BTreeMap::new(),
+            }
+        } else if complete {
             TaskPayload::Completed { result: json!({"content": [], "structuredContent": {"echo": self.expected_echo, "done": true}}).as_object().unwrap().clone() }
         } else {
             TaskPayload::InputRequired { input_requests: BTreeMap::from([
@@ -310,6 +316,16 @@ impl ServerHandler for CountingTool {
             ])
         );
         self.task_events.lock().unwrap().push("update");
+        Ok(())
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        self.task_events.lock().unwrap().push("cancel");
         Ok(())
     }
 }
@@ -2329,7 +2345,20 @@ impl llm::LlmProvider for PromptInjectionProvider {
 }
 
 #[derive(Clone, Default)]
-struct TaskRequiredProvider(Arc<std::sync::atomic::AtomicUsize>);
+struct TaskRequiredProvider {
+    turns: Arc<std::sync::atomic::AtomicUsize>,
+    empty_input: bool,
+}
+
+impl TaskRequiredProvider {
+    fn arguments(&self) -> Value {
+        if self.empty_input {
+            json!({"start_task": true, "empty_input": true})
+        } else {
+            json!({"start_task": true})
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl llm::LlmProvider for TaskRequiredProvider {
@@ -2344,18 +2373,42 @@ impl llm::LlmProvider for TaskRequiredProvider {
         }
     }
 
-    async fn complete(&self, _: llm::ChatRequest) -> Result<llm::ChatResponse, llm::LlmError> {
-        if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 0 {
-            return Err(llm::LlmError::new("unexpected extra fake model turn"));
-        }
+    async fn complete(
+        &self,
+        request: llm::ChatRequest,
+    ) -> Result<llm::ChatResponse, llm::LlmError> {
+        let (content, stop) = match self
+            .turns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => (
+                llm::ChatContent::ToolCall {
+                    id: "task-1".into(),
+                    name: "remote".into(),
+                    args: self.arguments(),
+                },
+                llm::StopReason::ToolUse,
+            ),
+            1 if self.empty_input => {
+                assert!(
+                    request.messages.iter().any(|message| {
+                        message.tool_call_id.as_deref() == Some("task-1")
+                            && serde_json::from_str::<Value>(&message.content)
+                                .is_ok_and(|value| value["structuredContent"]["done"] == true)
+                    }),
+                    "the model must receive the completed task result"
+                );
+                (
+                    llm::ChatContent::Text(r#"{"done":true}"#.into()),
+                    llm::StopReason::EndTurn,
+                )
+            }
+            _ => return Err(llm::LlmError::new("unexpected extra fake model turn")),
+        };
         Ok(llm::ChatResponse {
-            content: vec![llm::ChatContent::ToolCall {
-                id: "task-1".into(),
-                name: "remote".into(),
-                args: json!({"start_task":true}),
-            }],
+            content: vec![content],
             usage: llm::TokenUsage::default(),
-            stop: llm::StopReason::ToolUse,
+            stop,
             provider_state: None,
             web_search: None,
         })
@@ -2446,6 +2499,15 @@ async fn mcp_agent_tools_are_contract_scoped_not_task_intent_scoped() {
 
 #[tokio::test]
 async fn agent_session_bound_task_fails_before_question_or_replay() {
+    agent_session_bound_task(false).await;
+}
+
+#[tokio::test]
+async fn agent_session_bound_task_polls_through_empty_input() {
+    agent_session_bound_task(true).await;
+}
+
+async fn agent_session_bound_task(empty_input: bool) {
     let harness = ApprovalHarness::setup("mcp-session-bound-task");
     let sidecars = harness.root.join("meta/pending-payloads");
     let mut mock = MockMcp::start_server(
@@ -2456,14 +2518,17 @@ async fn agent_session_bound_task_fails_before_question_or_replay() {
         None,
     )
     .await;
-    let provider = TaskRequiredProvider::default();
+    let provider = TaskRequiredProvider {
+        empty_input,
+        ..Default::default()
+    };
     let runtime = Arc::get_mut(&mut mock.runtime).expect("test runtime has one owner");
     runtime.mcp.force_session_bound_task_handles_for_test();
     runtime.provider = Arc::new(provider.clone());
 
     let mut node = ApprovalHarness::node();
     node.params = serde_json::from_value(json!({
-        "prompt":"prompt.md", "max_iterations":1, "max_tokens_total":1000,
+        "prompt":"prompt.md", "max_iterations": if empty_input { 2 } else { 1 }, "max_tokens_total":1000,
         "max_tool_calls_total":1,
         "tools":[{"kind":"mcp", "name":"remote", "server":"mock", "tool":"echo", "side_effects":false, "max_calls":1}]
     }))
@@ -2479,26 +2544,40 @@ async fn agent_session_bound_task_fails_before_question_or_replay() {
     .execute(&mut ctx, &node)
     .await;
 
-    assert!(matches!(
-        result,
-        Err(StepError::Refused { message, .. })
-            if message.contains("cannot resume it after the session closes")
-    ));
+    if empty_input {
+        let StepOutcome::Success {
+            output: Some(value),
+            ..
+        } = result.unwrap()
+        else {
+            panic!("must complete the live task without asking for user input");
+        };
+        assert_eq!(value, json!({"done": true}));
+        assert_eq!(
+            *mock.task_events.lock().unwrap(),
+            ["call", "get-empty", "get"]
+        );
+    } else {
+        assert!(matches!(
+            result,
+            Err(StepError::Refused { message, .. })
+                if message.contains("cannot resume it after the session closes")
+        ));
+    }
     assert_eq!(
-        provider.0.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "the agent must not resume or issue another model/tool call"
+        provider.turns.load(std::sync::atomic::Ordering::Relaxed),
+        if empty_input { 2 } else { 1 },
     );
-    assert_eq!(mock.hits(), [json!({"start_task":true})]);
+    assert_eq!(mock.hits(), [provider.arguments()]);
     assert!(
         !mock.task_events.lock().unwrap().contains(&"update"),
-        "no input answer can be submitted without a resumable task"
+        "no input answer can be submitted for these session-bound tasks"
     );
     assert!(journal.state().answers.is_empty());
     assert!(!harness.journal_text().contains("run_waiting"));
     assert!(!harness.journal_text().contains("mcp_input_pending"));
     assert!(
         !sidecars.exists() || std::fs::read_dir(sidecars).unwrap().next().is_none(),
-        "failed continuations must release their private sidecar"
+        "settled tasks must release their private sidecar"
     );
 }

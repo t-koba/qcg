@@ -8,10 +8,10 @@ use camino::Utf8PathBuf;
 use contract::{Contract, NodeDef, ValueBag};
 use engine::{JournalWriter, RunContext, StepContext, StepError, StepExecutor, StepOutcome};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult,
-    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, InputRequest,
-    InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams,
+    GetTaskResult, InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -41,6 +41,7 @@ struct CountingTool {
     hits: Arc<Mutex<Vec<Value>>>,
     expected_echo: &'static str,
     updates: Arc<Mutex<Vec<Value>>>,
+    task_events: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl ServerHandler for CountingTool {
@@ -251,7 +252,15 @@ impl ServerHandler for CountingTool {
         _: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
         assert_eq!(request.task_id, PRIVATE_TASK);
-        let payload = if self.updates.lock().unwrap().is_empty() {
+        let empty_input = self.hits.lock().unwrap().last().unwrap()["empty_input"] == true;
+        let mut events = self.task_events.lock().unwrap();
+        let first_empty = empty_input && !events.contains(&"get-empty");
+        events.push(if first_empty { "get-empty" } else { "get" });
+        let payload = if first_empty {
+            TaskPayload::InputRequired {
+                input_requests: BTreeMap::new(),
+            }
+        } else if !empty_input && self.updates.lock().unwrap().is_empty() {
             TaskPayload::InputRequired { input_requests: BTreeMap::from([(
                 "profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
                     meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
@@ -285,10 +294,21 @@ impl ServerHandler for CountingTool {
             .push(json!(request.input_responses));
         Ok(())
     }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK);
+        self.task_events.lock().unwrap().push("cancel");
+        Ok(())
+    }
 }
 
 struct MockMcp {
     updates: Arc<Mutex<Vec<Value>>>,
+    task_events: Arc<Mutex<Vec<&'static str>>>,
     hits: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
     runtime: mcp::McpRuntime,
@@ -308,10 +328,12 @@ impl MockMcp {
     async fn start_with_echo(expected_echo: &'static str) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
         let updates = Arc::new(Mutex::new(vec![]));
+        let task_events = Arc::new(Mutex::new(vec![]));
         let tool = CountingTool {
             hits: hits.clone(),
             expected_echo,
             updates: updates.clone(),
+            task_events: task_events.clone(),
         };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
@@ -334,6 +356,7 @@ impl MockMcp {
 
         Self {
             updates,
+            task_events,
             hits,
             task,
             runtime: mcp::McpRuntime::from_specs(vec![spec]).unwrap(),
@@ -1635,10 +1658,23 @@ async fn direct_mcp_task_restores_form_and_updates_after_restart() {
 
 #[tokio::test]
 async fn direct_mcp_session_bound_task_fails_before_asking_or_replaying() {
+    direct_mcp_session_bound_task(false).await;
+}
+
+#[tokio::test]
+async fn direct_mcp_session_bound_task_polls_through_empty_input() {
+    direct_mcp_session_bound_task(true).await;
+}
+
+async fn direct_mcp_session_bound_task(empty_input: bool) {
     let mock = MockMcp::start().await;
     mock.runtime.force_session_bound_task_handles_for_test();
     let harness = Harness::new();
-    let arguments = json!({"task": true});
+    let arguments = if empty_input {
+        json!({"task": true, "empty_input": true})
+    } else {
+        json!({"task": true})
+    };
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
     let journal = harness.journal();
     let ctx = StepContext {
@@ -1687,11 +1723,23 @@ async fn direct_mcp_session_bound_task_fails_before_asking_or_replaying() {
         0,
     );
 
-    assert!(matches!(
-        outcome,
-        Err(StepError::Refused { message, .. })
-            if message.contains("cannot resume it after the session closes")
-    ));
+    if empty_input {
+        let StepOutcome::Success {
+            output: Some(value),
+            ..
+        } = outcome.unwrap()
+        else {
+            panic!("must complete the live task without asking for user input");
+        };
+        assert_eq!(value["result"]["structuredContent"], json!({"done": true}));
+        assert_eq!(*mock.task_events.lock().unwrap(), ["get-empty", "get"]);
+    } else {
+        assert!(matches!(
+            outcome,
+            Err(StepError::Refused { message, .. })
+                if message.contains("cannot resume it after the session closes")
+        ));
+    }
     assert_eq!(*mock.hits.lock().unwrap(), [arguments]);
     assert!(mock.updates.lock().unwrap().is_empty());
     assert!(harness.records("mcp_input_pending").is_empty());
@@ -1699,6 +1747,6 @@ async fn direct_mcp_session_bound_task_fails_before_asking_or_replaying() {
     let sidecars = harness.root.join("meta/pending-payloads");
     assert!(
         !sidecars.exists() || std::fs::read_dir(sidecars).unwrap().next().is_none(),
-        "failed continuations must release their private sidecar"
+        "settled tasks must release their private sidecar"
     );
 }

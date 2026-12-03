@@ -580,10 +580,11 @@ server returns a task handle, qcg persists it and the exact pending input reques
 in the owner-only sidecar before suspending; neither is written to the journal
 or exposed in model/tool output or debug formatting. qcg publishes an input
 question for a task only when its receiver binding remains stable across a new
-session. OAuth and stdio task handles are session-bound, so an input-required
-result on those transports is canceled best-effort and refused before a user
-question is published; the next run cannot safely resume that handle. For stable
-receivers, qcg resumes that same task with `tasks/get` and submits an accepted
+session. OAuth and stdio task handles are session-bound: qcg keeps polling in
+that session if no input or URL consent is needed. If a user question is needed,
+qcg cancels the task best-effort and refuses before publishing the question;
+the next run cannot safely resume the handle. For stable receivers, qcg resumes
+that same task with `tasks/get` and submits an accepted
 response with `tasks/update` only when the current request exactly matches what
 the user saw. Opaque elicitation request state is stored in the same owner-only
 sidecar, not the journal.

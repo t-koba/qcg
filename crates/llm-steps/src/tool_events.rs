@@ -449,15 +449,6 @@ pub(crate) async fn execute_mcp_tool(
             }
             McpCallOutcome::InputRequired(required) => {
                 rounds += 1;
-                if let Some(handle) = resume.task.as_ref()
-                    && !mcp.supports_task_resume_after_session_close(alias)
-                {
-                    mcp.cancel_task(alias, handle);
-                    return Err(fail_task_with_reason(
-                        "MCP task requires input but its receiver cannot resume it after the session closes",
-                    ));
-                }
-                let requester = format!("{server}/{remote_name}");
                 if required.input_requests.is_empty() && !resume.url_consent {
                     if resume.task.is_some() {
                         let input_requests = BTreeMap::new();
@@ -481,6 +472,15 @@ pub(crate) async fn execute_mcp_tool(
                     tokio::task::yield_now().await;
                     continue;
                 }
+                if let Some(handle) = resume.task.as_ref()
+                    && !mcp.supports_task_resume_after_session_close(alias)
+                {
+                    mcp.cancel_task(alias, handle);
+                    return Err(fail_task_with_reason(
+                        "MCP task requires input but its receiver cannot resume it after the session closes",
+                    ));
+                }
+                let requester = format!("{server}/{remote_name}");
                 let elicitation = if required.input_requests.is_empty() {
                     // Consent is per question; the URL set is invocation-wide for result scrubbing.
                     McpElicitation::retry(&requester, &resume.private_urls)
