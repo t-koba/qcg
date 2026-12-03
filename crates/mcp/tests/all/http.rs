@@ -3,14 +3,14 @@
 #![cfg(feature = "mcp-test-server")]
 
 use mcp::{
-    McpAccess, McpAuth, McpCallOutcome, McpRuntime, McpServerSpec, McpTransport,
+    McpAccess, McpAuth, McpCallOutcome, McpLifecycle, McpRuntime, McpServerSpec, McpTransport,
     OAuthCredentialStore,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
-    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, InputRequest,
-    InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Task, TaskPayload, TaskStatus, Tool,
+    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, Implementation,
+    InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    RequestMetaObject, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -166,7 +166,7 @@ async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
     let runtime = McpRuntime::from_specs(vec![spec_with_lifecycle(
         "mrtr",
         &format!("http://{address}/mcp"),
-        mcp::McpLifecycle::Discover,
+        McpLifecycle::Discover,
     )])
     .unwrap();
     let access = McpAccess {
@@ -220,10 +220,10 @@ fn object(value: Value) -> Result<Map<String, Value>, ErrorData> {
 }
 
 fn spec(id: &str, url: &str) -> McpServerSpec {
-    spec_with_lifecycle(id, url, mcp::McpLifecycle::Initialize)
+    spec_with_lifecycle(id, url, McpLifecycle::Initialize)
 }
 
-fn spec_with_lifecycle(id: &str, url: &str, lifecycle: mcp::McpLifecycle) -> McpServerSpec {
+fn spec_with_lifecycle(id: &str, url: &str, lifecycle: McpLifecycle) -> McpServerSpec {
     McpServerSpec {
         origin: mcp::McpSpecOrigin::Untrusted,
         id: id.to_string(),
@@ -408,7 +408,7 @@ async fn streamable_http_bounds_raw_json_before_deserialization() {
     let runtime = McpRuntime::from_specs(vec![spec_with_lifecycle(
         "bounded",
         &url,
-        mcp::McpLifecycle::Discover,
+        McpLifecycle::Discover,
     )])
     .expect("HTTP profile should load");
     let access = McpAccess {
@@ -498,8 +498,37 @@ async fn streamable_http_call_honors_run_cancellation() {
 
 #[derive(Debug, Clone)]
 struct TaskStallServer {
+    lifecycle: McpLifecycle,
     get_calls: Arc<AtomicU64>,
     cancel_calls: Arc<AtomicU64>,
+}
+
+impl TaskStallServer {
+    fn assert_client_context(&self, meta: &RequestMetaObject) {
+        // Inspect the received request metadata, not the session's fallback context.
+        match self.lifecycle {
+            McpLifecycle::Discover => {
+                assert_eq!(meta.protocol_version(), Some(ProtocolVersion::V_2026_07_28));
+                assert_eq!(
+                    meta.client_info(),
+                    Some(Implementation::new(
+                        policy::default_service_name(),
+                        env!("CARGO_PKG_VERSION"),
+                    ))
+                );
+                assert!(
+                    meta.client_capabilities()
+                        .is_some_and(|caps| caps.supports_tasks()),
+                    "request must advertise the Tasks extension in clientCapabilities"
+                );
+            }
+            McpLifecycle::Initialize => {
+                assert!(meta.protocol_version().is_none());
+                assert!(meta.client_info().is_none());
+                assert!(meta.client_capabilities().is_none());
+            }
+        }
+    }
 }
 
 impl ServerHandler for TaskStallServer {
@@ -515,8 +544,9 @@ impl ServerHandler for TaskStallServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.assert_client_context(&context.meta);
         Ok(ListToolsResult {
             tools: vec![Tool::new(
                 "task-slow",
@@ -533,8 +563,9 @@ impl ServerHandler for TaskStallServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        self.assert_client_context(&context.meta);
         if request.name != "task-slow" {
             return Err(ErrorData::invalid_params("unknown tool", None));
         }
@@ -550,8 +581,9 @@ impl ServerHandler for TaskStallServer {
     async fn get_task(
         &self,
         _request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
+        self.assert_client_context(&context.meta);
         self.get_calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Ok(GetTaskResult::new(DetailedTask::new(
@@ -568,8 +600,9 @@ impl ServerHandler for TaskStallServer {
     async fn cancel_task(
         &self,
         _request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.assert_client_context(&context.meta);
         self.cancel_calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         Ok(())
@@ -577,10 +610,11 @@ impl ServerHandler for TaskStallServer {
 }
 
 #[tokio::test]
-async fn streamable_http_task_poll_honors_run_cancellation() {
+async fn discover_http_tasks_carry_client_context_through_cancellation() {
     let get_calls = Arc::new(AtomicU64::new(0));
     let cancel_calls = Arc::new(AtomicU64::new(0));
     let state = TaskStallServer {
+        lifecycle: McpLifecycle::Discover,
         get_calls: Arc::clone(&get_calls),
         cancel_calls: Arc::clone(&cancel_calls),
     };
@@ -590,6 +624,8 @@ async fn streamable_http_task_poll_honors_run_cancellation() {
             move || Ok(state.clone()),
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
                 .with_cancellation_token(server_cancellation.child_token()),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -602,7 +638,11 @@ async fn streamable_http_task_poll_honors_run_cancellation() {
             .expect("MCP test server should run");
     });
 
-    let mut profile = spec("task-cancel", &format!("http://{address}/mcp"));
+    let mut profile = spec_with_lifecycle(
+        "task-cancel",
+        &format!("http://{address}/mcp"),
+        McpLifecycle::Discover,
+    );
     profile.timeout_seconds = 15;
     profile.task_poll_interval_ms = 50;
     let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
@@ -617,7 +657,12 @@ async fn streamable_http_task_poll_honors_run_cancellation() {
     let session = runtime
         .connect("task-cancel", &access, run_cancellation.clone())
         .await
-        .expect("MCP session should initialize");
+        .expect("MCP session should discover");
+    let tools = session
+        .list_tools()
+        .await
+        .expect("list tools with client context");
+    assert_eq!(tools[0].name, "task-slow");
     // Pinned, not spawned: the session must outlive the call or its drop
     // tears down the transport the detached cleanup travels on.
     let call = session.call_tool("task-slow", json!({}));
@@ -670,6 +715,7 @@ async fn streamable_http_task_poll_honors_cancellation_near_deadline() {
     let get_calls = Arc::new(AtomicU64::new(0));
     let cancel_calls = Arc::new(AtomicU64::new(0));
     let state = TaskStallServer {
+        lifecycle: McpLifecycle::Initialize,
         get_calls: Arc::clone(&get_calls),
         cancel_calls: Arc::clone(&cancel_calls),
     };
