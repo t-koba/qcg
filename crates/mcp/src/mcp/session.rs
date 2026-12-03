@@ -577,9 +577,10 @@ impl McpSession {
                             &current_sensitive_values,
                         )?;
                         if poll_empty_task_input && input.input_requests.is_empty() {
-                            // The old request is no longer current. Never apply its
-                            // answer if the server asks the same question again.
+                            // Empty input makes prior requests stale. Discard their answers
+                            // and dedup markers so an identical request is surfaced anew.
                             input_responses = None;
+                            answered.clear();
                             continue;
                         }
                         if input_responses.is_some()
@@ -954,8 +955,34 @@ mod tests {
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
 
+    fn stdio_task_profile() -> McpProfile {
+        McpProfile {
+            spec: Arc::new(
+                serde_json::from_value(json!({
+                    "id": "stdio-task",
+                    "lifecycle": "initialize",
+                    "transport": "stdio",
+                    "command": ["test-stdio"],
+                    "timeout_seconds": 2,
+                }))
+                .unwrap(),
+            ),
+            url: None,
+        }
+    }
+
+    fn completed_task_payload() -> TaskPayload {
+        TaskPayload::Completed {
+            result: json!({"content": [], "structuredContent": {"done": true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+
     async fn connect_task_stdio(
         profile: McpProfile,
+        empty_then_repeat_after_update: bool,
     ) -> (McpSession, tokio::task::JoinHandle<Vec<String>>) {
         use rmcp::model::{
             CreateTaskResult, DetailedTask, GetTaskResult, InputRequest, Task, TaskStatus,
@@ -986,6 +1013,7 @@ mod tests {
             }))
             .unwrap();
             let mut updated = false;
+            let mut post_update_gets = 0;
             while let Some(line) = lines.next_line().await.unwrap() {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let method = request["method"].as_str().unwrap();
@@ -999,17 +1027,24 @@ mod tests {
                     "tools/call" => json!(CreateTaskResult::new(task.clone())),
                     "tasks/get" => {
                         assert_eq!(request["params"]["taskId"], task.task_id);
-                        let payload = if updated {
-                            TaskPayload::Completed {
-                                result: json!({"content": [], "structuredContent": {"done": true}})
-                                    .as_object()
-                                    .unwrap()
-                                    .clone(),
-                            }
-                        } else {
+                        let payload = if !updated {
                             TaskPayload::InputRequired {
                                 input_requests: input_requests.clone(),
                             }
+                        } else if empty_then_repeat_after_update {
+                            let payload = match post_update_gets {
+                                0 => TaskPayload::InputRequired {
+                                    input_requests: BTreeMap::new(),
+                                },
+                                1 => TaskPayload::InputRequired {
+                                    input_requests: input_requests.clone(),
+                                },
+                                _ => completed_task_payload(),
+                            };
+                            post_update_gets += 1;
+                            payload
+                        } else {
+                            completed_task_payload()
                         };
                         let mut task = task.clone();
                         task.status = payload.status();
@@ -1050,21 +1085,9 @@ mod tests {
 
     #[tokio::test]
     async fn unscoped_task_resumes_only_on_the_issuing_live_session() {
-        let profile = McpProfile {
-            spec: Arc::new(
-                serde_json::from_value(json!({
-                    "id": "stdio-task",
-                    "lifecycle": "initialize",
-                    "transport": "stdio",
-                    "command": ["test-stdio"],
-                    "timeout_seconds": 2,
-                }))
-                .unwrap(),
-            ),
-            url: None,
-        };
-        let (issuer, issuer_peer) = connect_task_stdio(profile.clone()).await;
-        let (other, other_peer) = connect_task_stdio(profile).await;
+        let profile = stdio_task_profile();
+        let (issuer, issuer_peer) = connect_task_stdio(profile.clone(), false).await;
+        let (other, other_peer) = connect_task_stdio(profile, false).await;
         let McpCallOutcome::TaskStarted(handle) = issuer
             .call_tool_with_input("task", json!({}), McpCallInput::default())
             .await
@@ -1145,6 +1168,68 @@ mod tests {
             ]
         );
         assert_eq!(other_peer.await.unwrap(), ["initialize"]);
+    }
+
+    #[tokio::test]
+    async fn empty_status_makes_an_answered_form_actionable_again() {
+        let (session, peer) = connect_task_stdio(stdio_task_profile(), true).await;
+        let McpCallOutcome::TaskStarted(handle) = session
+            .call_tool_with_input("task", json!({}), McpCallInput::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a task handle");
+        };
+        let McpCallOutcome::InputRequired(first) = session
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected the task's initial input request");
+        };
+        let responses = BTreeMap::from([(
+            "approval".into(),
+            json!({"action": "accept", "content": {"approved": true}}),
+        )]);
+        let McpCallOutcome::InputRequired(repeated) = session
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                McpCallInput {
+                    input_responses: Some(responses),
+                    task: Some(&handle),
+                    task_input_requests: Some(&first.input_requests),
+                    poll_empty_task_input: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the same form after an empty status must be surfaced as new input");
+        };
+        assert_eq!(repeated.input_requests, first.input_requests);
+
+        session.close().await.unwrap();
+        assert_eq!(
+            peer.await.unwrap(),
+            [
+                "initialize",
+                "tools/call",
+                "tasks/get",
+                "tasks/get",
+                "tasks/update",
+                "tasks/get",
+                "tasks/get",
+            ]
+        );
     }
 
     #[test]
