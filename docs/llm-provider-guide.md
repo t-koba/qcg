@@ -1288,7 +1288,7 @@ Commented templates: `anthropic`, `openai`, `openai_responses`, `openrouter`,
 | MCP profile | Endpoint | Authentication |
 |---|---|---|
 | `exa-public` | `https://mcp.exa.ai/mcp` | none |
-| `parallel-public` | `https://search.parallel.ai/mcp` | none |
+| `parallel-public` | `https://mcp.parallel.ai/mcp` | none |
 | `tinyfish` | `https://agent.tinyfish.ai/mcp` | OAuth |
 
 Notes:
@@ -1455,7 +1455,7 @@ tools = [
 ]
 
 [permissions]
-network = ["mcp.exa.ai", "search.parallel.ai"]
+network = ["mcp.exa.ai", "mcp.parallel.ai"]
 side_effects = "none"
 ```
 

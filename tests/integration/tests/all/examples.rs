@@ -1080,7 +1080,7 @@ async fn generator_maps_public_mcp_permission_to_exact_hosts() {
             ),
             (
                 "ask_authority",
-                write_authority(&["mcp.exa.ai", "search.parallel.ai"]),
+                write_authority(&["mcp.exa.ai", "mcp.parallel.ai"]),
             ),
         ]),
     )
@@ -1089,7 +1089,7 @@ async fn generator_maps_public_mcp_permission_to_exact_hosts() {
     let contract = Contract::load(run.join("generator")).expect("generated contract should load");
     assert_eq!(
         contract.manifest.permissions.network,
-        ["mcp.exa.ai", "search.parallel.ai"]
+        ["mcp.exa.ai", "mcp.parallel.ai"]
     );
     let manifest = std::fs::read_to_string(run.join("generator/qcg.toml"))
         .expect("generated manifest should be readable");
@@ -1520,7 +1520,7 @@ fn generator_research_nodes_deserialize_typed_bounded_mcp_contracts() {
 
     assert_eq!(
         contract.manifest.permissions.network,
-        vec!["mcp.exa.ai".to_string(), "search.parallel.ai".to_string()]
+        vec!["mcp.exa.ai".to_string(), "mcp.parallel.ai".to_string()]
     );
     assert_eq!(contract.manifest.permissions.network.len(), 2);
 }

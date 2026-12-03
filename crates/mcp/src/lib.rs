@@ -252,8 +252,8 @@ mod tests {
             ("exa-public", "https://mcp.exa.ai/mcp", "mcp.exa.ai"),
             (
                 "parallel-public",
-                "https://search.parallel.ai/mcp",
-                "search.parallel.ai",
+                "https://mcp.parallel.ai/mcp",
+                "mcp.parallel.ai",
             ),
         ] {
             let profile = runtime.resolve(id).expect("public profile should resolve");
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn public_profiles_require_https_and_cannot_opt_in() {
-        for host in ["search.parallel.ai", "127.0.0.1", "10.0.0.1"] {
+        for host in ["mcp.parallel.ai", "127.0.0.1", "10.0.0.1"] {
             let mut spec = shipped_public_profiles()[1].clone();
             spec.url = Some(format!("http://{host}/mcp"));
             spec.allowed_hosts = vec![host.into()];

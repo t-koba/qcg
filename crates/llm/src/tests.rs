@@ -2678,8 +2678,8 @@ fn shipped_public_profiles_come_from_registry_configuration() {
         ("exa-public", "https://mcp.exa.ai/mcp", "mcp.exa.ai"),
         (
             "parallel-public",
-            "https://search.parallel.ai/mcp",
-            "search.parallel.ai",
+            "https://mcp.parallel.ai/mcp",
+            "mcp.parallel.ai",
         ),
     ] {
         let configured = specs

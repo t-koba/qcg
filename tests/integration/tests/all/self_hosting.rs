@@ -175,7 +175,7 @@ fn builder_answers() -> BTreeMap<String, Value> {
                 "permissions": {
                     "fs_read": ["workspace"],
                     "fs_write": ["workspace"],
-                    "network": ["mcp.exa.ai", "search.parallel.ai"],
+                    "network": ["mcp.exa.ai", "mcp.parallel.ai"],
                     "commands": [],
                     "containers": {"enabled": false, "images": [], "on_missing": "error"},
                     "side_effects": "none",

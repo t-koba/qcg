@@ -253,7 +253,7 @@ run_generation() {
       --answer "ask_purpose=$purpose" \
       --answer ask_design_mode=llm \
       --answer ask_research=none \
-      --answer 'ask_authority={"permissions":{"fs_read":["workspace"],"fs_write":["workspace"],"network":["mcp.exa.ai","search.parallel.ai"],"commands":[],"containers":{"enabled":false,"images":[],"on_missing":"error"},"side_effects":"none"},"secrets":{}}' \
+      --answer 'ask_authority={"permissions":{"fs_read":["workspace"],"fs_write":["workspace"],"network":["mcp.exa.ai","mcp.parallel.ai"],"commands":[],"containers":{"enabled":false,"images":[],"on_missing":"error"},"side_effects":"none"},"secrets":{}}' \
       --output "$output_dir" \
       --yes
   )

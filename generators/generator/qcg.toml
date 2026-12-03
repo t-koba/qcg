@@ -324,7 +324,7 @@ side_effects = "none"
 side_effects_scope = "invocation"
 fs_read = ["workspace"]
 fs_write = ["workspace"]
-network = ["mcp.exa.ai", "search.parallel.ai"]
+network = ["mcp.exa.ai", "mcp.parallel.ai"]
 
 
 [permissions.containers]
