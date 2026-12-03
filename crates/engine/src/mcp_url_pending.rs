@@ -552,7 +552,7 @@ mod tests {
                 result_ref: None,
                 invocation: "invocation".into(),
                 on_indeterminate: contract::RetryOnIndeterminate::Fail,
-                mcp_task: false,
+                mcp_task: true,
             },
         );
         state
@@ -576,27 +576,26 @@ mod tests {
     fn task_capable_mcp_reentry_accepts_only_bound_form_continuations() {
         let metadata = Utf8Path::new("/no-private-url-data-required");
         let state = form_pending_state();
-        assert!(
-            resumable_operations(metadata, &state)
-                .unwrap()
-                .contains("operation")
+        assert!(state.ensure_resumable_operations(metadata).is_ok());
+
+        let mut ambiguous = state.clone();
+        ambiguous.mcp_pending.insert(
+            "duplicate-pending-key".into(),
+            ambiguous.mcp_pending["pending-key"].clone(),
         );
+        assert!(ambiguous.ensure_resumable_operations(metadata).is_err());
 
         let mut task = state.clone();
         task.mcp_pending.get_mut("pending-key").unwrap()["task"] = json!(true);
-        assert!(
-            !resumable_operations(metadata, &task)
-                .unwrap()
-                .contains("operation")
-        );
+        assert!(task.ensure_resumable_operations(metadata).is_err());
 
         let mut url_without_pin = state.clone();
         url_without_pin.mcp_pending.get_mut("pending-key").unwrap()["input_requests"] =
             json!([["external", "url"]]);
         assert!(
-            !resumable_operations(metadata, &url_without_pin)
-                .unwrap()
-                .contains("operation")
+            url_without_pin
+                .ensure_resumable_operations(metadata)
+                .is_err()
         );
 
         let mut already_resumed = state;
@@ -604,9 +603,9 @@ mod tests {
             .mcp_resumed
             .insert("pending-key".into(), "question".into());
         assert!(
-            !resumable_operations(metadata, &already_resumed)
-                .unwrap()
-                .contains("operation")
+            already_resumed
+                .ensure_resumable_operations(metadata)
+                .is_err()
         );
     }
 }

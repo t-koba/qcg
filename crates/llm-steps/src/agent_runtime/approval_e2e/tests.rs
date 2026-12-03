@@ -1896,7 +1896,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
                 let state = journal.state();
                 let pending = state.mcp_pending.values().next().unwrap();
                 assert_eq!(pending["url_consent"], false);
-                assert!(pending.get("private_url_sha256").is_some());
+                assert!(pending.get("private_mcp_interaction_sha256").is_some());
                 assert!(pending.get("request_state").is_none());
                 assert!(pending.get("input_requests").is_none());
             }

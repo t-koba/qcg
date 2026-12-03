@@ -401,6 +401,23 @@ pub fn operation_id_for(run_id: &str, node_id: &str, invocation_id: &str) -> Str
     )
 }
 
+fn same_mcp_continuation(previous: &Value, next: &Value) -> bool {
+    ["node", "operation_id", "server", "call_id", "arguments"]
+        .into_iter()
+        .all(|field| {
+            previous
+                .get(field)
+                .is_some_and(|value| next.get(field) == Some(value))
+        })
+        && ["tool", "alias"]
+            .into_iter()
+            .all(|field| match (previous.get(field), next.get(field)) {
+                (None, None) => true,
+                (Some(previous), Some(next)) => previous == next,
+                _ => false,
+            })
+}
+
 impl RunState {
     /// Whether this run's journal already carries the state-free
     /// `effect_unresolved` diagnostic, so repeated effect reconciliations can
@@ -453,12 +470,27 @@ impl RunState {
         let resumable = crate::mcp_url_pending::resumable_operations(metadata, self)?;
         self.check_reentry_operations(|id| {
             let record = &self.operation_records[id];
+            // A task-capable server can still use the original elicitation
+            // continuation. Task state takes precedence when present; the
+            // private MCP question validator handles non-task input requests.
+            let elicitation_resume =
+                self.has_unique_non_task_mcp_pending(id) && resumable.contains(id);
             if record.mcp_task {
-                crate::engine::resumable_mcp_task(metadata, self, id, record)
+                crate::engine::resumable_mcp_task(metadata, self, id, record) || elicitation_resume
             } else {
-                resumable.contains(id)
+                elicitation_resume
             }
         })
+    }
+
+    fn has_unique_non_task_mcp_pending(&self, operation_id: &str) -> bool {
+        let mut matching = self.mcp_pending.values().filter(|pending| {
+            pending.get("operation_id").and_then(Value::as_str) == Some(operation_id)
+        });
+        matching
+            .next()
+            .is_some_and(|pending| pending.get("task").and_then(Value::as_bool) == Some(false))
+            && matching.next().is_none()
     }
 
     fn check_reentry_operations(&self, can_resume: impl Fn(&str) -> bool) -> Result<(), String> {
@@ -1436,6 +1468,7 @@ impl RunState {
                         "MCP URL pending event has no continuation key".into(),
                     ));
                 }
+                let mut previous_pending = None;
                 if let Some(key) = pending_key {
                     let mut pending = serde_json::Map::new();
                     for field in [
@@ -1457,15 +1490,17 @@ impl RunState {
                             pending.insert(field.to_string(), value);
                         }
                     }
-                    if let Some(previous) = self
+                    previous_pending = self
                         .mcp_pending
-                        .insert(key.to_string(), Value::Object(pending))
+                        .insert(key.to_string(), Value::Object(pending));
+                    if let Some(previous) = &previous_pending
                         && let Some(id) = previous.get("question_id").and_then(Value::as_str)
                         && event.get("question_id").and_then(Value::as_str) != Some(id)
                     {
                         self.mcp_url_answers.remove(id);
                     }
                 }
+                let mut validated_question_id = None;
                 if url_consent || crate::mcp_url_pending::descriptor_pin(event).is_some() {
                     let question_id = event
                         .get("question_id")
@@ -1501,6 +1536,27 @@ impl RunState {
                         }),
                         false,
                     )?;
+                    validated_question_id = question_id;
+                }
+                // A committed receiver response asking for another input
+                // proves the previous answer was consumed. Retire its
+                // one-shot resume marker only when this is the same exact
+                // continuation and the new private question has been
+                // validated and installed. Before this event commits, the
+                // old marker still makes crash recovery fail closed.
+                if let (Some(key), Some(previous), Some(next_id)) = (
+                    pending_key,
+                    previous_pending.as_ref(),
+                    validated_question_id,
+                ) && let Some(previous_id) = previous.get("question_id").and_then(Value::as_str)
+                    && previous_id != next_id
+                    && self.mcp_resumed.get(key).map(String::as_str) == Some(previous_id)
+                    && self
+                        .mcp_pending
+                        .get(key)
+                        .is_some_and(|current| same_mcp_continuation(previous, current))
+                {
+                    self.mcp_resumed.remove(key);
                 }
             }
             "mcp_continuation_consumed" => {
@@ -1944,6 +2000,66 @@ mod tests {
                 .expect("known state-free kind");
             assert_eq!(serde_json::to_value(state).unwrap(), before, "{kind}");
         }
+    }
+
+    #[test]
+    fn follow_up_mcp_question_retires_only_the_matching_resume_marker() {
+        let question_a = crate::McpElicitation::retry("server/tool", &BTreeSet::new())
+            .question
+            .id;
+        let question_b = crate::McpElicitation::retry("server/tool", &BTreeSet::new())
+            .question
+            .id;
+        let pending = |question_id: &str, operation_id: &str| {
+            json!({
+                "node": "agent",
+                "question_id": question_id,
+                "server": "server",
+                "tool": "tool",
+                "call_id": "call-1",
+                "arguments": {"query": "same"},
+                "url_consent": true,
+                "operation_id": operation_id,
+                crate::mcp_url_pending::PIN: "0".repeat(64),
+            })
+        };
+        let pending_event = |question_id: &str, operation_id: &str| {
+            let mut event = pending(question_id, operation_id);
+            event["t"] = json!("mcp_input_pending");
+            event["seq"] = json!(1);
+            event["pending_key"] = json!("same-continuation");
+            event
+        };
+
+        let mut matching = RunState::default();
+        matching.mcp_pending.insert(
+            "same-continuation".into(),
+            pending(&question_a, "operation-1"),
+        );
+        matching
+            .mcp_resumed
+            .insert("same-continuation".into(), question_a.clone());
+        matching
+            .apply(&pending_event(&question_b, "operation-1"))
+            .expect("a validated follow-up question should fold");
+        assert!(!matching.mcp_resumed.contains_key("same-continuation"));
+
+        let mut mismatched = RunState::default();
+        mismatched.mcp_pending.insert(
+            "same-continuation".into(),
+            pending(&question_a, "operation-1"),
+        );
+        mismatched
+            .mcp_resumed
+            .insert("same-continuation".into(), question_a.clone());
+        mismatched
+            .apply(&pending_event(&question_b, "different-operation"))
+            .expect("mismatched pending descriptor should still fold conservatively");
+        assert_eq!(
+            mismatched.mcp_resumed.get("same-continuation"),
+            Some(&question_a),
+            "a different operation must not retire the old resume marker"
+        );
     }
 
     #[test]
