@@ -2757,28 +2757,51 @@ pub fn direct_run_meta_dir(workspace: &Utf8Path) -> Utf8PathBuf {
         .join("meta")
 }
 
-/// Best-effort warning when a direct execution shares its runs directory
-/// with a live server process. Cross-process runs coordinate only through
-/// provider quotas; the server's `max_active_runs` does not apply here.
-pub(crate) fn warn_if_shared_runs_dir_owned(workspace: &Utf8Path) {
-    let lock_path = workspace
+/// Best-effort warning when a direct execution uses a different runs
+/// directory that is owned by a live server. Cross-process runs coordinate
+/// only through provider quotas; the server's `max_active_runs` does not apply
+/// here. The service's own store is excluded, even when addressed through an
+/// alias, because its lock is already known to this execution.
+pub(crate) fn warn_if_shared_runs_dir_owned(
+    workspace: &Utf8Path,
+    service_runs_dir: &Utf8Path,
+) -> bool {
+    let runs_dir = workspace
         .parent()
         .unwrap_or_else(|| Utf8Path::new("."))
-        .join(".data/runs/.service.lock");
+        .join(".data/runs");
+    if same_existing_directory(&runs_dir, service_runs_dir) {
+        return false;
+    }
+    let lock_path = runs_dir.join(".service.lock");
     let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
         Ok(lock_file) => lock_file,
-        Err(_) => return,
+        Err(_) => return false,
     };
     match lock_file.try_lock() {
-        Ok(_) => {}
+        Ok(_) => false,
         Err(std::fs::TryLockError::WouldBlock) => {
             tracing::warn!(
                 workspace = %workspace,
                 "runs directory is owned by a running server; direct execution bypasses its max_active_runs limit"
             );
+            true
         }
-        Err(std::fs::TryLockError::Error(_)) => {}
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
+}
+
+fn same_existing_directory(left: &Utf8Path, right: &Utf8Path) -> bool {
+    if left == right {
+        return true;
+    }
+    matches!(
+        (
+            std::fs::canonicalize(left.as_std_path()),
+            std::fs::canonicalize(right.as_std_path()),
+        ),
+        (Ok(left), Ok(right)) if left == right
+    )
 }
 
 pub(crate) fn app_registry(runtime: Arc<llm::LlmRuntime>) -> engine::StepRegistry {
@@ -3080,6 +3103,40 @@ mod tests {
         assert!(lock_runs_directory(&runs).is_err());
         drop(next);
         lock_runs_directory(&runs).unwrap();
+    }
+
+    #[test]
+    fn direct_run_warning_skips_its_store_and_alias_but_keeps_foreign_lock_warning() {
+        let root = temp_root("direct-run-store-warning");
+        let _temp = TempGuard(root.clone());
+
+        let owned_project = root.join("owned");
+        let owned_runs = owned_project.join(".data/runs");
+        std::fs::create_dir_all(owned_runs.as_std_path()).unwrap();
+        std::fs::create_dir_all(owned_project.join("nested")).unwrap();
+        let _owned_lock = lock_runs_directory(&owned_runs).unwrap();
+        assert!(
+            !warn_if_shared_runs_dir_owned(&owned_project.join("output"), &owned_runs),
+            "a standalone run must not report its service's own store as another server"
+        );
+        assert!(
+            !warn_if_shared_runs_dir_owned(&owned_project.join("nested/../output"), &owned_runs),
+            "a path alias of the service's own store must also be excluded"
+        );
+
+        let foreign_project = root.join("foreign");
+        let foreign_runs = foreign_project.join(".data/runs");
+        std::fs::create_dir_all(foreign_runs.as_std_path()).unwrap();
+        let foreign_workspace = foreign_project.join("output");
+        assert!(
+            !warn_if_shared_runs_dir_owned(&foreign_workspace, &owned_runs),
+            "an unlocked distinct store must not warn"
+        );
+        let _foreign_lock = lock_runs_directory(&foreign_runs).unwrap();
+        assert!(
+            warn_if_shared_runs_dir_owned(&foreign_workspace, &owned_runs),
+            "a genuinely distinct locked store must retain the warning"
+        );
     }
 
     #[test]

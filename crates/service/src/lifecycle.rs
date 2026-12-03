@@ -1983,7 +1983,7 @@ impl LocalService {
             &contract,
             &metadata_dir,
         )?;
-        warn_if_shared_runs_dir_owned(&run.output_dir);
+        warn_if_shared_runs_dir_owned(&run.output_dir, &self.inner.runs_dir);
         // Ephemeral direct records share API queue order: priority 0, FIFO.
         let (events, mut receiver) = self.new_live_event_channel();
         let ephemeral_dir = run_dir.to_owned();
