@@ -1163,6 +1163,8 @@ mod tests {
             active_sessions: None,
             owned_close_receipt: None,
             task_origin: TaskSessionOrigin::default(),
+            #[cfg(feature = "test-probe")]
+            force_session_bound_task_handles_for_test: false,
         };
         assert!(matches!(
             session.check_tool_response(&json!({"value":"123456789"}), "tool result", &[]),
