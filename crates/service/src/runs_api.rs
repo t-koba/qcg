@@ -32,6 +32,18 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) fn reject_preprovisioned_mcp_url_answers(
+    answers: &BTreeMap<String, Value>,
+) -> Result<(), ApiError> {
+    if answers.keys().any(|id| engine::is_mcp_url_question_id(id)) {
+        return Err(ApiError::invalid_field(
+            "answers",
+            "MCP URL questions require an explicit answer after the run suspends",
+        ));
+    }
+    Ok(())
+}
+
 /// One queue-order entry: run id, priority, and durable queue instant.
 /// Shared by the snapshot queue position and its disk-scan cache so the
 /// complex tuple type lives in exactly one place (E12).

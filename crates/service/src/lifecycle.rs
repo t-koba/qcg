@@ -18,10 +18,13 @@ use crate::types::{
     SharedRecoveryStatus,
 };
 use api::RunEvent;
-use api::{ApiError, McpAuthorizationStart, McpServerList, McpServerSummary, RunStatus};
+use api::{
+    AnswerPayload, ApiError, FormSpec, McpAuthorizationStart, McpServerList, McpServerSummary,
+    RunStatus,
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::Contract;
-use engine::{Engine, Interaction, Progress, RunFailureKind, RunOptions};
+use engine::{Engine, EngineError, Interaction, Progress, RunFailureKind, RunOptions};
 use model::{FailureCode, FailureDetail, OutputManifest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -60,6 +63,12 @@ pub(crate) fn terminal_status(terminal: &engine::TerminalState) -> RunStatus {
 enum DirectEventMode {
     None,
     Collect,
+}
+
+async fn no_live_url_consent(_: FormSpec, _: usize) -> Result<AnswerPayload, ApiError> {
+    Err(ApiError::invalid(
+        "MCP URL consent requires a live terminal on stdin and stderr; repeat the same qcg run without --yes or --json",
+    ))
 }
 
 /// Result of the shared direct execution pipeline.
@@ -1877,7 +1886,22 @@ impl LocalService {
 
     /// Runs a generator directly, without the API admission path.
     pub async fn run_generator_path(&self, run: DirectRun) -> Result<OutputManifest, ApiError> {
-        match self.execute_direct(run, DirectEventMode::None).await? {
+        self.run_generator_path_with_url_consent(run, no_live_url_consent)
+            .await
+    }
+
+    /// Runs directly, accepting MCP URL answers only from a live prompt while
+    /// the original invocation owns the execution lease. Other interactions
+    /// keep the ordinary direct-run behavior.
+    pub async fn run_generator_path_with_url_consent(
+        &self,
+        run: DirectRun,
+        prompt: impl AsyncFnMut(FormSpec, usize) -> Result<AnswerPayload, ApiError>,
+    ) -> Result<OutputManifest, ApiError> {
+        match self
+            .execute_direct(run, DirectEventMode::None, prompt)
+            .await?
+        {
             DirectRunOutput::Manifest(manifest) => Ok(manifest),
             DirectRunOutput::Events(events) => Ok(events.manifest),
         }
@@ -1890,7 +1914,10 @@ impl LocalService {
         &self,
         run: DirectRun,
     ) -> Result<DirectRunEvents, ApiError> {
-        match self.execute_direct(run, DirectEventMode::Collect).await? {
+        match self
+            .execute_direct(run, DirectEventMode::Collect, no_live_url_consent)
+            .await?
+        {
             DirectRunOutput::Events(events) => Ok(events),
             DirectRunOutput::Manifest(_) => Err(api_internal("direct run collected no events")),
         }
@@ -1903,7 +1930,9 @@ impl LocalService {
         &self,
         run: DirectRun,
         mode: DirectEventMode,
+        mut prompt: impl AsyncFnMut(FormSpec, usize) -> Result<AnswerPayload, ApiError>,
     ) -> Result<DirectRunOutput, ApiError> {
+        crate::runs_api::reject_preprovisioned_mcp_url_answers(&run.answers)?;
         self.inner.read_store.disable_index();
         self.ensure_running()?;
         let mut contract = Contract::load(&run.generator_path).map_err(api_internal)?;
@@ -2109,51 +2138,121 @@ impl LocalService {
                 }
             }
         }
-        let json_events = matches!(mode, DirectEventMode::None) && run.json_events;
-        let manifest = Engine::new(app_registry(Arc::clone(&runtime)))
+        let engine = Engine::new(app_registry(Arc::clone(&runtime)))
             .with_container_timeouts(self.inner.deployment_policy.container_timeouts)
             .with_snapshot_source(Arc::new(ServiceSnapshotSource {
                 service: self.clone(),
-            }))
-            .run_with_id(
-                run_id.clone(),
-                metadata_dir.clone(),
-                contract,
-                canonical_direct_inputs.clone(),
-                RunOptions {
-                    elapsed_budget_mode: self.inner.deployment_policy.elapsed_budget_mode,
-                    output_dir: run.output_dir.clone(),
-                    json_events,
-                    event_sender: match mode {
-                        DirectEventMode::None => None,
-                        DirectEventMode::Collect => Some(events),
+            }));
+        let shutdown = self.shutdown_token();
+        let options = RunOptions {
+            elapsed_budget_mode: self.inner.deployment_policy.elapsed_budget_mode,
+            output_dir: run.output_dir,
+            json_events: matches!(mode, DirectEventMode::None) && run.json_events,
+            event_sender: match mode {
+                DirectEventMode::None => None,
+                DirectEventMode::Collect => Some(events.clone()),
+            },
+            interactive: run.interactive,
+            answers: run.answers,
+            confirmations: run.confirmations,
+            max_total_steps,
+            max_parallel_steps: policy.max_parallel_steps,
+            parallel_compatibility: self.inner.deployment_policy.parallel_compatibility,
+            llm_provider: Some(Arc::clone(&runtime.provider)),
+            llm_seed_override: run.llm_seed_override,
+            run_refs,
+            reuse: None,
+            cancellation: run.cancellation.clone(),
+            shutdown: Some(shutdown.clone()),
+            scheduler_yield: tokio_util::sync::CancellationToken::new(),
+        };
+        let form_limit = journal_limits
+            .max_event_bytes
+            .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES);
+        let mut url_answered = false;
+        let result = async {
+            loop {
+                let (question_id, question) = match engine
+                    .run_with_id(
+                        run_id.clone(),
+                        metadata_dir.clone(),
+                        contract.clone(),
+                        canonical_direct_inputs.clone(),
+                        options.clone(),
+                    )
+                    .await
+                {
+                    Ok(manifest) => return Ok(manifest),
+                    Err(EngineError::NeedsUser { question_id, question })
+                        if question.mcp_urls.is_some() => (question_id, *question),
+                    Err(error) if error.is_canceled() => return Err(api_internal(error)),
+                    Err(error @ (EngineError::NeedsUser { .. } | EngineError::NeedsConfirm { .. })) => return Err(api_internal(format!(
+                        "{error}; repeat the original qcg run command with the same generator/output and --answer or --confirm to continue if safe; a paused run can instead be discarded with qcg runs delete {run_id} --runs-dir {:?}",
+                        run_dir.parent().expect("direct run has a store").as_str()
+                    ))),
+                    Err(error) if url_answered => return Err(api_internal(format!(
+                        "{error}; the MCP URL choice was recorded and this direct run did not retry the operation"
+                    ))),
+                    Err(error) => return Err(api_internal(format!(
+                        "{error}; repeat the original qcg run command with the same generator/output and --answer or --confirm to continue if safe; a paused run can instead be discarded with qcg runs delete {run_id} --runs-dir {:?}",
+                        run_dir.parent().expect("direct run has a store").as_str()
+                    ))),
+                };
+                let response = tokio::select! {
+                    biased;
+                    _ = run.cancellation.cancelled() => None,
+                    _ = shutdown.cancelled() => None,
+                    response = async {
+                        if run.interactive && mode == DirectEventMode::None && !options.json_events {
+                            prompt(question, form_limit)
+                            .await
+                        } else {
+                            no_live_url_consent(question, form_limit)
+                            .await
+                        }
+                    } => Some(response),
+                };
+                let Some(response) = response.filter(|_| {
+                    !run.cancellation.is_cancelled() && !shutdown.is_cancelled()
+                }) else {
+                    // Re-enter only to use the engine's normal terminal settlement;
+                    // it checks cancellation before surfacing a saved interaction.
+                    run.cancellation.cancel();
+                    continue;
+                };
+                let answer = json!(response?.values);
+                // The lease still belongs to this invocation. The fresh URL
+                // question ID identifies the round; validate against the durable
+                // prompt and let the journal writer handle the private answer.
+                engine::JournalWriter::append_single_event_if(
+                    &journal_path,
+                    &run_id,
+                    "user_answered",
+                    json!({"question_id": question_id, "values": answer}),
+                    journal_limits,
+                    Some(events.clone()),
+                    |state| {
+                        let Some(Interaction::Question { question }) = state.settled_pending()
+                        else {
+                            return Err(engine::JournalError::PreconditionFailed("question no longer pending".into()));
+                        };
+                        if question.id != question_id || question.mcp_urls.is_none() {
+                            return Err(engine::JournalError::PreconditionFailed("pending MCP URL question changed".into()));
+                        }
+                        engine::validate_pending_question_answer(
+                            &metadata_dir, state, question, &answer, &contract.manifest.runtime,
+                        )
                     },
-                    interactive: run.interactive,
-                    answers: run.answers,
-                    confirmations: run.confirmations,
-                    max_total_steps,
-                    max_parallel_steps: policy.max_parallel_steps,
-                    parallel_compatibility: self.inner.deployment_policy.parallel_compatibility,
-                    llm_provider: Some(Arc::clone(&runtime.provider)),
-                    llm_seed_override: run.llm_seed_override,
-                    run_refs: run_refs.clone(),
-                    reuse: None,
-                    cancellation: run.cancellation.clone(),
-                    // Direct executions also stop at the service drain (E05).
-                    shutdown: Some(self.shutdown_token()),
-                    scheduler_yield: tokio_util::sync::CancellationToken::new(),
-                },
-            )
-            .await;
-        let manifest = match manifest {
+                ).map_err(api_internal)?;
+                url_answered = true;
+            }
+        }.await;
+        let manifest = match result {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.remove_ephemeral_now(&run_id).await;
                 std::mem::forget(_ephemeral_guard);
-                return Err(api_internal(format!(
-                    "{error}; repeat the original qcg run command with the same generator/output and --answer or --confirm to continue if safe; a paused run can instead be discarded with qcg runs delete {run_id} --runs-dir {:?}",
-                    run_dir.parent().expect("direct run has a store").as_str()
-                )));
+                return Err(error);
             }
         };
         let collected = match mode {
@@ -2198,7 +2297,7 @@ impl LocalService {
                         std::mem::forget(_ephemeral_guard);
                         return Err(api_internal(format!(
                             "direct run event stream diverged from journal in `{}`",
-                            run.output_dir
+                            options.output_dir
                         )));
                     }
                 }

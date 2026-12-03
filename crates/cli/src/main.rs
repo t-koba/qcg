@@ -263,7 +263,13 @@ async fn run_async() -> Result<std::process::ExitCode> {
                         println!("{}", serde_json::to_string(&event)?);
                     }
                 } else {
-                    let manifest = service.run_generator_path(run).await?;
+                    let manifest = if !yes && cli::mcp_consent::has_terminal() {
+                        service
+                            .run_generator_path_with_url_consent(run, cli::mcp_consent::prompt)
+                            .await?
+                    } else {
+                        service.run_generator_path(run).await?
+                    };
                     println!("{}", serde_json::to_string_pretty(&manifest)?);
                 }
                 Ok::<_, anyhow::Error>(())

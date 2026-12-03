@@ -29,18 +29,30 @@ JSON event output go to stdout.
   [--confirmations-file file.json] [--output dir] [--yes] [--json] [--plan] [--diff]
   [--max-inputs-file-bytes N]` runs a package.
   `--yes` runs non-interactively: unanswered questions and unapproved
-  confirmations pause or fail the run instead of prompting, so pre-provision
-  them with `--answer` and `--confirm` (or `--confirmations-file`, a JSON
-  id-to-boolean map); use only for a reviewed contract.
+  confirmations pause or fail the run instead of prompting. For ordinary forms
+  and confirmations, pre-provision them with `--answer` and `--confirm` (or
+  `--confirmations-file`, a JSON id-to-boolean map); use only for a reviewed
+  contract.
   Direct runs use `direct-<digest>` journal IDs derived from the output path.
   Their journals live under `<output-parent>/.data/runs`;
   they are not service-owned runs and are never scheduled by service recovery.
-  To continue a paused run, repeat the original command with the same generator,
-  inputs, and exact `--output` path, adding `--answer` or `--confirm` with the
-  full interaction ID reported by the run. Contract/resource changes or an
-  indeterminate operation can prevent safe continuation; the refusal explains
-  the cause. A paused journal can instead be discarded with `runs delete` unless
-  it retains an unresolved `Started` external operation.
+  To continue an ordinary paused form or confirmation, repeat the original
+  command with the same generator, inputs, and exact `--output` path, adding
+  `--answer` or `--confirm` with the full interaction ID reported by the run.
+  For MCP URL consent, `qcg run` instead displays the full URL, host, server/tool,
+  and message on the terminal. If you trust the server, open the link yourself
+  and complete its external interaction; qcg never opens or fetches it. Type
+  `accept`, `decline`, or `cancel` to send that choice and continue the same
+  tool call. A mixed URL/form prompt also asks for the accompanying form values
+  as a JSON object. If the server is still waiting on the external interaction,
+  type `continue` when prompted to check again. Ctrl+C cancels the local run.
+  URL consent requires terminal stdin and stderr and is unavailable with `--yes`
+  or `--json`. `--answer` and saved answers cannot grant it. If the run paused
+  without consent, repeat the same command from a terminal without those flags.
+  Contract/resource changes or an indeterminate operation can prevent safe
+  continuation; the refusal explains the cause. A paused journal can instead be
+  discarded with `runs delete` unless it retains an unresolved `Started`
+  external operation.
   `--plan` prints the execution plan (steps with `needs`, `on_deps`, full `when`,
   `output`, `parallel` membership, permissions, declared outputs,
   pre-provision coverage, plus read-only `ids` with `questions` and

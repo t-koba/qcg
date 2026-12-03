@@ -1214,18 +1214,6 @@ impl LocalService {
     }
 }
 
-fn reject_preprovisioned_mcp_url_answers(
-    answers: &BTreeMap<String, Value>,
-) -> Result<(), ApiError> {
-    if answers.keys().any(|id| engine::is_mcp_url_question_id(id)) {
-        return Err(ApiError::invalid_field(
-            "answers",
-            "MCP URL questions require an explicit answer after the run suspends",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod fork_protocol_tests {
     use super::*;

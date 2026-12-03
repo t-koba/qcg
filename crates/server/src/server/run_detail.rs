@@ -1321,45 +1321,38 @@ mod tests {
     use super::*;
     use sha2::Digest as _;
 
+    mod mcp_url_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/mcp_url.rs"
+        ));
+    }
+
     #[tokio::test]
     async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
+        use mcp_url_fixture::{
+            BINDING, GENERATOR, MESSAGE, OPAQUE, URL, providers as provider_fixture, reply,
+        };
         use serde_json::{Value, json};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        const URL: &str = "https://example.test/sign-in?token=synthetic-url-token";
-        const MESSAGE: &str = "synthetic-private-message";
-        const OPAQUE: &str = "synthetic-opaque-state";
-        const BINDING: &str = "synthetic-remote-binding";
         let calls = Arc::new(AtomicUsize::new(0));
-        let mcp = axum::Router::new().route("/mcp", axum::routing::post({
-            let calls = calls.clone();
-            move |Json(request): Json<Value>| {
+        let mcp = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
                 let calls = calls.clone();
-                async move {
-                    let result = match request["method"].as_str().unwrap() {
-                        "initialize" => json!({"protocolVersion":request["params"]["protocolVersion"],
-                            "capabilities":{"tools":{}},"serverInfo":{"name":"private-mock","version":"1"}}),
-                        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
-                        "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
-                        "tools/call" => {
-                            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                                assert!(request["params"]["requestState"].is_null());
-                                json!({"resultType":"input_required", "requestState":OPAQUE,
-                                    "inputRequests":{(BINDING):{"method":"elicitation/create",
-                                        "params":{"mode":"url", "message":MESSAGE, "url":URL, "elicitationId":"test"}}}})
-                            } else {
-                                assert_eq!(request["params"]["requestState"], OPAQUE);
-                                assert_eq!(request["params"]["inputResponses"][BINDING], json!({"action":"decline"}));
-                                json!({"content":[],"structuredContent":{"done":true}})
-                            }
+                move |Json(request): Json<Value>| {
+                    let calls = calls.clone();
+                    async move {
+                        match reply(request, &calls, "decline", false) {
+                            Some(response) => Json(response).into_response(),
+                            None => StatusCode::ACCEPTED.into_response(),
                         }
-                        _ => panic!("unexpected mock MCP method"),
-                    };
-                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+                    }
                 }
-            }
-        }));
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mock = tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
@@ -1370,48 +1363,8 @@ mod tests {
         let runs = root.join("runs");
         let providers = root.join("providers.toml");
         std::fs::create_dir_all(generators.join("url-test")).unwrap();
-        std::fs::write(
-            generators.join("url-test/qcg.toml"),
-            r#"
-[generator]
-id = "url-test"
-name = "Private interaction test"
-version = "0.1.0"
-[permissions]
-fs_read = []
-fs_write = []
-network = ["127.0.0.1"]
-commands = []
-containers = {}
-side_effects = "allowed"
-[[flow]]
-id = "call"
-type = "mcp.call"
-[flow.params]
-server = "private-mock"
-tool = "echo"
-arguments = {}
-"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &providers,
-            format!(
-                r#"
-[public_mcp_server]
-enabled = false
-[[mcp_server]]
-id = "private-mock"
-transport = "streamable_http"
-lifecycle = "initialize"
-url = "http://{addr}/mcp"
-auth = "none"
-allowed_hosts = ["127.0.0.1"]
-timeout_seconds = 3
-"#
-            ),
-        )
-        .unwrap();
+        std::fs::write(generators.join("url-test/qcg.toml"), GENERATOR).unwrap();
+        std::fs::write(&providers, provider_fixture(addr)).unwrap();
         let open = || {
             crate::test_service(generators.clone(), runs.clone(), Some(providers.clone())).unwrap()
         };

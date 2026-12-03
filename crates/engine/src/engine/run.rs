@@ -775,6 +775,9 @@ impl Engine {
             &preverified,
         )
         .await?;
+        if !replay.state.pending_interactions.is_empty() && context.cancellation.is_cancelled() {
+            return Err(EngineError::Canceled);
+        }
         // Surface saved reports in owner order before re-entry; supplied answers keep direct-run behavior.
         for interaction in replay.state.pending_interactions.values() {
             match interaction {
