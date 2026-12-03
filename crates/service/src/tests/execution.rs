@@ -2973,7 +2973,7 @@ async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
     assert!(
         error
             .to_string()
-            .contains("invalid MCP URL interaction answer")
+            .contains("invalid private MCP interaction answer")
     );
     assert!(!error.to_string().contains(target));
 
