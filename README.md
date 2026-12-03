@@ -49,9 +49,18 @@ sha256sum -c SHA256SUMS-linux-x86_64
 On macOS use `shasum -a 256 -c`; on Windows compare
 `Get-FileHash -Algorithm SHA256 <archive>` with the value in the checksum file.
 The checksum confirms the downloaded bytes match the published hash: it checks
-the file is intact, not who published it. Only a tag's own release workflow
-builds and publishes these archives, so a green result on a development branch
-does not prove a matching release exists.
+the file is intact, not who published it. Before extracting, use the GitHub
+CLI (`gh`) with online access to verify the archive's signed provenance from
+qcg's release workflow. Replace the example filename with your archive:
+
+```bash
+gh attestation verify qcg-linux-x86_64.tar.gz --repo t-koba/qcg --signer-workflow t-koba/qcg/.github/workflows/release.yml
+```
+
+Provenance identifies the workflow that attested to those bytes; it does not
+show that the code is safe or that the build is reproducible. Releases are
+published only from tags, so a green result on a development branch does not
+prove a matching release exists.
 
 Extract the archive and keep its layout: the executable is `bin/qcg`
 (`bin\qcg.exe` on Windows), with the bundled demo and documents in the sibling

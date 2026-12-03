@@ -13,6 +13,7 @@ const release = readFileSync(
   new URL("../.github/workflows/release.yml", import.meta.url),
   "utf8",
 );
+const { jobs: releaseJobs } = load(release);
 
 function jobBlock(source, id) {
   const lines = source.split(/\r?\n/);
@@ -50,12 +51,33 @@ test("tag releases wait for local CI on the same commit before bundle publicatio
 });
 
 test("GitHub Release publication stays tag-only on manual dispatch", () => {
-  const { jobs } = load(release);
   assert.equal(
-    jobs["github-release"].if,
+    releaseJobs["github-release"].if,
     "startsWith(github.ref, 'refs/tags/')",
     "manual branch dispatch must not publish a GitHub release",
   );
+});
+
+test("tag releases attest every archive after download and before publication", () => {
+  const { permissions, steps } = releaseJobs["github-release"];
+  assert.deepEqual(permissions, {
+    contents: "write",
+    "id-token": "write",
+    attestations: "write",
+  });
+
+  const download = steps.findIndex((step) => step.uses?.startsWith("actions/download-artifact@"));
+  const attest = steps.findIndex((step) => step.uses?.startsWith("actions/attest@"));
+  const publish = steps.findIndex((step) => step.uses?.startsWith("softprops/action-gh-release@"));
+  assert.ok(download >= 0 && download < attest && attest < publish,
+    "download, attestation and publication must occur in that order");
+  assert.equal(steps[attest].uses, "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6");
+
+  const subjects = steps[attest].with["subject-path"].trim().split(/\s+/).sort();
+  const publishedArchives = steps[publish].with.files.trim().split(/\s+/)
+    .filter((path) => /\.(?:tar\.gz|zip)$/.test(path)).sort();
+  assert.deepEqual(subjects, ["dist/**/*.tar.gz", "dist/**/*.zip"]);
+  assert.deepEqual(subjects, publishedArchives);
 });
 
 function assertUnconditionalJobs(source) {
