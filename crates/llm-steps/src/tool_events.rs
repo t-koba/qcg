@@ -8,10 +8,10 @@ use sha2::Digest;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use crate::mcp_forms::{mcp_elicitation, mcp_question_id};
+use crate::mcp_forms::mcp_elicitation;
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
 use crate::prompting::utf8_head;
-use engine::{McpElicitation, McpResumeInput};
+use engine::{McpElicitation, McpResumeInput, McpTaskBinding, PendingMcpTask};
 
 pub(crate) struct ToolCallEventOutcome {
     pub(crate) status: ToolCallStatus,
@@ -277,130 +277,110 @@ pub(crate) async fn execute_mcp_tool(
     args: Value,
     call_id: &str,
 ) -> Result<AgentToolOutcome, StepError> {
-    let mut resume = McpResumeInput::default();
-    // The alias-to-server mapping is resolved per execution; binding the
-    // server into the key keeps a re-resolved alias from resuming a foreign
-    // continuation. An undeclared alias fails here, never with a placeholder
-    // server that would blur key ownership.
     let server = mcp
         .server_for(alias)
         .ok_or_else(|| StepError::failed(&node.id, format!("unknown MCP tool alias `{alias}`")))?;
-    // Destination-policy gate (server->destination reach): model-chosen
-    // URL args must stay within the operator's per-server
-    // `allowed_destinations`, with a configured `destination_decider`
-    // consulted as fallback on a static miss. This runs on every execution —
-    // fresh and resumed — before any guard or remote touch, so tightening
-    // the ceiling, the narrowing, or the decider applies retroactively and
-    // no resend path can bypass it. Resume re-invokes the decider fresh; a
-    // journaled allow never grants future execution.
-    mcp.authorize_destinations(ctx, node, alias, &args).await?;
-    match resume_agent_mcp_continuation(ctx, node, server, alias, &args, call_id)? {
-        ContinuationDecision::Fresh => {}
-        ContinuationDecision::Resume(input) => {
-            // E07 guard verification on continuation resume: recompute the
-            // canonical (redacted) args and compare against the stored
-            // descriptor before resuming. A mismatch (tampered or
-            // regenerated args reusing the same call id) refuses fail-closed
-            // instead of resuming a foreign continuation. This duplicates
-            // the lookup-time check in `decide_agent_mcp_continuation` as
-            // defense in depth at the resume site itself.
-            let pending_key = pending_key_for_agent_mcp(&node.id, server, alias, call_id, &args)?;
-            let state = ctx.journal.state();
-            let pending = state.mcp_pending.get(&pending_key).ok_or_else(|| {
-                StepError::failed(
-                    &node.id,
-                    format!(
-                        "MCP continuation `{pending_key}` vanished between lookup and resume; refusing resume"
-                    ),
-                )
-            })?;
-            if pending.get("arguments") != Some(&canonical_mcp_key_args(&args)) {
-                return Err(StepError::failed(
-                    &node.id,
-                    format!(
-                        "MCP continuation `{pending_key}` holds different arguments; refusing resume"
-                    ),
-                ));
+    let remote_name = mcp.remote_name_for(alias).unwrap_or(alias);
+    let task_capable = mcp.supports_tasks_for(alias).unwrap_or(true);
+    let operation_kind = if task_capable {
+        format!("mcp-task:{alias}")
+    } else {
+        format!("mcp:{alias}")
+    };
+    let binding = McpTaskBinding {
+        node: &node.id,
+        server,
+        tool: remote_name,
+        alias: Some(alias),
+        invocation: call_id,
+    };
+    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, call_id);
+    let state = ctx.journal.state();
+    let status = state
+        .operation_records
+        .get(&operation_id)
+        .map(|record| record.status);
+    let placeholders = || StepError::Refused {
+        node: node.id.clone(),
+        message: format!(
+            "MCP call `{alias}` holds redacted arguments after a restart; refusing to execute placeholders remotely"
+        ),
+    };
+    let (task, task_input_requests, args) =
+        match ctx
+            .run
+            .load_pending_mcp_task(ctx.journal, node, &binding, &args)
+        {
+            Ok(Some(task)) => (Some(task.handle), task.input_requests, task.arguments),
+            Ok(None) => (None, None, args),
+            Err(_) if status.is_none() && engine::contains_redaction_marker(&args.to_string()) => {
+                return Err(placeholders());
             }
-            check_resumed_mcp_destinations(&pending_key, pending, &args)
-                .map_err(|message| StepError::failed(&node.id, message))?;
-            resume = input;
-        }
+            Err(error) => return Err(error),
+        };
+    let pending_key = pending_key_for_agent_mcp(&node.id, server, alias, call_id, &args)?;
+    let pending = state.mcp_pending.get(&pending_key);
+    engine::check_mcp_task_pending(&node.id, pending, task.is_some())?;
+    if task.is_none() && pending.is_none() {
+        engine::refuse_mcp_without_continuation(&node.id, status, task_capable)?;
     }
-    // Fresh invocations retire superseded pendings for the same node and
-    // alias first: agent turns run one call at a time, so an unconsumed
-    // pending under a different call id is definitionally abandoned by a
-    // regenerated call, and leaving it would leak resume state forever.
-    // Only fresh invocations guard: a resumption continues the
-    // already-started operation under the same call id, and re-guarding
-    // would misread its own Started record as a refusal (E07). The resumed
-    // continuation key already binds node, server, alias, call id, and
-    // arguments, so a foreign resume cannot reach this path.
-    let fresh = resume.request_state.is_none() && resume.input_responses.is_none();
-    // Journal recovery may re-enter as a fresh call when the private payload
-    // is missing or invalid. Refuse placeholders before the guard can start
-    // (or overwrite) an operation. Only a succeeded fresh invocation may
-    // reach the guard: it verifies the binding and loads the cached result,
-    // including spilled results, without authorizing new execution.
-    if engine::contains_redaction_marker(&args.to_string())
-        && !(fresh
-            && ctx
-                .journal
-                .state()
-                .operation_records
-                .get(&engine::operation_id_for(
-                    &ctx.run.run_id,
-                    &node.id,
-                    call_id,
-                ))
-                .is_some_and(|record| record.status == engine::OperationStatus::Succeeded))
+    // Recheck the current destination policy before sending even an update.
+    mcp.authorize_destinations(ctx, node, alias, &args).await?;
+    let mut resume = match resume_agent_mcp_continuation(ctx, node, server, alias, &args, call_id)?
     {
-        return Err(StepError::Refused {
-            node: node.id.clone(),
-            message: format!(
-                "MCP call `{alias}` holds redacted arguments after a restart; refusing to execute placeholders remotely"
-            ),
-        });
+        ContinuationDecision::Fresh if task.is_some() && pending.is_some() => {
+            return Err(StepError::failed(
+                &node.id,
+                "MCP task still requires an answer to its pending question",
+            ));
+        }
+        ContinuationDecision::Fresh => McpResumeInput::default(),
+        ContinuationDecision::Resume(input) => input,
+    };
+    resume.task = task;
+    resume.task_input_requests = task_input_requests;
+    let fresh =
+        resume.task.is_none() && resume.request_state.is_none() && resume.input_responses.is_none();
+    if engine::contains_redaction_marker(&args.to_string())
+        && !(fresh && status == Some(engine::OperationStatus::Succeeded))
+    {
+        return Err(placeholders());
     }
     if fresh {
         supersede_agent_mcp_continuations(ctx, node, server, alias, call_id, &args)?;
-    }
-    // Agent invocations identify by call id: the checkpoint re-issues the
-    // exact suspended call on resume, so the recomputed id below matches
-    // the suspend-time guard id without storing it.
-    // E07d: the guard stores the canonical redacted form from the start
-    // (single form everywhere) so a post-restart resume re-issuing the
-    // checkpointed redacted copy recomputes the identical digest instead
-    // of mismatching raw-vs-redacted and refusing.
-    let operation_id = if fresh {
         let details = Some(canonical_mcp_key_args(&args));
-        match ctx.run.guard_external_operation(
+        if let engine::GuardDecision::Resend { result, .. } = ctx.run.guard_external_operation(
             ctx.journal,
             node,
-            &format!("mcp:{alias}"),
+            &operation_kind,
             alias,
             &details,
             call_id,
         )? {
-            engine::GuardDecision::Proceed { operation_id } => Some(operation_id),
-            // Same invocation already succeeded: return the cached result
-            // without touching the remote again.
-            engine::GuardDecision::Resend { result, .. } => {
-                return Ok(AgentToolOutcome::Result(result));
-            }
+            return Ok(AgentToolOutcome::Result(result));
         }
-    } else {
-        None
+    }
+    let consume = || consume_agent_mcp_continuation(ctx, node, server, alias, call_id, &args);
+    let fail_task = || -> StepError {
+        let settled = ctx
+            .run
+            .settle_failed_mcp_task(ctx.journal, node, &operation_id)
+            .and_then(|()| consume())
+            .is_ok();
+        StepError::Refused {
+            node: node.id.clone(),
+            message: if settled {
+                engine::MCP_TASK_CONTINUATION_FAILED.into()
+            } else {
+                format!(
+                    "{}; durable task state needs manual recovery",
+                    engine::MCP_TASK_CONTINUATION_FAILED
+                )
+            },
+        }
     };
-    // Recompute for finish binding (guard returns the stable id). A
-    // resumed invocation reuses the same call id, so the guard id is the
-    // deterministic function of run, node, and call id below.
-    let operation_id =
-        operation_id.or_else(|| Some(engine::operation_id_for(&ctx.run.run_id, &node.id, call_id)));
-    for _round in 0..10 {
-        // The node-scoped token: node timeout stops this wait without
-        // touching the run, and parent cancellation propagates. The
-        // session's older connect-time token cannot cover either.
+    let mut rounds = 0;
+    while rounds < 10 {
         let call_result = mcp
             .call(
                 node,
@@ -413,72 +393,108 @@ pub(crate) async fn execute_mcp_tool(
         let outcome = match call_result {
             Ok(outcome) => outcome,
             Err(error) => {
-                let error =
-                    if !resume.private_urls.is_empty() && !matches!(error, StepError::Cancelled) {
-                        StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
-                    } else {
-                        error
-                    };
-                // Transport failures may have applied remote effects:
-                // indeterminate, never clean. Cancellation finishes
-                // nothing and propagates without a completion record.
-                if !matches!(error, StepError::Cancelled)
-                    && let Some(operation_id) = &operation_id
-                {
-                    ctx.run.finish_external_operation_with_warn(
-                        ctx.journal,
-                        node,
-                        operation_id,
-                        engine::OperationOutcome::Indeterminate {
-                            reason: format!("MCP call failed: {error}"),
-                        },
-                    );
+                if matches!(error, StepError::Cancelled) {
+                    return Err(error);
                 }
+                if matches!(
+                    &error,
+                    StepError::Refused { message, .. }
+                        if message == engine::MCP_TASK_CONTINUATION_FAILED
+                ) {
+                    return Err(fail_task());
+                }
+                if resume.task.is_some() {
+                    return Err(fail_task());
+                }
+                let error = if resume.private_urls.is_empty() {
+                    error
+                } else {
+                    StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
+                };
+                ctx.run.finish_external_operation_with_warn(
+                    ctx.journal,
+                    node,
+                    &operation_id,
+                    engine::OperationOutcome::Indeterminate {
+                        reason: format!("MCP call failed: {error}"),
+                    },
+                );
                 return Err(error);
             }
         };
         match outcome {
             McpCallOutcome::Complete(value) => {
-                // Consume the continuation first so a repeated identical
-                // call starts a fresh remote request instead of resuming a
-                // completed one.
-                consume_agent_mcp_continuation(ctx, node, server, alias, call_id, &args)?;
-                return Ok(match operation_id {
-                    Some(operation_id) => AgentToolOutcome::OperationResult {
-                        value,
-                        operation_id,
-                    },
-                    None => AgentToolOutcome::Result(value),
+                consume()?;
+                return Ok(AgentToolOutcome::OperationResult {
+                    value,
+                    operation_id,
                 });
             }
+            McpCallOutcome::TaskStarted(handle) => {
+                match ctx.run.store_pending_mcp_task(
+                    ctx.journal,
+                    node,
+                    &binding,
+                    PendingMcpTask {
+                        handle: handle.clone(),
+                        arguments: args.clone(),
+                        output_schema: None,
+                        input_requests: None,
+                    },
+                ) {
+                    Ok(handle) => resume.task = Some(handle),
+                    Err(error) => {
+                        mcp.cancel_task(alias, &handle);
+                        return Err(error);
+                    }
+                }
+            }
             McpCallOutcome::InputRequired(required) => {
-                let requester = format!("{server}/{}", mcp.remote_name_for(alias).unwrap_or(alias));
+                rounds += 1;
+                let requester = format!("{server}/{remote_name}");
+                if required.input_requests.is_empty() && !resume.url_consent {
+                    if resume.task.is_some() {
+                        let input_requests = BTreeMap::new();
+                        if ctx
+                            .run
+                            .store_pending_mcp_task_input(
+                                ctx.journal,
+                                node,
+                                &binding,
+                                &args,
+                                input_requests.clone(),
+                                None,
+                            )
+                            .is_err()
+                        {
+                            return Err(fail_task());
+                        }
+                        resume.task_input_requests = Some(input_requests);
+                    }
+                    resume.request_state = required.request_state;
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 let elicitation = if required.input_requests.is_empty() {
                     // Consent is per question; the URL set is invocation-wide for result scrubbing.
-                    if !resume.url_consent {
-                        resume.request_state = required.request_state;
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
                     McpElicitation::retry(&requester, &resume.private_urls)
                 } else {
-                    let question_id = mcp_question_id(&node.id, alias, call_id, &args, &required)?;
-                    match mcp_elicitation(question_id, &requester, &required)
+                    match mcp_elicitation(&requester, &required)
                         .and_then(|elicitation| elicitation.with_private_urls(&resume.private_urls))
                     {
                         Ok(elicitation) => elicitation,
                         Err(_) => {
-                            if let Some(operation_id) = &operation_id {
-                                ctx.run.finish_external_operation_with_warn(
-                                    ctx.journal,
-                                    node,
-                                    operation_id,
-                                    engine::OperationOutcome::Indeterminate {
-                                        reason: "MCP elicitation could not be safely presented"
-                                            .into(),
-                                    },
-                                );
+                            if resume.task.is_some() {
+                                return Err(fail_task());
                             }
+                            ctx.run.finish_external_operation_with_warn(
+                                ctx.journal,
+                                node,
+                                &operation_id,
+                                engine::OperationOutcome::Indeterminate {
+                                    reason: "MCP elicitation could not be safely presented".into(),
+                                },
+                            );
                             return Err(StepError::failed(
                                 &node.id,
                                 "MCP elicitation could not be safely presented",
@@ -486,7 +502,32 @@ pub(crate) async fn execute_mcp_tool(
                         }
                     }
                 };
-                let Some(answer) = elicitation.supplied_answer(&ctx.run.answers) else {
+                if resume.task.is_some() {
+                    let input_requests = required.input_requests.clone();
+                    if ctx
+                        .run
+                        .store_pending_mcp_task_input(
+                            ctx.journal,
+                            node,
+                            &binding,
+                            &args,
+                            input_requests.clone(),
+                            Some(&elicitation.question.id),
+                        )
+                        .is_err()
+                    {
+                        return Err(fail_task());
+                    }
+                    resume.task_input_requests = Some(input_requests);
+                }
+                // Task updates require a durable question and a resume marker,
+                // even when an answer with the same deterministic ID exists.
+                let answer = if resume.task.is_none() {
+                    elicitation.supplied_answer(&ctx.run.answers)
+                } else {
+                    None
+                };
+                let Some(answer) = answer else {
                     // Journaled MCP arguments never carry plaintext
                     // secrets (E09): the stored descriptor keeps the
                     // canonical (redacted) form only, and the pending key
@@ -517,7 +558,8 @@ pub(crate) async fn execute_mcp_tool(
                             json!({
                                 "node": node.id,
                                 "operation_id": operation_id,
-                                "pending_key": pending_key_for_agent_mcp(&node.id, server, alias, call_id, &args)?,
+                                "task": resume.task.is_some(),
+                                "pending_key": pending_key,
                                 "server": server,
                                 "alias": alias,
                                 "call_id": call_id,
@@ -536,6 +578,9 @@ pub(crate) async fn execute_mcp_tool(
                 resume.input_responses = Some(elicitation.responses(answer, &node.id)?);
             }
         }
+    }
+    if resume.task.is_some() {
+        return Err(fail_task());
     }
     Err(StepError::failed(
         &node.id,
@@ -636,7 +681,7 @@ fn supersede_agent_mcp_continuations(
 ) -> Result<(), StepError> {
     let current = pending_key_for_agent_mcp(&node.id, server, alias, call_id, args)?;
     let state = ctx.journal.state();
-    let stale: Vec<String> = state
+    let stale: Vec<_> = state
         .mcp_pending
         .iter()
         .filter(|(key, pending)| {
@@ -645,9 +690,18 @@ fn supersede_agent_mcp_continuations(
                 && pending.get("server").and_then(Value::as_str) == Some(server)
                 && pending.get("alias").and_then(Value::as_str) == Some(alias)
         })
-        .map(|(key, _)| key.clone())
         .collect();
-    for key in stale {
+    if stale
+        .iter()
+        .any(|(_, pending)| pending.get("task").and_then(Value::as_bool) == Some(true))
+    {
+        return Err(StepError::Refused {
+            node: node.id.clone(),
+            message: "MCP tool has an unsettled task; refusing to replace it with a new call"
+                .into(),
+        });
+    }
+    for (key, _) in stale {
         ctx.journal
             .event(
                 "mcp_continuation_consumed",

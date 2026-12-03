@@ -3,8 +3,8 @@ use api::{ToolCallError, ToolCallEventData, ToolCallSource};
 use api::{ToolCallErrorCode, ToolCallPhase, ToolCallStatus};
 use contract::NodeDef;
 use engine::{
-    McpElicitation, McpResumeInput, ResultExt, RunContext, StepContext, StepError,
-    tool_call_sources,
+    McpElicitation, McpResumeInput, McpTaskBinding, PendingMcpTask, ResultExt, RunContext,
+    StepContext, StepError, tool_call_sources,
 };
 use mcp::{McpCallOutcome, McpError, McpInputRequired, McpSession};
 use serde_json::{Value, json};
@@ -25,45 +25,85 @@ pub(crate) async fn execute_direct_mcp_call(
     timeout_seconds: u64,
     result_limit_bytes: usize,
 ) -> Result<DirectMcpCallOutcome, StepError> {
-    let tools = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_seconds),
-        session.list_tools(),
-    )
-    .await
-    .map_err(|_| StepError::failed(&node.id, "MCP tools/list timed out"))?
-    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name == tool_name)
-        .ok_or_else(|| {
-            StepError::failed(
+    let invocation = RunContext::execution_invocation(ctx.journal, node);
+    let server = session.server_id();
+    let task_capable = session.supports_tasks().unwrap_or(true);
+    let operation_kind = if task_capable {
+        format!("mcp-task:{server}/{tool_name}")
+    } else {
+        format!("mcp:{server}/{tool_name}")
+    };
+    let binding = McpTaskBinding {
+        node: &node.id,
+        server,
+        tool: tool_name,
+        alias: None,
+        invocation: &invocation,
+    };
+    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, &invocation);
+    let task = ctx
+        .run
+        .load_pending_mcp_task(ctx.journal, node, &binding, &arguments)?;
+    let pending_key = mcp_pending_reserved_key(&mcp_continuation_key(
+        &node.id,
+        server,
+        tool_name,
+        &arguments,
+        &invocation,
+    ));
+    let state = ctx.journal.state();
+    let pending = state.mcp_pending.get(&pending_key);
+    engine::check_mcp_task_pending(&node.id, pending, task.is_some())?;
+    let status = state
+        .operation_records
+        .get(&operation_id)
+        .map(|record| record.status);
+    if task.is_none() && pending.is_none() {
+        engine::refuse_mcp_without_continuation(&node.id, status, task_capable)?;
+    }
+    let output_schema = if let Some(task) = &task {
+        task.output_schema.clone()
+    } else {
+        let tools = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_seconds),
+            session.list_tools(),
+        )
+        .await
+        .map_err(|_| StepError::failed(&node.id, "MCP tools/list timed out"))?
+        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == tool_name)
+            .ok_or_else(|| {
+                StepError::failed(
+                    &node.id,
+                    format!(
+                        "MCP server {} does not expose tool {}",
+                        session.server_id(),
+                        tool_name
+                    ),
+                )
+            })?;
+        let input_validator =
+            policy::compile_bounded_validator(&tool.input_schema).map_err(|error| {
+                StepError::failed(
+                    &node.id,
+                    format!("MCP tool {tool_name} input schema is invalid or unsafe: {error}"),
+                )
+            })?;
+        if let Err(error) = input_validator.validate(&arguments) {
+            return Err(StepError::failed(
                 &node.id,
                 format!(
-                    "MCP server {} does not expose tool {}",
-                    session.server_id(),
-                    tool_name
+                    "MCP tool {} arguments failed input schema at {}: {error}",
+                    tool_name,
+                    error.instance_path()
                 ),
-            )
-        })?;
-    let input_validator =
-        policy::compile_bounded_validator(&tool.input_schema).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("MCP tool {tool_name} input schema is invalid or unsafe: {error}"),
-            )
-        })?;
-    if let Err(error) = input_validator.validate(&arguments) {
-        return Err(StepError::failed(
-            &node.id,
-            format!(
-                "MCP tool {} arguments failed input schema at {}: {error}",
-                tool_name,
-                error.instance_path()
-            ),
-        ));
-    }
-    let output_validator = tool
-        .output_schema
+            ));
+        }
+        tool.output_schema.clone()
+    };
+    let output_validator = output_schema
         .as_ref()
         .map(|schema| {
             policy::compile_bounded_validator(schema).map_err(|error| {
@@ -74,59 +114,71 @@ pub(crate) async fn execute_direct_mcp_call(
             })
         })
         .transpose()?;
-    let mut resume = McpResumeInput::default();
-    let invocation = RunContext::execution_invocation(ctx.journal, node);
-    // Resume the same remote request from its typed descriptor and original request_state, never a new call.
-    match resume_direct_mcp_continuation(
+    let mut resume = match resume_direct_mcp_continuation(
         ctx,
         node,
-        session.server_id(),
+        server,
         tool_name,
         &arguments,
         &invocation,
     )? {
-        ContinuationDecision::Fresh => {}
-        ContinuationDecision::Resume(input) => resume = input,
+        ContinuationDecision::Fresh if task.is_some() && pending.is_some() => {
+            return Err(StepError::failed(
+                &node.id,
+                "MCP task still requires an answer to its pending question",
+            ));
+        }
+        ContinuationDecision::Fresh => McpResumeInput::default(),
+        ContinuationDecision::Resume(input) => input,
+    };
+    if let Some(task) = task {
+        resume.task = Some(task.handle);
+        resume.task_input_requests = task.input_requests;
     }
-    let fresh = resume.request_state.is_none() && resume.input_responses.is_none();
-    let private_url = !resume.private_urls.is_empty();
-    let details = Some(arguments.clone());
-    // Single-shot IDs survive retries/restarts until completion; repair or regenerate starts a new invocation (Q1).
-    let target = format!("{}/{}", session.server_id(), tool_name);
-    let operation_id = if fresh {
-        match ctx.run.guard_external_operation(
+    let fresh =
+        resume.task.is_none() && resume.request_state.is_none() && resume.input_responses.is_none();
+    if fresh {
+        let target = format!("{server}/{tool_name}");
+        if let engine::GuardDecision::Resend { result, .. } = ctx.run.guard_external_operation(
             ctx.journal,
             node,
-            &format!("mcp:{target}"),
+            &operation_kind,
             &target,
-            &details,
+            &Some(arguments.clone()),
             &invocation,
         )? {
-            engine::GuardDecision::Proceed { operation_id } => Some(operation_id),
-            engine::GuardDecision::Resend { result, .. } => {
-                return Ok(DirectMcpCallOutcome::Complete {
-                    value: result,
-                    private_url: false,
-                });
-            }
+            return Ok(DirectMcpCallOutcome::Complete {
+                value: result,
+                private_url: false,
+            });
         }
-    } else {
-        None
+    }
+    let private_url = !resume.private_urls.is_empty();
+    let consume =
+        || consume_direct_mcp_continuation(ctx, node, server, tool_name, &arguments, &invocation);
+    let fail_task = || -> StepError {
+        let settled = ctx
+            .run
+            .settle_failed_mcp_task(ctx.journal, node, &operation_id)
+            .and_then(|()| consume())
+            .is_ok();
+        StepError::Refused {
+            node: node.id.clone(),
+            message: if settled {
+                engine::MCP_TASK_CONTINUATION_FAILED.into()
+            } else {
+                format!(
+                    "{}; durable task state needs manual recovery",
+                    engine::MCP_TASK_CONTINUATION_FAILED
+                )
+            },
+        }
     };
-    let operation_id = match operation_id {
-        Some(id) => Some(id),
-        None => Some(engine::operation_id_for(
-            &ctx.run.run_id,
-            &node.id,
-            &invocation,
-        )),
-    };
-    for _ in 0..10 {
+    let mut rounds = 0;
+    while rounds < 10 {
         // Node token covers this later wait and timeout/parent cancel; connect token cannot cover it. Cancellation records no completion.
         let outcome = tokio::select! {
-            _ = ctx.run.cancellation.cancelled() => {
-                return Err(StepError::Cancelled);
-            }
+            _ = ctx.run.cancellation.cancelled() => return Err(StepError::Cancelled),
             outcome = tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_seconds),
                 session.call_tool_with_input(
@@ -134,68 +186,67 @@ pub(crate) async fn execute_direct_mcp_call(
                     arguments.clone(),
                     resume.input_responses.take(),
                     resume.request_state.take(),
+                    resume.task.as_ref(),
+                    resume.task_input_requests.as_ref(),
                 ),
-            ) => match outcome
-        {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                if let Some(operation_id) = &operation_id {
-                    ctx.run.finish_external_operation_with_warn(
-                        ctx.journal,
-                        node,
-                        operation_id,
-                        engine::OperationOutcome::Indeterminate {
-                            reason: "MCP tools/call timed out".into(),
-                        },
-                    );
-                }
-                return Err(StepError::failed(&node.id, "MCP tools/call timed out"));
-            }
-            },
+            ) => outcome,
         };
         let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(McpError::ToolFailed { .. }) if private_url => {
-                consume_direct_mcp_continuation(
-                    ctx,
-                    node,
-                    session.server_id(),
-                    tool_name,
-                    &arguments,
-                    &invocation,
-                )?;
-                return Err(fail_direct_url_continuation(
-                    ctx,
-                    node,
-                    operation_id.as_deref(),
-                ));
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(McpError::TaskUnrecoverable | McpError::TaskFailed)) => {
+                return Err(fail_task());
             }
-            Err(McpError::ToolFailed { result, .. }) => McpCallOutcome::Complete(result),
-            Err(error) => {
-                if !matches!(error, McpError::Canceled)
-                    && let Some(operation_id) = &operation_id
-                {
+            Ok(Err(McpError::ToolFailed { .. })) if resume.task.is_some() => {
+                return Err(fail_task());
+            }
+            Ok(Err(McpError::ToolFailed { .. })) if private_url => {
+                if resume.task.is_some() {
+                    return Err(fail_task());
+                }
+                consume()?;
+                return Err(fail_direct_url_continuation(ctx, node, &operation_id));
+            }
+            Ok(Err(McpError::ToolFailed { result, .. })) => McpCallOutcome::Complete(result),
+            other => {
+                if resume.task.is_some() {
+                    return Err(fail_task());
+                }
+                let (message, outcome) = match other {
+                    Ok(Err(error)) => {
+                        let message = if private_url {
+                            engine::MCP_URL_CONTINUATION_FAILED.into()
+                        } else {
+                            error.to_string()
+                        };
+                        let outcome = if matches!(error, McpError::Canceled) {
+                            None
+                        } else if private_url {
+                            Some(engine::OperationOutcome::Indeterminate {
+                                reason: message.clone(),
+                            })
+                        } else {
+                            Some(direct_mcp_error_outcome(&error))
+                        };
+                        (message, outcome)
+                    }
+                    Err(_) => {
+                        let message = "MCP tools/call timed out".to_string();
+                        let outcome = engine::OperationOutcome::Indeterminate {
+                            reason: message.clone(),
+                        };
+                        (message, Some(outcome))
+                    }
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                if let Some(outcome) = outcome {
                     ctx.run.finish_external_operation_with_warn(
                         ctx.journal,
                         node,
-                        operation_id,
-                        if private_url {
-                            engine::OperationOutcome::Indeterminate {
-                                reason: engine::MCP_URL_CONTINUATION_FAILED.into(),
-                            }
-                        } else {
-                            direct_mcp_error_outcome(&error)
-                        },
+                        &operation_id,
+                        outcome,
                     );
                 }
-                return Err(StepError::failed(
-                    &node.id,
-                    if private_url {
-                        engine::MCP_URL_CONTINUATION_FAILED.into()
-                    } else {
-                        error.to_string()
-                    },
-                ));
+                return Err(StepError::failed(&node.id, message));
             }
         };
         match outcome {
@@ -204,37 +255,32 @@ pub(crate) async fn execute_direct_mcp_call(
                 // authorization response. Keep that result out of operation
                 // records, the model, and diagnostics.
                 if private_url && value.get("isError").and_then(Value::as_bool) == Some(true) {
-                    consume_direct_mcp_continuation(
-                        ctx,
-                        node,
-                        session.server_id(),
-                        tool_name,
-                        &arguments,
-                        &invocation,
-                    )?;
-                    return Err(fail_direct_url_continuation(
-                        ctx,
-                        node,
-                        operation_id.as_deref(),
-                    ));
+                    if resume.task.is_some() {
+                        return Err(fail_task());
+                    }
+                    consume()?;
+                    return Err(fail_direct_url_continuation(ctx, node, &operation_id));
                 }
-                // Validation rejects a received result after remote execution: it is indeterminate; retry needs explicit at-least-once opt-in.
+                if resume.check_task_result_privacy(&node.id, &value).is_err() {
+                    return Err(fail_task());
+                }
                 let fail = |message: String| {
+                    if resume.task.is_some() {
+                        return fail_task();
+                    }
                     let message = if private_url {
                         engine::MCP_URL_CONTINUATION_FAILED.into()
                     } else {
                         message
                     };
-                    if let Some(operation_id) = &operation_id {
-                        ctx.run.finish_external_operation_with_warn(
-                            ctx.journal,
-                            node,
-                            operation_id,
-                            engine::OperationOutcome::Indeterminate {
-                                reason: message.clone(),
-                            },
-                        );
-                    }
+                    ctx.run.finish_external_operation_with_warn(
+                        ctx.journal,
+                        node,
+                        &operation_id,
+                        engine::OperationOutcome::Indeterminate {
+                            reason: message.clone(),
+                        },
+                    );
                     StepError::failed(&node.id, message)
                 };
                 let size = serde_json::to_vec(&value)?.len();
@@ -269,58 +315,85 @@ pub(crate) async fn execute_direct_mcp_call(
                 }
                 let value = engine::redact_mcp_urls(value, &resume.private_urls)
                     .map_err(|message| fail(message.into()))?;
-                consume_direct_mcp_continuation(
-                    ctx,
+                consume()?;
+                ctx.run.finish_external_operation(
+                    ctx.journal,
                     node,
-                    session.server_id(),
-                    tool_name,
-                    &arguments,
-                    &invocation,
+                    &operation_id,
+                    Some(value.clone()),
                 )?;
-                if let Some(operation_id) = &operation_id {
-                    ctx.run.finish_external_operation(
-                        ctx.journal,
-                        node,
-                        operation_id,
-                        Some(value.clone()),
-                    )?;
+                if resume.task.is_some() {
+                    ctx.run.clear_pending_tool_payload(&operation_id);
                 }
                 return Ok(DirectMcpCallOutcome::Complete { value, private_url });
             }
+            McpCallOutcome::TaskStarted(handle) => {
+                match ctx.run.store_pending_mcp_task(
+                    ctx.journal,
+                    node,
+                    &binding,
+                    PendingMcpTask {
+                        handle: handle.clone(),
+                        arguments: arguments.clone(),
+                        output_schema: output_schema.clone(),
+                        input_requests: None,
+                    },
+                ) {
+                    Ok(handle) => resume.task = Some(handle),
+                    Err(error) => {
+                        session.cancel_task(&handle);
+                        return Err(error);
+                    }
+                }
+            }
             McpCallOutcome::InputRequired(required) => {
-                let requester = format!("{}/{}", session.server_id(), tool_name);
+                rounds += 1;
+                if resume.check_task_privacy(&node.id, &required).is_err() {
+                    return Err(fail_task());
+                }
+                let requester = format!("{server}/{tool_name}");
+                if required.input_requests.is_empty() && !resume.url_consent {
+                    if resume.task.is_some() {
+                        let input_requests = BTreeMap::new();
+                        if ctx
+                            .run
+                            .store_pending_mcp_task_input(
+                                ctx.journal,
+                                node,
+                                &binding,
+                                &arguments,
+                                input_requests.clone(),
+                                None,
+                            )
+                            .is_err()
+                        {
+                            return Err(fail_task());
+                        }
+                        resume.task_input_requests = Some(input_requests);
+                    }
+                    resume.request_state = required.request_state;
+                    continue;
+                }
                 let elicitation = if required.input_requests.is_empty() {
                     // Consent is per question; the URL set is invocation-wide for result scrubbing.
-                    if !resume.url_consent {
-                        resume.request_state = required.request_state;
-                        continue;
-                    }
                     McpElicitation::retry(&requester, &resume.private_urls)
                 } else {
-                    let question_id = direct_mcp_question_id(
-                        &node.id,
-                        session.server_id(),
-                        tool_name,
-                        &arguments,
-                        &invocation,
-                        &required,
-                    );
-                    match direct_mcp_elicitation(question_id, &requester, &required)
+                    match direct_mcp_elicitation(&requester, &required)
                         .and_then(|elicitation| elicitation.with_private_urls(&resume.private_urls))
                     {
                         Ok(elicitation) => elicitation,
                         Err(_) => {
-                            if let Some(operation_id) = &operation_id {
-                                ctx.run.finish_external_operation_with_warn(
-                                    ctx.journal,
-                                    node,
-                                    operation_id,
-                                    engine::OperationOutcome::Indeterminate {
-                                        reason: "MCP elicitation could not be safely presented"
-                                            .into(),
-                                    },
-                                );
+                            if resume.task.is_some() {
+                                return Err(fail_task());
                             }
+                            ctx.run.finish_external_operation_with_warn(
+                                ctx.journal,
+                                node,
+                                &operation_id,
+                                engine::OperationOutcome::Indeterminate {
+                                    reason: "MCP elicitation could not be safely presented".into(),
+                                },
+                            );
                             return Err(StepError::failed(
                                 &node.id,
                                 "MCP elicitation could not be safely presented",
@@ -328,23 +401,42 @@ pub(crate) async fn execute_direct_mcp_call(
                         }
                     }
                 };
-                let Some(answer) = elicitation.supplied_answer(&ctx.run.answers) else {
+                if resume.task.is_some() {
+                    let input_requests = required.input_requests.clone();
+                    if ctx
+                        .run
+                        .store_pending_mcp_task_input(
+                            ctx.journal,
+                            node,
+                            &binding,
+                            &arguments,
+                            input_requests.clone(),
+                            Some(&elicitation.question.id),
+                        )
+                        .is_err()
+                    {
+                        return Err(fail_task());
+                    }
+                    resume.task_input_requests = Some(input_requests);
+                }
+                // Updates use only answers accepted for a durable task question.
+                let answer = if resume.task.is_none() {
+                    elicitation.supplied_answer(&ctx.run.answers)
+                } else {
+                    None
+                };
+                let Some(answer) = answer else {
                     // Durably record the continuation before suspending so a
                     // restart resumes this remote call instead of starting a
                     // new one with request_state=None.
-                    let cont_key = mcp_continuation_key(
-                        &node.id,
-                        session.server_id(),
-                        tool_name,
-                        &arguments,
-                        &invocation,
-                    );
                     ctx.journal
                         .mcp_input_pending(
                             json!({
                                 "node": node.id,
                                 "operation_id": operation_id,
-                                "pending_key": mcp_pending_reserved_key(&cont_key),
+                                "task": resume.task.is_some(),
+                                "pending_key": pending_key,
+                                "call_id": invocation,
                                 "server": session.server_id(),
                                 "tool": tool_name,
                                 "arguments": engine::redact_mcp_args_for_journal(&arguments),
@@ -361,6 +453,9 @@ pub(crate) async fn execute_direct_mcp_call(
                 resume.input_responses = Some(elicitation.responses(answer, &node.id)?);
             }
         }
+    }
+    if resume.task.is_some() {
+        return Err(fail_task());
     }
     Err(StepError::failed(
         &node.id,
@@ -409,40 +504,11 @@ pub(crate) fn validate_direct_mcp_result(
     }
     Ok(result)
 }
-fn direct_mcp_question_id(
-    node_id: &str,
-    server: &str,
-    tool: &str,
-    arguments: &Value,
-    invocation: &str,
-    required: &McpInputRequired,
-) -> String {
-    let mut requests = required
-        .input_requests
-        .values()
-        .map(|request| {
-            serde_json::to_vec(request).expect("MCP input request is always serializable")
-        })
-        .collect::<Vec<_>>();
-    requests.sort();
-    let bytes = serde_json::to_vec(&json!({
-        "node": node_id,
-        "server": server,
-        "tool": tool,
-        "arguments": arguments,
-        "invocation": invocation,
-        "requests": requests,
-    }))
-    .expect("MCP question identity is always serializable");
-    let digest = hex::encode(Sha256::digest(bytes));
-    format!("{node_id}:mcp:{server}/{tool}:{digest}")
-}
 fn direct_mcp_elicitation(
-    question_id: String,
     requester: &str,
     required: &McpInputRequired,
 ) -> Result<McpElicitation, StepError> {
-    McpElicitation::new(question_id, requester, &direct_mcp_requests(required))
+    McpElicitation::new(requester, &direct_mcp_requests(required))
 }
 fn mcp_continuation_key(
     node_id: &str,
@@ -598,18 +664,16 @@ fn resume_direct_mcp_continuation(
 fn fail_direct_url_continuation(
     ctx: &StepContext<'_>,
     node: &NodeDef,
-    operation_id: Option<&str>,
+    operation_id: &str,
 ) -> StepError {
-    if let Some(operation_id) = operation_id {
-        ctx.run.finish_external_operation_with_warn(
-            ctx.journal,
-            node,
-            operation_id,
-            engine::OperationOutcome::Indeterminate {
-                reason: engine::MCP_URL_CONTINUATION_FAILED.into(),
-            },
-        );
-    }
+    ctx.run.finish_external_operation_with_warn(
+        ctx.journal,
+        node,
+        operation_id,
+        engine::OperationOutcome::Indeterminate {
+            reason: engine::MCP_URL_CONTINUATION_FAILED.into(),
+        },
+    );
     StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED)
 }
 
@@ -864,7 +928,7 @@ mod tests {
             ]),
             request_state: None,
         };
-        let form = direct_mcp_elicitation("question".into(), "server/tool", &required)
+        let form = direct_mcp_elicitation("server/tool", &required)
             .expect("supported requests build a direct-call form")
             .question;
         let labels = form
@@ -881,7 +945,7 @@ mod tests {
             )]),
             request_state: None,
         };
-        let error = direct_mcp_elicitation("question".into(), "server/tool", &invalid)
+        let error = direct_mcp_elicitation("server/tool", &invalid)
             .err()
             .expect("unsupported requests fail closed");
         assert_eq!(

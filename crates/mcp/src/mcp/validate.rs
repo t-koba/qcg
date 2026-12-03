@@ -33,6 +33,79 @@ pub(crate) fn auth_error(error: AuthError) -> McpError {
     }
 }
 
+pub(crate) fn guarded_initialize_error(
+    error: rmcp::service::ClientInitializeError,
+    sensitive_values: &[String],
+) -> McpError {
+    use rmcp::service::ClientInitializeError;
+
+    match error {
+        ClientInitializeError::JsonRpcError(error) => {
+            guarded_remote_error(error, "initialize", sensitive_values)
+        }
+        ClientInitializeError::NoCompatibleProtocolVersion { .. }
+        | ClientInitializeError::NoPreferredProtocolVersion
+        | ClientInitializeError::ExpectedInitResponse(Some(_))
+        | ClientInitializeError::ExpectedInitResult(Some(_))
+        | ClientInitializeError::ConflictInitResponseId(_, _)
+        | ClientInitializeError::UncorrelatedErrorResponse { .. } => {
+            McpError::ProtocolIncompatible {
+                stage: "initialize",
+            }
+        }
+        ClientInitializeError::Cancelled => McpError::Canceled,
+        error => guarded_transport_error(error, sensitive_values),
+    }
+}
+
+pub(crate) fn guarded_service_error(
+    error: rmcp::service::ServiceError,
+    method: &'static str,
+    sensitive_values: &[String],
+) -> McpError {
+    match error {
+        rmcp::service::ServiceError::McpError(error) => {
+            guarded_remote_error(error, method, sensitive_values)
+        }
+        error => guarded_transport_error(error, sensitive_values),
+    }
+}
+
+fn guarded_remote_error(
+    error: rmcp::model::ErrorData,
+    method: &'static str,
+    sensitive_values: &[String],
+) -> McpError {
+    fn reflected(value: &serde_json::Value, secret: &str) -> bool {
+        match value {
+            serde_json::Value::String(value) => value.contains(secret),
+            serde_json::Value::Array(values) => values.iter().any(|value| reflected(value, secret)),
+            serde_json::Value::Object(values) => values
+                .iter()
+                .any(|(key, value)| key.contains(secret) || reflected(value, secret)),
+            _ => false,
+        }
+    }
+    let has_reflection = sensitive_values
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .any(|secret| {
+            error.message.contains(secret)
+                || error
+                    .data
+                    .as_ref()
+                    .is_some_and(|value| reflected(value, secret))
+        });
+    if has_reflection {
+        McpError::Transport("MCP server reflected credential material in an error".into())
+    } else {
+        McpError::RemoteError {
+            method,
+            code: error.code.0,
+        }
+    }
+}
+
 pub(crate) fn guarded_transport_error(
     error: impl std::fmt::Display,
     sensitive_values: &[String],
@@ -327,4 +400,57 @@ pub(crate) fn validate_elicitation_wire(message: &[u8]) -> Result<(), &'static s
 
 fn is_json_string(value: &serde_json::value::RawValue) -> bool {
     value.get().starts_with('"')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{ErrorCode, ErrorData};
+
+    #[test]
+    fn remote_method_errors_are_typed_without_exposing_remote_messages() {
+        let secret = "private-provider-detail".to_owned();
+        let error = rmcp::service::ServiceError::McpError(ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            secret.clone(),
+            None,
+        ));
+        let typed = guarded_service_error(error, "tools/list", &[]);
+        assert!(matches!(
+            typed,
+            McpError::RemoteError {
+                method: "tools/list",
+                code: -32601
+            }
+        ));
+        assert!(!typed.to_string().contains(&secret));
+
+        let initialize = rmcp::service::ClientInitializeError::JsonRpcError(ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            secret.clone(),
+            None,
+        ));
+        assert!(matches!(
+            guarded_initialize_error(initialize, &[]),
+            McpError::RemoteError {
+                method: "initialize",
+                code: -32601
+            }
+        ));
+    }
+
+    #[test]
+    fn remote_error_reflection_keeps_the_credential_guard() {
+        let secret = "private-provider-detail".to_owned();
+        let error = rmcp::service::ServiceError::McpError(ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            "provider failed",
+            Some(serde_json::json!({"detail": secret})),
+        ));
+        assert!(matches!(
+            guarded_service_error(error, "tools/list", &[secret]),
+            McpError::Transport(message)
+                if message == "MCP server reflected credential material in an error"
+        ));
+    }
 }

@@ -1944,13 +1944,10 @@ mod tests {
         }
     }
 
-    /// Real MCP suspension with production bindings (E07 real-id): the
-    /// question id is computed via the production `mcp_question_id` helper
-    /// from the same args and input requests the suspension stores, never a
-    /// synthetic `q-*` or hard-coded hex string.
+    /// Real MCP suspension uses the same opaque question ID generator as
+    /// production and stores the binding separately in private continuation data.
     fn real_mcp_suspension() -> (AgentCheckpoint, String) {
         use std::collections::BTreeMap as Map;
-        let args = json!({"query": "x"});
         let required = mcp::McpInputRequired {
             input_requests: Map::from([(
                 "only".to_string(),
@@ -1958,26 +1955,19 @@ mod tests {
             )]),
             request_state: Some("state-1".to_string()),
         };
-        let question_id =
-            crate::mcp_forms::mcp_question_id("agent", "search", "call-1", &args, &required)
-                .expect("question id serialization is infallible in tests");
-        assert!(
-            question_id.starts_with("agent:mcp:search:"),
-            "real MCP id must bind node and alias: {question_id}"
-        );
-        assert_eq!(
-            question_id.split(':').count(),
-            4,
-            "real MCP id must be 4-part: {question_id}"
-        );
+        let question_id = crate::mcp_forms::mcp_elicitation("search", &required)
+            .expect("supported MCP request")
+            .question
+            .id;
+        assert!(question_id.starts_with("mcp-input:"));
+        assert!(!question_id.contains("state-1"));
         (suspended_call(&question_id), question_id)
     }
 
     #[test]
     fn answered_mcp_suspension_resumes_with_the_same_call_id() {
-        // E07 (real question-id form): an answered MCP suspension re-issues
-        // the exact stored call id. The question id is computed via the
-        // production `mcp_question_id` helper, never a synthetic id.
+        // An answered MCP suspension re-issues the exact stored call ID;
+        // the random question ID is retained in the checkpoint.
         let (checkpoint, question_id) = real_mcp_suspension();
         let answers = BTreeMap::from([(question_id.clone(), json!({"response_0": "go"}))]);
         let resumed = resumed_mcp_call(Some(&checkpoint), &answers)

@@ -480,10 +480,10 @@ impl LocalService {
         // Never display a private question from memory alone: a peer may
         // already have accepted it or published a newer round.
         if let Some(engine::Interaction::Question { question: pending }) = durable_pending
-            && pending.mcp_urls.is_some()
+            && engine::is_private_mcp_question(disk_state, &pending.id)
         {
             question = Some(if include_private_question {
-                engine::hydrate_mcp_url_question(&run_meta_dir(run_dir), disk_state, pending)
+                engine::hydrate_private_mcp_question(&run_meta_dir(run_dir), disk_state, pending)
                     .map_err(api_internal)?
             } else {
                 engine::journal_question(pending).into_owned()
@@ -491,7 +491,7 @@ impl LocalService {
             confirm = None;
         } else if question
             .as_ref()
-            .is_some_and(|question| question.mcp_urls.is_some())
+            .is_some_and(|question| engine::is_private_mcp_question(disk_state, &question.id))
         {
             (question, confirm) = durable_prompt();
         }

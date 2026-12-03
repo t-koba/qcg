@@ -1056,7 +1056,7 @@ fn mcp_tool_error_is_recoverable_but_transport_error_is_not() {
 }
 
 #[test]
-fn mcp_input_required_builds_a_stable_durable_form_and_response() {
+fn mcp_input_required_builds_a_private_durable_form_and_response() {
     let required = McpInputRequired {
         input_requests: BTreeMap::from([(
             "request-1".into(),
@@ -1066,9 +1066,7 @@ fn mcp_input_required_builds_a_stable_durable_form_and_response() {
                     "message": "Choose the authoritative source",
                     "requestedSchema": {
                         "type": "object",
-                        "properties": {
-                            "source": { "type": "string" }
-                        },
+                        "properties": {"source": {"type": "string"}},
                         "required": ["source"]
                     }
                 }
@@ -1076,55 +1074,31 @@ fn mcp_input_required_builds_a_stable_durable_form_and_response() {
         )]),
         request_state: Some("opaque-state".into()),
     };
-    let args = json!({ "query": "test" });
-    let first = mcp_question_id("research", "search", "call-1", &args, &required)
-        .expect("question id serialization is infallible in tests");
-    let reissued = McpInputRequired {
-        input_requests: BTreeMap::from([(
-            "request-2".into(),
-            required.input_requests["request-1"].clone(),
-        )]),
-        request_state: Some("different-opaque-state".into()),
-    };
-    let second = mcp_question_id("research", "search", "call-1", &args, &reissued)
-        .expect("question id serialization is infallible in tests");
-    assert_eq!(first, second);
-    // Distinct invocations never share a question even with identical
-    // arguments and elicitation shape (A07).
-    let third = mcp_question_id("research", "search", "call-2", &args, &required)
-        .expect("question id serialization is infallible in tests");
-    assert_ne!(first, third);
-    // E08: the identity binds content, so the same logical arguments
-    // with reordered keys must map to one question.
-    let ordered = json!({ "a": 1, "b": 2 });
-    let reordered = json!({ "b": 2, "a": 1 });
-    assert_eq!(
-        mcp_question_id("research", "search", "call-9", &ordered, &required)
-            .expect("question id serialization is infallible in tests"),
-        mcp_question_id("research", "search", "call-9", &reordered, &required)
-            .expect("question id serialization is infallible in tests")
+    let first = mcp_elicitation("search", &required).expect("form");
+    let second = mcp_elicitation("search", &required).expect("fresh private question");
+    assert_ne!(first.question.id, second.question.id);
+    assert!(first.question.id.starts_with("mcp-input:"));
+    assert!(
+        !first
+            .question
+            .id
+            .contains("Choose the authoritative source")
     );
-
-    let form = mcp_elicitation(first, "search", &required)
-        .expect("form")
-        .question;
-    assert_eq!(form.fields.len(), 1);
-    assert_eq!(form.fields[0].id, "response_0");
+    assert!(!first.question.id.contains("opaque-state"));
+    assert_eq!(first.question.fields.len(), 1);
+    assert_eq!(first.question.fields[0].id, "response_0");
     assert_eq!(
-        form.fields[0].label.as_deref(),
+        first.question.fields[0].label.as_deref(),
         Some("Choose the authoritative source")
     );
 
-    let responses = mcp_elicitation("question".into(), "search", &required)
+    let responses = mcp_elicitation("search", &required)
         .expect("form")
-        .responses(&json!({ "response_0": { "source": "official" } }), "search")
+        .responses(&json!({"response_0": {"source": "official"}}), "search")
         .expect("responses");
     assert_eq!(
         responses["request-1"],
-        json!({
-            "action": "accept",
-            "content": { "source": "official" }
-        })
+        json!({"action": "accept", "content": {"source": "official"}})
     );
 }
 
@@ -1137,7 +1111,7 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         )]),
         request_state: None,
     };
-    assert!(mcp_elicitation("question".into(), "search", &required).is_err());
+    assert!(mcp_elicitation("search", &required).is_err());
 
     let elicitation = McpInputRequired {
         input_requests: BTreeMap::from([(
@@ -1147,7 +1121,7 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         request_state: None,
     };
     assert!(
-        mcp_elicitation("question".into(), "search", &elicitation)
+        mcp_elicitation("search", &elicitation)
             .unwrap()
             .responses(&json!({}), "search")
             .is_err()
@@ -1171,7 +1145,7 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
         )]),
         request_state: None,
     };
-    assert!(mcp_elicitation("question".into(), "search", &form_mode).is_ok());
+    assert!(mcp_elicitation("search", &form_mode).is_ok());
 }
 
 #[test]

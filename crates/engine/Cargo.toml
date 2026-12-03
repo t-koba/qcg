@@ -22,6 +22,7 @@ contract = { path = "../contract" }
 regex.workspace = true
 llm = { path = "../llm" }
 model = { path = "../model" }
+mcp = { path = "../mcp", default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

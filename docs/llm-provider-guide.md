@@ -778,8 +778,14 @@ external interaction. Form fields retain their original validation. After URL
 consent, exact known earlier URLs are redacted from later display text; qcg
 refuses a form generically if that redaction would alter its requested
 validation schema. A URL target remains visible in its explicit consent entry.
-A polled MCP task cannot suspend for input; unsupported methods or modes fail
-explicitly.
+A polled MCP task can suspend for form or URL input through the same durable
+HITL boundary. qcg persists the receiver-issued handle in an owner-only pending
+sidecar, resumes it with `tasks/get`, and submits accepted answers with
+`tasks/update` only if the current request still matches what the user saw; a
+changed request with the same ID becomes a new question. It never reissues the
+original `tools/call` to recover a task. Missing, corrupt, expired, or ambiguous
+task continuations fail closed without automatic replay. Unsupported methods or
+modes fail explicitly.
 Client sampling and roots are not exposed.
 
 URL elicitation is **not MCP server OAuth**. Connections authorizes qcg to

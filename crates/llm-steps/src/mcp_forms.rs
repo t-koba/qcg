@@ -3,69 +3,17 @@ use mcp::McpInputRequired;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub(crate) fn mcp_question_id(
-    node_id: &str,
-    alias: &str,
-    call_id: &str,
-    args: &Value,
-    required: &McpInputRequired,
-) -> Result<String, StepError> {
-    // Canonicalize before hashing, matching the continuation key: suspend
-    // stores the redacted copy and resume recomputes from it, so raw args
-    // here would fork the identity across the restart (E07/E08).
-    // Identity scope (E08): unlike builtin AskUser (FULL unredacted hash),
-    // MCP binds the REDACTED canonical form by design — a checkpointed
-    // redacted copy must recompute the identical id without the original
-    // secrets. Distinct secrets that redact to the same shape therefore
-    // alias under one call id; callers must issue distinct call ids for
-    // distinct secrets. Cross-run correlation of identical redacted shapes
-    // is accepted on the same terms.
-    // `serde_json::to_vec` on in-memory `Value` is infallible in practice;
-    // on theoretical failure fail closed instead of hashing a shared
-    // marker that would alias distinct failures onto one identity (E07).
-    let args = crate::tool_events::canonical_mcp_key_args(args);
-    let mut requests = Vec::with_capacity(required.input_requests.len());
-    for (_request_id, request) in stable_mcp_input_requests(required) {
-        requests.push(serde_json::to_vec(request).map_err(|error| {
-            StepError::failed(
-                node_id,
-                format!("failed to serialize MCP request identity: {error}"),
-            )
-        })?);
-    }
-    let encoded = serde_json::to_vec(&json!({
-        "node": node_id,
-        "alias": alias,
-        "call_id": call_id,
-        "arguments": args,
-        "requests": requests,
-    }))
-    .map_err(|error| {
-        StepError::failed(
-            node_id,
-            format!("failed to serialize MCP question identity: {error}"),
-        )
-    })?;
-    let digest = hex::encode(Sha256::digest(encoded));
-    Ok(format!("{node_id}:mcp:{alias}:{digest}"))
-}
-
 pub(crate) fn mcp_elicitation(
-    question_id: String,
     requester: &str,
     required: &McpInputRequired,
 ) -> Result<McpElicitation, StepError> {
-    McpElicitation::new(question_id, requester, &stable_mcp_input_requests(required))
+    McpElicitation::new(requester, &stable_mcp_input_requests(required))
 }
 
 pub(crate) fn stable_mcp_input_requests(required: &McpInputRequired) -> Vec<(&String, &Value)> {
     let mut requests = required.input_requests.iter().collect::<Vec<_>>();
-    // Deterministic content order with an explicit request-id tiebreak
-    // (E08): same-byte requests keep key order instead of an implicit
-    // stable-sort tie. Serialization of `Value` is infallible in practice;
-    // the failure marker below matches the identity-hash paths so a
-    // theoretical failure sorts identically everywhere instead of aliasing
-    // onto an empty key (E07/E08).
+    // Keep displayed field order deterministic without exposing request
+    // content through the opaque question ID.
     requests.sort_by_key(|(request_id, request)| {
         (
             serde_json::to_vec(request)

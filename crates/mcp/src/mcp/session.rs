@@ -2,23 +2,28 @@ use crate::bounded_http::BoundedHttpClient;
 use crate::bounded_stdio::CloseReceipt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, GetTaskParams,
-    InputResponses, PaginatedRequestParams, ProtocolVersion, TaskPayload, Tool,
+    InputRequest, InputResponses, PaginatedRequestParams, ProtocolVersion, TaskPayload, Tool,
+    UpdateTaskParams,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, RoleClient, RunningService};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::error::{McpCallOutcome, McpError, McpInputRequired};
+use super::error::{
+    McpCallOutcome, McpError, McpInputRequired, McpTaskHandle, bound_task_poll_interval,
+};
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::McpClient;
-use super::spec::{TASK_POLL_INTERVAL_MS_MAX, TASK_POLL_INTERVAL_MS_MIN};
 use super::transport::McpLifecycle;
-use super::validate::{guarded_transport_error, reject_credential_reflection};
+use super::validate::{
+    guarded_initialize_error, guarded_service_error, guarded_transport_error,
+    reject_credential_reflection,
+};
 
 /// Deterministic failure in the owned session close path, for tests only.
 /// Compiled solely with the `test-probe` feature; production builds never
@@ -118,7 +123,7 @@ impl McpSession {
             ) => {
                 result
                     .map_err(|_| McpError::TimedOut { seconds })?
-                    .map_err(|error| guarded_transport_error(error, &sensitive_values))?
+                    .map_err(|error| guarded_initialize_error(error, &sensitive_values))?
             }
         };
         Ok(Self {
@@ -165,6 +170,16 @@ impl McpSession {
             .map(|info| info.protocol_version.as_str().to_string())
     }
 
+    /// Whether the connected server declared the Tasks extension. Missing
+    /// peer information stays unknown so callers can fail closed before a
+    /// potentially non-idempotent re-entry.
+    pub fn supports_tasks(&self) -> Option<bool> {
+        self.client
+            .as_ref()
+            .and_then(|client| client.peer().peer_info())
+            .map(|info| info.capabilities.supports_tasks())
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let seconds = self.profile.spec.timeout_seconds;
         let mut sensitive_values = self.sensitive_values().await?;
@@ -187,7 +202,7 @@ impl McpSession {
                 ) => {
                     match result {
                         Ok(result) => result
-                            .map_err(|error| guarded_transport_error(error, &sensitive_values))?,
+                            .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values))?,
                         Err(_) => {
                             self.cancel_transport();
                             return Err(McpError::TimedOut { seconds });
@@ -227,84 +242,181 @@ impl McpSession {
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
         match self
-            .call_tool_with_input(name, arguments, None, None)
+            .call_tool_inner(
+                name,
+                arguments,
+                ToolCallInput {
+                    input_responses: None,
+                    request_state: None,
+                    task: None,
+                    task_input_requests: None,
+                },
+                true,
+            )
             .await?
         {
             McpCallOutcome::Complete(value) => Ok(value),
             McpCallOutcome::InputRequired(_) => Err(McpError::Transport(
                 "MCP tool requires input; use the resumable call interface".into(),
             )),
+            McpCallOutcome::TaskStarted(_) => unreachable!("call_tool drives the task handle"),
         }
     }
 
+    /// Starts a tool call or resumes a previously started task. For task
+    /// resumption only the task ID and input responses are sent to the server;
+    /// keep the handle if the task returns `InputRequired`. When resuming with
+    /// responses, pass the exact prior `input_requests` snapshot as well; if the
+    /// task now asks a changed request, the response is withheld and the new
+    /// request is returned for a fresh user decision.
     pub async fn call_tool_with_input(
         &self,
         name: &str,
         arguments: Value,
         input_responses: Option<InputResponses>,
         request_state: Option<String>,
+        task: Option<&McpTaskHandle>,
+        task_input_requests: Option<&BTreeMap<String, Value>>,
     ) -> Result<McpCallOutcome, McpError> {
-        let arguments = arguments.as_object().cloned().ok_or_else(|| {
-            McpError::Configuration(format!("MCP tool `{name}` arguments must be a JSON object"))
-        })?;
-        let seconds = self.profile.spec.timeout_seconds;
-        let mut sensitive_values = self.sensitive_values().await?;
-        let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
-        params.input_responses = input_responses;
-        params.request_state = request_state;
-        let result = match tokio::time::timeout(
-            Duration::from_secs(seconds),
-            self.call_tool_with_tasks(params, &sensitive_values),
+        self.call_tool_inner(
+            name,
+            arguments,
+            ToolCallInput {
+                input_responses,
+                request_state,
+                task,
+                task_input_requests,
+            },
+            false,
         )
         .await
-        {
+    }
+
+    async fn call_tool_inner(
+        &self,
+        name: &str,
+        arguments: Value,
+        input: ToolCallInput<'_>,
+        drive_task: bool,
+    ) -> Result<McpCallOutcome, McpError> {
+        let ToolCallInput {
+            input_responses,
+            request_state,
+            task,
+            task_input_requests,
+        } = input;
+        let seconds = self.profile.spec.timeout_seconds;
+        let sensitive_values = self.sensitive_values().await?;
+        let call = async {
+            if let Some(handle) = task {
+                if handle.task_id().is_empty() || self.supports_tasks() != Some(true) {
+                    return Err(McpError::TaskUnrecoverable);
+                }
+                self.check_tool_response(handle, "task handle", &sensitive_values)?;
+                return self
+                    .poll_task(handle, input_responses, task_input_requests)
+                    .await;
+            }
+            let arguments = arguments.as_object().cloned().ok_or_else(|| {
+                McpError::Configuration(format!(
+                    "MCP tool `{name}` arguments must be a JSON object"
+                ))
+            })?;
+            let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
+            params.input_responses = input_responses;
+            params.request_state = request_state;
+            match self.start_tool_call(params, &sensitive_values).await? {
+                ToolCallResult::TaskStarted(handle) => {
+                    if self.supports_tasks() != Some(true) {
+                        self.best_effort_cancel_task(handle.task_id());
+                        return Err(McpError::TaskUnrecoverable);
+                    }
+                    if drive_task {
+                        let current = self.sensitive_values().await?;
+                        if self
+                            .check_tool_response(&handle, "task handle", &current)
+                            .is_err()
+                        {
+                            self.best_effort_cancel_task(handle.task_id());
+                            return Err(McpError::TaskUnrecoverable);
+                        }
+                        let result = self.poll_task(&handle, None, None).await?;
+                        if matches!(result, ToolCallResult::InputRequired(_)) {
+                            self.best_effort_cancel_task(handle.task_id());
+                        }
+                        Ok(result)
+                    } else {
+                        Ok(ToolCallResult::TaskStarted(handle))
+                    }
+                }
+                result => Ok(result),
+            }
+        };
+        let result = match tokio::time::timeout(Duration::from_secs(seconds), call).await {
             Ok(result) => result?,
             Err(_) => {
                 self.cancel_transport();
                 return Err(McpError::TimedOut { seconds });
             }
         };
-        sensitive_values = self.sensitive_values().await?;
-        let result = match result {
-            ToolCallResult::Complete(result) => result,
-            ToolCallResult::InputRequired(input) => {
-                let value = serde_json::to_value(&input)
-                    .map_err(|error| McpError::Transport(error.to_string()))?;
-                let encoded = serde_json::to_vec(&value)
-                    .map_err(|error| McpError::Transport(error.to_string()))?;
-                if encoded.len() > self.profile.spec.max_response_bytes {
-                    return Err(McpError::Transport(format!(
-                        "MCP server `{}` input request exceeded {} bytes",
-                        self.profile.id(),
-                        self.profile.spec.max_response_bytes
-                    )));
+        let sensitive_values = match self.sensitive_values().await {
+            Ok(values) => values,
+            Err(error) => {
+                if let ToolCallResult::TaskStarted(handle) = &result {
+                    self.best_effort_cancel_task(handle.task_id());
                 }
-                reject_credential_reflection(&value, &sensitive_values)?;
-                return Ok(McpCallOutcome::InputRequired(input));
+                return Err(error);
             }
         };
-        let value = serde_json::to_value(&result)
-            .map_err(|error| McpError::Transport(error.to_string()))?;
+        match result {
+            ToolCallResult::Complete(result) => {
+                self.check_tool_response(&result, "tool result", &sensitive_values)?;
+                let value = serde_json::to_value(&result)
+                    .map_err(|error| McpError::Transport(error.to_string()))?;
+                if result.is_error == Some(true) {
+                    return Err(McpError::ToolFailed {
+                        tool: name.to_string(),
+                        result: value,
+                    });
+                }
+                Ok(McpCallOutcome::Complete(value))
+            }
+            ToolCallResult::InputRequired(input) => {
+                self.check_tool_response(&input, "input request", &sensitive_values)?;
+                Ok(McpCallOutcome::InputRequired(input))
+            }
+            ToolCallResult::TaskStarted(handle) => {
+                if self
+                    .check_tool_response(&handle, "task handle", &sensitive_values)
+                    .is_err()
+                {
+                    self.best_effort_cancel_task(handle.task_id());
+                    return Err(McpError::TaskUnrecoverable);
+                }
+                Ok(McpCallOutcome::TaskStarted(handle))
+            }
+        }
+    }
+
+    fn check_tool_response(
+        &self,
+        value: &impl Serialize,
+        label: &str,
+        sensitive_values: &[String],
+    ) -> Result<(), McpError> {
         let encoded =
-            serde_json::to_vec(&value).map_err(|error| McpError::Transport(error.to_string()))?;
+            serde_json::to_vec(value).map_err(|error| McpError::Transport(error.to_string()))?;
         if encoded.len() > self.profile.spec.max_response_bytes {
             return Err(McpError::Transport(format!(
-                "MCP server `{}` tool result exceeded {} bytes",
+                "MCP server `{}` {label} exceeded {} bytes",
                 self.profile.id(),
                 self.profile.spec.max_response_bytes
             )));
         }
-        reject_credential_reflection(&value, &sensitive_values)?;
-        if result.is_error == Some(true) {
-            return Err(McpError::ToolFailed {
-                tool: name.to_string(),
-                result: value,
-            });
-        }
-        Ok(McpCallOutcome::Complete(value))
+        reject_credential_reflection(value, sensitive_values)
     }
 
-    async fn call_tool_with_tasks(
+    async fn start_tool_call(
         &self,
         params: CallToolRequestParams,
         sensitive_values: &[String],
@@ -316,113 +428,189 @@ impl McpSession {
                 return Err(McpError::Canceled);
             }
             result = client.peer().call_tool_once(params) => {
-                result.map_err(|error| guarded_transport_error(error, sensitive_values))?
+                result.map_err(|error| guarded_service_error(error, "tools/call", sensitive_values))?
             }
         };
-        let task = match initial {
-            CallToolResponse::Complete(result) => return Ok(ToolCallResult::Complete(result)),
+        match initial {
+            CallToolResponse::Complete(result) => Ok(ToolCallResult::Complete(result)),
             CallToolResponse::InputRequired(result) => {
-                let input_requests = result
-                    .input_requests
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(id, request)| {
-                        serde_json::to_value(request)
-                            .map(|request| (id, request))
-                            .map_err(|error| McpError::Transport(error.to_string()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                let input = McpInputRequired {
-                    input_requests,
-                    request_state: result.request_state,
-                };
-                let encoded = serde_json::to_vec(&input)
-                    .map_err(|error| McpError::Transport(error.to_string()))?;
-                if encoded.len() > self.profile.spec.max_response_bytes {
-                    return Err(McpError::Transport(format!(
-                        "MCP server `{}` input request exceeded {} bytes",
-                        self.profile.id(),
-                        self.profile.spec.max_response_bytes
-                    )));
-                }
-                reject_credential_reflection(&input, sensitive_values)?;
-                return Ok(ToolCallResult::InputRequired(input));
+                let input = tool_input_required(
+                    result.input_requests.unwrap_or_default(),
+                    result.request_state,
+                )?;
+                // Check both the pre-request and current credentials in case they rotated.
+                self.check_tool_response(&input, "input request", sensitive_values)?;
+                Ok(ToolCallResult::InputRequired(input))
             }
-            CallToolResponse::Task(task) => task.task,
-            _ => {
-                return Err(McpError::Transport(
-                    "MCP tool returned an unsupported asynchronous response".into(),
-                ));
+            CallToolResponse::Task(result) => {
+                let task = result.task;
+                if task.task_id.is_empty() {
+                    return Err(McpError::TaskUnrecoverable);
+                }
+                let handle = McpTaskHandle::new(
+                    task.task_id,
+                    task.poll_interval_ms
+                        .unwrap_or(self.profile.spec.task_poll_interval_ms),
+                );
+                if self
+                    .check_tool_response(&handle, "task handle", sensitive_values)
+                    .is_err()
+                {
+                    self.best_effort_cancel_task(handle.task_id());
+                    return Err(McpError::TaskUnrecoverable);
+                }
+                Ok(ToolCallResult::TaskStarted(handle))
+            }
+            _ => Err(McpError::Transport(
+                "MCP tool returned an unsupported asynchronous response".into(),
+            )),
+        }
+    }
+
+    async fn poll_task(
+        &self,
+        handle: &McpTaskHandle,
+        mut input_responses: Option<InputResponses>,
+        expected_input_requests: Option<&BTreeMap<String, Value>>,
+    ) -> Result<ToolCallResult, McpError> {
+        let peer = self.client.as_ref().expect("active MCP client").peer();
+        let task_id = handle.task_id();
+        let polling = async {
+            let mut poll_interval = handle.poll_interval_ms();
+            let mut answered = BTreeMap::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(poll_interval)).await;
+                let current_sensitive_values = self.sensitive_values().await?;
+                let detailed = peer
+                    .get_task(GetTaskParams::new(task_id))
+                    .await
+                    .map_err(|error| {
+                        sanitize_task_error(
+                            guarded_service_error(error, "tasks/get", &current_sensitive_values),
+                            task_id,
+                        )
+                    })?
+                    .task;
+                if detailed.task.task_id != task_id {
+                    return Err(McpError::Transport(
+                        "MCP tasks/get returned a different task ID".into(),
+                    ));
+                }
+                if let Some(interval) = detailed.task.poll_interval_ms {
+                    poll_interval = bound_task_poll_interval(interval);
+                }
+                match detailed.payload {
+                    TaskPayload::Working => {}
+                    TaskPayload::Completed { result } => {
+                        let value = Value::Object(result);
+                        reject_task_handle_reflection(&value, task_id)?;
+                        self.check_tool_response(&value, "task result", &current_sensitive_values)?;
+                        let result: CallToolResult =
+                            serde_json::from_value(value).map_err(|_| {
+                                McpError::Transport(
+                                    "MCP task completed with an invalid tool result".into(),
+                                )
+                            })?;
+                        if result.is_error == Some(true) {
+                            return Err(McpError::TaskFailed);
+                        }
+                        return Ok(ToolCallResult::Complete(result));
+                    }
+                    TaskPayload::InputRequired { input_requests } => {
+                        let mut input = tool_input_required(input_requests, None)?;
+                        reject_task_handle_reflection(&input, task_id)?;
+                        self.check_tool_response(
+                            &input,
+                            "input request",
+                            &current_sensitive_values,
+                        )?;
+                        if input_responses.is_some()
+                            && expected_input_requests != Some(&input.input_requests)
+                        {
+                            // Same-ID requests can change their URL, message, or form schema.
+                            // Never apply an answer to a request the user did not see.
+                            return Ok(ToolCallResult::InputRequired(input));
+                        }
+                        if let Some(mut responses) = input_responses.take() {
+                            // A request may have been superseded while the caller was away.
+                            responses.retain(|id, _| input.input_requests.contains_key(id));
+                            if !responses.is_empty() {
+                                let current_sensitive_values = self.sensitive_values().await?;
+                                self.check_tool_response(
+                                    &input,
+                                    "input request",
+                                    &current_sensitive_values,
+                                )?;
+                                for id in responses.keys() {
+                                    if let Some(request) = input.input_requests.get(id) {
+                                        let request =
+                                            serde_json::to_value(request).map_err(|_| {
+                                                McpError::Transport(
+                                                    "MCP task input request could not be encoded"
+                                                        .into(),
+                                                )
+                                            })?;
+                                        answered.insert(id.clone(), request);
+                                    }
+                                }
+                                peer.update_task(UpdateTaskParams::new(task_id, responses))
+                                    .await
+                                    .map_err(|error| {
+                                        sanitize_task_error(
+                                            guarded_service_error(
+                                                error,
+                                                "tasks/update",
+                                                &current_sensitive_values,
+                                            ),
+                                            task_id,
+                                        )
+                                    })?;
+                                continue;
+                            }
+                        }
+                        // The ack is eventually consistent; don't ask again for
+                        // input already sent during this resume attempt.
+                        if !input.input_requests.is_empty() {
+                            let mut current = BTreeMap::new();
+                            for (id, request) in input.input_requests {
+                                let encoded = serde_json::to_value(&request).map_err(|_| {
+                                    McpError::Transport(
+                                        "MCP task input request could not be encoded".into(),
+                                    )
+                                })?;
+                                if answered.get(&id) != Some(&encoded) {
+                                    current.insert(id, request);
+                                }
+                            }
+                            input.input_requests = current;
+                            if input.input_requests.is_empty() {
+                                continue;
+                            }
+                        }
+                        return Ok(ToolCallResult::InputRequired(input));
+                    }
+                    TaskPayload::Failed { error } => {
+                        let error = Value::Object(error);
+                        reject_task_handle_reflection(&error, task_id)?;
+                        self.check_tool_response(&error, "task error", &current_sensitive_values)?;
+                        return Err(McpError::TaskFailed);
+                    }
+                    TaskPayload::Cancelled => return Err(McpError::Canceled),
+                    _ => {
+                        return Err(McpError::Transport(
+                            "MCP task returned an unsupported status payload".into(),
+                        ));
+                    }
+                }
             }
         };
-        let task_id = task.task_id;
-        let mut poll_interval = task
-            .poll_interval_ms
-            .unwrap_or(self.profile.spec.task_poll_interval_ms)
-            .clamp(TASK_POLL_INTERVAL_MS_MIN, TASK_POLL_INTERVAL_MS_MAX);
-        loop {
-            tokio::select! {
-                _ = self.cancellation.cancelled() => {
-                    self.best_effort_cancel_task(&task_id);
-                    return Err(McpError::Canceled);
-                }
-                _ = tokio::time::sleep(Duration::from_millis(poll_interval)) => {}
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {
+                self.best_effort_cancel_task(task_id);
+                Err(McpError::Canceled)
             }
-            let detailed = tokio::select! {
-                _ = self.cancellation.cancelled() => {
-                    self.best_effort_cancel_task(&task_id);
-                    return Err(McpError::Canceled);
-                }
-                result = client.peer().get_task(GetTaskParams::new(task_id.clone())) => {
-                    result
-                        .map_err(|error| guarded_transport_error(error, sensitive_values))?
-                        .task
-                }
-            };
-            poll_interval = detailed
-                .task
-                .poll_interval_ms
-                .unwrap_or(poll_interval)
-                .clamp(TASK_POLL_INTERVAL_MS_MIN, TASK_POLL_INTERVAL_MS_MAX);
-            match detailed.payload {
-                TaskPayload::Working => {}
-                TaskPayload::Completed { result } => {
-                    return serde_json::from_value(Value::Object(result))
-                        .map(ToolCallResult::Complete)
-                        .map_err(|_| {
-                            McpError::Transport(
-                                "MCP task completed with an invalid tool result".into(),
-                            )
-                        });
-                }
-                TaskPayload::InputRequired { .. } => {
-                    return Err(McpError::Transport(
-                        "MCP task requested interactive input outside the HITL boundary".into(),
-                    ));
-                }
-                TaskPayload::Failed { error } => {
-                    let error = Value::Object(error);
-                    reject_credential_reflection(&error, sensitive_values)?;
-                    let message = error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("MCP task failed");
-                    return Err(McpError::ToolFailed {
-                        tool: "task".into(),
-                        result: serde_json::json!({
-                            "content": [{ "type": "text", "text": message }],
-                            "isError": true,
-                            "_meta": { "runtime": { "taskError": error } }
-                        }),
-                    });
-                }
-                TaskPayload::Cancelled => return Err(McpError::Canceled),
-                _ => {
-                    return Err(McpError::Transport(
-                        "MCP task returned an unsupported status payload".into(),
-                    ));
-                }
-            }
+            result = polling => result,
         }
     }
 
@@ -433,6 +621,10 @@ impl McpSession {
     /// cooperative, so acknowledgement never proves work stopped. The
     /// detached attempt stays bounded by its own 5s timeout, matching
     /// session close.
+    pub fn cancel_task(&self, handle: &McpTaskHandle) {
+        self.best_effort_cancel_task(handle.task_id());
+    }
+
     fn best_effort_cancel_task(&self, task_id: &str) {
         if let Some(client) = self.client.as_ref() {
             let peer = client.peer().clone();
@@ -479,9 +671,64 @@ impl McpSession {
     }
 }
 
+fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Result<(), McpError> {
+    fn contains(value: &Value, task_id: &str) -> bool {
+        match value {
+            Value::String(value) => value.contains(task_id),
+            Value::Array(values) => values.iter().any(|value| contains(value, task_id)),
+            Value::Object(values) => values
+                .iter()
+                .any(|(key, value)| key.contains(task_id) || contains(value, task_id)),
+            _ => false,
+        }
+    }
+    let value = serde_json::to_value(value)
+        .map_err(|_| McpError::Transport("MCP task response is invalid".into()))?;
+    if contains(&value, task_id) {
+        return Err(McpError::Transport(
+            "MCP task response exposed its private handle".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_task_error(error: McpError, task_id: &str) -> McpError {
+    if error.to_string().contains(task_id) {
+        McpError::Transport("MCP task continuation failed".into())
+    } else {
+        error
+    }
+}
+
+struct ToolCallInput<'a> {
+    input_responses: Option<InputResponses>,
+    request_state: Option<String>,
+    task: Option<&'a McpTaskHandle>,
+    task_input_requests: Option<&'a BTreeMap<String, Value>>,
+}
+
 enum ToolCallResult {
     Complete(CallToolResult),
     InputRequired(McpInputRequired),
+    TaskStarted(McpTaskHandle),
+}
+
+fn tool_input_required(
+    input_requests: BTreeMap<String, InputRequest>,
+    request_state: Option<String>,
+) -> Result<McpInputRequired, McpError> {
+    let input_requests = input_requests
+        .into_iter()
+        .map(|(id, request)| {
+            serde_json::to_value(request)
+                .map(|request| (id, request))
+                .map_err(|error| McpError::Transport(error.to_string()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(McpInputRequired {
+        input_requests,
+        request_state,
+    })
 }
 
 /// Maps the configured profile lifecycle to the pinned rmcp handshake.
@@ -550,4 +797,38 @@ pub(crate) fn mcp_http_client(profile: &McpProfile) -> Result<BoundedHttpClient,
         profile.spec.deny_private_ips,
     )
     .map_err(|error| McpError::Configuration(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::spec::McpServerSpec;
+    use serde_json::json;
+
+    #[test]
+    fn profile_response_limit_is_enforced_before_returning_tool_data() {
+        let spec: McpServerSpec = serde_json::from_value(json!({
+            "id": "bounded",
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:1/mcp",
+            "allow_plaintext_private_http": true,
+            "max_response_bytes": 8,
+        }))
+        .unwrap();
+        let session = McpSession {
+            profile: McpProfile {
+                spec: Arc::new(spec),
+                url: None,
+            },
+            client: None,
+            cancellation: CancellationToken::new(),
+            credential_guard: CredentialGuard::None,
+            active_sessions: None,
+            owned_close_receipt: None,
+        };
+        assert!(matches!(
+            session.check_tool_response(&json!({"value":"123456789"}), "tool result", &[]),
+            Err(McpError::Transport(message)) if message.contains("exceeded 8 bytes")
+        ));
+    }
 }

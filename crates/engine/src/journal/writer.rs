@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::broadcast;
 
-use crate::mcp_url_pending::{self, PrivateMcpUrl};
+use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 
 use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, read_journal_values};
@@ -586,10 +586,14 @@ impl JournalWriter {
         // A crash between updating the private sidecar and committing its
         // reference (or between retiring a reference and deleting the payload)
         // can leave unreferenced entries. Reads still verify the exact pin.
-        if let Err(error) =
-            mcp_url_pending::recover(path.parent().unwrap_or(Utf8Path::new("")), &state)
-        {
+        let metadata = path.parent().unwrap_or(Utf8Path::new(""));
+        if let Err(error) = mcp_url_pending::recover(metadata, &state) {
             tracing::warn!(%error, "could not reconcile private MCP URL metadata");
+        }
+        if !matches!(state.terminal, Some(crate::TerminalState::Interrupted))
+            && state.terminal.is_some()
+        {
+            crate::engine::prune_pending_payloads(metadata);
         }
         let mut audit_seed_failed = false;
         let audit_stats = match read_journal_values(&audit_path, audit_read_limits(audit_limits)) {
@@ -818,8 +822,8 @@ impl JournalWriter {
         Ok(())
     }
 
-    /// Publish a pending MCP request. A round with private URL context keeps
-    /// its continuation data in the sidecar, even when its question is a form.
+    /// Publish a pending MCP request. The full question and opaque request
+    /// state stay in the private sidecar, including for form-mode input.
     pub fn mcp_input_pending(
         &self,
         mut descriptor: Value,
@@ -832,24 +836,14 @@ impl JournalWriter {
             .ok_or(JournalError::InvalidPayload)?;
         let question = &elicitation.question;
         let url_consent = question.mcp_urls.is_some();
-        let entry = if url_consent || !elicitation.private_urls.is_empty() {
-            let (pin, value) = mcp_url_pending::encode(&PrivateMcpUrl::new(
-                pending_key,
-                descriptor.get("operation_id").and_then(Value::as_str),
-                elicitation,
-                request_state,
-            ))?;
-            descriptor[mcp_url_pending::PIN] = Value::String(pin);
-            Some((question.id.clone(), value))
-        } else {
-            descriptor
-                .as_object_mut()
-                .ok_or(JournalError::InvalidPayload)?
-                .remove("operation_id");
-            descriptor["request_state"] = serde_json::to_value(request_state)?;
-            descriptor["input_requests"] = serde_json::to_value(&elicitation.requests)?;
-            None
-        };
+        let (pin, entry) = mcp_url_pending::encode(&PrivateMcpInteraction::new(
+            pending_key,
+            descriptor.get("operation_id").and_then(Value::as_str),
+            elicitation,
+            request_state,
+        ))?;
+        descriptor[mcp_url_pending::PIN] = Value::String(pin);
+        let entry = Some((question.id.clone(), entry));
         descriptor["question_id"] = json!(question.id);
         descriptor["url_consent"] = json!(url_consent);
         self.durable_event_with_private_url("mcp_input_pending", descriptor, entry)
@@ -1055,6 +1049,9 @@ impl JournalWriter {
             if retires_private_url || api::is_terminal_event_kind(kind) && kind != "run_interrupted"
             {
                 mcp_url_pending::prune(metadata, &state)?;
+            }
+            if api::is_terminal_event_kind(kind) && kind != "run_interrupted" {
+                crate::engine::prune_pending_payloads(metadata);
             }
             crate::RunState::persist_serialized_atomic(&self.state_path, &state_bytes)?;
             self.trace_journal
@@ -1349,7 +1346,9 @@ impl JournalWriter {
         // its shutdown claim.
         if batch_seals_run {
             if !matches!(state.terminal, Some(crate::TerminalState::Interrupted)) {
-                mcp_url_pending::prune(journal_path.parent().unwrap_or(Utf8Path::new("")), &state)?;
+                let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
+                mcp_url_pending::prune(metadata, &state)?;
+                crate::engine::prune_pending_payloads(metadata);
             }
             write_clean_shutdown_marker(journal_path)?;
         }

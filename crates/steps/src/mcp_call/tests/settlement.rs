@@ -8,9 +8,10 @@ use camino::Utf8PathBuf;
 use contract::{Contract, NodeDef, ValueBag};
 use engine::{JournalWriter, RunContext, StepContext, StepError, StepExecutor, StepOutcome};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
-    ElicitRequestParams, InputRequest, InputRequiredResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult,
+    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, InputRequest,
+    InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -21,17 +22,35 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+const PRIVATE_TASK: &str = "test-direct-private-task";
+
+fn task(status: TaskStatus) -> Task {
+    Task::new(
+        PRIVATE_TASK,
+        status,
+        "2025-11-25T10:30:00Z",
+        "2025-11-25T10:40:00Z",
+    )
+    .with_poll_interval_ms(1)
+}
+
 const NO_STATE_URL: &str = "HTTPS://EXAMPLE.TEST/external?step=synthetic-direct-no-state";
 
 #[derive(Clone)]
 struct CountingTool {
     hits: Arc<Mutex<Vec<Value>>>,
     expected_echo: &'static str,
+    updates: Arc<Mutex<Vec<Value>>>,
 }
 
 impl ServerHandler for CountingTool {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
     }
 
     async fn list_tools(
@@ -58,6 +77,9 @@ impl ServerHandler for CountingTool {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
         self.hits.lock().unwrap().push(args.clone());
+        if args["task"] == true {
+            return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
+        }
         if let Some(url) = args["ask"].as_str() {
             let elicitation_url = if url.contains("reject") {
                 "https://example.test/external?token=synthetic-private-url"
@@ -222,9 +244,51 @@ impl ServerHandler for CountingTool {
         }
         Ok(CallToolResult::structured(json!({"done": true})).into())
     }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK);
+        let payload = if self.updates.lock().unwrap().is_empty() {
+            TaskPayload::InputRequired { input_requests: BTreeMap::from([(
+                "profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                    meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
+                        "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                    })).unwrap(),
+                })),
+            )]) }
+        } else {
+            TaskPayload::Completed {
+                result: json!({"content": [], "structuredContent": {"done": true}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            }
+        };
+        Ok(GetTaskResult::new(DetailedTask::new(
+            task(payload.status()),
+            payload,
+        )))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK);
+        self.updates
+            .lock()
+            .unwrap()
+            .push(json!(request.input_responses));
+        Ok(())
+    }
 }
 
 struct MockMcp {
+    updates: Arc<Mutex<Vec<Value>>>,
     hits: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
     runtime: mcp::McpRuntime,
@@ -243,9 +307,11 @@ impl MockMcp {
 
     async fn start_with_echo(expected_echo: &'static str) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
+        let updates = Arc::new(Mutex::new(vec![]));
         let tool = CountingTool {
             hits: hits.clone(),
             expected_echo,
+            updates: updates.clone(),
         };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
@@ -267,6 +333,7 @@ impl MockMcp {
         .unwrap();
 
         Self {
+            updates,
             hits,
             task,
             runtime: mcp::McpRuntime::from_specs(vec![spec]).unwrap(),
@@ -1473,4 +1540,95 @@ fn cleanup_policy_never_hides_invalid_completed_output_even_when_optional() {
             assert_policy(fact, policy);
         }
     }
+}
+
+#[tokio::test]
+async fn direct_mcp_task_restores_form_and_updates_after_restart() {
+    let mock = MockMcp::start().await;
+    let mut harness = Harness::new();
+    let args = json!({"task": true});
+    let mut vars = ValueBag::with_inputs(BTreeMap::new());
+    let answers = {
+        let journal = harness.journal();
+        let ctx = StepContext {
+            run: &harness.run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: None,
+        };
+        let DirectMcpCallOutcome::NeedsUser(question) =
+            execute_with_arguments(&mock, &ctx, &harness.node, args.clone())
+                .await
+                .unwrap()
+        else {
+            panic!("must suspend for form input")
+        };
+        assert_eq!(question.fields.len(), 1);
+        assert!(question.mcp_urls.is_none());
+        assert!(
+            !serde_json::to_string(&question)
+                .unwrap()
+                .contains(PRIVATE_TASK)
+        );
+        assert!(mock.updates.lock().unwrap().is_empty());
+        journal
+            .event(
+                "run_waiting",
+                json!({"node":harness.node.id,"question_id":question.id,"question":question}),
+            )
+            .unwrap();
+        journal
+            .event(
+                "user_answered",
+                json!({"question_id":question.id,"values":{"response_0":{"name":"Ada"}}}),
+            )
+            .unwrap();
+        journal.state().answers
+    };
+    harness.run = RunContext::for_tests(
+        harness.run.run_id.clone(),
+        harness.run.workspace.clone(),
+        harness.run.metadata.clone(),
+        harness.run.contract.clone(),
+        BTreeMap::new(),
+        answers,
+    )
+    .unwrap();
+    let journal = harness.journal();
+    journal
+        .state()
+        .ensure_resumable_operations(&harness.run.metadata)
+        .unwrap();
+    let ctx = StepContext {
+        run: &harness.run,
+        journal: &journal,
+        vars: &mut vars,
+        llm: None,
+    };
+    let DirectMcpCallOutcome::Complete {
+        value,
+        private_url: false,
+    } = execute_with_arguments(&mock, &ctx, &harness.node, args.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("must complete the original task")
+    };
+    assert_eq!(value["structuredContent"], json!({"done":true}));
+    assert_eq!(*mock.hits.lock().unwrap(), [args]);
+    assert_eq!(
+        *mock.updates.lock().unwrap(),
+        [json!({"profile":{"action":"accept","content":{"name":"Ada"}}})]
+    );
+    assert_eq!(
+        std::fs::read_dir(harness.run.metadata.join("pending-payloads"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(
+        !std::fs::read_to_string(harness.run.metadata.join("journal.jsonl"))
+            .unwrap()
+            .contains(PRIVATE_TASK)
+    );
 }

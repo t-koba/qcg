@@ -504,17 +504,17 @@ therefore leaves no recoverable secret in the journal or event stream, while
 clean streams keep incremental delivery.
 
 MCP interactive input (`InputRequired`) passes the same credential-reflection
-and size checks as completed tool results. For URL-mode interactions, the
-question (including any mixed form fields), exact validated URLs, remote
-request bindings, and opaque continuation state are stored in a bounded run
-metadata sidecar (16 MiB aggregate, owner-only on Unix, not encrypted at rest).
-Journals, SSE, and run bundles carry only references or placeholders; the
-authorized run query loads the full URL question. A later form remains a normal
-form, but exact known earlier URLs are redacted from its display fields. If that
-would change a requested validation schema, qcg refuses the form generically
-before delivery rather than validating or dispatching an answer against a
-rewritten schema. In a mixed round, the current URL target remains visible for
-its explicit consent prompt while prior-link echoes elsewhere are redacted.
+and size checks as completed tool results. The raw request, projected question
+(including form schemas), exact validated URLs, remote request bindings, and
+opaque continuation state are stored in a bounded run metadata sidecar (16 MiB
+aggregate, owner-only on Unix, not encrypted at rest). Journals, SSE, and run
+bundles carry only references or placeholders; the authorized run query loads
+the full question. A later form remains a normal form, but exact known earlier
+URLs are redacted from its display fields. If that would change a requested
+validation schema, qcg refuses the form generically before delivery rather than
+validating or dispatching an answer against a rewritten schema. In a mixed
+round, the current URL target remains visible for its explicit consent prompt
+while prior-link echoes elsewhere are redacted.
 When an accepted same-round form answer contains an exact known URL, qcg
 validates it against the original schema, then redacts exact matches from the
 durable public answer/state projection. The original answer stays in the private
@@ -562,13 +562,21 @@ policy executes it without confirmation. Confirmation journals summarize only
 argument names and encoded size. Each MCP profile selects `initialize` or
 `discover`. Known servers are pinned to their verified lifecycle, and qcg never
 silently retries a different protocol lifecycle after a negotiation failure.
-qcg advertises MCP Tasks, polls task completion
-within the bounded profile timeout, and sends task cancellation when the run is
-canceled. Direct (synchronous) multi-round-trip `input_required` responses are
-converted into the same durable, journaled HITL boundary as contract questions,
-then resumed with the server-provided request state. A polled task that asks
-for interactive input fails explicitly instead: task handles stay in memory
-and never enter the HITL boundary. Deprecated client sampling is not exposed.
+qcg advertises MCP Tasks and polls within the bounded profile timeout. When a
+server returns a task handle, qcg persists it and the exact pending input request
+in the owner-only sidecar before suspending; neither is written to the journal
+or exposed in model/tool output or debug formatting. After restart, qcg resumes
+that same task with `tasks/get` and submits an accepted response with
+`tasks/update` only when the current request exactly matches what the user saw.
+Opaque elicitation request state is stored in the same owner-only sidecar, not
+the journal.
+A changed URL, message, or form schema—even under the same request ID—is shown
+as a new question; the old answer is never sent for it. Task input uses the same
+durable HITL boundary as direct MCP elicitation. Missing, corrupt, expired,
+unsupported, or ambiguous task continuations fail closed without automatic
+replay; task failures and completed results that echo the private handle or
+raw input request are withheld. Cancellation uses best-effort task cancellation.
+Deprecated client sampling is not exposed.
 
 Header authentication is preferred. When an upstream API requires query
 authentication, qcg appends the secret only after checking the public endpoint

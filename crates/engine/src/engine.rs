@@ -18,9 +18,10 @@ pub use elapsed::ElapsedClock;
 pub(crate) use replay::*;
 pub(crate) use run_context::{CheckpointScope, checkpoint_scope};
 pub use run_context::{
-    GuardDecision, OperationOutcome, bind_command_stdin, http_details_with_url,
-    http_operation_details, safe_http_details, salted_binding_digest,
+    GuardDecision, McpTaskBinding, OperationOutcome, PendingMcpTask, bind_command_stdin,
+    http_details_with_url, http_operation_details, safe_http_details, salted_binding_digest,
 };
+pub(crate) use run_context::{prune_pending_payloads, resumable_mcp_task};
 pub use types::*;
 
 #[cfg(test)]

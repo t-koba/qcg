@@ -4,9 +4,10 @@ use crate::agent::{LlmAgentStep, McpSuspendedCall};
 use crate::tool_events::execute_mcp_tool;
 use engine::{StepExecutor, StepOutcome};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequest,
-    ElicitRequestParams, InputRequest, InputRequiredResult, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult,
+    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, InputRequest,
+    InputRequiredResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -15,17 +16,36 @@ use rmcp::transport::streamable_http_server::{
 use rmcp::{ErrorData, ServerHandler};
 use std::sync::{Arc, Mutex};
 
+const PRIVATE_TASK_ID: &str = "test-receiver-issued-private-task";
+
+fn task(status: TaskStatus) -> Task {
+    Task::new(
+        PRIVATE_TASK_ID,
+        status,
+        "2025-11-25T10:30:00Z",
+        "2025-11-25T10:40:00Z",
+    )
+    .with_poll_interval_ms(1)
+}
+
 const NO_STATE_URL: &str = "https://example.test/external?step=synthetic-agent-no-state";
 
 #[derive(Clone)]
 struct CountingTool {
     hits: Arc<Mutex<Vec<Value>>>,
     expected_echo: &'static str,
+    task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_sidecars: Option<camino::Utf8PathBuf>,
 }
 
 impl ServerHandler for CountingTool {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
     }
 
     async fn list_tools(
@@ -62,6 +82,16 @@ impl ServerHandler for CountingTool {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
         self.hits.lock().unwrap().push(args.clone());
+        if args["start_task"] == true {
+            assert!(request.input_responses.is_none());
+            let mut events = self.task_events.lock().unwrap();
+            events.push("call");
+            if args["pre_input_restart"] == true {
+                events.push("pre_input_restart");
+            }
+            drop(events);
+            return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
+        }
         if args["no_state"] == true {
             match (
                 request.request_state.as_deref(),
@@ -184,9 +214,83 @@ impl ServerHandler for CountingTool {
         }
         Ok(CallToolResult::structured(json!({"done": true})).into())
     }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        let dir = self.task_sidecars.as_ref().unwrap();
+        assert!(
+            std::fs::read_dir(dir).unwrap().any(|entry| {
+                std::fs::read_to_string(entry.unwrap().path())
+                    .unwrap()
+                    .contains(PRIVATE_TASK_ID)
+            }),
+            "the handle must be durable before every tasks/get"
+        );
+        let mut events = self.task_events.lock().unwrap();
+        if events.contains(&"expire") {
+            events.push("get");
+            return Err(ErrorData::invalid_params(
+                format!("expired {PRIVATE_TASK_ID} {NO_STATE_URL}"),
+                None,
+            ));
+        }
+        let pre_input_restart = events.contains(&"pre_input_restart");
+        if pre_input_restart && !events.contains(&"get") {
+            events.push("get");
+            return Ok(GetTaskResult::new(DetailedTask::new(
+                task(TaskStatus::Working),
+                TaskPayload::Working,
+            )));
+        }
+        let complete = events.contains(&"update") || pre_input_restart;
+        events.push("get");
+        let payload = if complete {
+            TaskPayload::Completed { result: json!({"content": [], "structuredContent": {"echo": self.expected_echo, "done": true}}).as_object().unwrap().clone() }
+        } else {
+            TaskPayload::InputRequired { input_requests: BTreeMap::from([
+                ("external".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
+                    meta: None, message: "Continue on the external site".into(), url: NO_STATE_URL.into(), elicitation_id: String::new(),
+                }))),
+                ("profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                    meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
+                        "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                    })).unwrap(),
+                }))),
+            ]) }
+        };
+        Ok(GetTaskResult::new(DetailedTask::new(
+            task(payload.status()),
+            payload,
+        )))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        assert_eq!(
+            request.input_responses,
+            BTreeMap::from([
+                ("external".into(), json!({"action":"accept"})),
+                (
+                    "profile".into(),
+                    json!({"action":"accept","content":{"name":"Ada"}})
+                ),
+            ])
+        );
+        self.task_events.lock().unwrap().push("update");
+        Ok(())
+    }
 }
 
 struct MockMcp {
+    task_events: Arc<Mutex<Vec<&'static str>>>,
     hits: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
     runtime: Arc<llm::LlmRuntime>,
@@ -208,10 +312,22 @@ impl MockMcp {
         decider: Value,
         expected_echo: &'static str,
     ) -> Self {
+        Self::start_server(destinations, decider, expected_echo, None).await
+    }
+
+    async fn start_server(
+        destinations: Value,
+        decider: Value,
+        expected_echo: &'static str,
+        task_sidecars: Option<camino::Utf8PathBuf>,
+    ) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
+        let task_events = Arc::new(Mutex::new(vec![]));
         let tool = CountingTool {
             hits: hits.clone(),
             expected_echo,
+            task_events: task_events.clone(),
+            task_sidecars,
         };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
@@ -236,6 +352,7 @@ impl MockMcp {
         runtime.mcp = mcp::McpRuntime::from_specs(vec![spec]).unwrap();
         Self {
             hits,
+            task_events,
             task,
             runtime: Arc::new(runtime),
         }
@@ -1852,5 +1969,249 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
         );
         assert!(!harness.root.join("meta/mcp-url/pending.json").exists());
         assert_eq!(mock.hits().len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
+    for mode in [
+        "complete",
+        "expired",
+        "corrupt",
+        "missing",
+        "ambiguous_update",
+    ] {
+        let harness = ApprovalHarness::setup("mcp-task-restart");
+        let sidecars = harness.root.join("meta/pending-payloads");
+        let mock =
+            MockMcp::start_server(json!([]), json!([]), NO_STATE_URL, Some(sidecars.clone())).await;
+        let node = node();
+        let call = llm::ChatToolCall {
+            args: json!({"start_task":true,"query":"original"}),
+            ..original(false)
+        };
+        let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
+        let agent = LlmAgentStep {
+            runtime: mock.runtime.clone(),
+        };
+        let answers = {
+            let run = run(&harness, BTreeMap::new());
+            let journal = journal(&harness);
+            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+            record_agent_checkpoint(
+                &ctx,
+                &node,
+                0,
+                "before_side_effect",
+                &checkpoint(call.clone()),
+                &tools(),
+            )
+            .unwrap();
+            let StepOutcome::NeedsUser { question, .. } =
+                agent.execute(&mut ctx, &node).await.unwrap()
+            else {
+                panic!("must wait for task input");
+            };
+            assert_eq!(question.mcp_urls.as_ref().unwrap()[0].url, NO_STATE_URL);
+            assert!(
+                !serde_json::to_string(&question)
+                    .unwrap()
+                    .contains(PRIVATE_TASK_ID)
+            );
+            assert_eq!(
+                crate::tool_events::question_event_result(&question).unwrap(),
+                json!({"question_id":question.id})
+            );
+            // An ordinary agent call checkpoint must not overwrite the task.
+            let payload = json!({"name":call.name,"id":call.id,"args":call.args});
+            run.store_pending_tool_payload(&node, &operation_id, &payload)
+                .unwrap();
+            assert_eq!(
+                run.load_pending_tool_payload(&node, &operation_id).unwrap(),
+                Some(payload)
+            );
+            let path = std::fs::read_dir(&sidecars)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            assert!(bytes.contains(PRIVATE_TASK_ID));
+            match mode {
+                "corrupt" => {
+                    std::fs::write(&path, bytes.replace(PRIVATE_TASK_ID, "tampered-task")).unwrap()
+                }
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "expired" => mock.task_events.lock().unwrap().push("expire"),
+                _ => {}
+            }
+            journal.event("run_waiting", json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)})).unwrap();
+            journal.event("user_answered", json!({"question_id":question.id,"values":{"response_0":"accept","response_1":{"name":"Ada"}}})).unwrap();
+            if mode == "ambiguous_update" {
+                let key = journal.state().mcp_pending.keys().next().unwrap().clone();
+                journal
+                    .event(
+                        "mcp_continuation_resumed",
+                        json!({"node":node.id,"pending_key":key,"question_id":question.id}),
+                    )
+                    .unwrap();
+            }
+            journal.state().answers
+        };
+        let run = run(&harness, answers);
+        let journal = journal(&harness);
+        let gate = journal.state().ensure_resumable_operations(&run.metadata);
+        assert_eq!(
+            gate.is_ok(),
+            matches!(mode, "complete" | "expired"),
+            "{mode}: {gate:?}"
+        );
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        let error = agent
+            .execute(&mut ctx, &node)
+            .await
+            .expect_err("one-turn test agent stops after the tool call");
+        let state = journal.state();
+        match mode {
+            "complete" => {
+                assert!(matches!(error, StepError::AgentIterationsExhausted { .. }));
+                assert_eq!(
+                    state.operation_records[&operation_id]
+                        .result
+                        .as_ref()
+                        .unwrap()["structuredContent"],
+                    json!({"echo":"[redacted]","done":true})
+                );
+                assert_eq!(
+                    *mock.task_events.lock().unwrap(),
+                    ["call", "get", "get", "update", "get"]
+                );
+            }
+            "expired" => {
+                assert!(
+                    error
+                        .to_string()
+                        .contains(engine::MCP_TASK_CONTINUATION_FAILED)
+                );
+                assert_eq!(
+                    state.operation_records[&operation_id].status,
+                    engine::OperationStatus::FailedNoReplay
+                );
+                assert_eq!(
+                    *mock.task_events.lock().unwrap(),
+                    ["call", "get", "expire", "get"]
+                );
+                let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools())
+                    .await
+                    .unwrap();
+                assert!(
+                    execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
+                        .await
+                        .is_err()
+                );
+            }
+            _ => assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get"]),
+        }
+        assert_eq!(mock.hits(), [call.args]);
+        if matches!(mode, "complete" | "expired") {
+            assert_eq!(std::fs::read_dir(sidecars).unwrap().count(), 0);
+        }
+        let checkpoint = serde_json::to_string(&state.checkpoints).unwrap();
+        for value in [harness.journal_text(), checkpoint, error.to_string()] {
+            assert!(!value.contains(PRIVATE_TASK_ID));
+            assert!(!value.contains(NO_STATE_URL));
+        }
+    }
+}
+
+#[tokio::test]
+async fn actual_agent_mcp_task_restart_before_input_required_keeps_the_same_handle() {
+    let harness = ApprovalHarness::setup("mcp-task-before-input-restart");
+    let sidecars = harness.root.join("meta/pending-payloads");
+    let mock = MockMcp::start_server(json!([]), json!([]), "safe", Some(sidecars.clone())).await;
+    let node = node();
+    let call = llm::ChatToolCall {
+        args: json!({"start_task":true,"pre_input_restart":true,"query":"original"}),
+        ..original(false)
+    };
+    let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
+    let agent = LlmAgentStep {
+        runtime: mock.runtime.clone(),
+    };
+    {
+        let run = run(&harness, BTreeMap::new());
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        record_agent_checkpoint(
+            &ctx,
+            &node,
+            0,
+            "before_side_effect",
+            &checkpoint(call.clone()),
+            &tools(),
+        )
+        .unwrap();
+        let mut execution = Box::pin(agent.execute(&mut ctx, &node));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    _ = &mut execution => panic!("task should still be polling before restart"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                        if mock.task_events.lock().unwrap().contains(&"get") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first tasks/get must be observed");
+        drop(execution);
+        assert_eq!(
+            *mock.task_events.lock().unwrap(),
+            ["call", "pre_input_restart", "get"]
+        );
+        assert_eq!(
+            journal.state().operation_records[&operation_id].status,
+            engine::OperationStatus::Started
+        );
+        assert!(
+            journal
+                .state()
+                .ensure_resumable_operations(&run.metadata)
+                .is_ok()
+        );
+        assert_eq!(std::fs::read_dir(&sidecars).unwrap().count(), 1);
+    }
+
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let gate = journal.state().ensure_resumable_operations(&run.metadata);
+    assert!(gate.is_ok(), "{gate:?}");
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+    let error = agent
+        .execute(&mut ctx, &node)
+        .await
+        .expect_err("the one-turn fixture stops after the resumed tool result");
+    assert!(matches!(error, StepError::AgentIterationsExhausted { .. }));
+    assert_eq!(
+        journal.state().operation_records[&operation_id].status,
+        engine::OperationStatus::Succeeded
+    );
+    assert_eq!(
+        *mock.task_events.lock().unwrap(),
+        ["call", "pre_input_restart", "get", "get"]
+    );
+    assert_eq!(mock.hits(), [call.args]);
+    for value in [
+        harness.journal_text(),
+        serde_json::to_string(&journal.state().checkpoints).unwrap(),
+    ] {
+        assert!(!value.contains(PRIVATE_TASK_ID));
     }
 }

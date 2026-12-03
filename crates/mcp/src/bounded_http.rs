@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use http::{HeaderName, HeaderValue, header};
 use reqwest::StatusCode;
-use rmcp::model::{ClientJsonRpcMessage, ErrorData, RequestId, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient, StreamableHttpError,
     StreamableHttpPostResponse,
@@ -145,10 +145,6 @@ impl StreamableHttpClient for BoundedHttpClient {
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         self.check_uri(&uri)?;
-        let request_id = match &message {
-            ClientJsonRpcMessage::Request(request) => Some(request.id.clone()),
-            _ => None,
-        };
         let mut request = self
             .inner
             .post(uri.as_ref())
@@ -187,7 +183,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         if content_length.is_some_and(|length| length > self.max_response_bytes as u64) {
-            return response_too_large_message(request_id, session_id, self.max_response_bytes);
+            return Err(response_too_large(self.max_response_bytes));
         }
         if status.is_success()
             && content_length == Some(0)
@@ -205,11 +201,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                 let body = match read_bounded_body(response, self.max_response_bytes).await {
                     Ok(body) => body,
                     Err(BodyReadError::TooLarge) => {
-                        return response_too_large_message(
-                            request_id,
-                            session_id,
-                            self.max_response_bytes,
-                        );
+                        return Err(response_too_large(self.max_response_bytes));
                     }
                     Err(BodyReadError::Client(error)) => {
                         return Err(StreamableHttpError::Client(error));
@@ -238,11 +230,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             let body = match read_bounded_body(response, self.max_response_bytes).await {
                 Ok(body) => body,
                 Err(BodyReadError::TooLarge) => {
-                    return response_too_large_message(
-                        request_id,
-                        session_id,
-                        self.max_response_bytes,
-                    );
+                    return Err(response_too_large(self.max_response_bytes));
                 }
                 Err(BodyReadError::Client(error)) => {
                     return Err(StreamableHttpError::Client(error));
@@ -343,23 +331,6 @@ async fn read_bounded_body(
 enum BodyReadError {
     Client(reqwest::Error),
     TooLarge,
-}
-
-fn response_too_large_message(
-    request_id: Option<RequestId>,
-    session_id: Option<String>,
-    limit: usize,
-) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
-    let Some(request_id) = request_id else {
-        return Err(response_too_large(limit));
-    };
-    Ok(StreamableHttpPostResponse::Json(
-        ServerJsonRpcMessage::error(
-            ErrorData::internal_error(format!("HTTP response exceeded {limit} bytes"), None),
-            Some(request_id),
-        ),
-        session_id,
-    ))
 }
 
 fn response_too_large(limit: usize) -> StreamableHttpError<reqwest::Error> {

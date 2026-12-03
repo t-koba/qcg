@@ -2774,7 +2774,6 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
         "url":"https://example.test/?token=synthetic-bundle-url",
     }});
     let elicitation = engine::McpElicitation::new(
-        "unused".into(),
         "server/tool",
         &[(&"synthetic-bundle-binding".into(), &request)],
     )
@@ -2837,6 +2836,92 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
 }
 
 #[tokio::test]
+async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
+    use std::io::Read as _;
+
+    let root = temp_run_dir("mcp-form-private-bundle");
+    let id = uuid::Uuid::now_v7().to_string();
+    let record = synthetic_hitl_record(&root, &id);
+    let meta = run_meta_dir(&record.run_dir);
+    let path = meta.join("journal.jsonl");
+    let private = meta.join("mcp-url/pending.json");
+    let prompt = "synthetic-private-form-prompt";
+    let schema = "synthetic-private-form-schema";
+    let request = json!({"method":"elicitation/create","params":{
+        "message":prompt,
+        "requestedSchema":{"type":"object","description":schema},
+    }});
+    let elicitation =
+        engine::McpElicitation::new("server/tool", &[(&"private-form-binding".into(), &request)])
+            .unwrap();
+    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
+    journal
+        .mcp_input_pending(
+            json!({"pending_key":"private-form-pending","node":"ask"}),
+            &elicitation,
+            Some("synthetic-private-form-state".into()),
+        )
+        .unwrap();
+    journal
+        .event(
+            "run_waiting",
+            json!({
+                "node":"ask",
+                "question_id":elicitation.question.id,
+                "question":engine::journal_question(&elicitation.question),
+            }),
+        )
+        .unwrap();
+    drop(journal);
+
+    let journal_bytes = std::fs::read_to_string(&path).unwrap();
+    let state_bytes = std::fs::read_to_string(meta.join("state.json")).unwrap();
+    for public in [&journal_bytes, &state_bytes] {
+        assert!(!public.contains(prompt));
+        assert!(!public.contains(schema));
+        assert!(!public.contains("synthetic-private-form-state"));
+    }
+    assert!(private.exists());
+
+    let service = test_service(vec![], root.join("runs"));
+    let question = service
+        .snapshot(id.clone())
+        .await
+        .unwrap()
+        .question
+        .unwrap();
+    assert_eq!(question.fields[0].label.as_deref(), Some(prompt));
+    assert_eq!(
+        question.fields[0].schema.as_ref().unwrap()["description"],
+        schema
+    );
+    let limits = ArtifactZipLimits::default();
+    let parts = service.run_bundle_parts(&id, &limits).await.unwrap();
+    let mut bundle = Vec::new();
+    write_run_bundle_stream_with_limits(&parts, &mut bundle, &limits).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle)).unwrap();
+    for entry in 0..archive.len() {
+        let mut file = archive.by_index(entry).unwrap();
+        assert!(!file.name().unwrap().contains("mcp-url/"));
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        assert!(!content.contains(prompt));
+        assert!(!content.contains(schema));
+        assert!(!content.contains("synthetic-private-form-state"));
+    }
+    write_run_event(
+        &record,
+        "run_canceled",
+        json!({"reason":model::FailureDetail::new(
+        model::FailureCode::Canceled, "test canceled") }),
+    )
+    .unwrap();
+    assert!(!private.exists());
+    drop(service);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
     let target = "https://example.test/external?token=synthetic-same-round";
     let root = temp_run_dir("mcp-mixed-answer");
@@ -2849,7 +2934,6 @@ async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
     let form = json!({"method":"elicitation/create","params":{"requestedSchema":{"type":"object", "required":["chosen"],
         "properties":{"chosen":{"const":target}}}}});
     let elicitation = engine::McpElicitation::new(
-        "unused".into(),
         "server/tool",
         &[(&"url".into(), &url), (&"form".into(), &form)],
     )

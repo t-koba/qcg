@@ -3,14 +3,15 @@
 #![cfg(feature = "mcp-test-server")]
 
 use mcp::{
-    McpAccess, McpAuth, McpCallOutcome, McpLifecycle, McpRuntime, McpServerSpec, McpTransport,
-    OAuthCredentialStore,
+    McpAccess, McpAuth, McpCallOutcome, McpError, McpLifecycle, McpRuntime, McpServerSpec,
+    McpSession, McpTaskHandle, McpTransport, OAuthCredentialStore,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
-    DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams, GetTaskResult, Implementation,
-    InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    RequestMetaObject, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool,
+    DetailedTask, ElicitRequest, ElicitRequestParams, ErrorCode, GetTaskParams, GetTaskResult,
+    Implementation, InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject, ServerCapabilities, ServerConfig, Task, TaskPayload,
+    TaskStatus, Tool, UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::{
@@ -181,7 +182,7 @@ async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
         .await
         .unwrap();
     let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input("elicit", json!({}), None, None)
+        .call_tool_with_input("elicit", json!({}), None, None, None, None)
         .await
         .unwrap()
     else {
@@ -198,6 +199,8 @@ async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
                 json!({"action":"accept","content":{"name":"Ada"}}),
             )])),
             required.request_state,
+            None,
+            None,
         )
         .await
         .unwrap()
@@ -374,6 +377,101 @@ async fn streamable_http_sessions_use_real_protocol_and_keep_state_isolated() {
     server.await.expect("server task should stop");
 }
 
+#[derive(Clone)]
+struct MissingToolsMethodServer;
+
+impl ServerHandler for MissingToolsMethodServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Err(ErrorData::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            "synthetic private remote diagnostic",
+            None,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn reachable_missing_tools_method_remains_typed_and_private() {
+    let service = StreamableHttpService::new(
+        || Ok(MissingToolsMethodServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    let runtime = McpRuntime::from_specs(vec![spec(
+        "missing-tools",
+        &format!("http://{address}/mcp"),
+    )])
+    .unwrap();
+    let access = McpAccess {
+        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        commands: vec![],
+        workspace: std::env::current_dir().unwrap(),
+        host_cgroup: None,
+        effects: None,
+    };
+    let session = runtime
+        .connect("missing-tools", &access, CancellationToken::new())
+        .await
+        .unwrap();
+    let error = session.list_tools().await.unwrap_err();
+    assert!(matches!(
+        error,
+        McpError::RemoteError {
+            method: "tools/list",
+            code: -32601
+        }
+    ));
+    assert!(
+        !error
+            .to_string()
+            .contains("synthetic private remote diagnostic")
+    );
+    session.close().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn refused_loopback_connection_stays_a_transport_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let runtime = McpRuntime::from_specs(vec![spec(
+        "connection-refused",
+        &format!("http://{address}/mcp"),
+    )])
+    .unwrap();
+    let access = McpAccess {
+        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        commands: vec![],
+        workspace: std::env::current_dir().unwrap(),
+        host_cgroup: None,
+        effects: None,
+    };
+    let error = match runtime
+        .connect("connection-refused", &access, CancellationToken::new())
+        .await
+    {
+        Ok(_) => panic!("no listener should be unavailable"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, McpError::Transport(_)));
+}
+
 #[tokio::test]
 async fn streamable_http_bounds_raw_json_before_deserialization() {
     let cancellation = CancellationToken::new();
@@ -427,10 +525,10 @@ async fn streamable_http_bounds_raw_json_before_deserialization() {
         .call_tool("large", json!({}))
         .await
         .expect_err("raw JSON response must be bounded before deserialization");
-    assert!(
-        error.to_string().contains("exceeded 65536 bytes"),
-        "{error}"
-    );
+    assert!(matches!(
+        error,
+        McpError::Transport(message) if message.contains("HTTP response exceeded 65536 bytes")
+    ));
 
     cancellation.cancel();
     server.await.expect("server task should stop");
@@ -792,168 +890,84 @@ async fn streamable_http_task_poll_honors_cancellation_near_deadline() {
     let _ = server.await;
 }
 
-#[derive(Debug, Clone, Default)]
-struct TaskInputServer;
+#[derive(Clone, Copy)]
+enum TaskMode {
+    Completes,
+    RequiresInput,
+    ChangesUrl,
+    ChangesForm,
+    Expired,
+    EchoesId,
+    Failed,
+    CompletedError,
+    Unadvertised,
+}
 
-impl ServerHandler for TaskInputServer {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tasks()
-                .build(),
-        )
-    }
+#[derive(Clone)]
+struct ResumableTaskServer {
+    mode: TaskMode,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
 
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
-            tools: vec![Tool::new(
-                "task-ask",
-                "Task that wants input.",
-                object(json!({
-                    "type": "object",
-                    "additionalProperties": false
-                }))?,
-            )],
-            ..Default::default()
-        })
-    }
+const TASK_ID: &str = "receiver-issued-task";
 
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        if request.name != "task-ask" {
-            return Err(ErrorData::invalid_params("unknown tool", None));
-        }
-        Ok(CreateTaskResult::new(Task::new(
-            "task-1",
-            TaskStatus::Working,
-            "2025-11-25T10:30:00Z",
-            "2025-11-25T10:40:00Z",
-        ))
-        .into())
-    }
+fn test_task(status: TaskStatus) -> Task {
+    Task::new(
+        TASK_ID,
+        status,
+        "2025-11-25T10:30:00Z",
+        "2025-11-25T10:40:00Z",
+    )
+    .with_poll_interval_ms(1) // The client applies its minimum.
+}
 
-    async fn get_task(
-        &self,
-        _request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<GetTaskResult, ErrorData> {
-        Ok(GetTaskResult::new(DetailedTask::new(
-            Task::new(
-                "task-1",
-                TaskStatus::InputRequired,
-                "2025-11-25T10:30:00Z",
-                "2025-11-25T10:40:00Z",
-            ),
-            TaskPayload::InputRequired {
-                input_requests: BTreeMap::new(),
+fn task_answer() -> Value {
+    json!({"action":"accept","content":{"name":"Ada"}})
+}
+
+fn changed_task_input(mode: TaskMode, changed: bool) -> InputRequest {
+    match mode {
+        TaskMode::ChangesUrl => InputRequest::Elicitation(ElicitRequest::new(
+            ElicitRequestParams::UrlElicitationParams {
+                meta: None,
+                message: "Authorize the external site".into(),
+                url: if changed {
+                    "https://example.test/changed?token=two".into()
+                } else {
+                    "https://example.test/original?token=one".into()
+                },
+                elicitation_id: "approval".into(),
             },
-        )))
+        )),
+        TaskMode::ChangesForm => InputRequest::Elicitation(ElicitRequest::new(
+            ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message: "Provide a value".into(),
+                requested_schema: serde_json::from_value(if changed {
+                    json!({"type":"object","properties":{"name":{"type":"number"}},"required":["name"]})
+                } else {
+                    json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]})
+                })
+                .unwrap(),
+            },
+        )),
+        _ => unreachable!("only changed-input test modes have a changing request"),
     }
-
-    async fn cancel_task(
-        &self,
-        _request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<(), ErrorData> {
-        Ok(())
-    }
 }
 
-#[tokio::test]
-async fn streamable_http_task_input_required_fails_at_hitl_boundary() {
-    // Only direct (synchronous) elicitation rides the durable journaled
-    // HITL path: a polled task that asks for interactive input must fail
-    // explicitly instead of suspending on an in-memory handle.
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<TaskInputServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || Ok(TaskInputServer),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(server_cancellation.child_token()),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let shutdown = server_cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
-
-    let mut profile = spec("task-input", &format!("http://{address}/mcp"));
-    profile.timeout_seconds = 15;
-    profile.task_poll_interval_ms = 50;
-    let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
-    let session = runtime
-        .connect("task-input", &access, CancellationToken::new())
-        .await
-        .expect("MCP session should initialize");
-    let error = session
-        .call_tool("task-ask", json!({}))
-        .await
-        .expect_err("task input must fail, never suspend");
-    assert!(
-        matches!(&error, mcp::McpError::Transport(message) if message.contains("outside the HITL boundary")),
-        "task input must fail at the HITL boundary, got: {error}"
-    );
-
-    drop(session);
-    server_cancellation.cancel();
-    server.await.expect("server task should stop");
+fn changed_task_inputs(mode: TaskMode, changed: bool) -> BTreeMap<String, InputRequest> {
+    BTreeMap::from([("approval".into(), changed_task_input(mode, changed))])
 }
 
-#[derive(Debug, Clone, Default)]
-struct TaskRestartServer {
-    calls: Arc<AtomicU64>,
-    latest: Arc<std::sync::Mutex<String>>,
-    polls: Arc<AtomicU64>,
-}
-
-impl ServerHandler for TaskRestartServer {
+impl ServerHandler for ResumableTaskServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_tasks()
-                .build(),
-        )
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
-            tools: vec![Tool::new(
-                "task-again",
-                "Task that completes once re-issued.",
-                object(json!({
-                    "type": "object",
-                    "additionalProperties": false
-                }))?,
-            )],
-            ..Default::default()
-        })
+        let capabilities = ServerCapabilities::builder().enable_tools();
+        let capabilities = if matches!(self.mode, TaskMode::Unadvertised) {
+            capabilities
+        } else {
+            capabilities.enable_tasks()
+        };
+        ServerConfig::new(capabilities.build())
     }
 
     async fn call_tool(
@@ -961,174 +975,408 @@ impl ServerHandler for TaskRestartServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if request.name != "task-again" {
-            return Err(ErrorData::invalid_params("unknown tool", None));
-        }
-        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let task_id = format!("task-{call}");
-        *self.latest.lock().expect("task ledger should unlock") = task_id.clone();
-        Ok(CreateTaskResult::new(Task::new(
-            task_id,
-            TaskStatus::Working,
-            "2025-11-25T10:30:00Z",
-            "2025-11-25T10:40:00Z",
-        ))
-        .into())
+        assert_eq!(request.name, "task");
+        assert!(request.input_responses.is_none());
+        self.events.lock().unwrap().push("call");
+        Ok(CreateTaskResult::new(test_task(TaskStatus::Working)).into())
     }
 
     async fn get_task(
         &self,
-        _request: GetTaskParams,
+        request: GetTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
-        // The orphaned generation never completes for its lost client:
-        // only a re-issued call (a second task) observes completion, with
-        // its own fresh task id echoed in the result.
-        self.polls.fetch_add(1, Ordering::SeqCst);
-        let latest = self
-            .latest
-            .lock()
-            .expect("task ledger should unlock")
-            .clone();
-        if self.calls.load(Ordering::SeqCst) < 2 {
-            return Ok(GetTaskResult::new(DetailedTask::new(
-                Task::new(
-                    latest,
-                    TaskStatus::Working,
-                    "2025-11-25T10:30:00Z",
-                    "2025-11-25T10:40:00Z",
-                ),
-                TaskPayload::Working,
-            )));
-        }
-        let result = json!({
-            "content": [],
-            "structuredContent": { "task": latest },
-        })
-        .as_object()
-        .cloned()
-        .expect("task result should be an object");
+        assert_eq!(request.task_id, TASK_ID);
+        let mut events = self.events.lock().unwrap();
+        let first_get = !events.contains(&"get");
+        // Model an eventually consistent update: one stale get before the result.
+        let update_visible = events
+            .split(|event| *event == "update")
+            .nth(1)
+            .is_some_and(|after_update| !after_update.is_empty());
+        events.push("get");
+        let payload = match self.mode {
+            TaskMode::Expired => return Err(ErrorData::invalid_params("task expired", None)),
+            TaskMode::Completes if first_get => TaskPayload::Working,
+            TaskMode::Unadvertised => TaskPayload::Working,
+            TaskMode::EchoesId => TaskPayload::Completed {
+                result: object(json!({
+                    "content": [],
+                    "structuredContent": {"task": request.task_id}
+                }))?,
+            },
+            TaskMode::Failed => TaskPayload::Failed {
+                error: object(json!({
+                    "message":"synthetic-private-task-detail",
+                    "requestState":"synthetic-private-request-state",
+                    "inputRequest":{"url":"https://example.test/private-task-input"}
+                }))?,
+            },
+            TaskMode::CompletedError => TaskPayload::Completed {
+                result: object(json!({
+                    "isError":true,
+                    "content":[{"type":"text","text":"synthetic-private-completed-task-error"}],
+                    "structuredContent":{"requestState":"synthetic-private-request-state"}
+                }))?,
+            },
+            TaskMode::ChangesUrl | TaskMode::ChangesForm => TaskPayload::InputRequired {
+                input_requests: changed_task_inputs(self.mode, !first_get),
+            },
+            TaskMode::RequiresInput if !update_visible => TaskPayload::InputRequired {
+                input_requests: BTreeMap::from([(
+                    "profile".into(),
+                    InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                        meta: None,
+                        message: "Provide a name".into(),
+                        requested_schema: serde_json::from_value(json!({"type": "object", "properties": { "name": { "type": "string" } }})).unwrap(),
+                    })),
+                )]),
+            },
+            _ => TaskPayload::Completed {
+                result: object(json!({"content": [], "structuredContent": {"task": "completed"}}))?,
+            },
+        };
         Ok(GetTaskResult::new(DetailedTask::new(
-            Task::new(
-                latest,
-                TaskStatus::Completed,
-                "2025-11-25T10:30:00Z",
-                "2025-11-25T10:40:00Z",
-            ),
-            TaskPayload::Completed { result },
+            test_task(payload.status()),
+            payload,
         )))
     }
 
-    async fn cancel_task(
+    async fn update_task(
         &self,
-        _request: CancelTaskParams,
+        request: UpdateTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        assert!(matches!(self.mode, TaskMode::RequiresInput));
+        assert_eq!(request.task_id, TASK_ID);
+        assert_eq!(
+            request.input_responses,
+            BTreeMap::from([("profile".into(), task_answer())])
+        );
+        self.events.lock().unwrap().push("update");
         Ok(())
     }
 }
 
-#[tokio::test]
-async fn streamable_http_task_poll_restarts_with_a_fresh_task() {
-    // Task handles live in memory: losing the session mid-poll (a restart)
-    // cannot resume the orphaned server task. The next call starts over
-    // with a new task instead of hanging on the dead handle.
-    let calls = Arc::new(AtomicU64::new(0));
-    let polls = Arc::new(AtomicU64::new(0));
-    let state = TaskRestartServer {
-        calls: Arc::clone(&calls),
-        latest: Arc::new(std::sync::Mutex::new(String::new())),
-        polls: Arc::clone(&polls),
-    };
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<TaskRestartServer, LocalSessionManager> =
-        StreamableHttpService::new(
+struct TaskFixture {
+    runtime: McpRuntime,
+    access: McpAccess,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl TaskFixture {
+    async fn start(mode: TaskMode) -> Self {
+        let events = Arc::default();
+        let state = ResumableTaskServer {
+            mode,
+            events: Arc::clone(&events),
+        };
+        let service = StreamableHttpService::new(
             move || Ok(state.clone()),
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(server_cancellation.child_token()),
+            StreamableHttpServerConfig::default(),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let shutdown = server_cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
-
-    let mut profile = spec("task-restart", &format!("http://{address}/mcp"));
-    profile.timeout_seconds = 15;
-    profile.task_poll_interval_ms = 50;
-    let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
-    // First generation, scoped so the restart drops it whole: the pinned
-    // (never spawned) future models the process dying mid-poll with the
-    // task handle still in memory.
-    {
-        let session = runtime
-            .connect("task-restart", &access, CancellationToken::new())
-            .await
-            .expect("MCP session should initialize");
-        let call = session.call_tool("task-again", json!({}));
-        tokio::pin!(call);
-        let waited = std::time::Instant::now();
-        while polls.load(Ordering::SeqCst) == 0 {
-            if waited.elapsed() > std::time::Duration::from_secs(5) {
-                panic!("restart fixture never began polling");
-            }
-            tokio::select! {
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {},
-                _ = &mut call => panic!("orphan generation must stay in flight"),
-            }
-        }
-        // Still pending while its task reports Working: genuinely mid-poll.
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut call)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
                 .await
-                .is_err(),
-            "the doomed call must still be polling"
-        );
+                .unwrap();
+        });
+        Self {
+            runtime: McpRuntime::from_specs(vec![spec("tasks", &format!("http://{address}/mcp"))])
+                .unwrap(),
+            access: McpAccess {
+                network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+                commands: vec![],
+                workspace: std::env::current_dir().unwrap(),
+                host_cgroup: None,
+                effects: None,
+            },
+            events,
+            server,
+        }
     }
-    // Restart: the in-flight future and its session are gone; task-1 is
-    // orphaned with no client handle left to resume it.
-    drop(runtime);
-    // Next generation: a fresh runtime and session re-issue the call.
-    let mut profile = spec("task-restart", &format!("http://{address}/mcp"));
-    profile.timeout_seconds = 15;
-    profile.task_poll_interval_ms = 50;
-    let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let session = runtime
-        .connect("task-restart", &access, CancellationToken::new())
-        .await
-        .expect("MCP session should initialize");
-    let completed = session
-        .call_tool("task-again", json!({}))
-        .await
-        .expect("re-issued call must complete");
-    assert_eq!(
-        completed["structuredContent"]["task"],
-        json!("task-2"),
-        "restart must complete the fresh task, got: {completed}"
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "restart must re-issue, never resume the orphan"
-    );
 
-    drop(session);
-    server_cancellation.cancel();
-    server.await.expect("server task should stop");
+    async fn connect(&self) -> McpSession {
+        self.runtime
+            .connect("tasks", &self.access, CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    fn assert_events(&self, expected: &[&str]) {
+        assert_eq!(*self.events.lock().unwrap(), expected);
+    }
+}
+
+impl Drop for TaskFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn start_remote_task(session: &McpSession) -> McpTaskHandle {
+    assert_eq!(session.supports_tasks(), Some(true));
+    let McpCallOutcome::TaskStarted(handle) = session
+        .call_tool_with_input("task", json!({}), None, None, None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("the receiver's handle must be exposed before polling");
+    };
+    assert_eq!(handle.task_id(), TASK_ID);
+    assert_eq!(handle.poll_interval_ms(), 50);
+    handle
+}
+
+#[tokio::test]
+async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
+    let fixture = TaskFixture::start(TaskMode::Completes).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    fixture.assert_events(&["call"]);
+    session.close().await.unwrap();
+    let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
+    let session = fixture.connect().await;
+    let McpCallOutcome::Complete(result) = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap()
+    else {
+        panic!("task must complete")
+    };
+    assert_eq!(result["structuredContent"]["task"], "completed");
+    fixture.assert_events(&["call", "get", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_unadvertised_task_fails_without_polling_or_replay() {
+    let fixture = TaskFixture::start(TaskMode::Unadvertised).await;
+    let session = fixture.connect().await;
+    let error = session
+        .call_tool_with_input("task", json!({}), None, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, McpError::TaskUnrecoverable));
+    fixture.assert_events(&["call"]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_rejects_an_empty_resumed_handle_without_polling() {
+    let fixture = TaskFixture::start(TaskMode::Completes).await;
+    let session = fixture.connect().await;
+    let handle: McpTaskHandle =
+        serde_json::from_value(json!({"task_id":"", "poll_interval_ms":1})).unwrap();
+    let error = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, McpError::TaskUnrecoverable));
+    fixture.assert_events(&[]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_failure_does_not_expose_private_remote_details() {
+    let fixture = TaskFixture::start(TaskMode::Failed).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let error = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .expect_err("failed task must be reported");
+    assert!(matches!(error, McpError::TaskFailed));
+    assert!(!error.to_string().contains("synthetic-private"));
+    assert!(!format!("{error:?}").contains("synthetic-private"));
+    assert!(!error.to_string().contains("example.test"));
+    fixture.assert_events(&["call", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_completed_task_error_details_stay_private() {
+    let fixture = TaskFixture::start(TaskMode::CompletedError).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let error = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .expect_err("tool errors inside a completed task remain private");
+    assert!(matches!(error, McpError::TaskFailed));
+    assert!(!error.to_string().contains("synthetic-private"));
+    assert!(!format!("{error:?}").contains("synthetic-private"));
+    fixture.assert_events(&["call", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_rejects_its_private_handle_in_tool_output() {
+    let fixture = TaskFixture::start(TaskMode::EchoesId).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let error = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("private handle"));
+    assert!(!error.to_string().contains(TASK_ID));
+    fixture.assert_events(&["call", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_resumes_input_through_update() {
+    let fixture = TaskFixture::start(TaskMode::RequiresInput).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let McpCallOutcome::InputRequired(required) = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap()
+    else {
+        panic!("task must request input")
+    };
+    assert!(required.request_state.is_none());
+    assert!(required.input_requests.contains_key("profile"));
+    session.close().await.unwrap();
+    let session = fixture.connect().await;
+    let responses = BTreeMap::from([("profile".into(), task_answer())]);
+    assert!(matches!(
+        session
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                Some(responses),
+                None,
+                Some(&handle),
+                Some(&required.input_requests),
+            )
+            .await
+            .unwrap(),
+        McpCallOutcome::Complete(_)
+    ));
+    fixture.assert_events(&["call", "get", "get", "update", "get", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_update_refuses_changed_same_id_requests() {
+    for mode in [TaskMode::ChangesUrl, TaskMode::ChangesForm] {
+        let fixture = TaskFixture::start(mode).await;
+        let session = fixture.connect().await;
+        let handle = start_remote_task(&session).await;
+        let McpCallOutcome::InputRequired(original) = session
+            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .await
+            .unwrap()
+        else {
+            panic!("task must request its original input")
+        };
+        assert_eq!(
+            original.input_requests,
+            changed_task_inputs(mode, false)
+                .into_iter()
+                .map(|(id, request)| (id, serde_json::to_value(request).unwrap()))
+                .collect()
+        );
+        let response = if matches!(mode, TaskMode::ChangesUrl) {
+            json!({"action":"accept"})
+        } else {
+            task_answer()
+        };
+        let McpCallOutcome::InputRequired(changed) = session
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                Some(BTreeMap::from([("approval".into(), response)])),
+                None,
+                Some(&handle),
+                Some(&original.input_requests),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("changed request must be shown again, not updated")
+        };
+        assert_ne!(original.input_requests, changed.input_requests);
+        match mode {
+            TaskMode::ChangesUrl => assert_eq!(
+                changed.input_requests["approval"]["params"]["url"],
+                "https://example.test/changed?token=two"
+            ),
+            TaskMode::ChangesForm => assert_eq!(
+                changed.input_requests["approval"]["params"]["requestedSchema"]["properties"]["name"]
+                    ["type"],
+                "number"
+            ),
+            _ => unreachable!(),
+        }
+        fixture.assert_events(&["call", "get", "get"]);
+    }
+}
+
+#[tokio::test]
+async fn streamable_http_task_update_refuses_missing_request_binding() {
+    let fixture = TaskFixture::start(TaskMode::RequiresInput).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let McpCallOutcome::InputRequired(original) = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap()
+    else {
+        panic!("task must request input")
+    };
+    let McpCallOutcome::InputRequired(current) = session
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            Some(BTreeMap::from([("profile".into(), task_answer())])),
+            None,
+            Some(&handle),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a missing request binding must not authorize an update")
+    };
+    assert_eq!(current.input_requests, original.input_requests);
+    fixture.assert_events(&["call", "get", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_task_expiry_does_not_restart_or_update() {
+    let fixture = TaskFixture::start(TaskMode::Expired).await;
+    let session = fixture.connect().await;
+    let handle = start_remote_task(&session).await;
+    let responses = BTreeMap::from([("profile".into(), task_answer())]);
+    assert!(
+        session
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                Some(responses),
+                None,
+                Some(&handle),
+                None
+            )
+            .await
+            .is_err()
+    );
+    fixture.assert_events(&["call", "get"]);
+}
+
+#[tokio::test]
+async fn streamable_http_convenience_call_refuses_task_input() {
+    let fixture = TaskFixture::start(TaskMode::RequiresInput).await;
+    let session = fixture.connect().await;
+    assert!(
+        session
+            .call_tool("task", json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires input")
+    );
+    fixture.assert_events(&["call", "get"]);
 }
 
 #[tokio::test]

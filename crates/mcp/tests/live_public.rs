@@ -159,10 +159,19 @@ fn parallel_session(result: &Value) -> Check<String> {
 
 fn classify_call_error(error: McpError, stage: &'static str) -> Failure {
     match error {
-        McpError::ToolFailed { .. } | McpError::AuthorizationRequired { .. } => {
-            ProviderError(stage)
+        McpError::ToolFailed { .. }
+        | McpError::TaskFailed
+        | McpError::AuthorizationRequired { .. } => ProviderError(stage),
+        McpError::Configuration(_) | McpError::ProtocolIncompatible { .. } => {
+            ContractMismatch(stage)
         }
-        McpError::Configuration(_) => ContractMismatch(stage),
+        McpError::RemoteError { code, .. }
+            if code == rmcp::model::ErrorCode::METHOD_NOT_FOUND.0 =>
+        {
+            ContractMismatch(stage)
+        }
+        McpError::RemoteError { .. } => ProviderError(stage),
+        McpError::TaskUnrecoverable => ContractMismatch(stage),
         McpError::Authorization(_)
         | McpError::Transport(_)
         | McpError::TimedOut { .. }
@@ -177,12 +186,12 @@ async fn call(
     stage: &'static str,
 ) -> Check<Value> {
     let result = match session
-        .call_tool_with_input(&tool.name, args, None, None)
+        .call_tool_with_input(&tool.name, args, None, None, None, None)
         .await
         .map_err(|error| classify_call_error(error, stage))?
     {
         McpCallOutcome::Complete(result) => result,
-        McpCallOutcome::InputRequired(_) => {
+        McpCallOutcome::InputRequired(_) | McpCallOutcome::TaskStarted(_) => {
             return Err(ContractMismatch(
                 "read-only tool unexpectedly requested input",
             ));
@@ -214,7 +223,7 @@ async fn search_then_fetch(
     let tools = session
         .list_tools()
         .await
-        .map_err(|_| Unavailable("tools/list failed"))?;
+        .map_err(|error| classify_call_error(error, "tools/list failed"))?;
     let search = discovered(&tools, search_name)?;
     let fetch = discovered(&tools, fetch_name)?;
     match provider {
@@ -287,6 +296,18 @@ async fn smoke(runtime: &McpRuntime, tools: &[toml::Value], provider: Provider) 
         .await
         .map_err(|error| match error {
             McpError::Configuration(_) => ContractMismatch("profile or network permission"),
+            McpError::RemoteError { code, .. }
+                if code == rmcp::model::ErrorCode::METHOD_NOT_FOUND.0 =>
+            {
+                ContractMismatch("MCP peer does not implement a required method")
+            }
+            McpError::RemoteError { .. } => ProviderError("initialization failed"),
+            McpError::ProtocolIncompatible { .. } => {
+                ContractMismatch("MCP peer does not support compatible initialization")
+            }
+            McpError::TaskUnrecoverable => {
+                ContractMismatch("MCP peer returned an unusable task handle")
+            }
             McpError::AuthorizationRequired { .. } | McpError::Authorization(_) => {
                 ProviderError("authorization required")
             }
@@ -398,6 +419,33 @@ fn provider_tool_errors_are_not_reported_as_network_unavailability() {
     assert!(matches!(
         classify_call_error(McpError::TimedOut { seconds: 1 }, "search failed"),
         Unavailable("search failed")
+    ));
+    assert!(matches!(
+        classify_call_error(
+            McpError::Transport("connection reset".into()),
+            "search failed"
+        ),
+        Unavailable("search failed")
+    ));
+    assert!(matches!(
+        classify_call_error(
+            McpError::RemoteError {
+                method: "tools/list",
+                code: rmcp::model::ErrorCode::METHOD_NOT_FOUND.0,
+            },
+            "tools/list failed"
+        ),
+        ContractMismatch("tools/list failed")
+    ));
+    assert!(matches!(
+        classify_call_error(
+            McpError::RemoteError {
+                method: "tools/list",
+                code: rmcp::model::ErrorCode::INTERNAL_ERROR.0,
+            },
+            "tools/list failed"
+        ),
+        ProviderError("tools/list failed")
     ));
 }
 

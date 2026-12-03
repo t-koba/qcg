@@ -2302,6 +2302,7 @@ mod tests {
             invocation: String::new(),
             result_ref: None,
             on_indeterminate: contract::RetryOnIndeterminate::Fail,
+            mcp_task: false,
         };
         assert_eq!(
             redacted_success_resend(Some(&cached)),
@@ -2318,6 +2319,7 @@ mod tests {
                     invocation: String::new(),
                     result_ref: None,
                     on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                    mcp_task: false,
                 },
             ),
             (
@@ -2329,6 +2331,7 @@ mod tests {
                     invocation: String::new(),
                     result_ref: None,
                     on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                    mcp_task: false,
                 },
             ),
             (
@@ -2340,6 +2343,7 @@ mod tests {
                     invocation: String::new(),
                     result_ref: None,
                     on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                    mcp_task: false,
                 },
             ),
             (
@@ -2351,6 +2355,7 @@ mod tests {
                     invocation: String::new(),
                     result_ref: None,
                     on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                    mcp_task: false,
                 },
             ),
         ] {

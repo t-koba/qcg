@@ -33,13 +33,9 @@ pub struct McpElicitation {
 }
 
 impl McpElicitation {
-    pub fn new(
-        question_id: String,
-        requester: &str,
-        requests: &[(&String, &Value)],
-    ) -> Result<Self, StepError> {
+    pub fn new(requester: &str, requests: &[(&String, &Value)]) -> Result<Self, StepError> {
         let mut question = FormSpec {
-            id: question_id,
+            id: format!("{INPUT_QUESTION_PREFIX}{}", uuid::Uuid::now_v7()),
             title: format!("MCP tool `{requester}` requires input"),
             ..Default::default()
         };
@@ -185,9 +181,14 @@ impl McpElicitation {
 }
 
 const URL_QUESTION_PREFIX: &str = "mcp-url:";
+const INPUT_QUESTION_PREFIX: &str = "mcp-input:";
 
 pub fn is_mcp_url_question_id(id: &str) -> bool {
     id.starts_with(URL_QUESTION_PREFIX)
+}
+
+pub fn is_private_mcp_question_id(id: &str) -> bool {
+    is_mcp_url_question_id(id) || id.starts_with(INPUT_QUESTION_PREFIX)
 }
 
 fn url_question_id() -> String {
@@ -214,7 +215,11 @@ fn navigation_url(raw: &str) -> Option<url::Url> {
     Some(url)
 }
 
-fn mcp_input_mode(_requester: &str, _id: &str, request: &Value) -> Result<McpInputMode, StepError> {
+pub(crate) fn mcp_input_mode(
+    _requester: &str,
+    _id: &str,
+    request: &Value,
+) -> Result<McpInputMode, StepError> {
     let method = request
         .get("method")
         .and_then(Value::as_str)
@@ -319,6 +324,9 @@ fn input_responses(
 
 #[derive(Default, PartialEq)]
 pub struct McpResumeInput {
+    pub task: Option<mcp::McpTaskHandle>,
+    /// Private raw request snapshot that binds user responses to one task input.
+    pub task_input_requests: Option<BTreeMap<String, Value>>,
     pub request_state: Option<String>,
     pub input_responses: Option<BTreeMap<String, Value>>,
     pub url_consent: bool,
@@ -330,6 +338,103 @@ impl std::fmt::Debug for McpResumeInput {
         f.debug_struct("McpResumeInput").finish_non_exhaustive()
     }
 }
+
+impl McpResumeInput {
+    /// Never publish a task reference reflected by the remote server. Don't
+    /// rewrite request IDs or schemas to hide it: refuse the whole response.
+    pub fn check_task_privacy(
+        &self,
+        node: &str,
+        value: &impl serde::Serialize,
+    ) -> Result<(), StepError> {
+        fn contains(value: &Value, id: &str) -> bool {
+            match value {
+                Value::String(text) => text.contains(id),
+                Value::Array(items) => items.iter().any(|value| contains(value, id)),
+                Value::Object(map) => map
+                    .iter()
+                    .any(|(key, value)| key.contains(id) || contains(value, id)),
+                _ => false,
+            }
+        }
+        if let Some(task) = &self.task {
+            let error = || StepError::failed(node, MCP_TASK_CONTINUATION_FAILED);
+            if contains(
+                &serde_json::to_value(value).map_err(|_| error())?,
+                task.task_id(),
+            ) {
+                return Err(error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a completed task result that reflects its private input request.
+    pub fn check_task_result_privacy(
+        &self,
+        node: &str,
+        value: &impl serde::Serialize,
+    ) -> Result<(), StepError> {
+        self.check_task_privacy(node, value)?;
+        fn reflects_request(value: &Value, id: &str, request: &Value) -> bool {
+            if value == request {
+                return true;
+            }
+            match value {
+                Value::Array(items) => items
+                    .iter()
+                    .any(|value| reflects_request(value, id, request)),
+                Value::Object(object) => {
+                    object.get(id) == Some(request)
+                        || object
+                            .values()
+                            .any(|value| reflects_request(value, id, request))
+                }
+                _ => false,
+            }
+        }
+        let error = || StepError::failed(node, MCP_TASK_CONTINUATION_FAILED);
+        let result = serde_json::to_value(value).map_err(|_| error())?;
+        if self.task_input_requests.as_ref().is_some_and(|requests| {
+            requests
+                .iter()
+                .any(|(id, request)| reflects_request(&result, id, request))
+        }) {
+            return Err(error());
+        }
+        Ok(())
+    }
+}
+
+pub fn check_mcp_task_pending(
+    node: &str,
+    pending: Option<&Value>,
+    has_task: bool,
+) -> Result<(), StepError> {
+    if !has_task
+        && pending.is_some_and(|pending| pending.get("task").and_then(Value::as_bool) == Some(true))
+    {
+        return Err(StepError::Refused {
+            node: node.into(),
+            message: MCP_TASK_CONTINUATION_FAILED.into(),
+        });
+    }
+    Ok(())
+}
+
+pub fn refuse_mcp_without_continuation(
+    node: &str,
+    status: Option<crate::OperationStatus>,
+    task_capable: bool,
+) -> Result<(), StepError> {
+    if task_capable && status == Some(crate::OperationStatus::Started) {
+        return Err(StepError::Refused { node: node.into(), message: "MCP call is already in flight without a recoverable continuation; refusing to repeat it".into() });
+    }
+    Ok(())
+}
+
+pub const MCP_TASK_CONTINUATION_FAILED: &str =
+    "MCP task continuation failed; refusing to repeat the tool call";
 
 pub const MCP_URL_CONTINUATION_FAILED: &str = "MCP URL continuation failed";
 
@@ -488,6 +593,8 @@ pub fn mcp_resume_input(
     // continuation rather than a fresh invocation to the operation guard.
     let input_responses = (!responses.is_empty() || request_state.is_none()).then_some(responses);
     Ok(Some(McpResumeInput {
+        task: None,
+        task_input_requests: None,
         request_state,
         input_responses,
         url_consent,
@@ -514,11 +621,11 @@ mod tests {
         });
         let requests = vec![(&second_id, &second), (&first_id, &first)];
 
-        let form = McpElicitation::new("question".into(), "server/tool", &requests)
+        let form = McpElicitation::new("server/tool", &requests)
             .expect("supported elicitation requests build a form")
             .question;
 
-        assert_eq!(form.id, "question");
+        assert!(form.id.starts_with("mcp-input:"));
         assert_eq!(form.title, "MCP tool `server/tool` requires input");
         assert_eq!(form.fields.len(), 2);
         assert_eq!(form.fields[0].id, "response_0");
@@ -541,7 +648,7 @@ mod tests {
                 "requestedSchema": {"type": "string", "enum": ["approved"]}
             }
         });
-        let elicitation = McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)])
+        let elicitation = McpElicitation::new("mock/tool", &[(&id, &request)])
             .unwrap()
             .with_private_urls(&BTreeSet::from([prior.to_owned()]))
             .unwrap();
@@ -588,7 +695,7 @@ mod tests {
             vec![(&form_id, &form)],
             vec![(&form_id, &form), (&url_id, &url)],
         ] {
-            let error = McpElicitation::new("q".into(), "mock/tool", &requests)
+            let error = McpElicitation::new("mock/tool", &requests)
                 .unwrap()
                 .with_private_urls(&BTreeSet::from([prior.to_owned()]))
                 .err()
@@ -610,14 +717,10 @@ mod tests {
         let url = json!({"method":"elicitation/create", "params":{
             "mode":"url", "message":format!("Confirm destination after {prior}"), "url":prior
         }});
-        let elicitation = McpElicitation::new(
-            "q".into(),
-            "mock/tool",
-            &[(&form_id, &form), (&url_id, &url)],
-        )
-        .unwrap()
-        .with_private_urls(&BTreeSet::from([prior.to_owned()]))
-        .unwrap();
+        let elicitation = McpElicitation::new("mock/tool", &[(&form_id, &form), (&url_id, &url)])
+            .unwrap()
+            .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+            .unwrap();
         let field = &elicitation.question.fields[0];
         assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
         assert_eq!(
@@ -646,7 +749,7 @@ mod tests {
             "https://example.test/\nprivate",
         ] {
             let request = json!({"method":"elicitation/create", "params":{"mode":"url", "message":"Continue", "url":url}});
-            let error = McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)])
+            let error = McpElicitation::new("mock/tool", &[(&id, &request)])
                 .err()
                 .unwrap();
             assert!(error.to_string().contains("valid HTTPS"));
@@ -655,7 +758,7 @@ mod tests {
         let secret_url = "https://private.example/opaque";
         let malformed = json!({"method":secret_url});
         let request_id = secret_url.to_string();
-        let error = McpElicitation::new("q".into(), secret_url, &[(&request_id, &malformed)])
+        let error = McpElicitation::new(secret_url, &[(&request_id, &malformed)])
             .err()
             .unwrap();
         assert!(!error.to_string().contains(secret_url));
@@ -667,7 +770,7 @@ mod tests {
             json!({"method":"elicitation/create","params":{"mode":"form","url":"https://example.test/"}}),
             json!({"method":"elicitation/create","params":{"mode":"url","message":"Continue"}}),
         ] {
-            assert!(McpElicitation::new("q".into(), "mock/tool", &[(&id, &request)]).is_err());
+            assert!(McpElicitation::new("mock/tool", &[(&id, &request)]).is_err());
         }
     }
 
@@ -683,7 +786,7 @@ mod tests {
             (&"b-url".into(), &url_request),
         ];
         let prior = "https://example.test/earlier-round";
-        let elicitation = McpElicitation::new("q".into(), "mock/tool", &requests)
+        let elicitation = McpElicitation::new("mock/tool", &requests)
             .unwrap()
             .with_private_urls(&BTreeSet::from([prior.to_owned()]))
             .unwrap();
@@ -760,6 +863,110 @@ mod tests {
     }
 
     #[test]
+    fn form_request_state_stays_private_and_resumes_from_its_sidecar() {
+        let form = json!({
+            "method":"elicitation/create",
+            "params":{
+                "message":"private-form-prompt",
+                "requestedSchema":{"type":"object","description":"private-form-schema"}
+            }
+        });
+        let request_id = "profile".to_string();
+        let elicitation = McpElicitation::new("server/tool", &[(&request_id, &form)]).unwrap();
+        let id = elicitation.question.id.clone();
+        let secret_state = "opaque-private-request-state";
+        let (directory, journal) = pending_url_journal(&elicitation, Some(secret_state));
+        let journal_path = directory.join("journal.jsonl");
+        let sidecar_path = directory.join("mcp-url/pending.json");
+        let journal_bytes = std::fs::read_to_string(&journal_path).unwrap();
+        assert!(!journal_bytes.contains(secret_state));
+        assert!(!journal_bytes.contains("private-form-prompt"));
+        assert!(!journal_bytes.contains("private-form-schema"));
+        assert!(
+            journal.state().mcp_pending["pending"]
+                .get("request_state")
+                .is_none()
+        );
+        let state = journal.state();
+        let placeholder = match state.settled_pending().unwrap() {
+            crate::Interaction::Question { question } => question,
+            _ => panic!("private form question must be pending"),
+        };
+        assert_eq!(placeholder.title, "Private MCP input interaction");
+        assert!(placeholder.fields.is_empty());
+        assert!(crate::is_private_mcp_question(&journal.state(), &id));
+        let restored =
+            crate::hydrate_private_mcp_question(&directory, &journal.state(), placeholder).unwrap();
+        assert_eq!(
+            restored.fields[0].label.as_deref(),
+            Some("private-form-prompt")
+        );
+        assert_eq!(
+            restored.fields[0].schema.as_ref().unwrap()["description"],
+            "private-form-schema"
+        );
+        let sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
+        assert!(sidecar.contains(secret_state));
+        assert!(sidecar.contains("private-form-prompt"));
+        assert!(sidecar.contains("private-form-schema"));
+
+        let answer = json!({"response_0":{"name":"Ada"}});
+        journal
+            .event("user_answered", json!({"question_id":id,"values":answer}))
+            .unwrap();
+        drop(journal);
+        let journal = crate::JournalWriter::create(&journal_path, "test", false, None).unwrap();
+        let state = journal.state();
+        let resumed = mcp_resume_input(
+            &state,
+            "pending",
+            &state.mcp_pending["pending"],
+            &id,
+            &state.answers,
+            &directory,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!format!("{resumed:?}").contains(secret_state));
+        assert_eq!(resumed.request_state.as_deref(), Some(secret_state));
+        assert_eq!(
+            resumed.input_responses.unwrap()["profile"],
+            json!({"action":"accept","content":{"name":"Ada"}})
+        );
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn completed_task_result_cannot_echo_its_private_input_request() {
+        let request = json!({
+            "method":"elicitation/create",
+            "params":{"message":"private prompt","requestedSchema":{"type":"object"}}
+        });
+        let task: mcp::McpTaskHandle = serde_json::from_value(json!({
+            "task_id":"private-task-handle",
+            "poll_interval_ms":50
+        }))
+        .unwrap();
+        let resume = McpResumeInput {
+            task: Some(task),
+            task_input_requests: Some(BTreeMap::from([("approval".into(), request.clone())])),
+            ..Default::default()
+        };
+        let echoed = json!({"debug":{"approval":request}});
+        let error = resume
+            .check_task_result_privacy("node", &echoed)
+            .expect_err("raw request echo must be withheld");
+        assert!(error.to_string().contains(MCP_TASK_CONTINUATION_FAILED));
+        assert!(!error.to_string().contains("private prompt"));
+        assert!(
+            resume
+                .check_task_result_privacy("node", &json!({"done":true}))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn mcp_url_answer_recovery_reconciles_staged_and_committed_values() {
         use crate::mcp_url_pending::{prepare_answer, write};
 
@@ -768,7 +975,6 @@ mod tests {
         let form =
             json!({"method":"elicitation/create","params":{"requestedSchema":{"type":"object"}}});
         let elicitation = McpElicitation::new(
-            "unused".into(),
             "mock/tool",
             &[(&"url".into(), &url), (&"form".into(), &form)],
         )

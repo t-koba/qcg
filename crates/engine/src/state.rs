@@ -342,6 +342,11 @@ pub enum OperationStatus {
     Succeeded,
     FailedClean,
     FailedIndeterminate,
+    FailedNoReplay,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Durable record of one external operation invocation: the content digest
@@ -371,6 +376,9 @@ pub struct OperationRecord {
     /// deserializes to `Fail` closed.
     #[serde(default)]
     pub on_indeterminate: contract::RetryOnIndeterminate,
+    /// Receiver-issued MCP Tasks operation; bounds recovery validation to task calls.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mcp_task: bool,
 }
 
 /// Results larger than this are not cached inline for resends: they spill
@@ -433,19 +441,24 @@ impl RunState {
         self.check_reentry_operations(|_| false)
     }
 
-    /// Same-run restart may continue a verified private MCP URL request,
-    /// never repeat it. Replay/fork/deletion gates don't get this allowance.
+    /// Same-run restart may continue a verified private MCP URL request or
+    /// task, never repeat it. Replay/fork/deletion gates don't get this allowance.
     pub fn ensure_resumable_operations(&self, metadata: &Utf8Path) -> Result<(), String> {
-        if self.mcp_pending.is_empty()
-            || matches!(
-                self.terminal,
-                Some(TerminalState::Succeeded | TerminalState::Canceled | TerminalState::Failed)
-            )
-        {
+        if matches!(
+            self.terminal,
+            Some(TerminalState::Succeeded | TerminalState::Canceled | TerminalState::Failed)
+        ) {
             return self.ensure_no_fail_closed_inflight_operations();
         }
         let resumable = crate::mcp_url_pending::resumable_operations(metadata, self)?;
-        self.check_reentry_operations(|id| resumable.contains(id))
+        self.check_reentry_operations(|id| {
+            let record = &self.operation_records[id];
+            if record.mcp_task {
+                crate::engine::resumable_mcp_task(metadata, self, id, record)
+            } else {
+                resumable.contains(id)
+            }
+        })
     }
 
     fn check_reentry_operations(&self, can_resume: impl Fn(&str) -> bool) -> Result<(), String> {
@@ -1437,6 +1450,7 @@ impl RunState {
                         "input_requests",
                         "url_consent",
                         "operation_id",
+                        "task",
                         crate::mcp_url_pending::PIN,
                     ] {
                         if let Some(value) = event.get(field).cloned() {
@@ -1452,29 +1466,31 @@ impl RunState {
                         self.mcp_url_answers.remove(id);
                     }
                 }
-                if url_consent {
+                if url_consent || crate::mcp_url_pending::descriptor_pin(event).is_some() {
                     let question_id = event
                         .get("question_id")
                         .and_then(Value::as_str)
-                        .filter(|id| crate::is_mcp_url_question_id(id));
+                        .filter(|id| crate::is_private_mcp_question_id(id));
                     let node = event.get("node").and_then(Value::as_str);
                     if question_id.is_none()
                         || node.is_none_or(str::is_empty)
                         || crate::mcp_url_pending::descriptor_pin(event).is_none()
                     {
                         return Err(crate::JournalError::InvalidEvent(
-                            "MCP URL pending event has an invalid private question reference"
-                                .into(),
+                            "MCP pending event has an invalid private question reference".into(),
                         ));
                     }
-                    // This private-data reference is itself durable before the
-                    // later step_finished/run_waiting events. Publish a safe
-                    // placeholder now so a crash in between can still recover
-                    // the authorized question from the sidecar.
+                    // This private-data reference is durable before the later
+                    // suspension event. Publish only a placeholder so a crash
+                    // can recover the authorized question from its sidecar.
                     let question = api::FormSpec {
                         id: question_id.expect("validated question id").to_string(),
-                        title: "Private MCP URL interaction".into(),
-                        mcp_urls: Some(Vec::new()),
+                        title: if url_consent {
+                            "Private MCP URL interaction".into()
+                        } else {
+                            "Private MCP input interaction".into()
+                        },
+                        mcp_urls: url_consent.then(Vec::new),
                         ..Default::default()
                     };
                     self.install_interaction(
@@ -1501,6 +1517,7 @@ impl RunState {
                             // operation-id namespace and carry no invocation.
                             invocation: String::new(),
                             on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                            mcp_task: false,
                         },
                     );
                 }
@@ -1564,6 +1581,10 @@ impl RunState {
                             Some("repeat") => contract::RetryOnIndeterminate::Repeat,
                             _ => contract::RetryOnIndeterminate::Fail,
                         };
+                    let mcp_task = event
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.starts_with("mcp-task:"));
                     let record =
                         self.operation_records
                             .entry(id.to_string())
@@ -1574,12 +1595,14 @@ impl RunState {
                                 result_ref: None,
                                 invocation: invocation.clone(),
                                 on_indeterminate,
+                                mcp_task,
                             });
                     // A restarted attempt reuses its record; only the status
                     // motion matters, never a digest rewrite. Generation
                     // overflow fails closed instead of reusing generations.
                     record.status = OperationStatus::Started;
                     record.on_indeterminate = on_indeterminate;
+                    record.mcp_task = mcp_task;
                     let attempts = self.operation_attempts.entry(id.to_string()).or_default();
                     *attempts = attempts.checked_add(1).ok_or_else(|| {
                         crate::JournalError::InvalidEvent(
@@ -1606,6 +1629,7 @@ impl RunState {
                                 .map(str::to_string),
                         ),
                         Some("clean") => (OperationStatus::FailedClean, None, None),
+                        Some("failed_no_replay") => (OperationStatus::FailedNoReplay, None, None),
                         Some("indeterminate") => (OperationStatus::FailedIndeterminate, None, None),
                         _ => (OperationStatus::FailedIndeterminate, None, None),
                     };
@@ -1619,6 +1643,7 @@ impl RunState {
                                 result_ref: None,
                                 invocation: String::new(),
                                 on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                                mcp_task: false,
                             });
                     // The started record carries the authoritative digest;
                     // finished events repeat it, but an absent one must not
@@ -1961,6 +1986,34 @@ mod tests {
             Some(&json!({"response_0": "decline"}))
         );
         assert!(state.settled_pending().is_none());
+    }
+
+    #[test]
+    fn mcp_form_pending_event_restores_only_a_private_question_placeholder() {
+        let id = "mcp-input:node:mcp:server/tool:private-digest";
+        let mut state = RunState::default();
+        state
+            .apply(&json!({
+                "t": "mcp_input_pending",
+                "seq": 1,
+                "node": "node",
+                "pending_key": "mcp:node:continuation",
+                "question_id": id,
+                "url_consent": false,
+                crate::mcp_url_pending::PIN: "1".repeat(64),
+            }))
+            .expect("private form should project only its placeholder");
+        let Some(Interaction::Question { question }) = state.settled_pending() else {
+            panic!("pending MCP form must survive a crash before run_waiting");
+        };
+        assert_eq!(question.id, id);
+        assert_eq!(question.title, "Private MCP input interaction");
+        assert!(question.fields.is_empty());
+        assert!(question.mcp_urls.is_none());
+        assert!(crate::is_private_mcp_question(&state, id));
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("server-supplied prompt"));
+        assert!(!serialized.contains("server-supplied schema"));
     }
 
     #[test]

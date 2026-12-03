@@ -4,7 +4,7 @@ use engine::{McpResumeInput, StepContext, StepError};
 use llm::{LlmRuntime, ToolSpec};
 use mcp::{
     McpAccess, McpCallOutcome, McpCommandAccess, McpCommandIsolation, McpContainerRuntime,
-    McpError, McpSession,
+    McpError, McpSession, McpTaskHandle,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,6 +157,21 @@ impl McpAgentTools {
 
     pub(crate) fn remote_name_for(&self, alias: &str) -> Option<&str> {
         self.tools.get(alias).map(|tool| tool.remote_name.as_str())
+    }
+
+    pub(crate) fn cancel_task(&self, alias: &str, handle: &McpTaskHandle) {
+        if let Some(tool) = self.tools.get(alias)
+            && let Some(entry) = self.sessions.get(&tool.server)
+        {
+            entry.session.cancel_task(handle);
+        }
+    }
+
+    pub(crate) fn supports_tasks_for(&self, alias: &str) -> Option<bool> {
+        let tool = self.tools.get(alias)?;
+        self.sessions
+            .get(&tool.server)
+            .and_then(|entry| entry.session.supports_tasks())
     }
 
     /// Fail-closed destination-policy gate for server->destination reach:
@@ -768,18 +783,49 @@ impl McpAgentTools {
                 args,
                 resume.input_responses.take(),
                 resume.request_state.take(),
+                resume.task.as_ref(),
+                resume.task_input_requests.as_ref(),
             ) => result,
         };
         let private = !resume.private_urls.is_empty();
         let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
+        if matches!(
+            &outcome,
+            Err(McpError::TaskUnrecoverable | McpError::TaskFailed)
+        ) {
+            return Err(StepError::Refused {
+                node: node.id.clone(),
+                message: engine::MCP_TASK_CONTINUATION_FAILED.into(),
+            });
+        }
         if private && outcome.is_err() {
             return Err(private_failure());
         }
-        let result = agent_mcp_result(outcome)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-        let McpCallOutcome::Complete(value) = result else {
-            return Ok(result);
+        if resume.task.is_some() && matches!(&outcome, Err(McpError::ToolFailed { .. })) {
+            return Err(StepError::Refused {
+                node: node.id.clone(),
+                message: engine::MCP_TASK_CONTINUATION_FAILED.into(),
+            });
+        }
+        let result = agent_mcp_result(outcome).map_err(|error| {
+            StepError::failed(
+                &node.id,
+                if resume.task.is_some() {
+                    engine::MCP_TASK_CONTINUATION_FAILED.into()
+                } else {
+                    error.to_string()
+                },
+            )
+        })?;
+        let value = match result {
+            McpCallOutcome::Complete(value) => value,
+            McpCallOutcome::InputRequired(input) => {
+                resume.check_task_privacy(&node.id, &input)?;
+                return Ok(McpCallOutcome::InputRequired(input));
+            }
+            McpCallOutcome::TaskStarted(handle) => return Ok(McpCallOutcome::TaskStarted(handle)),
         };
+        resume.check_task_result_privacy(&node.id, &value)?;
         if private && value.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(private_failure());
         }

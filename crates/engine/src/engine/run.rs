@@ -781,8 +781,8 @@ impl Engine {
         // Surface saved reports in owner order before re-entry; supplied answers keep direct-run behavior.
         for interaction in replay.state.pending_interactions.values() {
             match interaction {
-                crate::Interaction::Question { question } if question.mcp_urls.is_some() || !context.answers.contains_key(&question.id) => {
-                    let question = crate::hydrate_mcp_url_question(&context.metadata, &replay.state, question)
+                crate::Interaction::Question { question } if crate::is_private_mcp_question(&replay.state, &question.id) || !context.answers.contains_key(&question.id) => {
+                    let question = crate::hydrate_private_mcp_question(&context.metadata, &replay.state, question)
                         .map_err(|error| crate::JournalError::InvalidEvent(error.into()))?;
                     return Err(EngineError::NeedsUser { question_id: question.id.clone(), question: Box::new(question) });
                 }

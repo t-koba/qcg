@@ -4889,9 +4889,15 @@ extension; only `server/discover` advertises form and URL elicitation because
 URL requests use MRTR `input_required` results. Form and URL elicitation use the
 ordinary durable pause/resume boundary, including in agent MCP tools. URL
 requests require a live user choice and are never fetched or opened automatically
-by qcg. The original tool call receives the elicitation responses and any opaque
-request state. Polled tasks cannot suspend for input. Other methods and modes
-fail explicitly; client sampling and roots are not exposed. See the
+by qcg. Direct elicitation responses return to the original call. A polled Tasks
+request uses a private owner-only sidecar to resume the same receiver-issued task
+with `tasks/get`; the raw request and projected form question stay private
+there, and the accepted answer is bound to the exact request shown to the user.
+`tasks/update` is sent only if the current request is unchanged; a changed URL,
+message, or form schema under the same ID becomes a new question.
+qcg never reissues the tool call to recover a task. Missing, corrupt, expired, or
+ambiguous task continuations fail closed without automatic replay. Other methods
+and modes fail explicitly; client sampling and roots are not exposed. See the
 [LLM provider guide](llm-provider-guide.md) for the consent flow.
 Side-effect journals contain only argument names, encoded size, the argument
 digest, and the extracted destination hosts — never raw MCP argument values.

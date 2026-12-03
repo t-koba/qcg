@@ -1,5 +1,5 @@
-//! Private URL elicitation payloads. Only the journal writer mutates this
-//! sidecar, under the same lock that publishes and retires its references.
+//! Private MCP input and URL interaction payloads. Only the journal writer
+//! mutates this sidecar under the lock that publishes and retires references.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
@@ -15,14 +15,14 @@ const PRIVATE_DIR: &str = "mcp-url";
 const SIDECAR: &str = "pending.json";
 // Use the same bounded metadata read ceiling as the service's journal state.
 const MAX_BYTES: usize = policy::DEFAULT_MAX_STATE_BYTES;
-pub(crate) const PIN: &str = "private_url_sha256";
+pub(crate) const PIN: &str = "private_mcp_interaction_sha256";
 pub(crate) const ANSWER_COMMITMENT: &str = "private_mcp_answer_commitment";
 const ANSWER: &str = "answer";
-const UNAVAILABLE: &str = "private MCP URL interaction is missing or invalid";
+const UNAVAILABLE: &str = "private MCP interaction is missing or invalid";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PrivateMcpUrl {
+pub(crate) struct PrivateMcpInteraction {
     // The journal pin must not be an unsalted fingerprint of private data.
     salt: [uuid::Uuid; 2],
     pending_key: String,
@@ -69,7 +69,7 @@ impl AnswerCommitment {
     }
 }
 
-impl PrivateMcpUrl {
+impl PrivateMcpInteraction {
     pub(crate) fn new(
         pending_key: &str,
         operation_id: Option<&str>,
@@ -127,8 +127,11 @@ pub(crate) fn write(metadata: &Utf8Path, entries: &Entries) -> Result<(), Journa
     if entries.is_empty() {
         return remove(metadata);
     }
-    let bytes =
-        crate::journal::serialize_bounded(entries, Some(MAX_BYTES), "private MCP URL metadata")?;
+    let bytes = crate::journal::serialize_bounded(
+        entries,
+        Some(MAX_BYTES),
+        "private MCP interaction metadata",
+    )?;
     let dir = metadata.join(PRIVATE_DIR);
     if !exists(metadata)? {
         #[cfg(unix)]
@@ -153,8 +156,8 @@ fn remove(metadata: &Utf8Path) -> Result<(), JournalError> {
     }
 }
 
-/// Only this writer uses the directory. Under the journal lock, everything
-/// except the published entry is a staging file left by an interrupted write.
+/// Under the journal lock, everything except the published entry is a
+/// staging file left by an interrupted write.
 pub(crate) fn recover(metadata: &Utf8Path, state: &RunState) -> Result<(), JournalError> {
     if !exists(metadata)? {
         return Ok(());
@@ -194,7 +197,7 @@ pub(crate) fn put(
     write(metadata, &entries)
 }
 
-/// Prune only on URL continuation lifecycle transitions or writer recovery.
+/// Prune only on private MCP interaction lifecycle transitions or recovery.
 /// A persisted resume marker forbids redispatch, even if cleanup was interrupted.
 pub(crate) fn prune(metadata: &Utf8Path, state: &RunState) -> Result<(), JournalError> {
     if !exists(metadata)? {
@@ -296,9 +299,9 @@ pub(crate) fn prepare_answer(
     Ok(Some(entries))
 }
 
-pub(crate) fn encode(entry: &PrivateMcpUrl) -> Result<(String, Value), JournalError> {
+pub(crate) fn encode(entry: &PrivateMcpInteraction) -> Result<(String, Value), JournalError> {
     let bytes =
-        crate::journal::serialize_bounded(entry, Some(MAX_BYTES), "private MCP URL interaction")
+        crate::journal::serialize_bounded(entry, Some(MAX_BYTES), "private MCP interaction")
             .map_err(|_| JournalError::InvalidEvent(UNAVAILABLE.into()))?;
     let value = serde_json::from_slice(&bytes)
         .map_err(|_| JournalError::InvalidEvent(UNAVAILABLE.into()))?;
@@ -310,7 +313,7 @@ pub(crate) fn load(
     pending_key: &str,
     descriptor: &Value,
     id: &str,
-) -> Result<PrivateMcpUrl, &'static str> {
+) -> Result<PrivateMcpInteraction, &'static str> {
     let mut entries = read(metadata)?;
     decode(
         entries.remove(id).ok_or(UNAVAILABLE)?,
@@ -325,26 +328,84 @@ fn decode(
     pending_key: &str,
     descriptor: &Value,
     id: &str,
-) -> Result<PrivateMcpUrl, &'static str> {
+) -> Result<PrivateMcpInteraction, &'static str> {
     let expected = descriptor_pin(descriptor).ok_or(UNAVAILABLE)?;
     let answer = value.as_object_mut().ok_or(UNAVAILABLE)?.remove(ANSWER);
     if pin(&value) != expected {
         return Err(UNAVAILABLE);
     }
-    let mut entry: PrivateMcpUrl = serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
+    let mut entry: PrivateMcpInteraction =
+        serde_json::from_value(value).map_err(|_| UNAVAILABLE)?;
     entry.answer = answer;
     let url_consent = descriptor.get("url_consent").and_then(Value::as_bool);
     if entry.pending_key != pending_key
         || entry.question.id != id
         || url_consent != Some(entry.question.mcp_urls.is_some())
+        || !crate::is_private_mcp_question_id(id)
         || (entry.question.mcp_urls.is_some() && !is_mcp_url_question_id(id))
-        || entry.urls.is_empty()
+        || (entry.urls.is_empty()
+            && entry.request_state.is_none()
+            && entry.question.fields.is_empty()
+            && entry.question.mcp_urls.is_none())
         || entry.urls.contains("")
         || entry.operation_id.as_deref() != descriptor.get("operation_id").and_then(Value::as_str)
     {
         return Err(UNAVAILABLE);
     }
     Ok(entry)
+}
+
+fn form_only_pending(descriptor: &Value, operation_id: &str, state: &RunState) -> bool {
+    if descriptor.get("url_consent").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Some(record) = state.operation_records.get(operation_id) else {
+        return false;
+    };
+    if descriptor.get("call_id").and_then(Value::as_str) != Some(&record.invocation) {
+        return false;
+    }
+    let Some(stored) = descriptor.get("input_requests") else {
+        return false;
+    };
+    if stored.is_array() {
+        let Ok(requests) =
+            serde_json::from_value::<Vec<(String, crate::mcp_form::McpInputMode)>>(stored.clone())
+        else {
+            return false;
+        };
+        return !requests.is_empty()
+            && requests
+                .iter()
+                .all(|(_, mode)| matches!(mode, crate::mcp_form::McpInputMode::Form));
+    }
+    let Some(requests) = stored.as_object() else {
+        return false;
+    };
+    !requests.is_empty()
+        && requests.iter().all(|(id, request)| {
+            crate::mcp_form::mcp_input_mode("mcp", id, request)
+                .is_ok_and(|mode| matches!(mode, crate::mcp_form::McpInputMode::Form))
+        })
+}
+
+pub(crate) fn validate_task_private_pending(
+    metadata: &Utf8Path,
+    state: &RunState,
+    key: &str,
+    descriptor: &Value,
+    question_id: &str,
+) -> bool {
+    let Ok(mut entries) = read(metadata) else {
+        return false;
+    };
+    let Some(value) = entries.remove(question_id) else {
+        return false;
+    };
+    let Ok(entry) = decode(value, key, descriptor, question_id) else {
+        return false;
+    };
+    entry.accepted_values(state).is_ok()
 }
 
 /// A remote request that explicitly stopped for input has a safe re-entry
@@ -377,7 +438,7 @@ pub(crate) fn resumable_operations<'a>(
         } else {
             state.answers.contains_key(id)
         };
-        if descriptor_pin(descriptor).is_none()
+        if descriptor.get("task").and_then(Value::as_bool) == Some(true)
             || state.mcp_resumed.get(key).map(String::as_str) == Some(id)
             || !(answered || waiting.contains(id))
             || !state
@@ -390,12 +451,16 @@ pub(crate) fn resumable_operations<'a>(
         {
             continue;
         }
-        let entries = match &mut entries {
-            Some(entries) => entries,
-            slot @ None => slot.insert(read(metadata)?),
-        };
-        decode(entries.remove(id).ok_or(UNAVAILABLE)?, key, descriptor, id)?
-            .accepted_values(state)?;
+        if descriptor_pin(descriptor).is_some() {
+            let entries = match &mut entries {
+                Some(entries) => entries,
+                slot @ None => slot.insert(read(metadata)?),
+            };
+            decode(entries.remove(id).ok_or(UNAVAILABLE)?, key, descriptor, id)?
+                .accepted_values(state)?;
+        } else if !form_only_pending(descriptor, operation_id, state) {
+            continue;
+        }
         resumable.insert(operation_id);
     }
     Ok(resumable)
@@ -404,12 +469,16 @@ pub(crate) fn resumable_operations<'a>(
 /// A journal/bundle placeholder keeps the generated question identity, but
 /// contains none of the server-supplied question (including mixed-mode forms).
 pub fn journal_question(question: &FormSpec) -> std::borrow::Cow<'_, FormSpec> {
-    if question.mcp_urls.is_some() {
+    if question.mcp_urls.is_some() || crate::is_private_mcp_question_id(&question.id) {
         std::borrow::Cow::Owned(FormSpec {
             id: question.id.clone(),
-            title: "Private MCP URL interaction".into(),
-            // Preserve the mode, not any request (even in mixed rounds).
-            mcp_urls: Some(Vec::new()),
+            title: if question.mcp_urls.is_some() {
+                "Private MCP URL interaction".into()
+            } else {
+                "Private MCP input interaction".into()
+            },
+            // Preserve only the URL-consent mode, never request content.
+            mcp_urls: question.mcp_urls.as_ref().map(|_| Vec::new()),
             ..Default::default()
         })
     } else {
@@ -419,14 +488,21 @@ pub fn journal_question(question: &FormSpec) -> std::borrow::Cow<'_, FormSpec> {
 
 /// Hydrate only for authorized query/answer paths or engine re-entry, never
 /// when folding state, subscribing, or building an export.
-pub fn hydrate_mcp_url_question(
+pub fn is_private_mcp_question(state: &RunState, question_id: &str) -> bool {
+    active_descriptor(state, question_id).is_some()
+        || crate::is_private_mcp_question_id(question_id)
+}
+
+pub fn hydrate_private_mcp_question(
     metadata: &Utf8Path,
     state: &RunState,
     question: &FormSpec,
 ) -> Result<FormSpec, &'static str> {
     match active_descriptor(state, &question.id) {
         Some((key, pending)) => Ok(load(metadata, key, pending, &question.id)?.question),
-        None if question.mcp_urls.is_none() => Ok(question.clone()),
+        None if !crate::is_private_mcp_question_id(&question.id) && question.mcp_urls.is_none() => {
+            Ok(question.clone())
+        }
         None => Err(UNAVAILABLE),
     }
 }
@@ -440,10 +516,12 @@ pub fn validate_pending_question_answer(
     values: &Value,
     runtime: &contract::RuntimeLimits,
 ) -> Result<(), JournalError> {
-    let private = question.mcp_urls.is_some() || active_descriptor(state, &question.id).is_some();
+    let private = question.mcp_urls.is_some()
+        || crate::is_private_mcp_question_id(&question.id)
+        || active_descriptor(state, &question.id).is_some();
     let question = if private {
         std::borrow::Cow::Owned(
-            hydrate_mcp_url_question(metadata, state, question)
+            hydrate_private_mcp_question(metadata, state, question)
                 .map_err(|error| JournalError::InvalidEvent(error.into()))?,
         )
     } else {
@@ -451,9 +529,84 @@ pub fn validate_pending_question_answer(
     };
     crate::validate_question_answer(&question, values, runtime).map_err(|error| {
         JournalError::InvalidAnswer(if private {
-            "invalid MCP URL interaction answer".into()
+            "invalid private MCP interaction answer".into()
         } else {
             error
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OperationRecord, OperationStatus};
+
+    fn form_pending_state() -> RunState {
+        let mut state = RunState::default();
+        state.operation_records.insert(
+            "operation".into(),
+            OperationRecord {
+                digest: "digest".into(),
+                status: OperationStatus::Started,
+                result: None,
+                result_ref: None,
+                invocation: "invocation".into(),
+                on_indeterminate: contract::RetryOnIndeterminate::Fail,
+                mcp_task: false,
+            },
+        );
+        state
+            .answers
+            .insert("question".into(), json!({"response_0": {"name":"Ada"}}));
+        state.mcp_pending.insert(
+            "pending-key".into(),
+            json!({
+                "question_id":"question",
+                "operation_id":"operation",
+                "call_id":"invocation",
+                "task":false,
+                "request_state":"opaque-state",
+                "input_requests":[["profile","form"]]
+            }),
+        );
+        state
+    }
+
+    #[test]
+    fn task_capable_mcp_reentry_accepts_only_bound_form_continuations() {
+        let metadata = Utf8Path::new("/no-private-url-data-required");
+        let state = form_pending_state();
+        assert!(
+            resumable_operations(metadata, &state)
+                .unwrap()
+                .contains("operation")
+        );
+
+        let mut task = state.clone();
+        task.mcp_pending.get_mut("pending-key").unwrap()["task"] = json!(true);
+        assert!(
+            !resumable_operations(metadata, &task)
+                .unwrap()
+                .contains("operation")
+        );
+
+        let mut url_without_pin = state.clone();
+        url_without_pin.mcp_pending.get_mut("pending-key").unwrap()["input_requests"] =
+            json!([["external", "url"]]);
+        assert!(
+            !resumable_operations(metadata, &url_without_pin)
+                .unwrap()
+                .contains("operation")
+        );
+
+        let mut already_resumed = state;
+        already_resumed
+            .mcp_resumed
+            .insert("pending-key".into(), "question".into());
+        assert!(
+            !resumable_operations(metadata, &already_resumed)
+                .unwrap()
+                .contains("operation")
+        );
+    }
 }
