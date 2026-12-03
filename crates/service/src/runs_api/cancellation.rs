@@ -307,12 +307,22 @@ impl LocalService {
             .map_err(api_internal)?;
         // A terminal event may already exist (a writer settled between our
         // check and the lease): never journal a second terminal outcome.
-        let state = self.authoritative_state(run_dir).await?;
-        // Shutdown-aware settlement at settle time (E05): a cancel racing
-        // shutdown settles as Interrupted, not Canceled.
-        let shutting_down = self.is_shutting_down();
-        let mut paused_task = None;
-        if state.terminal.is_none() {
+        // Keep the full folded state out of this future's later suspension
+        // points; only its terminal fact and private cancellation capability
+        // are needed after the fold.
+        let (terminal, paused_task, shutting_down) = {
+            let state = self.authoritative_state(run_dir).await?;
+            // Shutdown-aware settlement at settle time (E05): a cancel racing
+            // shutdown settles as Interrupted, not Canceled.
+            let shutting_down = self.is_shutting_down();
+            let paused_task = if !shutting_down && state.terminal.is_none() {
+                state.paused_mcp_task(&crate::summaries::run_meta_dir(run_dir))
+            } else {
+                None
+            };
+            (state.terminal, paused_task, shutting_down)
+        };
+        if terminal.is_none() {
             let settled_now = {
                 let runs = self.inner.runs.read().await;
                 runs.get(id).cloned().unwrap_or_else(|| fallback.clone())
@@ -330,9 +340,6 @@ impl LocalService {
                     "cancellation requested",
                 )
             };
-            if !shutting_down {
-                paused_task = state.paused_mcp_task(&crate::summaries::run_meta_dir(run_dir));
-            }
             crate::run_dirs::settle_active_elapsed(&settled_now).map_err(api_internal)?;
             write_run_event(
                 &settled_now,
@@ -364,10 +371,12 @@ impl LocalService {
         // Send only after terminal commit: a retry or another owner must
         // not send again, even if this attempt has an ambiguous outcome.
         if let Some(task) = paused_task {
-            task.cancel(
+            // Keep the bounded transport future out of the large cancel
+            // handler state machine on platforms with small thread stacks.
+            Box::pin(task.cancel(
                 &self.inner.llm_runtime.mcp,
                 &fallback.contract.manifest.permissions,
-            )
+            ))
             .await;
         }
         Ok(true)
