@@ -5,7 +5,7 @@ use rmcp::model::{
     InputRequest, InputResponses, PaginatedRequestParams, ProtocolVersion, TaskPayload, Tool,
     UpdateTaskParams,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, RoleClient, RunningService};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, Peer, RoleClient, RunningService};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +88,8 @@ pub(crate) mod close_probe {
 pub use close_probe::fail_close;
 #[cfg(all(unix, feature = "test-probe"))]
 pub use close_probe::fail_group_signal;
+
+pub(crate) const TASK_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct McpSession {
     pub(crate) profile: McpProfile,
@@ -346,7 +348,9 @@ impl McpSession {
                         }
                         Ok(result)
                     } else {
-                        Ok(ToolCallResult::TaskStarted(handle))
+                        Ok(ToolCallResult::TaskStarted(handle.with_recipient_scope(
+                            self.profile.task_recipient_scope(&self.credential_guard),
+                        )))
                     }
                 }
                 result => Ok(result),
@@ -630,12 +634,17 @@ impl McpSession {
             let peer = client.peer().clone();
             let task_id = task_id.to_owned();
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    peer.cancel_task(CancelTaskParams::new(task_id)),
-                )
-                .await;
+                let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, send_task_cancel(peer, task_id))
+                    .await;
             });
+        }
+    }
+
+    pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) {
+        if self.supports_tasks() == Some(true)
+            && let Some(client) = self.client.as_ref()
+        {
+            send_task_cancel(client.peer().clone(), handle.task_id().to_owned()).await;
         }
     }
 
@@ -669,6 +678,11 @@ impl McpSession {
         }
         Ok(())
     }
+}
+
+async fn send_task_cancel(peer: Peer<RoleClient>, task_id: String) {
+    // The receipt or error can reflect the private handle. Keep neither.
+    let _ = peer.cancel_task(CancelTaskParams::new(task_id)).await;
 }
 
 fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Result<(), McpError> {

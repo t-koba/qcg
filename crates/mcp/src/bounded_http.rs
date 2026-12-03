@@ -26,6 +26,7 @@ pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
     max_response_bytes: usize,
     deny_private_ips: bool,
+    paused_cancel: bool,
 }
 
 impl BoundedHttpClient {
@@ -34,13 +35,34 @@ impl BoundedHttpClient {
         max_response_bytes: usize,
         deny_private_ips: bool,
     ) -> Result<Self, reqwest::Error> {
+        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, false)
+    }
+
+    pub(crate) fn for_paused_cancel(
+        timeout_seconds: u64,
+        max_response_bytes: usize,
+        deny_private_ips: bool,
+    ) -> Result<Self, reqwest::Error> {
+        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, true)
+    }
+
+    fn build(
+        timeout_seconds: u64,
+        max_response_bytes: usize,
+        deny_private_ips: bool,
+        paused_cancel: bool,
+    ) -> Result<Self, reqwest::Error> {
+        let mut builder = client_builder(timeout_seconds, deny_private_ips)
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0);
+        if paused_cancel {
+            builder = builder.retry(reqwest::retry::never());
+        }
         Ok(Self {
-            inner: client_builder(timeout_seconds, deny_private_ips)
-                .redirect(reqwest::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
-                .build()?,
+            inner: builder.build()?,
             max_response_bytes,
             deny_private_ips,
+            paused_cancel,
         })
     }
 
@@ -84,6 +106,10 @@ impl StreamableHttpClient for BoundedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        if self.paused_cancel {
+            // No common stream is needed for the cleanup-only connection.
+            return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
         self.check_uri(&uri)?;
         <reqwest::Client as StreamableHttpClient>::get_stream_with_max_sse_event_size(
             &self.inner,
@@ -160,6 +186,19 @@ impl StreamableHttpClient for BoundedHttpClient {
         let had_session = session_id.is_some();
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        if self.paused_cancel
+            && matches!(&message, ClientJsonRpcMessage::Request(request)
+                if matches!(request.request, rmcp::model::ClientRequest::CancelTaskRequest(_)))
+        {
+            // Send once and discard the entire reply (also on HTTP error).
+            // It may echo the private handle in a body or header that the
+            // SDK would otherwise include in diagnostics. An ACK is not
+            // evidence of termination, and this result must not be retried.
+            let _ = request.send().await;
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                Cow::Borrowed("paused task cancellation reply not inspected"),
+            ));
         }
         let response = request.send().await.map_err(StreamableHttpError::Client)?;
         if let Some(error) = authorization_error(&response)? {

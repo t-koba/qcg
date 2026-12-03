@@ -49,36 +49,54 @@ impl std::fmt::Debug for McpInputRequired {
 
 /// A receiver-issued task reference. Resume it against the same MCP server.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct McpTaskHandle(Box<TaskHandleData>);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct McpTaskHandle {
+struct TaskHandleData {
     task_id: String,
     #[serde(deserialize_with = "deserialize_task_poll_interval")]
     poll_interval_ms: u64,
+    /// Private pin for cancellation from a replacement HTTP session. Old
+    /// sidecars and transports without a stable recipient have no pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_scope: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for McpTaskHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpTaskHandle")
             .field("task_id", &"[redacted]")
-            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("poll_interval_ms", &self.poll_interval_ms())
             .finish()
     }
 }
 
 impl McpTaskHandle {
     pub(crate) fn new(task_id: String, poll_interval_ms: u64) -> Self {
-        Self {
+        Self(Box::new(TaskHandleData {
             task_id,
             poll_interval_ms: bound_task_poll_interval(poll_interval_ms),
-        }
+            recipient_scope: None,
+        }))
+    }
+
+    pub(crate) fn with_recipient_scope(mut self, scope: Option<[u8; 32]>) -> Self {
+        self.0.recipient_scope = scope;
+        self
+    }
+
+    pub(crate) fn recipient_scope(&self) -> Option<[u8; 32]> {
+        self.0.recipient_scope
     }
 
     pub fn task_id(&self) -> &str {
-        &self.task_id
+        &self.0.task_id
     }
 
     pub fn poll_interval_ms(&self) -> u64 {
-        self.poll_interval_ms
+        self.0.poll_interval_ms
     }
 }
 

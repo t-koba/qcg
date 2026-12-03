@@ -24,14 +24,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::access::{McpAccess, McpCommandIsolation, mcp_container_backend};
-use super::error::McpError;
+use super::error::{McpError, McpTaskHandle};
 #[cfg(feature = "mcp-oauth")]
 use super::profile::{
     AllowedOAuthHttpClient, KeyringCredentialStore, PendingAuthorization, ProfileCredentialStore,
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::public::{is_reserved_public_id, shipped_public_profiles, validate_public_spec};
-use super::session::{McpSession, mcp_http_client};
+use super::session::{McpSession, TASK_CANCEL_TIMEOUT, mcp_http_client};
 use super::spec::McpServerSpec;
 #[cfg(feature = "mcp-oauth")]
 use super::transport::OAuthCredentialStore;
@@ -586,7 +586,50 @@ impl McpRuntime {
         access: &McpAccess,
         cancellation: CancellationToken,
     ) -> Result<McpSession, McpError> {
+        self.connect_inner(server_id, access, cancellation, None)
+            .await
+    }
+
+    /// One best-effort attempt through a fresh HTTP session. The bound covers
+    /// connection, the request, and close, independently of the run token
+    /// (which is already canceled) and the configured profile deadline.
+    pub async fn cancel_paused_task(
+        &self,
+        server_id: &str,
+        access: &McpAccess,
+        handle: &McpTaskHandle,
+    ) {
+        if handle.recipient_scope().is_none() {
+            return;
+        }
+        let token = CancellationToken::new();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, async {
+            if let Ok(session) = self
+                .connect_inner(server_id, access, token, Some(handle))
+                .await
+            {
+                session.cancel_paused_task(handle).await;
+                let _ = session.close().await;
+            }
+        })
+        .await;
+    }
+
+    async fn connect_inner(
+        &self,
+        server_id: &str,
+        access: &McpAccess,
+        cancellation: CancellationToken,
+        paused_task: Option<&McpTaskHandle>,
+    ) -> Result<McpSession, McpError> {
         let profile = self.resolve(server_id)?.clone();
+        if paused_task.is_some()
+            && (profile.transport() != McpTransport::StreamableHttp
+                || profile.spec.auth == McpAuth::Oauth)
+        {
+            return Err(McpError::TaskUnrecoverable);
+        }
         access.validate(&profile)?;
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
         let _lifecycle = tokio::select! {
@@ -601,7 +644,8 @@ impl McpRuntime {
         let connection = async {
             match profile.spec.transport {
                 McpTransport::StreamableHttp => {
-                    self.connect_http(profile, session_cancellation).await
+                    self.connect_http(profile, session_cancellation, paused_task)
+                        .await
                 }
                 McpTransport::Stdio => {
                     self.connect_stdio(profile, access, session_cancellation)
@@ -646,6 +690,7 @@ impl McpRuntime {
         &self,
         profile: McpProfile,
         cancellation: CancellationToken,
+        paused_task: Option<&McpTaskHandle>,
     ) -> Result<McpSession, McpError> {
         let http_url = profile.url.as_ref().ok_or_else(|| {
             McpError::Configuration(format!(
@@ -729,8 +774,21 @@ impl McpRuntime {
             }
         };
         config = config.custom_headers(headers);
-        let transport =
-            StreamableHttpClientTransport::with_client(mcp_http_client(&profile)?, config);
+        let http = if let Some(task) = paused_task {
+            if task.recipient_scope() != profile.task_recipient_scope(&credential_guard) {
+                return Err(McpError::TaskUnrecoverable);
+            }
+            config.reinit_on_expired_session = false;
+            crate::bounded_http::BoundedHttpClient::for_paused_cancel(
+                profile.spec.timeout_seconds,
+                profile.spec.max_response_bytes,
+                profile.spec.deny_private_ips,
+            )
+            .map_err(|_| McpError::TaskUnrecoverable)?
+        } else {
+            mcp_http_client(&profile)?
+        };
+        let transport = StreamableHttpClientTransport::with_client(http, config);
         McpSession::serve(profile, transport, cancellation, credential_guard).await
     }
 

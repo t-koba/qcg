@@ -12,6 +12,7 @@ pub(crate) mod fork_adoption;
 mod fork_traces;
 pub(crate) mod host_cgroup;
 pub(crate) mod mcp_authorization;
+mod mcp_task_cancel;
 pub(crate) mod misc;
 pub(crate) mod providers;
 pub(crate) mod retention_gc;

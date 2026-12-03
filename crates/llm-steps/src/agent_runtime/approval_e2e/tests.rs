@@ -2048,6 +2048,11 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                 _ => {}
             }
             journal.event("run_waiting", json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)})).unwrap();
+            assert_eq!(
+                journal.state().paused_mcp_task(&run.metadata).is_some(),
+                !matches!(mode, "corrupt" | "missing"),
+                "paused cancellation uses the same verified agent checkpoint and sidecar: {mode}"
+            );
             journal.event("user_answered", json!({"question_id":question.id,"values":{"response_0":"accept","response_1":{"name":"Ada"}}})).unwrap();
             if mode == "ambiguous_update" {
                 let key = journal.state().mcp_pending.keys().next().unwrap().clone();

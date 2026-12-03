@@ -214,12 +214,25 @@ response by default, with at most 100 discovery pages and 256 KiB per
 discovered schema plus structural complexity limits. MCP side effects use the same `none`, `confirm`,
 `dry_run_first`, and `allowed` policy as other agent tools; confirmation pauses
 the run and releases its execution slot. qcg advertises the current MCP Tasks
-extension, polls accepted tasks within the profile timeout, and cancels the
-remote task when the run is canceled. Multi-round-trip `input_required`
-responses use the durable generator HITL boundary. Direct elicitation resumes
+extension and polls accepted tasks within the profile timeout. Multi-round-trip
+`input_required` responses use the durable generator HITL boundary. Direct elicitation resumes
 the original call with its request state; Tasks resumes the same receiver-issued
 task through `tasks/get` and `tasks/update`, only applying answers to the exact
 request shown to the user. Deprecated MCP sampling is not exposed.
+
+Task cancellation is cooperative and best effort. During polling qcg can
+request cancellation through the live session. After a run pauses for task
+input, qcg closes that session. On cancellation, including after a service
+restart, qcg settles the run locally and makes at most one `tasks/cancel`
+attempt (up to five seconds including connect and close) if it can verify the
+private task record and open a fresh Streamable HTTP session to the same
+configured endpoint with the same static identity. This works only if the
+server still recognizes the task across sessions. qcg does not relaunch stdio
+servers for paused cancellation, reconnect OAuth profiles without a stable
+identity pin, or use unpinned handles. It never replays `tools/call` or sends
+`tasks/update` to cancel. An unavailable session, a failed request, or a
+service crash before the attempt does not undo local cancellation. Even a
+server acknowledgement would not prove that the remote work stopped.
 
 ## Run invalidation
 

@@ -731,14 +731,14 @@ impl LocalService {
             tracing::warn!(run_id = %run_id, %error, "cancel drain failed during queued settlement; mailbox retained");
             return;
         }
-        let terminal = match self.authoritative_state(run_dir).await {
-            Ok(state) => state.terminal.clone(),
+        let state = match self.authoritative_state(run_dir).await {
+            Ok(state) => state,
             Err(error) => {
                 tracing::error!(run_id = %run_id, %error, "state fold failed during queued settlement; acceptance retained for retry");
                 return;
             }
         };
-        if let Some(terminal) = terminal {
+        if let Some(terminal) = state.terminal {
             // Already terminal: converge memory to the durable outcome.
             let mut runs = self.inner.runs.write().await;
             if let Some(record) = runs.get_mut(run_id) {
@@ -773,7 +773,10 @@ impl LocalService {
             tracing::error!(run_id = %run_id, %error, "active elapsed settlement failed before queued terminal event");
             return;
         }
-        match crate::run_dirs::write_run_event(
+        let paused_task = (!shutting_down)
+            .then(|| state.paused_mcp_task(&crate::summaries::run_meta_dir(run_dir)))
+            .flatten();
+        let committed = match crate::run_dirs::write_run_event(
             &record,
             event_kind,
             serde_json::json!({
@@ -795,6 +798,7 @@ impl LocalService {
                     record.clear_prompt();
                     record.take_task_slot();
                 }
+                true
             }
             Err(error) => {
                 tracing::error!(run_id = %run_id, %error, "queued cancel settlement failed; acceptance retained for retry");
@@ -808,9 +812,17 @@ impl LocalService {
                     record.clear_prompt();
                     record.take_task_slot();
                 }
+                false
             }
-        }
+        };
         self.inner.queue_notify.notify_waiters();
+        if committed && let Some(task) = paused_task {
+            task.cancel(
+                &self.inner.llm_runtime.mcp,
+                &record.contract.manifest.permissions,
+            )
+            .await;
+        }
     }
 
     /// Converts pending cancel mailbox files to single

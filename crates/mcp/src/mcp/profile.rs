@@ -35,6 +35,30 @@ pub struct McpProfile {
 }
 
 impl McpProfile {
+    /// Bind private handles to the actual HTTP endpoint and static identity,
+    /// not just a registry alias which can be repointed between processes.
+    pub(crate) fn task_recipient_scope(&self, credential: &CredentialGuard) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let credentials = match credential {
+            CredentialGuard::None => &[][..],
+            CredentialGuard::Static(values) => values.as_slice(),
+            #[cfg(feature = "mcp-oauth")]
+            CredentialGuard::OAuth(_) => return None,
+        };
+        let identity = serde_json::to_vec(&(
+            self.id(),
+            self.url.as_ref()?.as_str(),
+            &self.spec.headers,
+            self.auth_name(),
+            &self.spec.auth_header,
+            &self.spec.auth_prefix,
+            credentials,
+        ))
+        .ok()?;
+        Some(Sha256::digest(identity).into())
+    }
+
     pub fn id(&self) -> &str {
         &self.spec.id
     }

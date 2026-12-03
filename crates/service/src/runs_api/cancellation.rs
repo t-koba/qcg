@@ -307,11 +307,12 @@ impl LocalService {
             .map_err(api_internal)?;
         // A terminal event may already exist (a writer settled between our
         // check and the lease): never journal a second terminal outcome.
-        let terminal = self.authoritative_state(run_dir).await?.terminal;
+        let state = self.authoritative_state(run_dir).await?;
         // Shutdown-aware settlement at settle time (E05): a cancel racing
         // shutdown settles as Interrupted, not Canceled.
         let shutting_down = self.is_shutting_down();
-        if terminal.is_none() {
+        let mut paused_task = None;
+        if state.terminal.is_none() {
             let settled_now = {
                 let runs = self.inner.runs.read().await;
                 runs.get(id).cloned().unwrap_or_else(|| fallback.clone())
@@ -329,6 +330,9 @@ impl LocalService {
                     "cancellation requested",
                 )
             };
+            if !shutting_down {
+                paused_task = state.paused_mcp_task(&crate::summaries::run_meta_dir(run_dir));
+            }
             crate::run_dirs::settle_active_elapsed(&settled_now).map_err(api_internal)?;
             write_run_event(
                 &settled_now,
@@ -357,6 +361,15 @@ impl LocalService {
             }
         }
         self.inner.queue_notify.notify_waiters();
+        // Send only after terminal commit: a retry or another owner must
+        // not send again, even if this attempt has an ambiguous outcome.
+        if let Some(task) = paused_task {
+            task.cancel(
+                &self.inner.llm_runtime.mcp,
+                &fallback.contract.manifest.permissions,
+            )
+            .await;
+        }
         Ok(true)
     }
 }

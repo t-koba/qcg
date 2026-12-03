@@ -279,33 +279,34 @@ pub(crate) fn resumable_mcp_task(
     id: &str,
     record: &OperationRecord,
 ) -> bool {
-    let Ok(Some(value)) = read_pending_payload(metadata, id) else {
-        return false;
-    };
-    let Ok(Some(task)) = decode_task_entry(&value) else {
-        return false;
-    };
+    recover_mcp_task(metadata, state, id, record).is_some()
+}
+
+fn recover_mcp_task(
+    metadata: &camino::Utf8Path,
+    state: &RunState,
+    id: &str,
+    record: &OperationRecord,
+) -> Option<TaskEntry> {
+    let value = read_pending_payload(metadata, id).ok()??;
+    let task = decode_task_entry(&value).ok()??;
     if !record.mcp_task
         || !task.matches_record(id, record)
         || record.status != OperationStatus::Started
         || record.on_indeterminate != contract::RetryOnIndeterminate::Fail
     {
-        return false;
+        return None;
     }
-    let Some(node) = task.binding.get("node").and_then(Value::as_str) else {
-        return false;
-    };
+    let node = task.binding.get("node").and_then(Value::as_str)?;
     if !task_input_question_matches(&task, state, id) {
-        return false;
+        return None;
     }
     let pending = state
         .mcp_pending
         .iter()
         .find(|(_, pending)| pending.get("operation_id").and_then(Value::as_str) == Some(id));
     if let Some((key, pending)) = pending {
-        let Some(question_id) = pending.get("question_id").and_then(Value::as_str) else {
-            return false;
-        };
+        let question_id = pending.get("question_id").and_then(Value::as_str)?;
         let waiting = state
             .pending_interactions
             .values()
@@ -340,13 +341,13 @@ pub(crate) fn resumable_mcp_task(
             || !private_url_valid
             || state.mcp_resumed.get(key).map(String::as_str) == Some(question_id)
         {
-            return false;
+            return None;
         }
     }
     let Some(alias) = task.binding.get("alias").and_then(Value::as_str) else {
         // Direct calls reconstruct their invocation from the durable node
         // execution identity and do not need an agent checkpoint.
-        return true;
+        return Some(task);
     };
     let checkpoint = state
         .checkpoints
@@ -361,10 +362,73 @@ pub(crate) fn resumable_mcp_task(
     // Before the task asks for input, the checkpoint still carries the
     // in-flight side effect. During HITL suspension it carries the dedicated
     // MCP call. Either binds this task to the same agent invocation.
-    checkpoint.is_some_and(|checkpoint| {
-        matches_call(checkpoint.get("pending_side_effect"))
-            || matches_call(checkpoint.get("pending_mcp_call"))
-    })
+    checkpoint
+        .is_some_and(|checkpoint| {
+            matches_call(checkpoint.get("pending_side_effect"))
+                || matches_call(checkpoint.get("pending_mcp_call"))
+        })
+        .then_some(task)
+}
+
+/// Private, one-shot cleanup capability for the current MCP question. It
+/// contains no tool arguments or answer and cannot resume the invocation.
+pub struct PausedMcpTask {
+    server: String,
+    handle: mcp::McpTaskHandle,
+}
+
+impl PausedMcpTask {
+    pub async fn cancel(self, runtime: &mcp::McpRuntime, permissions: &contract::Permissions) {
+        let access = mcp::McpAccess {
+            network_hosts: permissions.network.iter().cloned().collect(),
+            commands: Vec::new(),
+            workspace: std::path::PathBuf::new(),
+            host_cgroup: None,
+            effects: None,
+        };
+        runtime
+            .cancel_paused_task(&self.server, &access, &self.handle)
+            .await;
+    }
+}
+
+impl RunState {
+    /// Read under the execution lease before writing the terminal event.
+    /// Only the writer that commits Canceled may use the returned capability.
+    pub fn paused_mcp_task(&self, metadata: &camino::Utf8Path) -> Option<PausedMcpTask> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        let Some(crate::Interaction::Question { question }) = &self.pending else {
+            return None;
+        };
+        let mut pending = self.mcp_pending.values().filter(|pending| {
+            pending.get("question_id").and_then(Value::as_str) == Some(&question.id)
+        });
+        let descriptor = pending.next()?;
+        if pending.next().is_some() || descriptor.get("task").and_then(Value::as_bool) != Some(true)
+        {
+            return None;
+        }
+        let id = descriptor.get("operation_id")?.as_str()?;
+        let record = self.operation_records.get(id)?;
+        let task = recover_mcp_task(metadata, self, id, record)?;
+        let node = task.binding.get("node")?.as_str()?;
+        let server = descriptor.get("server")?.as_str()?;
+        let alias = task.binding.get("alias").and_then(Value::as_str);
+        if id != crate::operation_id_for(self.run_id.as_deref()?, node, &record.invocation)
+            || task.input_question_id.as_deref() != Some(&question.id)
+            || task.binding.get("server").and_then(Value::as_str) != Some(server)
+            || descriptor.get("alias").and_then(Value::as_str) != alias
+            || (alias.is_none() && task.binding.get("tool") != descriptor.get("tool"))
+        {
+            return None;
+        }
+        Some(PausedMcpTask {
+            server: server.to_owned(),
+            handle: task.handle,
+        })
+    }
 }
 
 impl RunContext {
