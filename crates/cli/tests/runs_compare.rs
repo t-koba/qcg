@@ -175,7 +175,7 @@ fn matches_identical_behavior_and_ignores_accounting() {
 }
 
 #[test]
-fn reports_earliest_observation_and_digests_without_payloads() {
+fn reports_earliest_observation_and_payload_change_without_values() {
     let runs = Runs::new();
     for (id, result, status) in [
         (REFERENCE, RESULT, "success"),
@@ -205,18 +205,80 @@ fn reports_earliest_observation_and_digests_without_payloads() {
     assert_eq!(first["kind"], "node_observation");
     assert_eq!(first["node"], "z-first");
     assert_eq!(first["observation"], 2);
-    assert_eq!(first["reference"]["kind"], "tool_call");
-    assert_eq!(first["reference"]["status"], "failed");
-    let digest = |side: &str| first[side]["payload_sha256"].as_str().unwrap();
-    assert_eq!(hex::decode(digest("reference")).unwrap().len(), 32);
-    assert_ne!(digest("reference"), digest("candidate"));
+    assert_eq!(first["payload_changed"], true);
+    for side in ["reference", "candidate"] {
+        assert_eq!(
+            first[side],
+            json!({"kind": "tool_call", "status": "failed"})
+        );
+    }
     assert_eq!(report["later_divergences"], 1);
     let text = safe_report(runs.compare(CANDIDATE, false));
     assert!(
         text.contains("First divergence at node \"z-first\", observation 2")
-            && text.contains(digest("reference"))
+            && text.contains("Payload changed (values redacted)")
     );
     assert!(text.contains("Later divergences: 1") && !text.contains("a-last"));
+}
+
+#[test]
+fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
+    let runs = Runs::new();
+    let pins = ["0137", "9126"];
+    for (id, pin) in [REFERENCE, CANDIDATE].into_iter().zip(pins) {
+        runs.seed(id, identity(), &[finished("pin", pin)], Some("success"));
+    }
+    let hex_digest = regex::Regex::new(r"[[:xdigit:]]{64}").unwrap();
+    for json_output in [true, false] {
+        let output = runs.compare(CANDIDATE, json_output);
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        let stdout = safe_report(output);
+        for stream in [&stdout, &stderr] {
+            assert!(!hex_digest.is_match(stream), "leaked a payload fingerprint");
+            assert!(!pins.iter().any(|pin| stream.contains(pin)), "leaked a PIN");
+        }
+        if json_output {
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                report["first_divergence"],
+                json!({"kind": "node_observation", "node": "pin", "observation": 1,
+                    "payload_changed": true,
+                    "reference": {"kind": "step_finished", "status": "success"},
+                    "candidate": {"kind": "step_finished", "status": "success"}})
+            );
+        } else {
+            assert!(stdout.contains("Payload changed (values redacted)"));
+        }
+    }
+}
+
+#[test]
+fn reports_no_payload_change_when_payloads_match_or_one_is_absent() {
+    let runs = Runs::new();
+    runs.seed(
+        REFERENCE,
+        identity(),
+        &[finished("write", OUTPUT)],
+        Some("success"),
+    );
+    let mut same_payload = finished("write", OUTPUT);
+    same_payload.1["status"] = json!("failed");
+    let no_payload = (
+        "step_replayed",
+        json!({"node": "write", "status": "success"}),
+    );
+    for (id, events) in [
+        ("same-payload", [same_payload].as_slice()),
+        ("no-payload", [no_payload].as_slice()),
+        ("no-observation", &[]),
+    ] {
+        runs.seed(id, identity(), events, Some("success"));
+        assert_eq!(
+            runs.report(id)["first_divergence"]["payload_changed"],
+            false
+        );
+        assert!(!safe_report(runs.compare(id, false)).contains("Payload changed"));
+    }
 }
 
 #[test]
@@ -240,10 +302,7 @@ fn detects_question_changes_without_printing_question_text() {
         report["first_divergence"]["reference"]["kind"],
         "step_finished"
     );
-    assert_ne!(
-        report["first_divergence"]["reference"]["payload_sha256"],
-        report["first_divergence"]["candidate"]["payload_sha256"]
-    );
+    assert_eq!(report["first_divergence"]["payload_changed"], true);
 }
 
 #[test]

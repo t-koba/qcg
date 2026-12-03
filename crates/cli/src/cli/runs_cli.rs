@@ -190,6 +190,7 @@ pub(crate) fn compare_runs(
         Some(Divergence::NodeObservation {
             node,
             observation,
+            payload_changed,
             reference,
             candidate,
         }) => {
@@ -202,6 +203,9 @@ pub(crate) fn compare_runs(
                     Some(side) => println!("  {label}: {}", serde_json::to_string(side)?),
                     None => println!("  {label}: no observation"),
                 }
+            }
+            if payload_changed {
+                println!("  Payload changed (values redacted)");
             }
             println!("Later divergences: {later}");
         }
@@ -395,8 +399,9 @@ struct Observation<'a> {
     provider: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_sha256: Option<String>,
+    // A fingerprint of a low-entropy payload can reveal its value.
+    #[serde(skip)]
+    payload_fingerprint: Option<[u8; 32]>,
 }
 
 fn failure_payload(reason: &model::FailureDetail) -> Value {
@@ -488,8 +493,8 @@ fn node_observation(event: &RunEvent) -> Result<Option<Observation<'_>>> {
     };
     if !payload.is_null() {
         payload.sort_all_objects();
-        observation.payload_sha256 =
-            Some(hex::encode(Sha256::digest(serde_json::to_vec(&payload)?)));
+        observation.payload_fingerprint =
+            Some(Sha256::digest(serde_json::to_vec(&payload)?).into());
     }
     Ok(Some(observation))
 }
@@ -522,6 +527,7 @@ enum Divergence<'a> {
     NodeObservation {
         node: &'a NodePath,
         observation: usize,
+        payload_changed: bool,
         reference: Option<&'a Observation<'a>>,
         candidate: Option<&'a Observation<'a>>,
     },
@@ -563,11 +569,19 @@ fn first_node_divergence<'a>(
                 .unwrap_or(u64::MAX);
             let key = (seq, node, index);
             if first.as_ref().is_none_or(|(earliest, _)| key < *earliest) {
+                let payload_changed = matches!(
+                    (
+                        before.and_then(|o| o.payload_fingerprint.as_ref()),
+                        after.and_then(|o| o.payload_fingerprint.as_ref()),
+                    ),
+                    (Some(a), Some(b)) if a != b
+                );
                 first = Some((
                     key,
                     Divergence::NodeObservation {
                         node,
                         observation: index + 1,
+                        payload_changed,
                         reference: before,
                         candidate: after,
                     },

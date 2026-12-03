@@ -203,12 +203,14 @@ JSON event output go to stdout.
   instead. Terminal runs with unresolved external effects remain flagged: the
   comparison never implies that an external effect stopped. It compares what
   was recorded, not unobserved execution behavior.
-  Only safe event metadata and deterministic SHA-256 digests of selected
-  behavioral payloads are shown; timing and cost fields are ignored, and raw
-  inputs, outputs, answers, errors, and tool payloads are never printed. JSON
-  includes `reference` and `candidate` run IDs, statuses, and `unresolved_effect`
-  flags, `comparable`, `reasons`, `first_divergence` (null when none), and
-  `later_divergences`.
+  Observations show only safe event metadata. For a differing observation,
+  `payload_changed` is `true` in JSON only if both sides have a comparable
+  payload and those payloads differ; text reports `Payload changed (values
+  redacted)` in that case. Neither format prints payload fingerprints or raw
+  inputs, outputs, answers, errors, or tool payloads. Timing and cost fields
+  are ignored. JSON includes `reference` and `candidate` run IDs, statuses,
+  and `unresolved_effect` flags, `comparable`, `reasons`, `first_divergence`
+  (null when none), and `later_divergences`.
 - `qcg runs costs [--runs-dir dir] [--state <s>] [--generator <id>]
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
   `--by-model` adds a provider/model breakdown with tokens, calls, the
