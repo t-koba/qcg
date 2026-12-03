@@ -27,6 +27,7 @@ pub(crate) struct BoundedHttpClient {
     max_response_bytes: usize,
     deny_private_ips: bool,
     paused_cancel: bool,
+    pin_tasks_to_session: bool,
 }
 
 impl BoundedHttpClient {
@@ -34,8 +35,15 @@ impl BoundedHttpClient {
         timeout_seconds: u64,
         max_response_bytes: usize,
         deny_private_ips: bool,
+        pin_tasks_to_session: bool,
     ) -> Result<Self, reqwest::Error> {
-        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, false)
+        Self::build(
+            timeout_seconds,
+            max_response_bytes,
+            deny_private_ips,
+            false,
+            pin_tasks_to_session,
+        )
     }
 
     pub(crate) fn for_paused_cancel(
@@ -43,7 +51,13 @@ impl BoundedHttpClient {
         max_response_bytes: usize,
         deny_private_ips: bool,
     ) -> Result<Self, reqwest::Error> {
-        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, true)
+        Self::build(
+            timeout_seconds,
+            max_response_bytes,
+            deny_private_ips,
+            true,
+            false,
+        )
     }
 
     fn build(
@@ -51,6 +65,7 @@ impl BoundedHttpClient {
         max_response_bytes: usize,
         deny_private_ips: bool,
         paused_cancel: bool,
+        pin_tasks_to_session: bool,
     ) -> Result<Self, reqwest::Error> {
         let mut builder = client_builder(timeout_seconds, deny_private_ips)
             .redirect(reqwest::redirect::Policy::none())
@@ -63,6 +78,7 @@ impl BoundedHttpClient {
             max_response_bytes,
             deny_private_ips,
             paused_cancel,
+            pin_tasks_to_session,
         })
     }
 
@@ -201,15 +217,25 @@ impl StreamableHttpClient for BoundedHttpClient {
             ));
         }
         let response = request.send().await.map_err(StreamableHttpError::Client)?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND && had_session {
+            if self.pin_tasks_to_session
+                && matches!(&message, ClientJsonRpcMessage::Request(request)
+                    if request.request.method().starts_with("tasks/"))
+            {
+                // SessionExpired makes rmcp replay the request after reinitializing.
+                // An unpinned task ID must not be sent to that replacement session.
+                return Err(StreamableHttpError::UnexpectedServerResponse(
+                    Cow::Borrowed("MCP task session expired (HTTP 404); request not retried"),
+                ));
+            }
+            return Err(StreamableHttpError::SessionExpired);
+        }
         if let Some(error) = authorization_error(&response)? {
             return Err(error);
         }
-        let status = response.status();
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(StreamableHttpPostResponse::Accepted);
-        }
-        if status == StatusCode::NOT_FOUND && had_session {
-            return Err(StreamableHttpError::SessionExpired);
         }
         let content_type = response
             .headers()

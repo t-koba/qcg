@@ -20,7 +20,7 @@ use super::error::{
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::McpClient;
-use super::transport::McpLifecycle;
+use super::transport::{McpAuth, McpLifecycle};
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
     reject_credential_reflection,
@@ -822,6 +822,7 @@ pub(crate) fn mcp_http_client(profile: &McpProfile) -> Result<BoundedHttpClient,
         profile.spec.timeout_seconds,
         profile.spec.max_response_bytes,
         profile.spec.deny_private_ips,
+        profile.spec.auth == McpAuth::Oauth,
     )
     .map_err(|error| McpError::Configuration(error.to_string()))
 }
