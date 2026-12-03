@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::access::{McpAccess, McpCommandIsolation, mcp_container_backend};
-use super::error::{McpError, McpTaskHandle};
+use super::error::{McpError, McpTaskHandle, TaskSessionOrigin};
 #[cfg(feature = "mcp-oauth")]
 use super::profile::{
     AllowedOAuthHttpClient, KeyringCredentialStore, PendingAuthorization, ProfileCredentialStore,
@@ -760,9 +760,20 @@ impl McpRuntime {
                     let auth_client = self.authorized_client(&profile).await?;
                     config = config.custom_headers(headers);
                     let credential_guard = CredentialGuard::OAuth(auth_client.clone());
-                    let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-                    return McpSession::serve(profile, transport, cancellation, credential_guard)
-                        .await;
+                    let origin = TaskSessionOrigin::default();
+                    let client = super::oauth_transport::OAuthTransportClient {
+                        auth: auth_client,
+                        origin: origin.clone(),
+                    };
+                    let transport = StreamableHttpClientTransport::with_client(client, config);
+                    return McpSession::serve(
+                        profile,
+                        transport,
+                        cancellation,
+                        credential_guard,
+                        origin,
+                    )
+                    .await;
                 }
                 #[cfg(not(feature = "mcp-oauth"))]
                 {
@@ -789,7 +800,14 @@ impl McpRuntime {
             mcp_http_client(&profile)?
         };
         let transport = StreamableHttpClientTransport::with_client(http, config);
-        McpSession::serve(profile, transport, cancellation, credential_guard).await
+        McpSession::serve(
+            profile,
+            transport,
+            cancellation,
+            credential_guard,
+            TaskSessionOrigin::default(),
+        )
+        .await
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -1024,6 +1042,7 @@ impl McpRuntime {
             transport,
             cancellation,
             CredentialGuard::Static(sensitive_values),
+            TaskSessionOrigin::default(),
         )
         .await
         .map(|session| session.with_owned_close_receipt(close_receipt))

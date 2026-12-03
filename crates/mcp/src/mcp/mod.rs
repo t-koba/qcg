@@ -1,5 +1,7 @@
 pub mod access;
 pub mod error;
+#[cfg(feature = "mcp-oauth")]
+mod oauth_transport;
 pub mod profile;
 pub mod public;
 pub mod runtime;

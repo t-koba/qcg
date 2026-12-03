@@ -1,26 +1,30 @@
 use crate::bounded_http::BoundedHttpClient;
 use crate::bounded_stdio::CloseReceipt;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, GetTaskParams,
-    InputRequest, InputResponses, PaginatedRequestParams, ProtocolVersion, TaskPayload, Tool,
-    UpdateTaskParams,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelTaskParams, CancelTaskRequest,
+    CancelledNotification, CancelledNotificationParam, ClientRequest, GetExtensions, GetTaskParams,
+    GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams, ProtocolVersion,
+    RequestId, ServerResult, TaskPayload, Tool, UpdateTaskParams, UpdateTaskRequest,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _, Peer, RoleClient, RunningService};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt as _, Peer, PeerRequestOptions, RoleClient,
+    RunningService, ServiceError,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::error::{
-    McpCallOutcome, McpError, McpInputRequired, McpTaskHandle, TaskSessionOrigin,
+    McpCallOutcome, McpError, McpInputRequired, McpTaskHandle, TaskSessionOrigin, TaskSessionPin,
     bound_task_poll_interval,
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::McpClient;
-use super::transport::{McpAuth, McpLifecycle};
+use super::transport::McpLifecycle;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
     reject_credential_reflection,
@@ -108,6 +112,7 @@ impl McpSession {
         transport: T,
         cancellation: CancellationToken,
         credential_guard: CredentialGuard,
+        task_origin: TaskSessionOrigin,
     ) -> Result<Self, McpError>
     where
         T: rmcp::transport::IntoTransport<RoleClient, E, A>,
@@ -137,7 +142,7 @@ impl McpSession {
             credential_guard,
             active_sessions: None,
             owned_close_receipt: None,
-            task_origin: TaskSessionOrigin::default(),
+            task_origin,
         })
     }
 
@@ -270,9 +275,9 @@ impl McpSession {
 
     /// Starts a tool call or resumes a previously started task. For task
     /// resumption the endpoint and credential identity must match the handle's
-    /// stable binding. Without a stable binding, only the issuing live session
-    /// can resume the in-memory handle. Keep the handle if the task returns
-    /// `InputRequired`. When resuming with
+    /// stable binding. Without one, only the issuing live session can resume
+    /// the in-memory handle; a recovered OAuth session is a replacement. Keep
+    /// the handle if the task returns `InputRequired`. When resuming with
     /// responses, pass the exact prior `input_requests` snapshot as well; if the
     /// task now asks a changed request, the response is withheld and the new
     /// request is returned for a fresh user decision.
@@ -342,7 +347,7 @@ impl McpSession {
             match self.start_tool_call(params, &sensitive_values).await? {
                 ToolCallResult::TaskStarted(handle) => {
                     if self.supports_tasks() != Some(true) {
-                        self.best_effort_cancel_task(handle.task_id());
+                        self.best_effort_cancel_task(&handle);
                         return Err(McpError::TaskUnrecoverable);
                     }
                     if drive_task {
@@ -351,19 +356,16 @@ impl McpSession {
                             .check_tool_response(&handle, "task handle", &current)
                             .is_err()
                         {
-                            self.best_effort_cancel_task(handle.task_id());
+                            self.best_effort_cancel_task(&handle);
                             return Err(McpError::TaskUnrecoverable);
                         }
                         let result = self.poll_task(&handle, None, None).await?;
                         if matches!(result, ToolCallResult::InputRequired(_)) {
-                            self.best_effort_cancel_task(handle.task_id());
+                            self.best_effort_cancel_task(&handle);
                         }
                         Ok(result)
                     } else {
-                        Ok(ToolCallResult::TaskStarted(handle.bind_recipient(
-                            self.profile.task_recipient_scope(&self.credential_guard),
-                            &self.task_origin,
-                        )))
+                        Ok(ToolCallResult::TaskStarted(handle))
                     }
                 }
                 result => Ok(result),
@@ -380,7 +382,7 @@ impl McpSession {
             Ok(values) => values,
             Err(error) => {
                 if let ToolCallResult::TaskStarted(handle) = &result {
-                    self.best_effort_cancel_task(handle.task_id());
+                    self.best_effort_cancel_task(handle);
                 }
                 return Err(error);
             }
@@ -407,7 +409,7 @@ impl McpSession {
                     .check_tool_response(&handle, "task handle", &sensitive_values)
                     .is_err()
                 {
-                    self.best_effort_cancel_task(handle.task_id());
+                    self.best_effort_cancel_task(&handle);
                     return Err(McpError::TaskUnrecoverable);
                 }
                 Ok(McpCallOutcome::TaskStarted(handle))
@@ -439,18 +441,19 @@ impl McpSession {
         sensitive_values: &[String],
     ) -> Result<ToolCallResult, McpError> {
         let client = self.client.as_ref().expect("active MCP client");
+        let (request, generation) = self.track_tool_call(params);
         let initial = tokio::select! {
             _ = self.cancellation.cancelled() => {
                 self.cancel_transport();
                 return Err(McpError::Canceled);
             }
-            result = client.peer().call_tool_once(params) => {
+            result = send_private_request(client.peer(), request.into(), None) => {
                 result.map_err(|error| guarded_service_error(error, "tools/call", sensitive_values))?
             }
         };
         match initial {
-            CallToolResponse::Complete(result) => Ok(ToolCallResult::Complete(result)),
-            CallToolResponse::InputRequired(result) => {
+            ServerResult::CallToolResult(result) => Ok(ToolCallResult::Complete(result)),
+            ServerResult::InputRequiredResult(result) => {
                 let input = tool_input_required(
                     result.input_requests.unwrap_or_default(),
                     result.request_state,
@@ -459,7 +462,7 @@ impl McpSession {
                 self.check_tool_response(&input, "input request", sensitive_values)?;
                 Ok(ToolCallResult::InputRequired(input))
             }
-            CallToolResponse::Task(result) => {
+            ServerResult::CreateTaskResult(result) => {
                 let task = result.task;
                 if task.task_id.is_empty() {
                     return Err(McpError::TaskUnrecoverable);
@@ -468,12 +471,17 @@ impl McpSession {
                     task.task_id,
                     task.poll_interval_ms
                         .unwrap_or(self.profile.spec.task_poll_interval_ms),
+                )
+                .bind_recipient(
+                    self.profile.task_recipient_scope(&self.credential_guard),
+                    &self.task_origin,
+                    generation.map_or(0, |g| g.load()),
                 );
                 if self
                     .check_tool_response(&handle, "task handle", sensitive_values)
                     .is_err()
                 {
-                    self.best_effort_cancel_task(handle.task_id());
+                    self.best_effort_cancel_task(&handle);
                     return Err(McpError::TaskUnrecoverable);
                 }
                 Ok(ToolCallResult::TaskStarted(handle))
@@ -482,6 +490,21 @@ impl McpSession {
                 "MCP tool returned an unsupported asynchronous response".into(),
             )),
         }
+    }
+
+    fn track_tool_call(
+        &self,
+        params: CallToolRequestParams,
+    ) -> (CallToolRequest, Option<ToolCallGeneration>) {
+        let request = CallToolRequest::new(params);
+        #[cfg(feature = "mcp-oauth")]
+        if matches!(self.credential_guard, CredentialGuard::OAuth(_)) {
+            let mut request = request;
+            let tracked = ToolCallGeneration::default();
+            request.extensions.insert(tracked.clone());
+            return (request, Some(tracked));
+        }
+        (request, None)
     }
 
     async fn poll_task(
@@ -498,16 +521,24 @@ impl McpSession {
             loop {
                 tokio::time::sleep(Duration::from_millis(poll_interval)).await;
                 let current_sensitive_values = self.sensitive_values().await?;
-                let detailed = peer
-                    .get_task(GetTaskParams::new(task_id))
-                    .await
-                    .map_err(|error| {
-                        sanitize_task_error(
-                            guarded_service_error(error, "tasks/get", &current_sensitive_values),
-                            task_id,
-                        )
-                    })?
-                    .task;
+                let result = send_private_request(
+                    peer,
+                    GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
+                    handle.session_pin(),
+                )
+                .await
+                .map_err(|error| {
+                    sanitize_task_error(
+                        guarded_service_error(error, "tasks/get", &current_sensitive_values),
+                        task_id,
+                    )
+                })?;
+                let ServerResult::GetTaskResult(result) = result else {
+                    return Err(McpError::Transport(
+                        "MCP tasks/get returned an unexpected response".into(),
+                    ));
+                };
+                let detailed = result.task;
                 if detailed.task.task_id != task_id {
                     return Err(McpError::Transport(
                         "MCP tasks/get returned a different task ID".into(),
@@ -570,18 +601,33 @@ impl McpSession {
                                         answered.insert(id.clone(), request);
                                     }
                                 }
-                                peer.update_task(UpdateTaskParams::new(task_id, responses))
-                                    .await
-                                    .map_err(|error| {
-                                        sanitize_task_error(
-                                            guarded_service_error(
-                                                error,
-                                                "tasks/update",
-                                                &current_sensitive_values,
-                                            ),
-                                            task_id,
-                                        )
-                                    })?;
+                                let result = send_private_request(
+                                    peer,
+                                    UpdateTaskRequest::new(UpdateTaskParams::new(
+                                        task_id, responses,
+                                    ))
+                                    .into(),
+                                    handle.session_pin(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    sanitize_task_error(
+                                        guarded_service_error(
+                                            error,
+                                            "tasks/update",
+                                            &current_sensitive_values,
+                                        ),
+                                        task_id,
+                                    )
+                                })?;
+                                if !matches!(
+                                    result,
+                                    ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_)
+                                ) {
+                                    return Err(McpError::Transport(
+                                        "MCP tasks/update returned an unexpected response".into(),
+                                    ));
+                                }
                                 continue;
                             }
                         }
@@ -624,7 +670,7 @@ impl McpSession {
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => {
-                self.best_effort_cancel_task(task_id);
+                self.best_effort_cancel_task(handle);
                 Err(McpError::Canceled)
             }
             result = polling => result,
@@ -639,15 +685,20 @@ impl McpSession {
     /// detached attempt stays bounded by its own 5s timeout, matching
     /// session close.
     pub fn cancel_task(&self, handle: &McpTaskHandle) {
-        self.best_effort_cancel_task(handle.task_id());
+        if handle.matches_recipient(
+            self.profile.task_recipient_scope(&self.credential_guard),
+            &self.task_origin,
+        ) {
+            self.best_effort_cancel_task(handle);
+        }
     }
 
-    fn best_effort_cancel_task(&self, task_id: &str) {
+    fn best_effort_cancel_task(&self, handle: &McpTaskHandle) {
         if let Some(client) = self.client.as_ref() {
             let peer = client.peer().clone();
-            let task_id = task_id.to_owned();
+            let handle = handle.clone();
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, send_task_cancel(peer, task_id))
+                let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, send_task_cancel(&peer, &handle))
                     .await;
             });
         }
@@ -657,7 +708,7 @@ impl McpSession {
         if self.supports_tasks() == Some(true)
             && let Some(client) = self.client.as_ref()
         {
-            send_task_cancel(client.peer().clone(), handle.task_id().to_owned()).await;
+            send_task_cancel(client.peer(), handle).await;
         }
     }
 
@@ -693,9 +744,68 @@ impl McpSession {
     }
 }
 
-async fn send_task_cancel(peer: Peer<RoleClient>, task_id: String) {
+/// Local-only request extension: rmcp can queue or replay tools/call, so the
+/// transport records the issuing generation at dispatch, not at API return.
+#[derive(Clone, Default)]
+pub(super) struct ToolCallGeneration(Arc<AtomicU64>);
+
+impl ToolCallGeneration {
+    #[cfg(feature = "mcp-oauth")]
+    pub(super) fn record(&self, generation: u64) {
+        self.0.store(generation, Ordering::Release);
+    }
+
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+async fn send_private_request(
+    peer: &Peer<RoleClient>,
+    mut request: ClientRequest,
+    pin: Option<&TaskSessionPin>,
+) -> Result<ServerResult, ServiceError> {
+    if let Some(pin) = pin {
+        request.extensions_mut().insert(pin.clone());
+    }
+    let handle = peer
+        .send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await?;
+    let mut guard = CancelAbandonedRequest(peer, Some(handle.id.clone()));
+    let result = handle.await_response().await;
+    guard.1 = None;
+    result
+}
+
+// Preserve rmcp's cancel-on-drop behavior when using the lower-level request
+// API to carry private extensions instead of the SDK's typed helpers.
+struct CancelAbandonedRequest<'a>(&'a Peer<RoleClient>, Option<RequestId>);
+
+impl Drop for CancelAbandonedRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1.take() {
+            let peer = self.0.clone();
+            tokio::spawn(async move {
+                let notification =
+                    CancelledNotification::new(CancelledNotificationParam::new(Some(id), None));
+                let _ = tokio::time::timeout(
+                    TASK_CANCEL_TIMEOUT,
+                    peer.send_notification(notification.into()),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn send_task_cancel(peer: &Peer<RoleClient>, handle: &McpTaskHandle) {
     // The receipt or error can reflect the private handle. Keep neither.
-    let _ = peer.cancel_task(CancelTaskParams::new(task_id)).await;
+    let _ = send_private_request(
+        peer,
+        CancelTaskRequest::new(CancelTaskParams::new(handle.task_id())).into(),
+        handle.session_pin(),
+    )
+    .await;
 }
 
 fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Result<(), McpError> {
@@ -822,7 +932,6 @@ pub(crate) fn mcp_http_client(profile: &McpProfile) -> Result<BoundedHttpClient,
         profile.spec.timeout_seconds,
         profile.spec.max_response_bytes,
         profile.spec.deny_private_ips,
-        profile.spec.auth == McpAuth::Oauth,
     )
     .map_err(|error| McpError::Configuration(error.to_string()))
 }
@@ -919,6 +1028,7 @@ mod tests {
             client,
             CancellationToken::new(),
             CredentialGuard::None,
+            TaskSessionOrigin::default(),
         )
         .await
         .unwrap();

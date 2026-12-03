@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use http::{HeaderName, HeaderValue, header};
 use reqwest::StatusCode;
-use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, GetExtensions, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient, StreamableHttpError,
     StreamableHttpPostResponse,
@@ -15,11 +15,17 @@ use std::sync::Arc;
 use std::task::{Poll, ready};
 
 use crate::http_egress::{check_ip_literal, client_builder};
-use crate::mcp::validate::validate_elicitation_wire;
+use crate::mcp::{error::TaskSessionPin, validate::validate_elicitation_wire};
 
 const JSON_MIME_TYPE: &str = "application/json";
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
 const HEADER_SESSION_ID: &str = "mcp-session-id";
+
+pub(crate) fn stale_task_session() -> StreamableHttpError<reqwest::Error> {
+    StreamableHttpError::UnexpectedServerResponse(Cow::Borrowed(
+        "MCP task session binding is no longer current",
+    ))
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct BoundedHttpClient {
@@ -27,7 +33,6 @@ pub(crate) struct BoundedHttpClient {
     max_response_bytes: usize,
     deny_private_ips: bool,
     paused_cancel: bool,
-    pin_tasks_to_session: bool,
 }
 
 impl BoundedHttpClient {
@@ -35,15 +40,8 @@ impl BoundedHttpClient {
         timeout_seconds: u64,
         max_response_bytes: usize,
         deny_private_ips: bool,
-        pin_tasks_to_session: bool,
     ) -> Result<Self, reqwest::Error> {
-        Self::build(
-            timeout_seconds,
-            max_response_bytes,
-            deny_private_ips,
-            false,
-            pin_tasks_to_session,
-        )
+        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, false)
     }
 
     pub(crate) fn for_paused_cancel(
@@ -51,13 +49,7 @@ impl BoundedHttpClient {
         max_response_bytes: usize,
         deny_private_ips: bool,
     ) -> Result<Self, reqwest::Error> {
-        Self::build(
-            timeout_seconds,
-            max_response_bytes,
-            deny_private_ips,
-            true,
-            false,
-        )
+        Self::build(timeout_seconds, max_response_bytes, deny_private_ips, true)
     }
 
     fn build(
@@ -65,7 +57,6 @@ impl BoundedHttpClient {
         max_response_bytes: usize,
         deny_private_ips: bool,
         paused_cancel: bool,
-        pin_tasks_to_session: bool,
     ) -> Result<Self, reqwest::Error> {
         let mut builder = client_builder(timeout_seconds, deny_private_ips)
             .redirect(reqwest::redirect::Policy::none())
@@ -78,7 +69,6 @@ impl BoundedHttpClient {
             max_response_bytes,
             deny_private_ips,
             paused_cancel,
-            pin_tasks_to_session,
         })
     }
 
@@ -216,19 +206,19 @@ impl StreamableHttpClient for BoundedHttpClient {
                 Cow::Borrowed("paused task cancellation reply not inspected"),
             ));
         }
+        // OAuth token acquisition or refresh can await after the wrapper's check.
+        if let ClientJsonRpcMessage::Request(request) = &message
+            && request
+                .request
+                .extensions()
+                .get::<TaskSessionPin>()
+                .is_some_and(|pin| !pin.is_current())
+        {
+            return Err(stale_task_session());
+        }
         let response = request.send().await.map_err(StreamableHttpError::Client)?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND && had_session {
-            if self.pin_tasks_to_session
-                && matches!(&message, ClientJsonRpcMessage::Request(request)
-                    if request.request.method().starts_with("tasks/"))
-            {
-                // SessionExpired makes rmcp replay the request after reinitializing.
-                // An unpinned task ID must not be sent to that replacement session.
-                return Err(StreamableHttpError::UnexpectedServerResponse(
-                    Cow::Borrowed("MCP task session expired (HTTP 404); request not retried"),
-                ));
-            }
             return Err(StreamableHttpError::SessionExpired);
         }
         if let Some(error) = authorization_error(&response)? {

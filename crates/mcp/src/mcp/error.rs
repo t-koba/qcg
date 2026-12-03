@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -48,9 +49,20 @@ impl std::fmt::Debug for McpInputRequired {
     }
 }
 
-/// Identity of a single live MCP session, compared by allocation, not value.
+/// Private generation source for one transport, never shared across connects.
 #[derive(Clone, Default)]
-pub(crate) struct TaskSessionOrigin(Arc<()>);
+pub(crate) struct TaskSessionOrigin(Arc<AtomicU64>);
+
+impl TaskSessionOrigin {
+    pub(crate) fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    pub(crate) fn advance(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 impl PartialEq for TaskSessionOrigin {
     fn eq(&self, other: &Self) -> bool {
@@ -59,6 +71,22 @@ impl PartialEq for TaskSessionOrigin {
 }
 
 impl Eq for TaskSessionOrigin {}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TaskSessionPin {
+    origin: TaskSessionOrigin,
+    generation: u64,
+}
+
+impl TaskSessionPin {
+    pub(crate) fn matches(&self, origin: &TaskSessionOrigin) -> bool {
+        self.origin == *origin && self.is_current()
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation == self.origin.generation()
+    }
+}
 
 /// A receiver-issued task reference bound to a stable recipient or the issuing session.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +103,7 @@ struct TaskHandleData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipient_scope: Option<[u8; 32]>,
     #[serde(skip)]
-    session_origin: Option<TaskSessionOrigin>,
+    session_pin: Option<TaskSessionPin>,
 }
 
 impl std::fmt::Debug for McpTaskHandle {
@@ -93,7 +121,7 @@ impl McpTaskHandle {
             task_id,
             poll_interval_ms: bound_task_poll_interval(poll_interval_ms),
             recipient_scope: None,
-            session_origin: None,
+            session_pin: None,
         }))
     }
 
@@ -101,9 +129,13 @@ impl McpTaskHandle {
         mut self,
         scope: Option<[u8; 32]>,
         origin: &TaskSessionOrigin,
+        generation: u64,
     ) -> Self {
         self.0.recipient_scope = scope;
-        self.0.session_origin = scope.is_none().then(|| origin.clone());
+        self.0.session_pin = scope.is_none().then(|| TaskSessionPin {
+            origin: origin.clone(),
+            generation,
+        });
         self
     }
 
@@ -114,8 +146,16 @@ impl McpTaskHandle {
     ) -> bool {
         match self.recipient_scope() {
             Some(bound) => scope == Some(bound),
-            None => self.0.session_origin.as_ref() == Some(origin),
+            None => self
+                .0
+                .session_pin
+                .as_ref()
+                .is_some_and(|pin| pin.matches(origin)),
         }
+    }
+
+    pub(crate) fn session_pin(&self) -> Option<&TaskSessionPin> {
+        self.0.session_pin.as_ref()
     }
 
     pub(crate) fn recipient_scope(&self) -> Option<[u8; 32]> {

@@ -221,12 +221,13 @@ qcg requires an exact match to the saved endpoint and credential identity. For
 stdio and OAuth, qcg has no stable recipient identity: only the live session
 that received the task can resume its in-memory handle. That binding is lost
 when the handle is reloaded, and resumption is not possible once the session
-closes. OAuth ordinary HTTP requests retain protocol-session recovery, but task
-requests are not automatically retried if that session expires; qcg does not
-send an unpinned task ID to a replacement session. If qcg cannot verify the
-recipient, it fails closed before sending the saved task ID and does not replay
-`tools/call`. It uses `tasks/get` and sends `tasks/update` only for the exact
-request shown to the user.
+closes. OAuth ordinary HTTP requests still recover expired protocol sessions,
+but recovery makes all handles from the expired session stale, even when the
+connection stays open. An OAuth task request that finds an expired session is
+not retried. If qcg cannot verify the recipient, it fails closed before sending
+the saved task ID and does not replay `tools/call`; tasks started on the
+replacement session receive a new binding. qcg uses `tasks/get` and sends
+`tasks/update` only for the exact request shown to the user.
 Deprecated MCP sampling is not exposed.
 
 Task cancellation is cooperative and best effort. During polling qcg can
