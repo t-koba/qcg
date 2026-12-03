@@ -758,7 +758,11 @@ impl McpRuntime {
                 #[cfg(feature = "mcp-oauth")]
                 {
                     let auth_client = self.authorized_client(&profile).await?;
-                    config = config.custom_headers(headers);
+                    // OAuth task handles are bound to the issuing protocol session.
+                    // rmcp's transport-wide recovery could replay task IDs on a replacement session.
+                    config = config
+                        .custom_headers(headers)
+                        .reinit_on_expired_session(false);
                     let credential_guard = CredentialGuard::OAuth(auth_client.clone());
                     let transport = StreamableHttpClientTransport::with_client(auth_client, config);
                     return McpSession::serve(profile, transport, cancellation, credential_guard)

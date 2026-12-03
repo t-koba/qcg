@@ -15,7 +15,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::error::{
-    McpCallOutcome, McpError, McpInputRequired, McpTaskHandle, bound_task_poll_interval,
+    McpCallOutcome, McpError, McpInputRequired, McpTaskHandle, TaskSessionOrigin,
+    bound_task_poll_interval,
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::McpClient;
@@ -98,6 +99,7 @@ pub struct McpSession {
     pub(crate) credential_guard: CredentialGuard,
     pub(crate) active_sessions: Option<Arc<AtomicUsize>>,
     owned_close_receipt: Option<CloseReceipt>,
+    task_origin: TaskSessionOrigin,
 }
 
 impl McpSession {
@@ -135,6 +137,7 @@ impl McpSession {
             credential_guard,
             active_sessions: None,
             owned_close_receipt: None,
+            task_origin: TaskSessionOrigin::default(),
         })
     }
 
@@ -266,9 +269,10 @@ impl McpSession {
     }
 
     /// Starts a tool call or resumes a previously started task. For task
-    /// resumption only a session with the same bound endpoint and credential
-    /// identity receives the task ID and input responses. Keep the handle if
-    /// the task returns `InputRequired`. When resuming with
+    /// resumption the endpoint and credential identity must match the handle's
+    /// stable binding. Without a stable binding, only the issuing live session
+    /// can resume the in-memory handle. Keep the handle if the task returns
+    /// `InputRequired`. When resuming with
     /// responses, pass the exact prior `input_requests` snapshot as well; if the
     /// task now asks a changed request, the response is withheld and the new
     /// request is returned for a fresh user decision.
@@ -308,15 +312,15 @@ impl McpSession {
             task,
             task_input_requests,
         } = input;
-        if let Some(handle) = task {
-            let recipient_scope = handle.recipient_scope();
-            if recipient_scope.is_none()
-                || recipient_scope != self.profile.task_recipient_scope(&self.credential_guard)
-                || handle.task_id().is_empty()
+        if let Some(handle) = task
+            && (handle.task_id().is_empty()
                 || self.supports_tasks() != Some(true)
-            {
-                return Err(McpError::TaskUnrecoverable);
-            }
+                || !handle.matches_recipient(
+                    self.profile.task_recipient_scope(&self.credential_guard),
+                    &self.task_origin,
+                ))
+        {
+            return Err(McpError::TaskUnrecoverable);
         }
         let seconds = self.profile.spec.timeout_seconds;
         let sensitive_values = self.sensitive_values().await?;
@@ -356,8 +360,9 @@ impl McpSession {
                         }
                         Ok(result)
                     } else {
-                        Ok(ToolCallResult::TaskStarted(handle.with_recipient_scope(
+                        Ok(ToolCallResult::TaskStarted(handle.bind_recipient(
                             self.profile.task_recipient_scope(&self.credential_guard),
+                            &self.task_origin,
                         )))
                     }
                 }
@@ -827,6 +832,187 @@ mod tests {
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
 
+    async fn connect_task_stdio(
+        profile: McpProfile,
+    ) -> (McpSession, tokio::task::JoinHandle<Vec<String>>) {
+        use rmcp::model::{
+            CreateTaskResult, DetailedTask, GetTaskResult, InputRequest, Task, TaskStatus,
+        };
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            let mut requests = Vec::new();
+            let task = Task::new(
+                "stdio-private-task",
+                TaskStatus::Working,
+                "2025-11-25T10:30:00Z",
+                "2025-11-25T10:30:00Z",
+            )
+            .with_poll_interval_ms(50);
+            let input_requests: BTreeMap<String, InputRequest> = serde_json::from_value(json!({
+                "approval": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "Approve the task?",
+                        "requestedSchema": {"type": "object", "properties": {"approved": {"type": "boolean"}}}
+                    }
+                }
+            }))
+            .unwrap();
+            let mut updated = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap();
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"extensions": {(rmcp::model::TASKS_EXTENSION_ID): {}}},
+                        "serverInfo": {"name": "test-stdio", "version": "1"}
+                    }),
+                    "notifications/initialized" => continue,
+                    "tools/call" => json!(CreateTaskResult::new(task.clone())),
+                    "tasks/get" => {
+                        assert_eq!(request["params"]["taskId"], task.task_id);
+                        let payload = if updated {
+                            TaskPayload::Completed {
+                                result: json!({"content": [], "structuredContent": {"done": true}})
+                                    .as_object()
+                                    .unwrap()
+                                    .clone(),
+                            }
+                        } else {
+                            TaskPayload::InputRequired {
+                                input_requests: input_requests.clone(),
+                            }
+                        };
+                        let mut task = task.clone();
+                        task.status = payload.status();
+                        json!(GetTaskResult::new(DetailedTask::new(task, payload)))
+                    }
+                    "tasks/update" => {
+                        assert_eq!(request["params"]["taskId"], task.task_id);
+                        assert_eq!(
+                            request["params"]["inputResponses"],
+                            json!({"approval": {"action": "accept", "content": {"approved": true}}})
+                        );
+                        updated = true;
+                        json!({})
+                    }
+                    _ => panic!("unexpected request method: {method}"),
+                };
+                requests.push(method.to_owned());
+                let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        let session = McpSession::serve(
+            profile,
+            client,
+            CancellationToken::new(),
+            CredentialGuard::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.supports_tasks(), Some(true));
+        (session, server)
+    }
+
+    #[tokio::test]
+    async fn unscoped_task_resumes_only_on_the_issuing_live_session() {
+        let profile = McpProfile {
+            spec: Arc::new(
+                serde_json::from_value(json!({
+                    "id": "stdio-task",
+                    "lifecycle": "initialize",
+                    "transport": "stdio",
+                    "command": ["test-stdio"],
+                    "timeout_seconds": 2,
+                }))
+                .unwrap(),
+            ),
+            url: None,
+        };
+        let (issuer, issuer_peer) = connect_task_stdio(profile.clone()).await;
+        let (other, other_peer) = connect_task_stdio(profile).await;
+        let McpCallOutcome::TaskStarted(handle) = issuer
+            .call_tool_with_input("task", json!({}), None, None, None, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a task handle");
+        };
+        let serialized = serde_json::to_value(&handle).unwrap();
+        assert_eq!(
+            serialized,
+            json!({"task_id": "stdio-private-task", "poll_interval_ms": 50})
+        );
+        let unbound = serde_json::from_value(serialized).unwrap();
+        let McpCallOutcome::InputRequired(required) = issuer
+            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected task input on the issuing session");
+        };
+        let responses = BTreeMap::from([(
+            "approval".into(),
+            json!({"action": "accept", "content": {"approved": true}}),
+        )]);
+        for (session, handle) in [(&other, &handle), (&other, &unbound), (&issuer, &unbound)] {
+            assert!(matches!(
+                session
+                    .call_tool_with_input(
+                        "task",
+                        json!({}),
+                        Some(responses.clone()),
+                        None,
+                        Some(handle),
+                        Some(&required.input_requests),
+                    )
+                    .await,
+                Err(McpError::TaskUnrecoverable)
+            ));
+        }
+        let McpCallOutcome::Complete(result) = issuer
+            .call_tool_with_input(
+                "task",
+                json!({}),
+                Some(responses),
+                None,
+                Some(&handle.clone()),
+                Some(&required.input_requests),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("task must complete on the issuing session");
+        };
+        assert_eq!(result["structuredContent"]["done"], true);
+
+        issuer.close().await.unwrap();
+        other.close().await.unwrap();
+        assert_eq!(
+            issuer_peer.await.unwrap(),
+            [
+                "initialize",
+                "tools/call",
+                "tasks/get",
+                "tasks/get",
+                "tasks/update",
+                "tasks/get",
+            ]
+        );
+        assert_eq!(other_peer.await.unwrap(), ["initialize"]);
+    }
+
     #[test]
     fn profile_response_limit_is_enforced_before_returning_tool_data() {
         let spec: McpServerSpec = serde_json::from_value(json!({
@@ -847,6 +1033,7 @@ mod tests {
             credential_guard: CredentialGuard::None,
             active_sessions: None,
             owned_close_receipt: None,
+            task_origin: TaskSessionOrigin::default(),
         };
         assert!(matches!(
             session.check_tool_response(&json!({"value":"123456789"}), "tool result", &[]),

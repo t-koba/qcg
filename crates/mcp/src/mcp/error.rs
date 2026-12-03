@@ -2,6 +2,7 @@ use super::spec::{TASK_POLL_INTERVAL_MS_MAX, TASK_POLL_INTERVAL_MS_MIN};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpError {
@@ -47,7 +48,19 @@ impl std::fmt::Debug for McpInputRequired {
     }
 }
 
-/// A receiver-issued task reference. Resume it against the same MCP server.
+/// Identity of a single live MCP session, compared by allocation, not value.
+#[derive(Clone, Default)]
+pub(crate) struct TaskSessionOrigin(Arc<()>);
+
+impl PartialEq for TaskSessionOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TaskSessionOrigin {}
+
+/// A receiver-issued task reference bound to a stable recipient or the issuing session.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct McpTaskHandle(Box<TaskHandleData>);
@@ -58,10 +71,11 @@ struct TaskHandleData {
     task_id: String,
     #[serde(deserialize_with = "deserialize_task_poll_interval")]
     poll_interval_ms: u64,
-    /// Private pin for cancellation from a replacement HTTP session. Old
-    /// sidecars and transports without a stable recipient have no pin.
+    /// Private pin for use across sessions with a stable recipient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipient_scope: Option<[u8; 32]>,
+    #[serde(skip)]
+    session_origin: Option<TaskSessionOrigin>,
 }
 
 impl std::fmt::Debug for McpTaskHandle {
@@ -79,12 +93,29 @@ impl McpTaskHandle {
             task_id,
             poll_interval_ms: bound_task_poll_interval(poll_interval_ms),
             recipient_scope: None,
+            session_origin: None,
         }))
     }
 
-    pub(crate) fn with_recipient_scope(mut self, scope: Option<[u8; 32]>) -> Self {
+    pub(crate) fn bind_recipient(
+        mut self,
+        scope: Option<[u8; 32]>,
+        origin: &TaskSessionOrigin,
+    ) -> Self {
         self.0.recipient_scope = scope;
+        self.0.session_origin = scope.is_none().then(|| origin.clone());
         self
+    }
+
+    pub(crate) fn matches_recipient(
+        &self,
+        scope: Option<[u8; 32]>,
+        origin: &TaskSessionOrigin,
+    ) -> bool {
+        match self.recipient_scope() {
+            Some(bound) => scope == Some(bound),
+            None => self.0.session_origin.as_ref() == Some(origin),
+        }
     }
 
     pub(crate) fn recipient_scope(&self) -> Option<[u8; 32]> {
