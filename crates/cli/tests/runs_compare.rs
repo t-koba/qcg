@@ -1,0 +1,453 @@
+use camino::Utf8PathBuf;
+use engine::JournalWriter;
+use serde_json::{Value, json};
+use std::process::{Command, Output};
+
+const REFERENCE: &str = "reference";
+const CANDIDATE: &str = "candidate";
+const INPUT: &str = "RAW_INPUT_SENTINEL";
+const OUTPUT: &str = "RAW_OUTPUT_SENTINEL";
+const ERROR: &str = "RAW_ERROR_SENTINEL";
+const ARG: &str = "RAW_TOOL_ARGUMENT_SENTINEL";
+const RESULT: &str = "RAW_TOOL_RESULT_SENTINEL";
+const ANSWER: &str = "RAW_ANSWER_SENTINEL";
+const QUESTION: &str = "RAW_QUESTION_SENTINEL";
+const PRIVATE: &str = "PRIVATE_CONTINUATION_SENTINEL";
+
+type Event = (&'static str, Value);
+
+struct Runs(Utf8PathBuf);
+
+impl Runs {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("qcg-compare-{}", uuid::Uuid::now_v7()));
+        Self(Utf8PathBuf::from_path_buf(root).unwrap())
+    }
+
+    fn seed(&self, id: &str, identity: Value, events: &[Event], terminal: Option<&str>) {
+        let meta = self.0.join(id).join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let journal = JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
+        // Real service journals can have a queued identity before resources are resolved.
+        journal.event("run_queued", &identity).unwrap();
+        journal.event("run_started", &identity).unwrap();
+        for (kind, data) in events {
+            journal.event(kind, data).unwrap();
+        }
+        if let Some(status) = terminal {
+            journal
+                .event("run_finished", json!({"status": status, "metrics": {}}))
+                .unwrap();
+        }
+    }
+
+    fn append(&self, id: &str, kind: &str, data: Value) {
+        let path = self.0.join(id).join("meta/journal.jsonl");
+        let journal = JournalWriter::create(&path, id, false, None).unwrap();
+        journal.event(kind, data).unwrap();
+    }
+
+    fn compare(&self, candidate: &str, json_output: bool) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_qcg"));
+        cmd.args(["runs", "compare", REFERENCE, candidate, "--runs-dir"])
+            .arg(&self.0)
+            // Comparison does not even need to read provider configuration.
+            .env("PROVIDERS", self.0.join("nonexistent.toml"));
+        if json_output {
+            cmd.arg("--json");
+        }
+        cmd.output().unwrap()
+    }
+
+    fn report(&self, candidate: &str) -> Value {
+        serde_json::from_str(&safe_report(self.compare(candidate, true))).unwrap()
+    }
+}
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn identity() -> Value {
+    json!({
+        "generator": "demo@1.0.0",
+        "generator_path": "/unused/generator",
+        "contract_sha256": "a".repeat(64),
+        "package_sha256": "b".repeat(64),
+        "inputs": {"source": INPUT},
+        "answers": {"preset": ANSWER},
+        "confirmations": {"preset": true},
+        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+        "elapsed_budget_mode": "wall_clock",
+    })
+}
+
+fn safe_report(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for sentinel in [INPUT, OUTPUT, ERROR, ARG, RESULT, ANSWER, QUESTION, PRIVATE] {
+        assert!(
+            !stdout.contains(sentinel) && !stderr.contains(sentinel),
+            "leaked {sentinel}"
+        );
+    }
+    stdout
+}
+
+fn started(node: &str, attempt: u32) -> Event {
+    (
+        "step_started",
+        json!({"node": node, "type": "test", "attempt": attempt}),
+    )
+}
+
+fn finished(node: &str, output: &str) -> Event {
+    (
+        "step_finished",
+        json!({"node": node, "status": "success", "output": output}),
+    )
+}
+
+fn tool(duration: u64, id: &str, result: &str) -> Event {
+    (
+        "tool_call",
+        json!({"node": "z-first", "tool": "demo", "id": id,
+        "status": "failed", "phase": "completed", "duration_ms": duration,
+        "error": {"code": "execution_failed", "message": ERROR},
+        "arguments": {"arg": ARG}, "result": result, "sources": [], "truncated": false}),
+    )
+}
+
+fn llm(duration: u64, cost: u64) -> Event {
+    (
+        "llm_call",
+        json!({"node": "z-first", "provider": "demo", "model": "test",
+        "max_tokens": 100, "tokens": {"input": cost, "output": 1, "cached_input": 0, "cache_creation_input": 0}, "cost_microusd": cost,
+        "inference": {"operation": "chat", "started_at": "2026-01-01T00:00:00Z",
+            "duration_ns": duration}}),
+    )
+}
+
+#[test]
+fn matches_identical_behavior_and_ignores_accounting() {
+    let runs = Runs::new();
+    for (id, duration, cost) in [(REFERENCE, 1, 10), (CANDIDATE, 20, 50)] {
+        runs.seed(
+            id,
+            identity(),
+            &[
+                started("z-first", 1),
+                tool(duration, id, RESULT),
+                llm(duration, cost),
+                finished("z-first", OUTPUT),
+                (
+                    "user_answered",
+                    json!({"question_id": "question", "values": {"answer": ANSWER},
+                "queued_at": format!("2026-01-01T00:00:{duration:02}Z")}),
+                ),
+            ],
+            Some("success"),
+        );
+    }
+    let before = std::fs::read(runs.0.join(REFERENCE).join("meta/journal.jsonl")).unwrap();
+    let output = safe_report(runs.compare(CANDIDATE, true));
+    assert_eq!(output, safe_report(runs.compare(CANDIDATE, true)));
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        json!({
+            "reference": {"run_id": REFERENCE, "status": "success", "unresolved_effect": false},
+            "candidate": {"run_id": CANDIDATE, "status": "success", "unresolved_effect": false},
+            "comparable": true, "reasons": [], "first_divergence": null, "later_divergences": 0,
+        })
+    );
+    assert!(safe_report(runs.compare(CANDIDATE, false)).contains("Observed step behavior matches"));
+    assert_eq!(
+        std::fs::read(runs.0.join(REFERENCE).join("meta/journal.jsonl")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn reports_earliest_observation_and_digests_without_payloads() {
+    let runs = Runs::new();
+    for (id, result, status) in [
+        (REFERENCE, RESULT, "success"),
+        (CANDIDATE, "other", "failed"),
+    ] {
+        runs.seed(
+            id,
+            identity(),
+            &[
+                started("z-first", 1),
+                tool(1, id, result),
+                finished("z-first", OUTPUT),
+                // The lexically first node executes last. Its output is not displayed.
+                started("a-last", 1),
+                finished("a-last", result),
+                (
+                    "mcp_continuation_consumed",
+                    json!({"node": "z-first", "ignored": PRIVATE}),
+                ),
+            ],
+            Some(status),
+        );
+    }
+    let report = runs.report(CANDIDATE);
+    assert_eq!(report["comparable"], true);
+    let first = &report["first_divergence"];
+    assert_eq!(first["kind"], "node_observation");
+    assert_eq!(first["node"], "z-first");
+    assert_eq!(first["observation"], 2);
+    assert_eq!(first["reference"]["kind"], "tool_call");
+    assert_eq!(first["reference"]["status"], "failed");
+    let digest = |side: &str| first[side]["payload_sha256"].as_str().unwrap();
+    assert_eq!(hex::decode(digest("reference")).unwrap().len(), 32);
+    assert_ne!(digest("reference"), digest("candidate"));
+    assert_eq!(report["later_divergences"], 1);
+    let text = safe_report(runs.compare(CANDIDATE, false));
+    assert!(
+        text.contains("First divergence at node \"z-first\", observation 2")
+            && text.contains(digest("reference"))
+    );
+    assert!(text.contains("Later divergences: 1") && !text.contains("a-last"));
+}
+
+#[test]
+fn detects_question_changes_without_printing_question_text() {
+    let runs = Runs::new();
+    let question = |title: &str| {
+        let mut event = finished("ask", "same output");
+        event.1["question"] = json!({"id": "question", "title": title, "fields": []});
+        event
+    };
+    runs.seed(REFERENCE, identity(), &[question(QUESTION)], Some("failed"));
+    runs.seed(
+        CANDIDATE,
+        identity(),
+        &[question("a different prompt")],
+        Some("failed"),
+    );
+    let report = runs.report(CANDIDATE);
+    assert_eq!(report["first_divergence"]["node"], "ask");
+    assert_eq!(
+        report["first_divergence"]["reference"]["kind"],
+        "step_finished"
+    );
+    assert_ne!(
+        report["first_divergence"]["reference"]["payload_sha256"],
+        report["first_divergence"]["candidate"]["payload_sha256"]
+    );
+}
+
+#[test]
+fn aligns_retries_within_each_foreach_iteration_despite_parallel_interleaving() {
+    let runs = Runs::new();
+    let marker = |index| ("foreach_iteration", json!({"node": "each", "index": index}));
+    let retry = |error: &str| {
+        (
+            "step_retry",
+            json!({"node": "each[2]/write", "error": error,
+        "attempt": 2, "max_attempts": 3}),
+        )
+    };
+    let left = "each[2]/write";
+    let right = "each[10]/write";
+    runs.seed(
+        REFERENCE,
+        identity(),
+        &[
+            marker(2),
+            started(left, 1),
+            marker(10),
+            started(right, 1),
+            retry(ERROR),
+            finished(right, "right"),
+            started(left, 2),
+            finished(left, "left"),
+        ],
+        Some("success"),
+    );
+    for (id, error) in [(CANDIDATE, ERROR), ("different-retry", "different")] {
+        runs.seed(
+            id,
+            identity(),
+            &[
+                marker(10),
+                started(right, 1),
+                marker(2),
+                started(left, 1),
+                finished(right, "right"),
+                retry(error),
+                started(left, 2),
+                finished(left, "left"),
+            ],
+            Some("success"),
+        );
+    }
+    assert!(runs.report(CANDIDATE)["first_divergence"].is_null());
+    let report = runs.report("different-retry");
+    let first = &report["first_divergence"];
+    assert_eq!(first["node"], left);
+    assert_eq!(first["reference"]["kind"], "step_retry");
+    assert_eq!(first["reference"]["attempt"], 2);
+    assert_eq!(report["later_divergences"], 0);
+}
+
+#[test]
+fn refuses_to_compare_different_or_unknown_task_contexts() {
+    let runs = Runs::new();
+    let resource = |sha: &str| {
+        (
+            "resource",
+            json!({"name": "resource", "type": "file",
+        "source": {"kind": "path", "path": "relative"}, "sha256": sha, "bytes": 3,
+        "cache": "local", "trust": "trusted", "llm_visible": false}),
+        )
+    };
+    let answer = |value: &str| {
+        (
+            "user_answered",
+            json!({"question_id": "prompt", "values": {"answer": value}}),
+        )
+    };
+    let confirmation = |approved| {
+        (
+            "user_confirmed",
+            json!({"confirmation_id": "prompt", "approved": approved}),
+        )
+    };
+    let responses = [resource("matching"), answer(ANSWER), confirmation(true)];
+    runs.seed(REFERENCE, identity(), &responses, Some("success"));
+    for (key, value, reason) in [
+        (
+            "generator",
+            json!("another@1.0.0"),
+            "Generator identities differ.",
+        ),
+        (
+            "contract_sha256",
+            json!("c".repeat(64)),
+            "Contract identities differ.",
+        ),
+        (
+            "package_sha256",
+            json!("c".repeat(64)),
+            "Package identities differ.",
+        ),
+        (
+            "package_sha256",
+            Value::Null,
+            "Package identity is unknown (missing SHA-256).",
+        ),
+        (
+            "inputs",
+            json!({"source": "other"}),
+            "Recorded inputs differ.",
+        ),
+        (
+            "answers",
+            json!({"preset": "other"}),
+            "Initial answers differ.",
+        ),
+        (
+            "confirmations",
+            json!({"preset": false}),
+            "Initial confirmations differ.",
+        ),
+    ] {
+        let id = format!(
+            "context-{key}-{}",
+            if value.is_null() {
+                "unknown"
+            } else {
+                "different"
+            }
+        );
+        let mut start = identity();
+        if value.is_null() {
+            start.as_object_mut().unwrap().remove(key);
+        } else {
+            start[key] = value;
+        }
+        runs.seed(&id, start, &responses, Some("failed"));
+        assert_incomparable(&runs.report(&id), reason);
+    }
+    for (index, event, reason) in [
+        (0, resource("different"), "Recorded resource pins differ."),
+        (1, answer("different"), "Recorded user answers differ."),
+        (
+            2,
+            confirmation(false),
+            "Recorded user confirmations differ.",
+        ),
+    ] {
+        let id = format!("response-{index}");
+        let mut events = responses.clone();
+        events[index] = event;
+        runs.seed(&id, identity(), &events, Some("failed"));
+        assert_incomparable(&runs.report(&id), reason);
+    }
+    let text = safe_report(runs.compare("response-1", false));
+    assert!(text.contains("incomparable") && text.contains("Recorded user answers differ."));
+}
+
+fn assert_incomparable(report: &Value, reason: &str) {
+    assert_eq!(report["comparable"], false);
+    assert_eq!(report["reasons"], json!([reason]));
+    assert!(report["first_divergence"].is_null());
+    assert_eq!(report["later_divergences"], 0);
+}
+
+#[test]
+fn preserves_unresolved_external_effect_warning_in_the_comparison_report() {
+    let runs = Runs::new();
+    for id in [REFERENCE, CANDIDATE] {
+        runs.seed(
+            id,
+            identity(),
+            &[(
+                "effect_intent",
+                json!({"effect": "external", "backend": {"unknown": true}}),
+            )],
+            Some("success"),
+        );
+        runs.append(id, "effect_unresolved", json!({"detail": PRIVATE}));
+    }
+    let report = runs.report(CANDIDATE);
+    assert_eq!(report["comparable"], true);
+    assert_eq!(report["reference"]["unresolved_effect"], true);
+    assert_eq!(report["candidate"]["unresolved_effect"], true);
+    let text = safe_report(runs.compare(CANDIDATE, false));
+    assert!(text.contains("qcg has not proved that the effect stopped"));
+}
+
+#[test]
+fn falls_back_to_run_status_and_rejects_an_unsettled_direct_run_without_writing() {
+    let runs = Runs::new();
+    runs.seed(REFERENCE, identity(), &[], Some("success"));
+    runs.seed(CANDIDATE, identity(), &[], Some("failed"));
+    let report = runs.report(CANDIDATE);
+    assert_eq!(
+        report["first_divergence"],
+        json!({"kind": "run_status", "reference": "success", "candidate": "failed"})
+    );
+    assert_eq!(report["later_divergences"], 0);
+    let direct_id = format!("direct-{}", "d".repeat(64));
+    let mut direct = identity();
+    direct["package_sha256"] = Value::Null;
+    runs.seed(&direct_id, direct, &[], None);
+    let lock = runs.0.join(&direct_id).join("meta/execution.lock");
+    assert!(!lock.exists());
+    let output = runs.compare(&direct_id, true);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be terminal"));
+    assert!(!lock.exists());
+}

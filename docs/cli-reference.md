@@ -186,6 +186,29 @@ JSON event output go to stdout.
   read-only per-node LLM cost facts (`node_costs` folded from `llm_call` events:
   calls, tokens, microUSD); `--json --diagnose` returns
   `{summary, diagnosis}` with no threshold judgement.
+- `qcg runs compare <reference-id> <candidate-id> [--runs-dir DIR] [--json]`
+  reads two terminal run journals without changing either run, contacting a
+  provider, or replaying any work. Successful, failed, canceled, and interrupted
+  runs qualify; an unsettled run is an error. Runs are incomparable if their
+  recorded generator, contract, package, inputs, resource pins, or supplied or
+  recorded answers and confirmations differ. A missing package SHA-256, private
+  answers that cannot be compared, or patched task state also make the runs
+  incomparable.
+  Step lifecycle and outcome events are aligned in journal order within each
+  node path, including foreach iteration indexes, so a different interleaving
+  across parallel nodes does not itself introduce a difference. The report
+  shows the first differing observation (by earliest journal occurrence on
+  either side), a count of later differing observations, or that observed
+  step behavior matches. If only the terminal status differs, it reports that
+  instead. Terminal runs with unresolved external effects remain flagged: the
+  comparison never implies that an external effect stopped. It compares what
+  was recorded, not unobserved execution behavior.
+  Only safe event metadata and deterministic SHA-256 digests of selected
+  behavioral payloads are shown; timing and cost fields are ignored, and raw
+  inputs, outputs, answers, errors, and tool payloads are never printed. JSON
+  includes `reference` and `candidate` run IDs, statuses, and `unresolved_effect`
+  flags, `comparable`, `reasons`, `first_divergence` (null when none), and
+  `later_divergences`.
 - `qcg runs costs [--runs-dir dir] [--state <s>] [--generator <id>]
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
   `--by-model` adds a provider/model breakdown with tokens, calls, the

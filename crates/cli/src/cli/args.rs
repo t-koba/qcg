@@ -348,6 +348,15 @@ pub(crate) enum RunsCommand {
         #[arg(long)]
         diagnose: bool,
     },
+    /// Compare recorded step behavior of two terminal runs.
+    Compare {
+        reference_id: String,
+        candidate_id: String,
+        #[arg(long = "runs-dir", default_value = ".data/runs")]
+        runs_dir: Utf8PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     Replay {
         id: String,
         generator: Option<Utf8PathBuf>,
