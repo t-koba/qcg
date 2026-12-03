@@ -216,9 +216,12 @@ discovered schema plus structural complexity limits. MCP side effects use the sa
 the run and releases its execution slot. qcg advertises the current MCP Tasks
 extension and polls accepted tasks within the profile timeout. Multi-round-trip
 `input_required` responses use the durable generator HITL boundary. Direct elicitation resumes
-the original call with its request state; Tasks resumes the same receiver-issued
-task through `tasks/get` and `tasks/update`, only applying answers to the exact
-request shown to the user. Deprecated MCP sampling is not exposed.
+the original call with its request state. Tasks resumes a receiver-issued task
+only when the private continuation's recipient scope still matches the current
+endpoint and credential identity; a missing or unsupported scope, or a changed
+receiver, fails closed before qcg sends the saved task ID. It uses `tasks/get`
+and sends `tasks/update` only for the exact request shown to the user.
+Deprecated MCP sampling is not exposed.
 
 Task cancellation is cooperative and best effort. During polling qcg can
 request cancellation through the live session. After a run pauses for task

@@ -266,8 +266,9 @@ impl McpSession {
     }
 
     /// Starts a tool call or resumes a previously started task. For task
-    /// resumption only the task ID and input responses are sent to the server;
-    /// keep the handle if the task returns `InputRequired`. When resuming with
+    /// resumption only a session with the same bound endpoint and credential
+    /// identity receives the task ID and input responses. Keep the handle if
+    /// the task returns `InputRequired`. When resuming with
     /// responses, pass the exact prior `input_requests` snapshot as well; if the
     /// task now asks a changed request, the response is withheld and the new
     /// request is returned for a fresh user decision.
@@ -307,13 +308,20 @@ impl McpSession {
             task,
             task_input_requests,
         } = input;
+        if let Some(handle) = task {
+            let recipient_scope = handle.recipient_scope();
+            if recipient_scope.is_none()
+                || recipient_scope != self.profile.task_recipient_scope(&self.credential_guard)
+                || handle.task_id().is_empty()
+                || self.supports_tasks() != Some(true)
+            {
+                return Err(McpError::TaskUnrecoverable);
+            }
+        }
         let seconds = self.profile.spec.timeout_seconds;
         let sensitive_values = self.sensitive_values().await?;
         let call = async {
             if let Some(handle) = task {
-                if handle.task_id().is_empty() || self.supports_tasks() != Some(true) {
-                    return Err(McpError::TaskUnrecoverable);
-                }
                 self.check_tool_response(handle, "task handle", &sensitive_values)?;
                 return self
                     .poll_task(handle, input_responses, task_input_requests)

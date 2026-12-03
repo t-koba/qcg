@@ -1152,6 +1152,43 @@ async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
 }
 
 #[tokio::test]
+async fn streamable_http_task_rejects_a_repointed_profile_before_polling() {
+    let original = TaskFixture::start(TaskMode::RequiresInput).await;
+    let session = original.connect().await;
+    let handle = start_remote_task(&session).await;
+    let McpCallOutcome::InputRequired(required) = session
+        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+        .await
+        .unwrap()
+    else {
+        panic!("task must request input");
+    };
+    let profile_id = session.server_id().to_owned();
+    session.close().await.unwrap();
+    let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
+
+    let replacement = TaskFixture::start(TaskMode::RequiresInput).await;
+    let session = replacement.connect().await;
+    assert_eq!(session.server_id(), profile_id);
+    assert_eq!(session.supports_tasks(), Some(true));
+    let result = session
+        .call_tool_with_input(
+            "task",
+            json!({}),
+            Some(BTreeMap::from([("profile".into(), task_answer())])),
+            None,
+            Some(&handle),
+            Some(&required.input_requests),
+        )
+        .await;
+    replacement.assert_events(&[]);
+    original.assert_events(&["call", "get"]);
+    let error = result.unwrap_err();
+    assert!(matches!(error, McpError::TaskUnrecoverable));
+    assert!(!error.to_string().contains(TASK_ID));
+}
+
+#[tokio::test]
 async fn streamable_http_unadvertised_task_fails_without_polling_or_replay() {
     let fixture = TaskFixture::start(TaskMode::Unadvertised).await;
     let session = fixture.connect().await;
@@ -1164,17 +1201,24 @@ async fn streamable_http_unadvertised_task_fails_without_polling_or_replay() {
 }
 
 #[tokio::test]
-async fn streamable_http_task_rejects_an_empty_resumed_handle_without_polling() {
+async fn streamable_http_task_rejects_empty_and_unbound_resumed_handles_without_polling() {
     let fixture = TaskFixture::start(TaskMode::Completes).await;
     let session = fixture.connect().await;
-    let handle: McpTaskHandle =
-        serde_json::from_value(json!({"task_id":"", "poll_interval_ms":1})).unwrap();
-    let error = session
-        .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
-        .await
-        .unwrap_err();
-    assert!(matches!(error, McpError::TaskUnrecoverable));
-    fixture.assert_events(&[]);
+    let handle = start_remote_task(&session).await;
+    let saved = serde_json::to_value(handle).unwrap();
+    let mut empty = saved.clone();
+    empty["task_id"] = json!("");
+    let mut unbound = saved;
+    unbound.as_object_mut().unwrap().remove("recipient_scope");
+
+    for value in [empty, unbound] {
+        let handle = serde_json::from_value(value).unwrap();
+        let result = session
+            .call_tool_with_input("task", json!({}), None, None, Some(&handle), None)
+            .await;
+        fixture.assert_events(&["call"]);
+        assert!(matches!(result, Err(McpError::TaskUnrecoverable)));
+    }
 }
 
 #[tokio::test]
