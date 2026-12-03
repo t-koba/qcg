@@ -104,6 +104,8 @@ pub struct McpSession {
     pub(crate) active_sessions: Option<Arc<AtomicUsize>>,
     owned_close_receipt: Option<CloseReceipt>,
     task_origin: TaskSessionOrigin,
+    #[cfg(feature = "test-probe")]
+    force_session_bound_task_handles_for_test: bool,
 }
 
 impl McpSession {
@@ -143,6 +145,8 @@ impl McpSession {
             active_sessions: None,
             owned_close_receipt: None,
             task_origin,
+            #[cfg(feature = "test-probe")]
+            force_session_bound_task_handles_for_test: false,
         })
     }
 
@@ -188,6 +192,26 @@ impl McpSession {
             .as_ref()
             .and_then(|client| client.peer().peer_info())
             .map(|info| info.capabilities.supports_tasks())
+    }
+
+    /// Whether a task can be resumed after this session is closed and recreated.
+    /// Only tasks bound to a stable receiver are safe across that boundary.
+    pub fn supports_task_resume_after_session_close(&self) -> bool {
+        self.task_recipient_scope().is_some()
+    }
+
+    #[cfg(feature = "test-probe")]
+    /// Simulates an OAuth/stdio-style session-only task binding in deterministic tests.
+    pub fn force_session_bound_task_handles_for_test(&mut self) {
+        self.force_session_bound_task_handles_for_test = true;
+    }
+
+    fn task_recipient_scope(&self) -> Option<[u8; 32]> {
+        #[cfg(feature = "test-probe")]
+        if self.force_session_bound_task_handles_for_test {
+            return None;
+        }
+        self.profile.task_recipient_scope(&self.credential_guard)
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
@@ -320,10 +344,7 @@ impl McpSession {
         if let Some(handle) = task
             && (handle.task_id().is_empty()
                 || self.supports_tasks() != Some(true)
-                || !handle.matches_recipient(
-                    self.profile.task_recipient_scope(&self.credential_guard),
-                    &self.task_origin,
-                ))
+                || !handle.matches_recipient(self.task_recipient_scope(), &self.task_origin))
         {
             return Err(McpError::TaskUnrecoverable);
         }
@@ -473,7 +494,7 @@ impl McpSession {
                         .unwrap_or(self.profile.spec.task_poll_interval_ms),
                 )
                 .bind_recipient(
-                    self.profile.task_recipient_scope(&self.credential_guard),
+                    self.task_recipient_scope(),
                     &self.task_origin,
                     generation.map_or(0, |g| g.load()),
                 );
@@ -685,10 +706,7 @@ impl McpSession {
     /// detached attempt stays bounded by its own 5s timeout, matching
     /// session close.
     pub fn cancel_task(&self, handle: &McpTaskHandle) {
-        if handle.matches_recipient(
-            self.profile.task_recipient_scope(&self.credential_guard),
-            &self.task_origin,
-        ) {
+        if handle.matches_recipient(self.task_recipient_scope(), &self.task_origin) {
             self.best_effort_cancel_task(handle);
         }
     }

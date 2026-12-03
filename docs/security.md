@@ -578,11 +578,15 @@ silently retries a different protocol lifecycle after a negotiation failure.
 qcg advertises MCP Tasks and polls within the bounded profile timeout. When a
 server returns a task handle, qcg persists it and the exact pending input request
 in the owner-only sidecar before suspending; neither is written to the journal
-or exposed in model/tool output or debug formatting. After restart, qcg resumes
-that same task with `tasks/get` and submits an accepted response with
-`tasks/update` only when the current request exactly matches what the user saw.
-Opaque elicitation request state is stored in the same owner-only sidecar, not
-the journal.
+or exposed in model/tool output or debug formatting. qcg publishes an input
+question for a task only when its receiver binding remains stable across a new
+session. OAuth and stdio task handles are session-bound, so an input-required
+result on those transports is canceled best-effort and refused before a user
+question is published; the next run cannot safely resume that handle. For stable
+receivers, qcg resumes that same task with `tasks/get` and submits an accepted
+response with `tasks/update` only when the current request exactly matches what
+the user saw. Opaque elicitation request state is stored in the same owner-only
+sidecar, not the journal.
 A changed URL, message, or form schema—even under the same request ID—is shown
 as a new question; the old answer is never sent for it. Task input uses the same
 durable HITL boundary as direct MCP elicitation. Missing, corrupt, expired,

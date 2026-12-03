@@ -174,6 +174,13 @@ impl McpAgentTools {
             .and_then(|entry| entry.session.supports_tasks())
     }
 
+    pub(crate) fn supports_task_resume_after_session_close(&self, alias: &str) -> bool {
+        self.tools
+            .get(alias)
+            .and_then(|tool| self.sessions.get(&tool.server))
+            .is_some_and(|entry| entry.session.supports_task_resume_after_session_close())
+    }
+
     /// Fail-closed destination-policy gate for server->destination reach:
     /// every host extracted from the tool arguments must sit within the
     /// operator's per-server `allowed_destinations` (exact match or `"*"`)

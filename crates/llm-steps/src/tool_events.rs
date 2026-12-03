@@ -361,7 +361,7 @@ pub(crate) async fn execute_mcp_tool(
         }
     }
     let consume = || consume_agent_mcp_continuation(ctx, node, server, alias, call_id, &args);
-    let fail_task = || -> StepError {
+    let fail_task_with_reason = |reason: &str| -> StepError {
         let settled = ctx
             .run
             .settle_failed_mcp_task(ctx.journal, node, &operation_id)
@@ -370,15 +370,13 @@ pub(crate) async fn execute_mcp_tool(
         StepError::Refused {
             node: node.id.clone(),
             message: if settled {
-                engine::MCP_TASK_CONTINUATION_FAILED.into()
+                reason.into()
             } else {
-                format!(
-                    "{}; durable task state needs manual recovery",
-                    engine::MCP_TASK_CONTINUATION_FAILED
-                )
+                format!("{reason}; durable task state needs manual recovery")
             },
         }
     };
+    let fail_task = || fail_task_with_reason(engine::MCP_TASK_CONTINUATION_FAILED);
     let mut rounds = 0;
     while rounds < 10 {
         let call_result = mcp
@@ -451,6 +449,14 @@ pub(crate) async fn execute_mcp_tool(
             }
             McpCallOutcome::InputRequired(required) => {
                 rounds += 1;
+                if let Some(handle) = resume.task.as_ref()
+                    && !mcp.supports_task_resume_after_session_close(alias)
+                {
+                    mcp.cancel_task(alias, handle);
+                    return Err(fail_task_with_reason(
+                        "MCP task requires input but its receiver cannot resume it after the session closes",
+                    ));
+                }
                 let requester = format!("{server}/{remote_name}");
                 if required.input_requests.is_empty() && !resume.url_consent {
                     if resume.task.is_some() {

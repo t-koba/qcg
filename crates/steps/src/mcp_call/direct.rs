@@ -156,7 +156,7 @@ pub(crate) async fn execute_direct_mcp_call(
     let private_url = !resume.private_urls.is_empty();
     let consume =
         || consume_direct_mcp_continuation(ctx, node, server, tool_name, &arguments, &invocation);
-    let fail_task = || -> StepError {
+    let fail_task_with_reason = |reason: &str| -> StepError {
         let settled = ctx
             .run
             .settle_failed_mcp_task(ctx.journal, node, &operation_id)
@@ -165,15 +165,13 @@ pub(crate) async fn execute_direct_mcp_call(
         StepError::Refused {
             node: node.id.clone(),
             message: if settled {
-                engine::MCP_TASK_CONTINUATION_FAILED.into()
+                reason.into()
             } else {
-                format!(
-                    "{}; durable task state needs manual recovery",
-                    engine::MCP_TASK_CONTINUATION_FAILED
-                )
+                format!("{reason}; durable task state needs manual recovery")
             },
         }
     };
+    let fail_task = || fail_task_with_reason(engine::MCP_TASK_CONTINUATION_FAILED);
     let mut rounds = 0;
     while rounds < 10 {
         // Node token covers this later wait and timeout/parent cancel; connect token cannot cover it. Cancellation records no completion.
@@ -350,6 +348,14 @@ pub(crate) async fn execute_direct_mcp_call(
                 rounds += 1;
                 if resume.check_task_privacy(&node.id, &required).is_err() {
                     return Err(fail_task());
+                }
+                if let Some(handle) = resume.task.as_ref()
+                    && !session.supports_task_resume_after_session_close()
+                {
+                    session.cancel_task(handle);
+                    return Err(fail_task_with_reason(
+                        "MCP task requires input but its receiver cannot resume it after the session closes",
+                    ));
                 }
                 let requester = format!("{server}/{tool_name}");
                 if required.input_requests.is_empty() && !resume.url_consent {

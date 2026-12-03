@@ -15,6 +15,8 @@ use rmcp::transport::auth::{
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+#[cfg(feature = "test-probe")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "mcp-oauth")]
 use std::time::{Duration, Instant};
@@ -93,6 +95,8 @@ struct McpRuntimeInner {
     pending: Mutex<HashMap<String, PendingAuthorization>>,
     active_sessions: BTreeMap<String, Arc<AtomicUsize>>,
     lifecycle_gates: BTreeMap<String, Arc<Mutex<()>>>,
+    #[cfg(feature = "test-probe")]
+    force_session_bound_task_handles_for_test: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -242,6 +246,8 @@ impl McpRuntime {
                 pending: Mutex::new(HashMap::new()),
                 active_sessions,
                 lifecycle_gates,
+                #[cfg(feature = "test-probe")]
+                force_session_bound_task_handles_for_test: AtomicBool::new(false),
             }),
         })
     }
@@ -251,6 +257,14 @@ impl McpRuntime {
             .profiles
             .get(id)
             .ok_or_else(|| McpError::Configuration(format!("MCP server `{id}` is not registered")))
+    }
+
+    #[cfg(feature = "test-probe")]
+    /// Simulates session-bound task handles across all connections in deterministic tests.
+    pub fn force_session_bound_task_handles_for_test(&self) {
+        self.inner
+            .force_session_bound_task_handles_for_test
+            .store(true, Ordering::Release);
     }
 
     pub fn server_ids(&self) -> Vec<&str> {
@@ -663,6 +677,14 @@ impl McpRuntime {
             Err(error) => return Err(error),
         };
         session.active_sessions = Some(reservation.disarm());
+        #[cfg(feature = "test-probe")]
+        if self
+            .inner
+            .force_session_bound_task_handles_for_test
+            .load(Ordering::Acquire)
+        {
+            session.force_session_bound_task_handles_for_test();
+        }
         Ok(session)
     }
 

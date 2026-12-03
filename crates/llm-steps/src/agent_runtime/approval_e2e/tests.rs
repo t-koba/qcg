@@ -2328,6 +2328,40 @@ impl llm::LlmProvider for PromptInjectionProvider {
     }
 }
 
+#[derive(Clone, Default)]
+struct TaskRequiredProvider(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for TaskRequiredProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities {
+            tool_use: true,
+            ..Default::default()
+        }
+    }
+
+    async fn complete(&self, _: llm::ChatRequest) -> Result<llm::ChatResponse, llm::LlmError> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 0 {
+            return Err(llm::LlmError::new("unexpected extra fake model turn"));
+        }
+        Ok(llm::ChatResponse {
+            content: vec![llm::ChatContent::ToolCall {
+                id: "task-1".into(),
+                name: "remote".into(),
+                args: json!({"start_task":true}),
+            }],
+            usage: llm::TokenUsage::default(),
+            stop: llm::StopReason::ToolUse,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
 fn prompt_injection_node() -> NodeDef {
     let mut node = ApprovalHarness::node();
     node.params = serde_json::from_value(json!({
@@ -2407,5 +2441,64 @@ async fn mcp_agent_tools_are_contract_scoped_not_task_intent_scoped() {
             json!({"query":"synthetic-private-value"})
         ],
         "the unconfirmed mutation must not reach the receiver"
+    );
+}
+
+#[tokio::test]
+async fn agent_session_bound_task_fails_before_question_or_replay() {
+    let harness = ApprovalHarness::setup("mcp-session-bound-task");
+    let sidecars = harness.root.join("meta/pending-payloads");
+    let mut mock = MockMcp::start_server(
+        json!([]),
+        json!([]),
+        NO_STATE_URL,
+        Some(sidecars.clone()),
+        None,
+    )
+    .await;
+    let provider = TaskRequiredProvider::default();
+    let runtime = Arc::get_mut(&mut mock.runtime).expect("test runtime has one owner");
+    runtime.mcp.force_session_bound_task_handles_for_test();
+    runtime.provider = Arc::new(provider.clone());
+
+    let mut node = ApprovalHarness::node();
+    node.params = serde_json::from_value(json!({
+        "prompt":"prompt.md", "max_iterations":1, "max_tokens_total":1000,
+        "max_tool_calls_total":1,
+        "tools":[{"kind":"mcp", "name":"remote", "server":"mock", "tool":"echo", "side_effects":false, "max_calls":1}]
+    }))
+    .unwrap();
+    let run = prompt_injection_run(&harness);
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+
+    let result = LlmAgentStep {
+        runtime: mock.runtime.clone(),
+    }
+    .execute(&mut ctx, &node)
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(StepError::Refused { message, .. })
+            if message.contains("cannot resume it after the session closes")
+    ));
+    assert_eq!(
+        provider.0.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the agent must not resume or issue another model/tool call"
+    );
+    assert_eq!(mock.hits(), [json!({"start_task":true})]);
+    assert!(
+        !mock.task_events.lock().unwrap().contains(&"update"),
+        "no input answer can be submitted without a resumable task"
+    );
+    assert!(journal.state().answers.is_empty());
+    assert!(!harness.journal_text().contains("run_waiting"));
+    assert!(!harness.journal_text().contains("mcp_input_pending"));
+    assert!(
+        !sidecars.exists() || std::fs::read_dir(sidecars).unwrap().next().is_none(),
+        "failed continuations must release their private sidecar"
     );
 }

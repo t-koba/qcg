@@ -1632,3 +1632,73 @@ async fn direct_mcp_task_restores_form_and_updates_after_restart() {
             .contains(PRIVATE_TASK)
     );
 }
+
+#[tokio::test]
+async fn direct_mcp_session_bound_task_fails_before_asking_or_replaying() {
+    let mock = MockMcp::start().await;
+    mock.runtime.force_session_bound_task_handles_for_test();
+    let harness = Harness::new();
+    let arguments = json!({"task": true});
+    let mut vars = ValueBag::with_inputs(BTreeMap::new());
+    let journal = harness.journal();
+    let ctx = StepContext {
+        run: &harness.run,
+        journal: &journal,
+        vars: &mut vars,
+        llm: None,
+    };
+    let session = mock
+        .runtime
+        .connect(
+            "mock",
+            &mcp::McpAccess {
+                network_hosts: ["127.0.0.1".to_owned()].into(),
+                commands: Vec::new(),
+                workspace: ctx.run.workspace.as_std_path().to_owned(),
+                host_cgroup: None,
+                effects: None,
+            },
+            ctx.run.cancellation.clone(),
+        )
+        .await
+        .unwrap();
+    // The test-only runtime probe models OAuth/stdio's session-bound handles
+    // while preserving the direct step and deterministic server boundary.
+    assert!(!session.supports_task_resume_after_session_close());
+
+    let execution = execute_direct_mcp_call(
+        &session,
+        "echo",
+        arguments.clone(),
+        &ctx,
+        &harness.node,
+        3,
+        1_048_576,
+    )
+    .await;
+    session.close().await.unwrap();
+    let outcome = settle_direct_mcp(
+        &ctx,
+        &harness.node,
+        &params(None, false),
+        execution,
+        &arguments,
+        None,
+        0,
+    );
+
+    assert!(matches!(
+        outcome,
+        Err(StepError::Refused { message, .. })
+            if message.contains("cannot resume it after the session closes")
+    ));
+    assert_eq!(*mock.hits.lock().unwrap(), [arguments]);
+    assert!(mock.updates.lock().unwrap().is_empty());
+    assert!(harness.records("mcp_input_pending").is_empty());
+    assert!(harness.records("run_waiting").is_empty());
+    let sidecars = harness.root.join("meta/pending-payloads");
+    assert!(
+        !sidecars.exists() || std::fs::read_dir(sidecars).unwrap().next().is_none(),
+        "failed continuations must release their private sidecar"
+    );
+}
