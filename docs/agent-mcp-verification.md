@@ -38,7 +38,7 @@ layer below must pass independently before the feature is considered working.
 
 | Area | Required behavior | Verification |
 |---|---|---|
-| Lifecycle | Profiles choose `initialize` or `discover`; no implicit protocol fallback exists. Known public profiles are pinned to the lifecycle they actually implement. | `public_defaults_are_anonymous_and_pinned_to_exact_hosts` |
+| Lifecycle | Profiles choose `initialize` or `discover`; no implicit protocol fallback exists. Known public profiles are pinned to the lifecycle they actually implement. | `shipped_public_profiles_are_anonymous_and_pinned_to_exact_hosts` |
 | Transport | Streamable HTTP and stdio perform real initialization, listing, calls, isolation, cancellation, timeout, and close/reap behavior. A malformed successful HTTP JSON body fails immediately instead of entering asynchronous task polling. | `mcp` HTTP and stdio integration tests, including `malformed_success_json_fails_immediately_instead_of_timing_out` |
 | Endpoint transport policy | Non-loopback HTTP requires `allow_plaintext_private_http = true` on a regular `[[mcp_server]]` row, a literal RFC1918 IPv4 or bracketed IPv6 unique-local address (not a private DNS name), and no authentication, credential fields, static headers, or non-default OAuth settings. The host allowlist still applies. Stdio, OAuth, and public profiles cannot use the exception. | `plaintext_http_requires_opt_in_and_a_literal_private_ip`, `opted_in_plaintext_http_rejects_authentication_headers_and_oauth_settings`, `plaintext_http_opt_in_preserves_existing_url_and_schema_checks`, `public_profiles_require_https_and_cannot_opt_in` |
 | Resolved IP policy | Operator `deny_private_ips` is off by default. When enabled, session and OAuth HTTP reject non-global literals and failed, empty, or mixed DNS answers; the connector uses the checked answer on each permitted hop. | `http_egress::tests`, `mcp_egress_*` |
@@ -47,7 +47,7 @@ layer below must pass independently before the feature is considered working.
 | Exact binding | A contract fixes profile ID, remote tool name, and optional per-tool `destinations` narrowing; the model sees only the declared alias. | manifest validation and `McpAgentTools::prepare` |
 | Destination policy | Whole-value absolute, schemeless and protocol-relative targets are classified; ambiguous target slots refuse before static policy or decider. Operator `allowed_destinations` plus per-tool `destinations` narrowing (absent inherits, empty query-only) gate every execution, and resume reclassifies and refuses on mismatch. The sole exception is an exact remote tool name declared in the row's default-empty `non_network_tools`: its arguments skip extraction, ceiling, narrowing, decider and ambiguity checks at validation and execution. | `mcp_destination_classification`, `schemeless_destinations_obey_ceiling_and_narrowing`, `mcp_execution_checks_schemeless_policy_and_never_delegates_ambiguity`, `direct_schemeless_and_ambiguous_destinations`, `resumed_destinations_classify_schemeless_and_refuse_ambiguity`, `declared_non_network_tool_skips_extraction_but_undeclared_tools_do_not`, `direct_declared_non_network_tool_skips_extraction_but_undeclared_tools_do_not`, `non_network_tools_defaults_to_empty_when_omitted`, `non_network_tools_are_bounded_and_well_formed_on_both_transports` |
 | Destination decider | Optional per-row `destination_decider` command (plus bounded `destination_decider_timeout_seconds`) consulted only on a static miss the narrowing admits; hosts-only stdin `{v,server,tool,hosts}`, strict boolean stdout `{v,allow}`, deny on unset/fail/timeout/malformed, binary gated by `permissions.commands`, verdict journaled as `mcp_destination_decision`, resume re-invokes fresh. Unset keeps the static ceiling exactly. | `destination_decider_is_optional_and_bounded`, `decider_defers_static_miss_but_never_widens_narrowing`, `decider_verdict_allows` cases in `policy::destination_decider`, engine `decide_destination` allow/deny/timeout tests, `resumed_destinations_recompute_and_compare` |
-| Input | Model arguments are validated locally against the discovered input schema before transport. | `parallel_public_search_contract_validates_real_wire_shapes` |
+| Input | Model arguments are validated locally against the discovered input schema before transport. | `mcp_schema_validation_supports_internal_references_and_composition` (local schema fixture) |
 | Complete result | `content` must be an array. `isError` must be boolean when present. A successful typed result requires valid `structuredContent`; a typed tool error remains recoverable without it. | `mcp_result_requires_structured_content_only_for_successful_typed_results` |
 | Direct CLI URL consent | A live terminal shows the full URL, host, requesting server/tool, and message without opening the URL. Only a live choice resumes the original tool call. Piped input, `--yes`, `--json`, and pre-provisioned URL answers cannot consent. Decline and cancel are protocol choices; Ctrl+C settles the run without submitting an answer. URLs remain private to the prompt and pending sidecar, not stdout, diagnostics, or the journal. | `terminal_url_choice_continues_the_original_call`, `noninteractive_run_refuses_url_consent_without_exposing_it` (Linux PTY and loopback MCP fixture) |
 | Tasks and input-required | Task polling, cancellation, form and URL elicitation, and durable resume are bounded. The modern Discover lifecycle advertises both elicitation modes; URL rounds require explicit consent. Task handles stay in memory: a polled task that asks for input fails explicitly, and a restart re-issues the call with a fresh task. Unsupported request methods and modes fail. | `modern_mrtr_is_exposed_for_durable_hitl_and_can_resume`, `streamable_http_task_input_required_fails_at_hitl_boundary`, `streamable_http_task_poll_restarts_with_a_fresh_task`, MCP input-required tests |
@@ -56,15 +56,36 @@ layer below must pass independently before the feature is considered working.
 
 ## Public Exa and Parallel profiles
 
-The `exa-public` and `parallel-public` profiles are anonymous shipped
-configuration defaults, but a generator must still declare exact tools and
-network hosts. What is verified
-offline is everything that does not depend on the remote service being up: the
-pinned profile identity, transport and host allowlist, discovery bounds, schema
-sanitization, argument validation against the discovered input schema, result
-validation, credential reflection, and task/input-required handling. The real
-services are anonymous by contract (`McpAuth::None`, no credential env), so
-nothing in the local suite can pass while the profile silently requires a secret.
+The local tests verify the shipped anonymous profiles and exact host allowlists,
+manifest bindings, and qcg's discovery, schema, and result handling using local
+fixtures. They do not verify the live providers' availability or wire contracts.
+
+From the repository root, opt in to the live check:
+
+```sh
+# POSIX shell
+QCG_LIVE_MCP_SMOKE=1 cargo test -p mcp --test live_public -- --ignored --nocapture
+
+# PowerShell
+$env:QCG_LIVE_MCP_SMOKE = "1"; cargo test -p mcp --test live_public -- --ignored --nocapture
+```
+
+The ignored test fails before connecting if the opt-in is missing; ordinary CI
+runs only offline tests. The live check uses the shipped qcg MCP profiles, with
+no provider credentials or local registry overrides, and the built-in
+`research_both` bindings. For each provider it checks the discovered tools and
+input schemas, then makes one read-only search and one fetch of
+`https://example.com/`, never a URL from the search results. Parallel's first
+search omits `session_id`; the fetch reuses the provider-issued `session_id`
+from that search result. Each provider has a 60-second deadline, a 256 KiB
+response cap, and a two-page discovery limit.
+
+The smoke check reports `UNAVAILABLE` when connection or transport does not
+complete, `PROVIDER ERROR` when a reachable tool reports its own error, and
+`CONTRACT MISMATCH` for missing tools or unexpected schemas, sessions, or
+successful result shapes. Every category fails the test; none counts as a
+passing contract check. Diagnostics do not print provider payloads, fetched
+content, session IDs, or raw errors.
 
 ## Observability and demo UX
 

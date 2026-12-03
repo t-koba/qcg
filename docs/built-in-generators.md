@@ -33,9 +33,27 @@ configuration; their embedded defaults need no registry file or API key and
 expose only exact read-only search/fetch bindings with per-tool and agent-wide
 call limits. A registry can tune or disable them under `[public_mcp_server.<id>]`.
 Their network permissions are pinned to `mcp.exa.ai` and `mcp.parallel.ai`.
-Search results remain untrusted model context. The
+On `mcp.parallel.ai`, the first `web_search` omits `session_id`; any
+`web_fetch` continuation must use the provider-issued `session_id` from the
+successful search result. Search results remain untrusted model context. The
 `tinyfish` OAuth profile and credentialed REST `[[search_provider]]` profiles
 remain explicit alternatives rather than the no-setup default.
+
+Local fixtures verify the generator bindings without contacting the providers.
+To check the live contracts from the repository root, explicitly opt in:
+
+```sh
+# POSIX shell
+QCG_LIVE_MCP_SMOKE=1 cargo test -p mcp --test live_public -- --ignored --nocapture
+
+# PowerShell
+$env:QCG_LIVE_MCP_SMOKE = "1"; cargo test -p mcp --test live_public -- --ignored --nocapture
+```
+
+The ignored check needs network access but no provider credentials. It uses the
+shipped profiles for one search and one fetch of `https://example.com/` per
+provider (60 seconds per provider, 256 KiB per response, two discovery pages).
+Network errors, provider call failures, and contract mismatches fail the check.
 
 Generated contracts fix MCP `server` and `tool` names; transport, runtime
 schema, authentication, and credentials remain in the external provider
