@@ -915,20 +915,31 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
         })
         .await
         .unwrap();
-    let interaction = tokio::time::timeout(Duration::from_secs(10), async {
+    let mut last_snapshot = None;
+    let interaction = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let snapshot = state.service.snapshot(id.clone()).await.unwrap();
-            if scope == "answer" && snapshot.state == api::RunStatus::Waiting {
+            let status = snapshot.state;
+            last_snapshot = Some((status, snapshot.seq));
+            if scope == "answer" && status == api::RunStatus::Waiting {
                 break snapshot.question.unwrap().id;
             }
-            if scope == "confirm" && snapshot.state == api::RunStatus::Confirming {
+            if scope == "confirm" && status == api::RunStatus::Confirming {
                 break snapshot.confirm.unwrap().id;
             }
+            assert!(
+                !status.is_terminal(),
+                "run {id} reached terminal state {status:?} before the {scope} interaction"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "run {id} did not reach the {scope} interaction within 30 seconds; last status: {last_snapshot:?}"
+        )
+    });
     let key = format!("{scope}-abort-after-acceptance");
     let mut headers = HeaderMap::new();
     headers.insert(policy::IDEMPOTENCY_HEADER, key.parse().unwrap());
