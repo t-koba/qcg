@@ -129,8 +129,13 @@ struct Cache {
     facts: RunFacts,
     order: BTreeSet<RunKey>,
     // Only built with a complete shared census; exclusive pages never use it.
+    // Dropped alone when only the combined charge exceeds the budget so the
+    // complete global order stays warm.
     order_by_generator: Option<BTreeMap<String, BTreeSet<RunKey>>>,
+    /// Base global index charge (`facts` + `order`).
     index_bytes: usize,
+    /// Secondary per-generator order charge, included in budget accounting.
+    gen_index_bytes: usize,
     complete: Option<IndexScope>,
     disabled: bool,
     writers: usize,
@@ -143,6 +148,16 @@ impl Cache {
         self.order.clear();
         self.order_by_generator = None;
         self.index_bytes = 0;
+        self.gen_index_bytes = 0;
+    }
+
+    fn clear_generator_order(&mut self) {
+        self.order_by_generator = None;
+        self.gen_index_bytes = 0;
+    }
+
+    fn total_index_bytes(&self) -> usize {
+        self.index_bytes.saturating_add(self.gen_index_bytes)
     }
 
     fn ordered_keys<'a>(
@@ -257,7 +272,12 @@ impl ReadStore {
     #[cfg(test)]
     pub fn retained_bytes(&self) -> usize {
         let cache = self.lock();
-        cache.bytes + cache.index_bytes
+        cache.bytes.saturating_add(cache.total_index_bytes())
+    }
+
+    #[cfg(test)]
+    pub fn has_generator_order(&self) -> bool {
+        self.lock().order_by_generator.is_some()
     }
     pub fn index_revision(&self) -> u64 {
         self.lock().revision
@@ -313,25 +333,67 @@ impl ReadStore {
         if !cache.index_is_current(scope, revision) {
             return None;
         }
-        let order = if let Some(generator) = &page.generator_id {
-            let Some(order) = cache.order_by_generator.as_ref()?.get(generator) else {
-                *cursor = None;
-                return Some(Vec::new());
-            };
-            order
-        } else {
-            &cache.order
-        };
-        let candidates: Vec<_> = Cache::ordered_keys(order, cursor.as_ref(), page.descending)
-            .take(count)
-            .map(|key| {
-                let generator = page
-                    .generator_id
-                    .as_ref()
-                    .unwrap_or_else(|| &cache.facts[&key.1].1);
-                (key.clone(), generator.clone())
-            })
-            .collect();
+        if let Some(want) = &page.generator_id {
+            if let Some(by_generator) = cache.order_by_generator.as_ref() {
+                let Some(order) = by_generator.get(want) else {
+                    *cursor = None;
+                    return Some(Vec::new());
+                };
+                let candidates: Vec<_> =
+                    Cache::ordered_keys(order, cursor.as_ref(), page.descending)
+                        .take(count)
+                        .map(|key| (key.clone(), want.clone()))
+                        .collect();
+                #[cfg(test)]
+                self.filtered_keys_scanned.fetch_add(
+                    candidates.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                *cursor = candidates
+                    .last()
+                    .filter(|_| candidates.len() == count)
+                    .map(|(key, _)| key.clone());
+                return Some(candidates);
+            }
+            // The secondary order was dropped to keep the complete global
+            // index within budget: scan and filter the global order instead
+            // of re-censusing the directory.
+            #[cfg(test)]
+            let mut examined = 0usize;
+            let mut next = None;
+            let mut candidates = Vec::new();
+            for (index, key) in
+                Cache::ordered_keys(&cache.order, cursor.as_ref(), page.descending).enumerate()
+            {
+                if index >= count {
+                    break;
+                }
+                #[cfg(test)]
+                {
+                    examined = index + 1;
+                }
+                if index + 1 == count {
+                    next = Some(key.clone());
+                }
+                let generator = &cache.facts[&key.1].1;
+                if generator == want {
+                    candidates.push((key.clone(), generator.clone()));
+                }
+            }
+            #[cfg(test)]
+            self.filtered_keys_scanned
+                .fetch_add(examined as u64, std::sync::atomic::Ordering::Relaxed);
+            *cursor = next;
+            return Some(candidates);
+        }
+        let candidates: Vec<_> =
+            Cache::ordered_keys(&cache.order, cursor.as_ref(), page.descending)
+                .take(count)
+                .map(|key| {
+                    let generator = &cache.facts[&key.1].1;
+                    (key.clone(), generator.clone())
+                })
+                .collect();
         #[cfg(test)]
         self.filtered_keys_scanned.fetch_add(
             candidates.len() as u64,
@@ -346,61 +408,82 @@ impl ReadStore {
     fn retain_fact(&self, cache: &mut Cache, name: String, fact: (String, String)) -> bool {
         let tracks_generators = cache.order_by_generator.is_some();
         if let Some((old_name, (started, generator))) = cache.facts.remove_entry(&name) {
-            cache.index_bytes -=
-                Self::fact_bytes(&old_name, &started, &generator, tracks_generators);
+            cache.index_bytes = cache
+                .index_bytes
+                .saturating_sub(Self::base_bytes(&old_name, &started, &generator));
+            if tracks_generators {
+                cache.gen_index_bytes = cache
+                    .gen_index_bytes
+                    .saturating_sub(Self::gen_bytes(&old_name, &started, &generator));
+            }
             let key = (started, old_name);
             cache.order.remove(&key);
-            if let Some(order) = &mut cache.order_by_generator {
-                let keys = order.get_mut(&generator).unwrap();
+            if let Some(order) = &mut cache.order_by_generator
+                && let Some(keys) = order.get_mut(&generator)
+            {
                 keys.remove(&key);
                 if keys.is_empty() {
                     order.remove(&generator);
                 }
             }
         }
-        let bytes = Self::fact_bytes(&name, &fact.0, &fact.1, tracks_generators);
-        if cache.index_bytes.saturating_add(bytes) > self.max_bytes {
+        let base = Self::base_bytes(&name, &fact.0, &fact.1);
+        // The base global index must fit on its own; only then is the global
+        // order worth keeping. Clearing both indexes stays reserved for this
+        // case and for explicit invalidation.
+        if cache.index_bytes.saturating_add(base) > self.max_bytes {
             cache.clear_index();
             return false;
         }
+        if tracks_generators {
+            let secondary = Self::gen_bytes(&name, &fact.0, &fact.1);
+            if cache
+                .bytes
+                .saturating_add(cache.total_index_bytes())
+                .saturating_add(base)
+                .saturating_add(secondary)
+                > self.max_bytes
+            {
+                // Only the combined charge overflows: drop the secondary
+                // order and keep the complete global facts/order warm.
+                cache.clear_generator_order();
+            }
+        }
+        let tracks_generators = cache.order_by_generator.is_some();
+        let bytes = base.saturating_add(if tracks_generators {
+            Self::gen_bytes(&name, &fact.0, &fact.1)
+        } else {
+            0
+        });
         while cache
             .bytes
-            .saturating_add(cache.index_bytes)
+            .saturating_add(cache.total_index_bytes())
             .saturating_add(bytes)
             > self.max_bytes
         {
             let ((_, oldest), _) = cache.recency.pop_first().unwrap();
             cache.remove(&oldest);
         }
-        cache.index_bytes += bytes;
+        cache.index_bytes = cache.index_bytes.saturating_add(base);
         let key = (fact.0.clone(), name.clone());
         if let Some(order) = &mut cache.order_by_generator {
+            let secondary = Self::gen_bytes(&name, &fact.0, &fact.1);
             order.entry(fact.1.clone()).or_default().insert(key.clone());
+            cache.gen_index_bytes = cache.gen_index_bytes.saturating_add(secondary);
         }
         cache.order.insert(key);
         cache.facts.insert(name, fact);
         true
     }
-    fn fact_bytes(
-        name: &String,
-        started: &String,
-        generator: &String,
-        tracks_generators: bool,
-    ) -> usize {
-        // Include cloned strings and a conservative allowance for tree nodes,
-        // including sparsely occupied roots and allocation overhead. Charge
-        // each generator key for a full bucket even when it shares one.
+    fn base_bytes(name: &String, started: &String, generator: &String) -> usize {
+        // Cloned strings plus a conservative allowance for both tree nodes,
+        // including sparsely occupied roots and allocation overhead.
         let key_bytes = name.len() + started.len();
-        name.capacity()
-            + started.capacity()
-            + generator.capacity()
-            + key_bytes
-            + 2048
-            + if tracks_generators {
-                generator.len() + key_bytes + 2048
-            } else {
-                0
-            }
+        name.capacity() + started.capacity() + generator.capacity() + key_bytes + 2048
+    }
+    fn gen_bytes(name: &str, started: &str, generator: &str) -> usize {
+        // Charge each generator key for a full bucket even when it shares one.
+        name.len() + started.len() + generator.len() + 2048
     }
     pub fn rebuild_index(&self, facts: RunFacts, revision: u64, complete: Option<IndexScope>) {
         let Ok(mut cache) = self.entries.try_lock() else {
@@ -643,7 +726,7 @@ impl ReadStore {
                 && ((!list && entries.full_count >= self.max_entries)
                     || entries
                         .bytes
-                        .saturating_add(entries.index_bytes)
+                        .saturating_add(entries.total_index_bytes())
                         .saturating_add(bytes)
                         > self.max_bytes)
             {
@@ -652,7 +735,7 @@ impl ReadStore {
             }
             if entries
                 .bytes
-                .saturating_add(entries.index_bytes)
+                .saturating_add(entries.total_index_bytes())
                 .saturating_add(bytes)
                 > self.max_bytes
             {

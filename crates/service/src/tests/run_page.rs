@@ -757,42 +757,128 @@ async fn index_budget_exhaustion_uses_the_capped_census_without_losing_rows() {
             Some("success"),
         );
     }
-    // The shared budget fits the global index alone but not both orders.
-    for (mode, budget) in [
-        (RunStoreMode::Exclusive, 4096),
-        (RunStoreMode::SharedFilesystem, 16 * 1024),
-    ] {
-        let service = LocalService::with_generator_roots_policy_and_store_mode(
-            vec![],
-            root.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            policy::DEFAULT_MAX_TRACKED_RUNS,
-            mode,
-            ServiceDeploymentPolicy {
-                read_cache_max_bytes: budget,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let store = &service.inner.read_store;
-        let query = || RunPage {
-            generator_id: (mode == RunStoreMode::SharedFilesystem).then(|| "demo".into()),
-            ..page(10)
-        };
-        for _ in 0..2 {
-            let before = store.enumerated.load(Ordering::Relaxed);
-            assert_eq!(ids(&service, query()).await.len(), 6);
-            assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
-            assert!(store.retained_bytes() <= budget);
-        }
-        // Cache/index exhaustion does not turn the scan cap into a partial result.
-        let list = match mode {
-            RunStoreMode::Exclusive => crate::summaries::indexed_items_page,
-            RunStoreMode::SharedFilesystem => crate::summaries::shared_items_page,
-        };
-        assert!(list(&root, 2, store, &query()).is_err());
+    // True base-index exhaustion stays fail-closed: the global order itself
+    // cannot fit, so every page re-censuses and a tight scan cap errors.
+    let service = LocalService::with_generator_roots_policy_and_store_mode(
+        vec![],
+        root.clone(),
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        policy::DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::Exclusive,
+        ServiceDeploymentPolicy {
+            read_cache_max_bytes: 4096,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = &service.inner.read_store;
+    for _ in 0..2 {
+        let before = store.enumerated.load(Ordering::Relaxed);
+        assert_eq!(ids(&service, page(10)).await.len(), 6);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
+        assert!(store.retained_bytes() <= 4096);
     }
+    // Cache/index exhaustion does not turn the scan cap into a partial result.
+    assert!(crate::summaries::indexed_items_page(&root, 2, store, &page(1)).is_err());
+}
+
+#[tokio::test]
+async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
+    let root = temp_run_dir("page-index-secondary-budget");
+    let _guard = TempGuard(root.clone());
+    for index in 0..6 {
+        write_run(
+            &root,
+            &format!("r{index}"),
+            "2026-01-01T00:00:00Z",
+            "demo",
+            Some("success"),
+        );
+    }
+    // The shared budget fits the global index alone but not both orders: the
+    // secondary generator order is dropped while the complete global
+    // facts/order stay warm.
+    let service = LocalService::with_generator_roots_policy_and_store_mode(
+        vec![],
+        root.clone(),
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        policy::DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::SharedFilesystem,
+        ServiceDeploymentPolicy {
+            read_cache_max_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = &service.inner.read_store;
+    let before = store.enumerated.load(Ordering::Relaxed);
+    assert_eq!(ids(&service, page(10)).await.len(), 6);
+    assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
+    assert!(store.retained_bytes() <= 16 * 1024);
+    assert!(
+        !store.has_generator_order(),
+        "combined overflow must drop only the secondary order"
+    );
+    // After one census, unfiltered/state/since pages reuse the global order
+    // without further enumeration, and generator-filtered results stay
+    // correct by scanning the warm global order.
+    let since = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let queries = [
+        page(10),
+        RunPage {
+            state: Some(RunStatus::Succeeded),
+            ..page(10)
+        },
+        RunPage {
+            since: Some(since),
+            ..page(10)
+        },
+        RunPage {
+            generator_id: Some("demo".into()),
+            ..page(10)
+        },
+        RunPage {
+            generator_id: Some("absent".into()),
+            ..page(10)
+        },
+    ];
+    for query in queries {
+        let generator_filtered = query.generator_id.is_some();
+        let before_keys = store.filtered_keys_scanned.load(Ordering::Relaxed);
+        let want = if query.generator_id.as_deref() == Some("absent") {
+            0
+        } else {
+            6
+        };
+        let before = store.enumerated.load(Ordering::Relaxed);
+        let items = service.list_run_page(query).await.unwrap().items;
+        assert_eq!(items.len(), want);
+        if want == 6 {
+            assert!(
+                items.iter().all(|item| item.generator_id == "demo"),
+                "fallback scan must return the correct generator rows"
+            );
+        }
+        assert_eq!(
+            store.enumerated.load(Ordering::Relaxed) - before,
+            0,
+            "warm global order must not re-enumerate the directory"
+        );
+        if generator_filtered {
+            assert_eq!(
+                store.filtered_keys_scanned.load(Ordering::Relaxed) - before_keys,
+                6,
+                "without a secondary order, generator filters scan the global keys"
+            );
+        }
+        assert!(store.retained_bytes() <= 16 * 1024);
+    }
+    // A tighter scan cap remains fail-closed: the retained scope pins its
+    // own cap, so a smaller cap must re-enumerate and error rather than
+    // return a partial page.
+    assert!(crate::summaries::shared_items_page(&root, 2, store, &page(10)).is_err());
 }
 
 #[tokio::test]

@@ -145,12 +145,16 @@ requires 10,000 `list_item` validations per page; skipping those validations
 would weaken freshness. No warm query enumerated directory entries in either
 sample.
 
-The generator order is included in the shared index's conservative byte
-accounting. Invalidation or index-budget exhaustion clears it with the global
-index; the page then uses the capped census path and never returns a partial
-result. The index is in memory only: after restart, a bounded census rebuilds
-the ordering facts. Existing run-page regressions cover fail-closed scan-limit
-behavior.
+The secondary generator order is included in the shared index's
+conservative byte accounting alongside the base global charge. Invalidation
+or base-index exhaustion clears both indexes; when only the combined charge
+exceeds the budget, the secondary order alone is dropped and the complete
+global facts/order stay warm. Generator-filtered pages then scan and filter
+the warm global order, while the fast per-generator order is used when it
+fits. A page that cannot retain even the base index uses the capped census
+path and never returns a partial result. The index is in memory only: after
+restart, a bounded census rebuilds the ordering facts. Existing run-page
+regressions cover fail-closed scan-limit behavior.
 
 The recorded environment and bounds identify the debug
 binary, host, versions, retention configuration and counter definitions.
