@@ -159,7 +159,9 @@ rm -f "$_qcg_test_time_artifact"
 
 node --test scripts/product.test.mjs scripts/release-workflow.test.mjs scripts/capabilities.test.mjs scripts/spdx.test.mjs scripts/verify-checksum.test.mjs scripts/check-core-timing-budget.test.mjs scripts/benchmark-http.test.mjs
 cargo fmt --all -- --check
-bash scripts/check-generated-docs.sh
+if [ "${QCG_CHECK_GENERATED_DOCS:-true}" != false ]; then
+  bash scripts/check-generated-docs.sh
+fi
 bash scripts/check-capability-matrix.sh
 bash scripts/check-sdk.sh
 bash scripts/check-sdk-behavior.sh

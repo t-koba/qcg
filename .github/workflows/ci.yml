@@ -66,6 +66,9 @@ jobs:
 
       - name: Shared core verification
         shell: bash
+        env:
+          # Generated docs are deterministic and platform-independent; check them once.
+          QCG_CHECK_GENERATED_DOCS: ${{ matrix.os == 'ubuntu-latest' }}
         run: bash scripts/check-core.sh
 
       - name: Install pinned wasm-bindgen CLI

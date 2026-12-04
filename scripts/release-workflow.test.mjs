@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createRequire } from "node:module";
@@ -101,6 +102,50 @@ test("called CI retains required jobs and Rust platforms", () => {
   assert.ok(Array.isArray(platforms), "Rust OS matrix must be an array");
   for (const os of ["ubuntu-latest", "macos-latest", "windows-latest"]) {
     assert.ok(platforms.includes(os), `Rust OS matrix must retain ${os}`);
+  }
+});
+
+test("Rust CI gates only generated-docs verification to Linux", () => {
+  const { jobs } = load(ci);
+  const core = jobs.rust.steps.find((step) => step.run === "bash scripts/check-core.sh");
+  assert.ok(core, "Rust CI must run shared core verification");
+  assert.equal(core.if, undefined);
+  assert.equal(
+    core.env?.QCG_CHECK_GENERATED_DOCS,
+    "${{ matrix.os == 'ubuntu-latest' }}",
+  );
+});
+
+test("core verification checks generated docs unless explicitly disabled", () => {
+  // Run the actual entry point without compiling Rust or running other checks.
+  const stubbedCore = `
+node() { :; }
+cargo() { :; }
+env() { :; }
+python3() { :; }
+rm() { :; }
+bash() {
+  if [[ "$1" == scripts/check-generated-docs.sh ]]; then
+    printf '%s\\n' "$1"
+  fi
+}
+export -f node cargo env python3 rm bash
+command bash scripts/check-core.sh`;
+  for (const value of [undefined, "", "true", "False", "false"]) {
+    const result = spawnSync("bash", ["-c", stubbedCore], {
+      cwd: new URL("../", import.meta.url),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        QCG_CHECK_GENERATED_DOCS: value,
+        RUNNER_OS: "",
+        GITHUB_STEP_SUMMARY: "",
+      },
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    const calls = result.stdout.split(/\r?\n/)
+      .filter((line) => line === "scripts/check-generated-docs.sh");
+    assert.equal(calls.length, value === "false" ? 0 : 1, `gate value: ${JSON.stringify(value)}`);
   }
 });
 
