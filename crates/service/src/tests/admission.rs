@@ -557,19 +557,16 @@ async fn direct_run_membership_wait_does_not_block_runtime_timers() {
     let (released_tx, released_rx) = tokio::sync::oneshot::channel();
     let releaser = std::thread::spawn(move || {
         let progressed = tick_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok();
         drop(membership_lease);
         let _ = released_tx.send(progressed);
     });
 
-    let timer = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        let _ = tick_tx.send(());
-    });
-    tokio::task::yield_now().await;
+    let available_permits = service.inner.read_store.permits.available_permits();
+    assert!(available_permits > 0, "blocking work should have capacity");
     let cancellation = CancellationToken::new();
-    cancellation.cancel();
+    let run_cancellation = cancellation.clone();
     let run_service = service.clone();
     let run = tokio::spawn(async move {
         run_service
@@ -582,19 +579,51 @@ async fn direct_run_membership_wait_does_not_block_runtime_timers() {
                 interactive: false,
                 json_events: false,
                 llm_seed_override: None,
-                cancellation,
+                cancellation: run_cancellation,
             })
             .await
     });
-    tokio::task::yield_now().await;
+
+    // The direct call owns admission and has submitted its first blocking
+    // closure while the membership lease keeps the run directory absent.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let admission = crate::run_dirs::try_lock_run_admission(&run_dir)
+                .expect("admission probe should succeed");
+            let waiting_with_admission = admission.is_none();
+            drop(admission);
+            if waiting_with_admission
+                && service.inner.read_store.permits.available_permits() < available_permits
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("direct run should reach blocking execution-lock acquisition");
+    assert!(
+        !run_dir.exists(),
+        "membership lease must still fence creation"
+    );
+    cancellation.cancel();
+
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tick_tx.send(());
+    });
     let progressed = tokio::time::timeout(std::time::Duration::from_secs(5), released_rx)
         .await
         .expect("membership lease releaser should complete")
         .expect("membership lease status should be reported");
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), run)
         .await
         .expect("direct run should complete")
         .expect("direct run task should not panic");
+    assert!(
+        result.is_err(),
+        "direct run canceled during lock wait must return an error"
+    );
     timer.await.expect("timer task should not panic");
     releaser
         .join()
@@ -603,9 +632,26 @@ async fn direct_run_membership_wait_does_not_block_runtime_timers() {
         progressed,
         "runtime timer must run while membership is held"
     );
-    let _execution = crate::run_dirs::try_lock_run_execution(&run_dir)
-        .expect("direct execution lock should be probeable")
-        .expect("direct run should release its execution lock");
+    let events = crate::summaries::read_events_with_audit(&run_dir)
+        .expect("canceled direct run should retain its journal");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.get("t").and_then(Value::as_str) == Some("run_queued")),
+        "the canceled invocation must reach durable admission"
+    );
+    let canceled: Vec<_> = events
+        .iter()
+        .filter(|event| event["t"] == "run_canceled")
+        .collect();
+    assert_eq!(canceled.len(), 1, "cancellation must settle once");
+    assert_eq!(canceled[0]["reason"]["code"], "canceled");
+    let _execution = crate::run_dirs::try_lock_existing_run_execution(&run_dir)
+        .expect("existing execution metadata should be probeable")
+        .expect("canceled direct run should release its execution lock");
+    let _admission = crate::run_dirs::try_lock_run_admission(&run_dir)
+        .expect("admission should be probeable after cancellation")
+        .expect("canceled direct run should release admission");
 }
 
 #[cfg(unix)]
@@ -615,6 +661,7 @@ async fn direct_runs_reject_the_same_active_output_directory() {
     let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let output = root.join("output");
+    let run_dir = direct_run_meta_dir(&output).parent().unwrap().to_owned();
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
     std::fs::write(
             generator.join(contract::MANIFEST_FILE),
@@ -630,7 +677,7 @@ fs_write = []
 network = []
 side_effects_scope = "invocation"
 side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 1"], purpose = "direct output lock test", isolation = "trusted_host" }]
+commands = [{ bin = "sh", args = ["-c", "sleep 2"], purpose = "direct output lock test", isolation = "trusted_host" }]
 
 
 [permissions.containers]
@@ -640,7 +687,7 @@ id = "sleep"
 type = "command"
 
 [flow.params]
-command = ["sh", "-c", "sleep 1"]"#,
+command = ["sh", "-c", "sleep 2"]"#,
         )
         .expect("generator manifest should be written");
     let service = test_service(vec![root.clone()], root.join("runs"));
@@ -684,6 +731,12 @@ command = ["sh", "-c", "sleep 1"]"#,
     })
     .await
     .expect("the direct owner should create its journal");
+    assert!(
+        crate::run_dirs::try_lock_existing_run_execution(&run_dir)
+            .expect("live execution metadata should be probeable")
+            .is_none(),
+        "first direct run should own the execution lock"
+    );
     let delete_error = service
         .delete_run(&direct_run_id(&output))
         .await
@@ -694,10 +747,28 @@ command = ["sh", "-c", "sleep 1"]"#,
         .await
         .expect_err("a second direct run must not share an active output directory");
     assert!(error.to_string().contains("already active"));
+    let conflict_admission = crate::run_dirs::try_lock_run_admission(&run_dir)
+        .expect("admission after conflict should be probeable")
+        .expect("conflicting direct run should release admission");
+    assert!(
+        crate::run_dirs::try_lock_existing_run_execution(&run_dir)
+            .expect("live execution metadata should remain probeable")
+            .is_none(),
+        "the first run must retain exclusive execution ownership after conflict"
+    );
+    drop(conflict_admission);
     first
         .await
         .expect("first direct run task should not panic")
         .expect("first direct run should succeed");
+    let _execution = crate::run_dirs::try_lock_existing_run_execution(&run_dir)
+        .expect("completed execution metadata should be probeable")
+        .expect("completed direct run should release its execution lock");
+    let _admission = crate::run_dirs::try_lock_run_admission(&run_dir)
+        .expect("admission should remain probeable after completion")
+        .expect("completed direct run should release admission");
+    drop(_execution);
+    drop(_admission);
     drop(service);
     let _ = std::fs::remove_dir_all(&root);
 }
