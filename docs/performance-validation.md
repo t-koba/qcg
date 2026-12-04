@@ -108,25 +108,49 @@ a claim about cold-start improvement, write contention, or network storage
 latency. The warm path still checks the journal and invalidation sidecar for
 the page row and its lookahead.
 
-### Shared filtered-page warm samples
+### Shared filtered-page work
 
-The same 10,000-run fixture measures 21 warm `limit=1` queries per filter after
-one cold page. Both implementations reused generation-checked membership. The
-before sample cloned and sorted the cached facts; the after sample walked the
-ordered index in bounded batches. Command records in the same Linux sandbox
-and unoptimized test profile: `d8c4eeabe21f4a108ecd5d7aa97c8a76` (before) and
-`eef4841f3cca4411b6d02d84d26717f5` (after).
+The ignored `shared_limit_one_measurement` test measures 21 warm `limit=1`
+queries after a cold page on 10,000 two-event terminal journals. All runs share
+a start time; the first 9,999 use generator `demo` and succeed, while the tail
+run uses generator `rare` and fails. The test records ordered-index keys
+visited and fresh `list_item` validation calls for sparse filters; these are
+application counters, not physical journal-byte counts. The baseline had a
+single global ordered index; the final implementation adds a generator order
+only to a complete shared membership index. Both samples used the same Linux
+sandbox image and Rust's unoptimized test profile, with no OS page-cache reset;
+fixture and service setup are outside the timers. One baseline cohort and one
+final cohort are not general latency guarantees. Command records: baseline
+`99af9fe0f1994b5a9c0cce9cbea8e23a` (check job
+`4d241c77124d120d2b7bc6f2f7f57a52c603b7ecaecda14f408e02b6445a5c9c`, source digest
+`83a9979b39b138b8122dc4263e8111590826990b864499d911500cdce32cc8a3`) and final
+`e272938cb2714a94aa66942968298a35` (check job
+`e79c3a20074ff0b4382b674257e344a31f05e4017dab0f08503b12b27dc3efaa`, source digest
+`1054159ead4f2e086d63134076778f5fa2378c43c8379046f1855d095f9d1641`).
 
-| Filter | Before p50 / p95 (ms) | After p50 / p95 (ms) |
-| --- | ---: | ---: |
-| `state` | 12.571 / 13.930 | 0.229 / 0.262 |
-| `generator_id` | 11.368 / 13.750 | 0.226 / 0.256 |
-| `since` | 9.800 / 10.796 | 0.232 / 0.250 |
+| Sparse filter (one match at tail) | Before p50 / p95 (ms) | After p50 / p95 (ms) | Ordered keys scanned across 21 pages (before → after) | `list_item` validations (before → after) |
+| --- | ---: | ---: | ---: | ---: |
+| `state=Failed` | 696.190 / 780.609 | 692.529 / 749.166 | 210,000 → 210,000 | 210,000 → 210,000 |
+| `generator_id=rare` | 9.344 / 9.886 | 0.214 / 0.312 | 210,000 → 21 | 21 → 21 |
 
-No warm query enumerated directory entries in either sample. These local
-measurements cover queries whose first two candidates match. Sparse filters
-can scan more index keys, and a state filter freshly reads each candidate it
-needs to check, including the lookahead.
+The sparse generator result supports the small secondary order: it removes scans
+of known nonmatches while still freshly validating every matching row. Dense
+filters whose first two candidates matched stayed in the sub-millisecond range
+(state `Succeeded`: 0.229/0.273 ms before and 0.304/0.512 ms after;
+`generator_id=demo`: 0.219/0.276 and 0.226/0.317 ms; `since`: 0.251/0.290 and
+0.236/0.255 ms). These are single-cohort samples, not evidence of a consistent
+dense-query speedup or regression. State remains the limiting case: its value
+is obtained from each freshly validated row, so the one failed tail match still
+requires 10,000 `list_item` validations per page; skipping those validations
+would weaken freshness. No warm query enumerated directory entries in either
+sample.
+
+The generator order is included in the shared index's conservative byte
+accounting. Invalidation or index-budget exhaustion clears it with the global
+index; the page then uses the capped census path and never returns a partial
+result. The index is in memory only: after restart, a bounded census rebuilds
+the ordering facts. Existing run-page regressions cover fail-closed scan-limit
+behavior.
 
 The recorded environment and bounds identify the debug
 binary, host, versions, retention configuration and counter definitions.
@@ -146,15 +170,6 @@ across twenty refreshes. This allows request traffic while rejecting repeated
 reads of the 1 MiB target journal. Compact list projections share the cache
 budget with full views; the snapshot/SSE matrix keeps its explicit 256 MiB
 full-view budget. Cache eviction still requires a cold reconstruction.
-
-A list request reads the runs directory by name only and keeps each run's
-ordering facts (`started_at`, `generator_id`) in memory. Warm, its journal
-and sidecar work (open, revision check, sidecar read) is proportional to the
-rows it examines, not to run history; the remaining per-request cost is the
-directory read and in-memory ordering, O(number of runs) in names without file
-access. After a restart the facts are empty, so the first listing reads each
-journal once (O(number of runs)); later listings are bounded as above. Nothing
-is persisted to avoid that first pass.
 
 ## Run-bundle streaming
 

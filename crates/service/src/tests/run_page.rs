@@ -381,7 +381,11 @@ async fn peer_service_list_observes_membership_and_state_changes() {
     let owner = make_service();
     let peer = make_service();
     let scanned = || peer.inner.read_store.enumerated.load(Ordering::Relaxed);
-    assert!(ids(&peer, page(10)).await.is_empty());
+    let filtered = || RunPage {
+        generator_id: Some("ask-user".into()),
+        ..page(10)
+    };
+    assert!(ids(&peer, filtered()).await.is_empty());
 
     let id = owner
         .start_run(api::StartRun {
@@ -391,7 +395,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
         .await
         .unwrap();
     wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
-    let listed = peer.list_run_page(page(10)).await.unwrap().items;
+    let listed = peer.list_run_page(filtered()).await.unwrap().items;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].run_id, id);
     assert_eq!(listed[0].state, RunStatus::Waiting);
@@ -414,7 +418,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
         .await
         .unwrap();
     wait_for_terminal_snapshot(&owner, &id).await;
-    let listed = peer.list_run_page(page(10)).await.unwrap().items;
+    let listed = peer.list_run_page(filtered()).await.unwrap().items;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, RunStatus::Succeeded);
     assert_eq!(scanned(), 1); // State-only appends refresh rows without a census.
@@ -430,12 +434,18 @@ async fn peer_service_list_observes_membership_and_state_changes() {
         )
         .await
         .unwrap();
-    let listed = ids(&peer, page(10)).await;
+    let listed = ids(&peer, filtered()).await;
     assert!(listed.len() == 2 && listed.contains(&id) && listed.contains(&child));
     assert_eq!(scanned(), 3);
 
     owner.delete_run(&id).await.unwrap();
-    assert_eq!(ids(&peer, page(10)).await, std::slice::from_ref(&child));
+    assert_eq!(ids(&peer, filtered()).await, std::slice::from_ref(&child));
+    assert_eq!(scanned(), 4);
+    // The warm generator index visits the child, not the deleted run.
+    let keys = &peer.inner.read_store.filtered_keys_scanned;
+    let before = keys.load(Ordering::Relaxed);
+    assert_eq!(ids(&peer, filtered()).await, std::slice::from_ref(&child));
+    assert_eq!(keys.load(Ordering::Relaxed) - before, 1);
     assert_eq!(scanned(), 4);
     wait_for_terminal_snapshot(&owner, &child).await;
     wait_for_run_execution_lease(&runs.join(&child)).await;
@@ -443,7 +453,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
         gc_run_directories(&runs, 0, 0, true, 100).unwrap(),
         [runs.join(&child)]
     );
-    assert!(ids(&peer, page(10)).await.is_empty());
+    assert!(ids(&peer, filtered()).await.is_empty());
 }
 
 #[tokio::test]
@@ -458,7 +468,7 @@ async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
         std::fs::remove_dir_all(root.join("a")).unwrap();
         write_run(&root, "a", "2026-01-03T00:00:00Z", "other", Some("success"));
         let query = RunPage {
-            state: (mode == RunStoreMode::SharedFilesystem).then_some(RunStatus::Succeeded),
+            generator_id: (mode == RunStoreMode::SharedFilesystem).then(|| "demo".into()),
             ..page(1)
         };
         assert_eq!(ids(&service, query).await, ["b"]);
@@ -747,29 +757,42 @@ async fn index_budget_exhaustion_uses_the_capped_census_without_losing_rows() {
             Some("success"),
         );
     }
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![],
-        root.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        policy::DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy {
-            read_cache_max_bytes: 4096,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let store = &service.inner.read_store;
-    for _ in 0..2 {
-        let before = store.enumerated.load(Ordering::Relaxed);
-        assert_eq!(ids(&service, page(10)).await.len(), 6);
-        assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
-        assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
-        assert!(store.retained_bytes() <= 4096);
+    // The shared budget fits the global index alone but not both orders.
+    for (mode, budget) in [
+        (RunStoreMode::Exclusive, 4096),
+        (RunStoreMode::SharedFilesystem, 16 * 1024),
+    ] {
+        let service = LocalService::with_generator_roots_policy_and_store_mode(
+            vec![],
+            root.clone(),
+            None,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            mode,
+            ServiceDeploymentPolicy {
+                read_cache_max_bytes: budget,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let store = &service.inner.read_store;
+        let query = || RunPage {
+            generator_id: (mode == RunStoreMode::SharedFilesystem).then(|| "demo".into()),
+            ..page(10)
+        };
+        for _ in 0..2 {
+            let before = store.enumerated.load(Ordering::Relaxed);
+            assert_eq!(ids(&service, query()).await.len(), 6);
+            assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
+            assert!(store.retained_bytes() <= budget);
+        }
+        // Cache/index exhaustion does not turn the scan cap into a partial result.
+        let list = match mode {
+            RunStoreMode::Exclusive => crate::summaries::indexed_items_page,
+            RunStoreMode::SharedFilesystem => crate::summaries::shared_items_page,
+        };
+        assert!(list(&root, 2, store, &query()).is_err());
     }
-    // Cache/index exhaustion does not turn the scan cap into a partial result.
-    assert!(crate::summaries::indexed_items_page(&root, 2, store, &page(1)).is_err());
 }
 
 #[tokio::test]
@@ -851,6 +874,7 @@ async fn shared_limit_one_measurement() {
         store.enumerated.load(Ordering::Relaxed) - initial,
     );
     type MeasurementQuery = (&'static str, fn() -> RunPage);
+    type SparseMeasurementQuery = (&'static str, fn() -> RunPage, u64);
     let queries: [MeasurementQuery; 3] = [
         ("state", || RunPage {
             state: Some(RunStatus::Succeeded),
@@ -882,7 +906,7 @@ async fn shared_limit_one_measurement() {
             warm[(PAGES * 95).div_ceil(100) - 1],
         );
     }
-    let sparse_queries: [(&'static str, fn() -> RunPage, u64); 2] = [
+    let sparse_queries: [SparseMeasurementQuery; 2] = [
         (
             "state=failed",
             || RunPage {
@@ -900,7 +924,7 @@ async fn shared_limit_one_measurement() {
             1,
         ),
     ];
-    for (name, query, reads_per_page) in sparse_queries {
+    for (name, query, keys_per_page) in sparse_queries {
         let before_scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
         let before_reads = store.list_reads.load(Ordering::Relaxed);
         let before_enumerated = store.enumerated.load(Ordering::Relaxed);
@@ -913,8 +937,8 @@ async fn shared_limit_one_measurement() {
         warm.sort_unstable();
         let scanned = store.filtered_keys_scanned.load(Ordering::Relaxed) - before_scanned;
         let reads = store.list_reads.load(Ordering::Relaxed) - before_reads;
-        assert_eq!(scanned, RUNS * PAGES as u64);
-        assert_eq!(reads, reads_per_page * PAGES as u64);
+        assert_eq!(scanned, keys_per_page * PAGES as u64);
+        assert_eq!(reads, keys_per_page * PAGES as u64);
         assert_eq!(
             store.enumerated.load(Ordering::Relaxed) - before_enumerated,
             0
@@ -939,7 +963,10 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
         write_run(
             &root,
             &format!("run-{index:03}"),
-            &format!("2026-01-{:02}T00:00:00Z", index + 1),
+            &format!(
+                "2026-01-{:02}T00:00:00Z",
+                if index == 5 { 8 } else { index + 1 }
+            ),
             generator,
             Some(status),
         );
@@ -960,6 +987,12 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
         )
         .await
         .unwrap();
+    let descending = |cursor| RunPage {
+        generator_id: Some("other".into()),
+        descending: true,
+        cursor,
+        ..page(1)
+    };
     let queries = [
         (
             RunPage {
@@ -975,6 +1008,12 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
                 ..page(1)
             },
             "run-001",
+            2,
+        ),
+        (descending(None), "run-007", 2),
+        (
+            descending(Some(("2026-01-08T00:00:00Z".into(), "run-007".into()))),
+            "run-005",
             2,
         ),
         (
@@ -997,6 +1036,8 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
     ];
     for (query, expected, examined) in queries {
         let reads = store.list_reads.load(Ordering::Relaxed);
+        let scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
+        let generator_filtered = query.generator_id.is_some();
         let response = reader.list_run_page(query).await.unwrap();
         let [item] = response.items.as_slice() else {
             panic!("expected one run");
@@ -1011,15 +1052,21 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
             Some(format!("{}|{expected}", item.started_at))
         );
         assert_eq!(store.list_reads.load(Ordering::Relaxed) - reads, examined);
+        if generator_filtered {
+            assert_eq!(
+                store.filtered_keys_scanned.load(Ordering::Relaxed) - scanned,
+                examined
+            );
+        }
         assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
     }
 
-    // The filtered lookahead remains a fresh validation, not a cached answer.
+    // The generator-filtered lookahead is freshly validated, not a cached answer.
     corrupt(&root, "run-002");
     assert!(
         reader
             .list_run_page(RunPage {
-                state: Some(RunStatus::Succeeded),
+                generator_id: Some("demo".into()),
                 ..page(1)
             })
             .await

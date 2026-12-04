@@ -128,6 +128,8 @@ struct Cache {
     full_count: usize,
     facts: RunFacts,
     order: BTreeSet<RunKey>,
+    // Only built with a complete shared census; exclusive pages never use it.
+    order_by_generator: Option<BTreeMap<String, BTreeSet<RunKey>>>,
     index_bytes: usize,
     complete: Option<IndexScope>,
     disabled: bool,
@@ -135,14 +137,22 @@ struct Cache {
     revision: u64,
 }
 impl Cache {
-    fn ordered_keys(
-        &self,
+    fn clear_index(&mut self) {
+        self.complete = None;
+        self.facts.clear();
+        self.order.clear();
+        self.order_by_generator = None;
+        self.index_bytes = 0;
+    }
+
+    fn ordered_keys<'a>(
+        order: &'a BTreeSet<RunKey>,
         cursor: Option<&RunKey>,
         descending: bool,
-    ) -> impl Iterator<Item = &RunKey> {
+    ) -> impl Iterator<Item = &'a RunKey> {
         use std::ops::Bound::{Excluded, Unbounded};
         let bound = cursor.map_or(Unbounded, Excluded);
-        let mut range = self.order.range(if descending {
+        let mut range = order.range(if descending {
             (Unbounded, bound)
         } else {
             (bound, Unbounded)
@@ -227,21 +237,15 @@ impl ReadStore {
     }
     pub fn invalidate_index(&self) {
         let mut cache = self.lock();
-        cache.complete = None;
-        cache.facts.clear();
-        cache.order.clear();
-        cache.index_bytes = 0;
+        cache.clear_index();
         cache.revision = cache.revision.wrapping_add(1);
     }
     /// Untracked writers may outlive their caller; only a restart re-enables
     /// membership after rebuilding from authoritative journals.
     pub fn disable_index(&self) {
         let mut cache = self.lock();
-        cache.complete = None;
+        cache.clear_index();
         cache.disabled = true;
-        cache.facts.clear();
-        cache.order.clear();
-        cache.index_bytes = 0;
         cache.revision = cache.revision.wrapping_add(1);
     }
     pub fn membership_write(self: &Arc<Self>) -> MembershipWrite {
@@ -289,15 +293,14 @@ impl ReadStore {
             return None;
         }
         Some(
-            cache
-                .ordered_keys(page.cursor.as_ref(), page.descending)
+            Cache::ordered_keys(&cache.order, page.cursor.as_ref(), page.descending)
                 .take(page.limit.saturating_add(1))
                 .cloned()
                 .collect(),
         )
     }
     /// Copy a bounded batch without holding the cache mutex during fresh reads.
-    /// Resume after the last visited key, including generator mismatches.
+    /// Resume after the last visited key in the selected order.
     pub fn filtered_candidates(
         &self,
         page: &crate::summaries::RunPage,
@@ -310,45 +313,54 @@ impl ReadStore {
         if !cache.index_is_current(scope, revision) {
             return None;
         }
-        let mut next = None;
-        #[cfg(test)]
-        let mut scanned = 0usize;
-        let candidates = cache
-            .ordered_keys(cursor.as_ref(), page.descending)
+        let order = if let Some(generator) = &page.generator_id {
+            let Some(order) = cache.order_by_generator.as_ref()?.get(generator) else {
+                *cursor = None;
+                return Some(Vec::new());
+            };
+            order
+        } else {
+            &cache.order
+        };
+        let candidates: Vec<_> = Cache::ordered_keys(order, cursor.as_ref(), page.descending)
             .take(count)
-            .enumerate()
-            .filter_map(|(i, key)| {
-                #[cfg(test)]
-                {
-                    scanned = i + 1;
-                }
-                if i + 1 == count {
-                    next = Some(key.clone());
-                }
-                let generator = &cache.facts[&key.1].1;
-                page.generator_id
+            .map(|key| {
+                let generator = page
+                    .generator_id
                     .as_ref()
-                    .is_none_or(|want| want == generator)
-                    .then(|| (key.clone(), generator.clone()))
+                    .unwrap_or_else(|| &cache.facts[&key.1].1);
+                (key.clone(), generator.clone())
             })
             .collect();
         #[cfg(test)]
-        self.filtered_keys_scanned
-            .fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);
-        *cursor = next;
+        self.filtered_keys_scanned.fetch_add(
+            candidates.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        *cursor = candidates
+            .last()
+            .filter(|_| candidates.len() == count)
+            .map(|(key, _)| key.clone());
         Some(candidates)
     }
     fn retain_fact(&self, cache: &mut Cache, name: String, fact: (String, String)) -> bool {
+        let tracks_generators = cache.order_by_generator.is_some();
         if let Some((old_name, (started, generator))) = cache.facts.remove_entry(&name) {
-            cache.order.remove(&(started.clone(), old_name.clone()));
-            cache.index_bytes -= Self::fact_bytes(&old_name, &started, &generator);
+            cache.index_bytes -=
+                Self::fact_bytes(&old_name, &started, &generator, tracks_generators);
+            let key = (started, old_name);
+            cache.order.remove(&key);
+            if let Some(order) = &mut cache.order_by_generator {
+                let keys = order.get_mut(&generator).unwrap();
+                keys.remove(&key);
+                if keys.is_empty() {
+                    order.remove(&generator);
+                }
+            }
         }
-        let bytes = Self::fact_bytes(&name, &fact.0, &fact.1);
+        let bytes = Self::fact_bytes(&name, &fact.0, &fact.1, tracks_generators);
         if cache.index_bytes.saturating_add(bytes) > self.max_bytes {
-            cache.facts.clear();
-            cache.order.clear();
-            cache.index_bytes = 0;
-            cache.complete = None;
+            cache.clear_index();
             return false;
         }
         while cache
@@ -361,19 +373,34 @@ impl ReadStore {
             cache.remove(&oldest);
         }
         cache.index_bytes += bytes;
-        cache.order.insert((fact.0.clone(), name.clone()));
+        let key = (fact.0.clone(), name.clone());
+        if let Some(order) = &mut cache.order_by_generator {
+            order.entry(fact.1.clone()).or_default().insert(key.clone());
+        }
+        cache.order.insert(key);
         cache.facts.insert(name, fact);
         true
     }
-    fn fact_bytes(name: &String, started: &String, generator: &String) -> usize {
-        // Duplicated strings plus a conservative allowance for both tree nodes,
-        // including sparsely occupied roots and allocation overhead.
+    fn fact_bytes(
+        name: &String,
+        started: &String,
+        generator: &String,
+        tracks_generators: bool,
+    ) -> usize {
+        // Include cloned strings and a conservative allowance for tree nodes,
+        // including sparsely occupied roots and allocation overhead. Charge
+        // each generator key for a full bucket even when it shares one.
+        let key_bytes = name.len() + started.len();
         name.capacity()
             + started.capacity()
             + generator.capacity()
-            + name.len()
-            + started.len()
+            + key_bytes
             + 2048
+            + if tracks_generators {
+                generator.len() + key_bytes + 2048
+            } else {
+                0
+            }
     }
     pub fn rebuild_index(&self, facts: RunFacts, revision: u64, complete: Option<IndexScope>) {
         let Ok(mut cache) = self.entries.try_lock() else {
@@ -384,10 +411,10 @@ impl ReadStore {
         }
         // An in-flight scan must not splice batches from before and after a rebuild.
         cache.revision = cache.revision.wrapping_add(1);
-        cache.complete = None;
-        cache.facts.clear();
-        cache.order.clear();
-        cache.index_bytes = 0;
+        cache.clear_index();
+        if !cache.disabled && matches!(complete, Some(IndexScope::Shared { .. })) {
+            cache.order_by_generator = Some(BTreeMap::new());
+        }
         for (name, fact) in facts {
             if !self.retain_fact(&mut cache, name, fact) {
                 return;
