@@ -527,6 +527,88 @@ fn shared_filesystem_store_allows_multiple_services_and_serializes_each_run() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn direct_run_membership_wait_does_not_block_runtime_timers() {
+    let root = temp_run_dir("direct-membership-wait");
+    let _guard = TempGuard(root.clone());
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace should be created");
+    let runs = workspace.join(".data/runs");
+    let generators =
+        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let service = LocalService::with_generator_roots_policy_and_store_mode(
+        vec![generators.clone()],
+        runs.clone(),
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::SharedFilesystem,
+        ServiceDeploymentPolicy::default(),
+    )
+    .expect("shared service should initialize");
+    let output = workspace.join("direct-output");
+    let run_dir = direct_run_meta_dir(&output).parent().unwrap().to_owned();
+    assert_eq!(run_dir.parent(), Some(runs.as_path()));
+    assert!(!run_dir.exists());
+    let (membership_lease, _) = crate::run_dirs::read_membership(&runs)
+        .expect("membership lease should be readable")
+        .expect("shared service should initialize coordination");
+    let (tick_tx, tick_rx) = std::sync::mpsc::channel();
+    let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+    let releaser = std::thread::spawn(move || {
+        let progressed = tick_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok();
+        drop(membership_lease);
+        let _ = released_tx.send(progressed);
+    });
+
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = tick_tx.send(());
+    });
+    tokio::task::yield_now().await;
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let run_service = service.clone();
+    let run = tokio::spawn(async move {
+        run_service
+            .run_generator_path(DirectRun {
+                generator_path: generators.join("ask-user"),
+                output_dir: output,
+                inputs: BTreeMap::new(),
+                answers: BTreeMap::new(),
+                confirmations: BTreeMap::new(),
+                interactive: false,
+                json_events: false,
+                llm_seed_override: None,
+                cancellation,
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+    let progressed = tokio::time::timeout(std::time::Duration::from_secs(5), released_rx)
+        .await
+        .expect("membership lease releaser should complete")
+        .expect("membership lease status should be reported");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("direct run should complete")
+        .expect("direct run task should not panic");
+    timer.await.expect("timer task should not panic");
+    releaser
+        .join()
+        .expect("membership releaser should not panic");
+    assert!(
+        progressed,
+        "runtime timer must run while membership is held"
+    );
+    let _execution = crate::run_dirs::try_lock_run_execution(&run_dir)
+        .expect("direct execution lock should be probeable")
+        .expect("direct run should release its execution lock");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn direct_runs_reject_the_same_active_output_directory() {
     let root = temp_run_dir("direct-output-lock");

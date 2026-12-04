@@ -1980,7 +1980,18 @@ impl LocalService {
             .ok_or_else(|| ApiError::Unavailable {
                 detail: "server is shutting down".into(),
             })?;
-        let _run_lock = lock_direct_run(&metadata_dir).map_err(api_internal)?;
+        // A direct output may share the service's membership lock, and its
+        // directory creation can wait behind a long shared-page census.
+        // Retain admission ownership while this blocking lock work runs off the
+        // executor; cancellation drops both returned guards with the worker.
+        let lock_metadata_dir = metadata_dir.clone();
+        let (admission, _run_lock) = self
+            .blocking_work(move || {
+                let run_lock = lock_direct_run(&lock_metadata_dir)?;
+                Ok((admission, run_lock))
+            })
+            .await
+            .map_err(api_internal)?;
         drop(admission);
         let run_refs = crate::run_refs::load_or_resolve_run_refs(
             &self.inner.runs_dir,
