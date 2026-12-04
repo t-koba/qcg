@@ -110,24 +110,23 @@ the page row and its lookahead.
 
 ### Shared filtered-page warm samples
 
-The same 10,000-run fixture also measures 21 warm `state`, `generator_id`, and
-`since` queries after the initial census. The pre-change values are one sample
-from a temporary extension of the measurement loop (command record
-`d90db2f6f7a84d8eb5164ef7668565ad`); the post-change values are one sample from
-the current ignored test (command record
-`1589c58611154a609438ad2245e009ec`).
+The same 10,000-run fixture measures 21 warm `limit=1` queries per filter after
+one cold page. Both implementations reused generation-checked membership. The
+before sample cloned and sorted the cached facts; the after sample walked the
+ordered index in bounded batches. Command records in the same Linux sandbox
+and unoptimized test profile: `d8c4eeabe21f4a108ecd5d7aa97c8a76` (before) and
+`eef4841f3cca4411b6d02d84d26717f5` (after).
 
-| Filter | Before p50 / p95 (ms) | Before entries | Cached-generation p50 / p95 (ms) | Cached-generation entries |
-| --- | ---: | ---: | ---: | ---: |
-| `state` | 97.850 / 130.597 | 210,000 | 9.937 / 10.658 | 0 |
-| `generator_id` | 96.521 / 108.408 | 210,000 | 9.853 / 12.181 | 0 |
-| `since` | 96.235 / 97.341 | 210,000 | 9.757 / 10.190 | 0 |
+| Filter | Before p50 / p95 (ms) | After p50 / p95 (ms) |
+| --- | ---: | ---: |
+| `state` | 12.571 / 13.930 | 0.229 / 0.262 |
+| `generator_id` | 11.368 / 13.750 | 0.226 / 0.256 |
+| `since` | 9.800 / 10.796 | 0.232 / 0.250 |
 
-These are individual local samples, not guarantees or an aggregate throughput
-claim. A complete shared-generation index now avoids repeated directory reads
-for filtered pages, but the implementation still walks and sorts cached facts;
-state filters may also freshly read more than one page when few rows match.
-
+No warm query enumerated directory entries in either sample. These local
+measurements cover queries whose first two candidates match. Sparse filters
+can scan more index keys, and a state filter freshly reads each candidate it
+needs to check, including the lookahead.
 
 The recorded environment and bounds identify the debug
 binary, host, versions, retention configuration and counter definitions.

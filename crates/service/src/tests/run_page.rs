@@ -457,7 +457,11 @@ async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
         assert_eq!(ids(&service, page(10)).await, ["a", "b"]);
         std::fs::remove_dir_all(root.join("a")).unwrap();
         write_run(&root, "a", "2026-01-03T00:00:00Z", "other", Some("success"));
-        assert_eq!(ids(&service, page(1)).await, ["b"]);
+        let query = RunPage {
+            state: (mode == RunStoreMode::SharedFilesystem).then_some(RunStatus::Succeeded),
+            ..page(1)
+        };
+        assert_eq!(ids(&service, query).await, ["b"]);
         assert_eq!(ids(&service, page(10)).await, ["b", "a"]);
         let other = RunPage {
             generator_id: Some("other".into()),
@@ -902,6 +906,16 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
     let enumerated = store.enumerated.load(Ordering::Relaxed);
     assert_eq!(enumerated, 8);
 
+    let invalidation = reader
+        .invalidate_run(
+            "run-002",
+            api::InvalidateRun {
+                reason: "review".into(),
+                actor_label: "test".into(),
+            },
+        )
+        .await
+        .unwrap();
     let queries = [
         (
             RunPage {
@@ -909,6 +923,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
                 ..page(1)
             },
             "run-000",
+            3,
         ),
         (
             RunPage {
@@ -916,6 +931,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
                 ..page(1)
             },
             "run-001",
+            2,
         ),
         (
             RunPage {
@@ -923,6 +939,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
                 ..page(1)
             },
             "run-004",
+            2,
         ),
         (
             RunPage {
@@ -931,10 +948,25 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
                 ..page(1)
             },
             "run-002",
+            3,
         ),
     ];
-    for (query, expected) in queries {
-        assert_eq!(ids(&reader, query).await, [expected]);
+    for (query, expected, examined) in queries {
+        let reads = store.list_reads.load(Ordering::Relaxed);
+        let response = reader.list_run_page(query).await.unwrap();
+        let [item] = response.items.as_slice() else {
+            panic!("expected one run");
+        };
+        assert_eq!(item.run_id, expected);
+        assert_eq!(
+            item.invalidation.as_ref(),
+            (expected == "run-002").then_some(&invalidation)
+        );
+        assert_eq!(
+            response.next_cursor,
+            Some(format!("{}|{expected}", item.started_at))
+        );
+        assert_eq!(store.list_reads.load(Ordering::Relaxed) - reads, examined);
         assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
     }
 

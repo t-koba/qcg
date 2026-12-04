@@ -180,9 +180,59 @@ pub(crate) fn shared_items_page(
     // The shared lease covers both planning and all fresh row reads.
     if page.is_unfiltered() {
         indexed_or_census(runs_dir, cap, store, page, scope)
+    } else if let Some(response) = indexed_filtered_page(runs_dir, store, page, scope)? {
+        Ok(response)
     } else {
         census_page(runs_dir, cap, store, page, Census::Shared(Some(scope)))
     }
+}
+
+fn indexed_filtered_page(
+    runs_dir: &Utf8Path,
+    store: &ReadStore,
+    page: &RunPage,
+    scope: IndexScope,
+) -> Result<Option<api::RunListResponse>, ServiceError> {
+    // Bound work under the mutex, even for sparse filters; start by planning
+    // no more than one page and its lookahead.
+    const BATCH_SIZE: usize = 64;
+    let mut count = page.limit.saturating_add(1).min(BATCH_SIZE);
+    let revision = store.index_revision();
+    let mut cursor = page.cursor.clone();
+    let mut items = Vec::new();
+    'batches: loop {
+        let Some(candidates) = store.filtered_candidates(page, scope, revision, &mut cursor, count)
+        else {
+            return Ok(None);
+        };
+        for ((started, name), generator) in candidates {
+            if !matches_since(page, &started, &name)? {
+                continue;
+            }
+            let Some(item) = read_run(runs_dir, &name, store)? else {
+                return Ok(None);
+            };
+            if (item.started_at.as_str(), item.generator_id.as_str())
+                != (started.as_str(), generator.as_str())
+            {
+                // Use the census repair path to reorder from fresh facts.
+                return Ok(None);
+            }
+            if page.state.is_none_or(|state| item.state == state) {
+                items.push(item);
+                if items.len() > page.limit {
+                    break 'batches;
+                }
+            }
+        }
+        if cursor.is_none() {
+            break;
+        }
+        count = BATCH_SIZE;
+    }
+    Ok(store
+        .index_is_current(scope, revision)
+        .then(|| response(items, page.limit)))
 }
 
 fn indexed_or_census(
@@ -239,6 +289,16 @@ fn response(mut items: Vec<api::RunListItem>, limit: usize) -> api::RunListRespo
 enum Census {
     Exclusive { rebuild: bool },
     Shared(Option<IndexScope>),
+}
+
+fn matches_since(page: &RunPage, started: &str, name: &str) -> Result<bool, ServiceError> {
+    let Some(since) = page.since else {
+        return Ok(true);
+    };
+    let started_at = chrono::DateTime::parse_from_rfc3339(started).map_err(|error| {
+        ServiceError::Invalid(format!("run `{name}` has invalid started_at: {error}"))
+    })?;
+    Ok(started_at >= since)
 }
 
 fn census_page(
@@ -310,16 +370,8 @@ fn census_page(
         }
         let mut items = Vec::new();
         for (started, name, generator) in &ordered {
-            if let Some(since) = page.since {
-                let started_at =
-                    chrono::DateTime::parse_from_rfc3339(started).map_err(|error| {
-                        ServiceError::Invalid(format!(
-                            "run `{name}` has invalid started_at: {error}"
-                        ))
-                    })?;
-                if started_at < since {
-                    continue;
-                }
+            if !matches_since(page, started, name)? {
+                continue;
             }
             let Some(item) = read_run(runs_dir, name, store)? else {
                 facts.remove(name);

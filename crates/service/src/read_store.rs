@@ -28,6 +28,7 @@ use std::{
 
 const READ_CONCURRENCY: usize = 8;
 pub(crate) type RunFacts = BTreeMap<String, (String, String)>;
+type RunKey = (String, String);
 
 // Upper-bound accounting includes collection storage and string capacities,
 // rather than assuming a fixed multiple of the serialized JSON length.
@@ -126,7 +127,7 @@ struct Cache {
     bytes: usize,
     full_count: usize,
     facts: RunFacts,
-    order: BTreeSet<(String, String)>,
+    order: BTreeSet<RunKey>,
     index_bytes: usize,
     complete: Option<IndexScope>,
     disabled: bool,
@@ -134,6 +135,31 @@ struct Cache {
     revision: u64,
 }
 impl Cache {
+    fn ordered_keys(
+        &self,
+        cursor: Option<&RunKey>,
+        descending: bool,
+    ) -> impl Iterator<Item = &RunKey> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let bound = cursor.map_or(Unbounded, Excluded);
+        let mut range = self.order.range(if descending {
+            (Unbounded, bound)
+        } else {
+            (bound, Unbounded)
+        });
+        std::iter::from_fn(move || {
+            if descending {
+                range.next_back()
+            } else {
+                range.next()
+            }
+        })
+    }
+
+    fn index_is_current(&self, scope: IndexScope, revision: u64) -> bool {
+        self.complete == Some(scope) && self.writers == 0 && self.revision == revision
+    }
+
     fn remove(&mut self, path: &Utf8Path) -> Option<Entry> {
         let entry = self.views.remove(path)?;
         self.recency.remove(&(entry.used, path.to_owned()));
@@ -245,35 +271,59 @@ impl ReadStore {
     pub fn has_complete_index(&self, scope: IndexScope) -> bool {
         self.lock().complete == Some(scope)
     }
+    pub fn index_is_current(&self, scope: IndexScope, revision: u64) -> bool {
+        self.lock().index_is_current(scope, revision)
+    }
     /// Clone only limit+1 keys using a tree range, never a history scan.
     pub fn candidates(
         &self,
         page: &crate::summaries::RunPage,
         scope: IndexScope,
-    ) -> Option<Vec<(String, String)>> {
-        use std::ops::Bound::{Excluded, Unbounded};
+    ) -> Option<Vec<RunKey>> {
         let cache = self.entries.try_lock().ok()?;
         if cache.complete != Some(scope) || cache.writers != 0 {
             return None;
         }
-        let count = page.limit.saturating_add(1);
-        Some(match (&page.cursor, page.descending) {
-            (Some(cursor), false) => cache
-                .order
-                .range((Excluded(cursor), Unbounded))
-                .take(count)
+        Some(
+            cache
+                .ordered_keys(page.cursor.as_ref(), page.descending)
+                .take(page.limit.saturating_add(1))
                 .cloned()
                 .collect(),
-            (Some(cursor), true) => cache
-                .order
-                .range((Unbounded, Excluded(cursor)))
-                .rev()
-                .take(count)
-                .cloned()
-                .collect(),
-            (None, false) => cache.order.iter().take(count).cloned().collect(),
-            (None, true) => cache.order.iter().rev().take(count).cloned().collect(),
-        })
+        )
+    }
+    /// Copy a bounded batch without holding the cache mutex during fresh reads.
+    /// Resume after the last visited key, including generator mismatches.
+    pub fn filtered_candidates(
+        &self,
+        page: &crate::summaries::RunPage,
+        scope: IndexScope,
+        revision: u64,
+        cursor: &mut Option<RunKey>,
+        count: usize,
+    ) -> Option<Vec<(RunKey, String)>> {
+        let cache = self.lock();
+        if !cache.index_is_current(scope, revision) {
+            return None;
+        }
+        let mut next = None;
+        let candidates = cache
+            .ordered_keys(cursor.as_ref(), page.descending)
+            .take(count)
+            .enumerate()
+            .filter_map(|(i, key)| {
+                if i + 1 == count {
+                    next = Some(key.clone());
+                }
+                let generator = &cache.facts[&key.1].1;
+                page.generator_id
+                    .as_ref()
+                    .is_none_or(|want| want == generator)
+                    .then(|| (key.clone(), generator.clone()))
+            })
+            .collect();
+        *cursor = next;
+        Some(candidates)
     }
     fn retain_fact(&self, cache: &mut Cache, name: String, fact: (String, String)) -> bool {
         if let Some((old_name, (started, generator))) = cache.facts.remove_entry(&name) {
@@ -319,6 +369,8 @@ impl ReadStore {
         if cache.revision != revision || cache.writers != 0 {
             return;
         }
+        // An in-flight scan must not splice batches from before and after a rebuild.
+        cache.revision = cache.revision.wrapping_add(1);
         cache.complete = None;
         cache.facts.clear();
         cache.order.clear();
