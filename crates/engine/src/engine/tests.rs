@@ -4234,7 +4234,7 @@ async fn elapsed_overrun_skips_failure_hooks_without_hook_failures() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut manifest = manifest(vec![]);
@@ -4250,6 +4250,7 @@ async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
         calls: Arc::clone(&calls),
     });
 
+    let started = tokio::time::Instant::now();
     let error = Engine::new(registry)
         .run_with_id(
             "elapsed-run-succeeded-hook".into(),
@@ -4268,6 +4269,11 @@ async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
         calls.load(Ordering::SeqCst),
         1,
         "the hook must be exercised"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        (std::time::Duration::from_secs(3)..std::time::Duration::from_secs(30)).contains(&elapsed),
+        "the deadline must interrupt the hook before its wait completes, elapsed {elapsed:?}"
     );
 
     let journal =
@@ -4413,7 +4419,7 @@ async fn deadline_precedence_is_deterministic() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_wins_over_retry_backoff() {
     // E11: a cancel during retry backoff must end the run promptly
     // instead of sleeping out the backoff to the next attempt.
@@ -4429,27 +4435,32 @@ async fn cancel_wins_over_retry_backoff() {
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
-    let cancellation = CancellationToken::new();
-    let token = cancellation.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        token.cancel();
+    let (event_sender, mut event_receiver) = tokio::sync::broadcast::channel(32);
+    let mut options = run_options(run_dir.join("workspace"));
+    options.event_sender = Some(event_sender);
+    let cancellation = options.cancellation.clone();
+    let engine = Engine::new(registry);
+    let run = engine.run_with_id(
+        "cancel-backoff".into(),
+        run_dir.join("meta"),
+        contract,
+        BTreeMap::new(),
+        options,
+    );
+    let started = tokio::time::Instant::now();
+    // The run emits step_retry after the failed attempt and then parks in
+    // backoff before the receiver gets polled.
+    let (result, ()) = tokio::join!(biased; run, async {
+        loop {
+            let event = event_receiver.recv().await.expect("the run must retry");
+            if let api::RunEventData::StepRetry(retry) = event.data {
+                assert_eq!(retry.attempt, 1);
+                cancellation.cancel();
+                break;
+            }
+        }
     });
-    let started = std::time::Instant::now();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "cancel-backoff".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
-                cancellation,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("the cancel must stop the run");
+    let error = result.expect_err("the cancel must stop the run");
     assert!(
         error.is_canceled(),
         "cancel must classify as canceled: {error}"
