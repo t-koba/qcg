@@ -2,138 +2,225 @@ import { execFileSync, spawn } from "node:child_process";
 import { cp, mkdtemp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { on, once } from "node:events";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
-const { chromium } = createRequire(new URL("../frontend/generator/package.json", import.meta.url))("playwright");
+import { createInterface } from "node:readline";
 
-const smokePorts = new Set();
-const smokePortProbes = new Map();
+const requireFrontend = createRequire(new URL("../frontend/generator/package.json", import.meta.url));
+const frontendRoot = join(process.cwd(), "frontend", "generator");
 const qcgBinary = join("target", "debug", process.platform === "win32" ? "qcg.exe" : "qcg");
-const viteCli = join(process.cwd(), "frontend", "generator", "node_modules", "vite", "bin", "vite.js");
+const host = "127.0.0.1";
+const assetsIndex = "/api/generators/generator/assets/ui/index.html";
+const startupTimeout = 30000;
 const root = await mkdtemp(join(tmpdir(), "qcg-ui-smoke."));
 let browser;
 const logChunks = [];
 
-async function smokePort(envName) {
-  const configured = process.env[envName];
-  if (configured !== undefined) {
+function smokePorts() {
+  const assigned = new Set();
+  return ["UI_SMOKE_PORT", "UI_VITE_SMOKE_PORT", "UI_SERVE_ASSETS_SMOKE_PORT"].map((name) => {
+    const configured = process.env[name];
+    if (configured === undefined) return 0;
     const port = Number(configured);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error(`${envName} must be an integer between 1 and 65535`);
+    if (!/^\d+$/.test(configured) || port < 1 || port > 65535) {
+      throw new Error(`${name} must be an integer between 1 and 65535`);
     }
-    if (smokePorts.has(port)) {
-      throw new Error(`${envName} must select a distinct port`);
-    }
-    smokePorts.add(port);
+    if (assigned.has(port)) throw new Error(`${name} must select a distinct port`);
+    assigned.add(port);
     return port;
-  }
-
-  while (true) {
-    const probe = createServer();
-    await new Promise((resolve, reject) => {
-      probe.once("error", reject);
-      probe.listen(0, "127.0.0.1", resolve);
-    });
-    const address = probe.address();
-    if (!address || typeof address === "string") {
-      await closePortProbe(probe);
-      throw new Error(`could not select a port for ${envName}`);
-    }
-    const port = address.port;
-    if (smokePorts.has(port)) {
-      await closePortProbe(probe);
-      continue;
-    }
-    smokePorts.add(port);
-    smokePortProbes.set(port, probe);
-    return port;
-  }
-}
-
-async function releaseSmokePort(port) {
-  const probe = smokePortProbes.get(port);
-  if (!probe) return;
-  await closePortProbe(probe);
-  smokePortProbes.delete(port);
-}
-
-function closePortProbe(probe) {
-  return new Promise((resolve, reject) => {
-    probe.close((error) => (error ? reject(error) : resolve()));
   });
 }
 
-async function main() {
-  execFileSync("npm", ["run", "build"], { cwd: "frontend/generator", stdio: "inherit" });
-  execFileSync("cargo", ["build", "-p", "cli", "--locked"], { stdio: "inherit" });
-  browser = await chromium.launch();
-  const modes = [
-    {
-      name: "vite-proxy",
-      apiPortEnv: "UI_SMOKE_PORT",
-      frontendPortEnv: "UI_VITE_SMOKE_PORT",
-      frontend: "vite",
-    },
-    { name: "serve-assets", apiPortEnv: "UI_SERVE_ASSETS_SMOKE_PORT", frontend: "assets" },
-  ];
-  let corsOriginPort;
-  for (const mode of modes) {
-    const apiPort = await smokePort(mode.apiPortEnv);
-    const frontendPort = mode.frontendPortEnv
-      ? await smokePort(mode.frontendPortEnv)
-      : undefined;
-    corsOriginPort ??= frontendPort;
-    await runMode({ ...mode, apiPort, frontendPort }, corsOriginPort);
+async function bindFrontend(port, apiPort) {
+  async function listen() {
+    const listener = createServer();
+    const listening = once(listener, "listening");
+    listener.listen(port, host);
+    await listening;
+    const address = listener.address();
+    if (!address || typeof address === "string") {
+      await closeFrontend(listener);
+      throw new Error("could not determine the Vite listener address");
+    }
+    return listener;
   }
+  const rejected = [];
+  try {
+    while (true) {
+      const listener = await listen();
+      if (listener.address().port !== apiPort) {
+        await Promise.all(rejected.map(closeFrontend));
+        return listener;
+      }
+      // Keep a conflicting ephemeral bind held while selecting its replacement.
+      rejected.push(listener);
+    }
+  } catch (error) {
+    await Promise.all(rejected.map(closeFrontend));
+    throw error;
+  }
+}
+
+function closeFrontend(listener) {
+  if (!listener) return;
+  return new Promise((resolve, reject) => {
+    listener.close((error) => (error ? reject(error) : resolve()));
+    listener.closeAllConnections();
+  });
+}
+
+async function mountVite(listener, apiBase) {
+  const { createServer: createViteServer } = requireFrontend("vite");
+  const previousTarget = process.env.API_TARGET;
+  process.env.API_TARGET = apiBase;
+  try {
+    return await createViteServer({
+      root: frontendRoot,
+      cacheDir: join(root, "vite-cache"),
+      server: {
+        host,
+        port: listener.address().port,
+        middlewareMode: { server: listener },
+        hmr: { server: listener },
+      },
+    });
+  } finally {
+    if (previousTarget === undefined) delete process.env.API_TARGET;
+    else process.env.API_TARGET = previousTarget;
+  }
+}
+
+async function waitForQcg(child, requestedPort, label) {
+  const startup = new AbortController();
+  const { signal } = startup;
+  const timer = setTimeout(() => startup.abort(new Error("startup timed out")), startupTimeout);
+  const onError = (error) => startup.abort(error);
+  const onClose = (code, signal) => startup.abort(new Error(`exited during startup (${signal ?? `code ${code}`})`));
+  child.once("error", onError);
+  child.once("close", onClose);
+  const output = createInterface({ input: child.stdout });
+  try {
+    for await (const [line] of on(output, "line", { signal })) {
+      const match = /^qcg listening on http:\/\/127\.0\.0\.1:(\d+)$/.exec(line);
+      if (!match) continue;
+      const port = Number(match[1]);
+      if (port < 1 || port > 65535 || (requestedPort !== 0 && port !== requestedPort)) {
+        throw new Error(`unexpected listener address: ${line}`);
+      }
+      // Only probe after this child has announced a successful bind. The
+      // listening socket queues the request while QCG finishes building its router.
+      const apiBase = `http://${host}:${port}`;
+      const response = await fetch(`${apiBase}/healthz`, { redirect: "error", signal });
+      if (!response.ok || (await response.json())?.ok !== true) {
+        throw new Error(`unexpected health response from ${apiBase} (HTTP ${response.status})`);
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`exited during startup (${child.signalCode ?? `code ${child.exitCode}`})`);
+      }
+      return apiBase;
+    }
+    throw new Error("child exited without announcing its bound address");
+  } catch (error) {
+    const cause = signal.reason ?? error;
+    throw new Error(`${label} failed to start: ${cause.message}\n${Buffer.concat(logChunks).toString()}`, { cause });
+  } finally {
+    output.close();
+    child.stdout.resume(); // Keep captureOutput draining stdout after readline pauses it.
+    clearTimeout(timer);
+    child.off("error", onError);
+    child.off("close", onClose);
+  }
+}
+
+async function assertForeignListenerCannotSatisfyReadiness() {
+  let requests = 0;
+  let child;
+  const foreign = createServer((_request, response) => {
+    requests += 1;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"ok":true}');
+  });
+  const listening = once(foreign, "listening");
+  foreign.listen(0, host);
+  await listening;
+  try {
+    const address = foreign.address();
+    if (!address || typeof address === "string") {
+      throw new Error("could not bind the foreign-listener readiness regression");
+    }
+    const health = await fetch(`http://${host}:${address.port}/healthz`);
+    if (!health.ok || (await health.json())?.ok !== true) {
+      throw new Error("foreign listener did not provide a healthy response");
+    }
+    requests = 0;
+
+    child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(1), 250)"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (!child.pid) throw new Error("could not spawn the readiness regression child");
+    let accepted = false;
+    try {
+      await waitForQcg(child, address.port, "readiness regression");
+      accepted = true;
+    } catch {
+      // A healthy unrelated endpoint is not proof that this child bound a listener.
+    }
+    if (accepted || requests !== 0) {
+      throw new Error("a foreign listener satisfied QCG child readiness");
+    }
+  } finally {
+    await Promise.all([closeFrontend(foreign), stopProcess(child)]);
+  }
+}
+
+async function main() {
+  const [apiPort, frontendPort, assetsPort] = smokePorts();
+  await assertForeignListenerCannotSatisfyReadiness();
+  execFileSync("npm", ["run", "build"], { cwd: frontendRoot, stdio: "inherit" });
+  execFileSync("cargo", ["build", "-p", "cli", "--locked"], { stdio: "inherit" });
+  const { chromium } = requireFrontend("playwright");
+  browser = await chromium.launch();
+  await runMode({ name: "vite-proxy", frontend: "vite", apiPort, frontendPort });
+  await runMode({ name: "serve-assets", frontend: "assets", apiPort: assetsPort });
   console.log("ui playwright smoke ok");
 }
 
-async function runMode(mode, corsOriginPort) {
+async function runMode(mode) {
   const modeRoot = join(root, mode.name);
   const generatorsDir = await mergeGenerators(join(modeRoot, "generators"));
   const runsDir = join(modeRoot, "runs");
   const providersPath = join(modeRoot, "providers.toml");
   await writeFile(providersPath, "");
-  const apiBase = `http://127.0.0.1:${mode.apiPort}`;
-  const frontendOrigin = mode.frontend === "assets"
-    ? `${apiBase}/api/generators/generator/assets/ui/index.html`
-    : `http://127.0.0.1:${mode.frontendPort}`;
-  const qcgArgs = [
-    "--providers",
-    providersPath,
-    "serve",
-    "--bind",
-    "127.0.0.1",
-    "--port",
-    String(mode.apiPort),
-    "--generators-dir",
-    generatorsDir,
-    "--runs-dir",
-    runsDir,
-    "--cors-origin",
-    `http://127.0.0.1:${corsOriginPort}`,
-  ];
-  await releaseSmokePort(mode.apiPort);
-  const qcg = spawn(qcgBinary, qcgArgs, { stdio: ["ignore", "pipe", "pipe"] });
-  captureOutput(qcg, `${mode.name} qcg`);
-  let frontend;
+  let listener;
+  let vite;
+  let qcg;
   let context;
   try {
-    await waitForUrl(`${apiBase}/healthz`, 30000);
-    if (mode.frontend === "vite") {
-      await releaseSmokePort(mode.frontendPort);
-      frontend = spawn(
-        process.execPath,
-        [viteCli, "--host", "127.0.0.1", "--port", String(mode.frontendPort), "--strictPort"],
-        {
-          cwd: "frontend/generator",
-          env: { ...process.env, API_TARGET: apiBase },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+    // Bind the real frontend socket first to discover its CORS origin. Mount
+    // Vite only after QCG binds, so Vite can proxy directly to the actual API.
+    if (mode.frontend === "vite") listener = await bindFrontend(mode.frontendPort, mode.apiPort);
+    const viteOrigin = listener && `http://${host}:${listener.address().port}`;
+    const qcgArgs = [
+      "--providers", providersPath,
+      "serve", "--bind", host, "--port", String(mode.apiPort),
+      "--generators-dir", generatorsDir, "--runs-dir", runsDir,
+      ...(viteOrigin ? ["--cors-origin", viteOrigin] : []),
+    ];
+    qcg = spawn(qcgBinary, qcgArgs, { stdio: ["ignore", "pipe", "pipe"] });
+    const label = `${mode.name} qcg`;
+    captureOutput(qcg, label);
+    const apiBase = await waitForQcg(qcg, mode.apiPort, label);
+    if (listener) {
+      vite = await mountVite(listener, apiBase);
+      listener.on("request", vite.middlewares);
     }
-    if (frontend) captureOutput(frontend, `${mode.name} frontend`);
-    await waitForUrl(mode.frontend === "assets" ? frontendOrigin : `${frontendOrigin}/`, 30000);
+    const frontendOrigin = viteOrigin ?? `${apiBase}${assetsIndex}`;
+    const response = await fetch(frontendOrigin, { redirect: "error", signal: AbortSignal.timeout(startupTimeout) });
+    await response.body?.cancel();
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) {
+      throw new Error(`${mode.name} did not serve HTML at ${frontendOrigin} (HTTP ${response.status})`);
+    }
 
     context = await browser.newContext();
     const page = await context.newPage();
@@ -153,7 +240,7 @@ async function runMode(mode, corsOriginPort) {
     await assertListMultiselectForm(page);
     await assertSchemaDrivenForm(page);
     await assertSkippedReason(page);
-    await assertArtifactPreviewSandbox(page, mode);
+    await assertArtifactPreviewSandbox(page, mode, frontendOrigin);
     await assertFileInput(page);
     await context.close();
     context = undefined;
@@ -163,9 +250,11 @@ async function runMode(mode, corsOriginPort) {
     await context.close();
     context = undefined;
   } finally {
-    if (context) await context.close();
-    await stopProcess(frontend);
-    await stopProcess(qcg);
+    try {
+      if (context) await context.close();
+    } finally {
+      await Promise.all([vite?.close(), closeFrontend(listener), stopProcess(qcg)]);
+    }
   }
 }
 
@@ -316,7 +405,7 @@ async function assertSkippedReason(page) {
     .waitFor({ timeout: 5000 });
 }
 
-async function assertArtifactPreviewSandbox(page, mode) {
+async function assertArtifactPreviewSandbox(page, mode, frontendOrigin) {
   await selectGenerator(page, /Artifact Preview Sandbox/);
   await page.getByRole("button", { name: /^Start generation$/ }).click();
   await page.locator("#run-state.succeeded").waitFor({ timeout: 15000 });
@@ -396,7 +485,7 @@ async function assertArtifactPreviewSandbox(page, mode) {
   if (mode.frontend === "assets") {
     // Production asset delivery must explicitly allow framed and media blob
     // URLs; without them HTML/PDF frames and audio/video previews stay blank.
-    const response = await fetch(`http://127.0.0.1:${mode.apiPort}/api/generators/generator/assets/ui/index.html`);
+    const response = await fetch(frontendOrigin);
     const csp = response.headers.get("content-security-policy") || "";
     for (const directive of ["frame-src blob:", "media-src blob:"]) {
       if (!csp.includes(directive)) {
@@ -467,7 +556,7 @@ async function selectGenerator(page, name) {
 }
 
 async function stopProcess(child) {
-  if (!child || child.exitCode !== null) return;
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
   await new Promise((resolve) => {
     const timer = setTimeout(resolve, 2000);
@@ -476,7 +565,7 @@ async function stopProcess(child) {
       resolve();
     });
   });
-  if (child.exitCode === null) child.kill("SIGKILL");
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
 async function mergeGenerators(target) {
@@ -524,29 +613,12 @@ content = "unexpected"
   return target;
 }
 
-async function waitForUrl(url, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url);
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // Retry until the server is ready.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`server did not become ready at ${url}; log:\n${Buffer.concat(logChunks).toString()}`);
-}
-
 try {
   await main();
 } finally {
   if (browser) {
     await browser.close();
   }
-  await Promise.all([...smokePortProbes.keys()].map(releaseSmokePort));
   await rm(root, { recursive: true, force: true });
 }
 
