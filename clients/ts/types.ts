@@ -953,9 +953,9 @@ type QcgModel95 = 'exact' | 'estimated' | 'unavailable';
 
 type QcgModel96 = {
     /**
-     * Accumulated cost metrics, present when the writer attached them.
+     * Accumulated cost metrics, when the writer attached them.
      */
-    metrics: QcgModel119;
+    metrics?: QcgModel119 | null;
     reason: QcgModel38;
 };
 
@@ -1080,14 +1080,15 @@ type QcgModel109 = 'success' | 'failed';
 /**
  * RunCostMetrics
  *
- * Per-run cost metrics with a USD estimate for display.
+ * Per-run cost metrics with nullable totals and a USD estimate for display.
  */
 type QcgModel110 = {
     /**
-     * `cost_microusd / 1_000_000`, for display only.
+     * `cost_microusd / 1_000_000`, for display only; absent when metrics
+     * are unavailable.
      */
-    cost_usd: number;
-    metrics: QcgModel119;
+    cost_usd: number | null;
+    metrics: QcgModel119 | null;
     /**
      * False when a billed call lacked contract pricing, search is unmetered,
      * or the pricing contract cannot be resolved; the total may understate.
@@ -1100,9 +1101,9 @@ type QcgModel110 = {
 type QcgModel111 = {
     error: string;
     /**
-     * Accumulated cost metrics, present when the writer attached them.
+     * Accumulated cost metrics, when the writer attached them.
      */
-    metrics: QcgModel119;
+    metrics?: QcgModel119 | null;
     /**
      * Structured failure detail carrying the dedicated code (for example
      * an elapsed-deadline stop), when the writer attached one.
