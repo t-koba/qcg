@@ -2,33 +2,93 @@ import { execFileSync, spawn } from "node:child_process";
 import { cp, mkdtemp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:net";
 import { createRequire } from "node:module";
 const { chromium } = createRequire(new URL("../frontend/generator/package.json", import.meta.url))("playwright");
 
-const apiPort = Number(process.env.UI_SMOKE_PORT || 58018);
-const uiPort = Number(process.env.UI_VITE_SMOKE_PORT || 58019);
-const servedAssetsPort = Math.max(apiPort, uiPort) + 1;
+const smokePorts = new Set();
+const smokePortProbes = new Map();
 const qcgBinary = join("target", "debug", process.platform === "win32" ? "qcg.exe" : "qcg");
 const viteCli = join(process.cwd(), "frontend", "generator", "node_modules", "vite", "bin", "vite.js");
 const root = await mkdtemp(join(tmpdir(), "qcg-ui-smoke."));
 let browser;
 const logChunks = [];
 
+async function smokePort(envName) {
+  const configured = process.env[envName];
+  if (configured !== undefined) {
+    const port = Number(configured);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`${envName} must be an integer between 1 and 65535`);
+    }
+    if (smokePorts.has(port)) {
+      throw new Error(`${envName} must select a distinct port`);
+    }
+    smokePorts.add(port);
+    return port;
+  }
+
+  while (true) {
+    const probe = createServer();
+    await new Promise((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", resolve);
+    });
+    const address = probe.address();
+    if (!address || typeof address === "string") {
+      await closePortProbe(probe);
+      throw new Error(`could not select a port for ${envName}`);
+    }
+    const port = address.port;
+    if (smokePorts.has(port)) {
+      await closePortProbe(probe);
+      continue;
+    }
+    smokePorts.add(port);
+    smokePortProbes.set(port, probe);
+    return port;
+  }
+}
+
+async function releaseSmokePort(port) {
+  const probe = smokePortProbes.get(port);
+  if (!probe) return;
+  await closePortProbe(probe);
+  smokePortProbes.delete(port);
+}
+
+function closePortProbe(probe) {
+  return new Promise((resolve, reject) => {
+    probe.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
 async function main() {
   execFileSync("npm", ["run", "build"], { cwd: "frontend/generator", stdio: "inherit" });
   execFileSync("cargo", ["build", "-p", "cli", "--locked"], { stdio: "inherit" });
   browser = await chromium.launch();
   const modes = [
-    { name: "vite-proxy", apiPort: apiPort, frontendPort: uiPort, frontend: "vite" },
-    { name: "serve-assets", apiPort: servedAssetsPort, frontend: "assets" },
+    {
+      name: "vite-proxy",
+      apiPortEnv: "UI_SMOKE_PORT",
+      frontendPortEnv: "UI_VITE_SMOKE_PORT",
+      frontend: "vite",
+    },
+    { name: "serve-assets", apiPortEnv: "UI_SERVE_ASSETS_SMOKE_PORT", frontend: "assets" },
   ];
+  let corsOriginPort;
   for (const mode of modes) {
-    await runMode(mode);
+    const apiPort = await smokePort(mode.apiPortEnv);
+    const frontendPort = mode.frontendPortEnv
+      ? await smokePort(mode.frontendPortEnv)
+      : undefined;
+    corsOriginPort ??= frontendPort;
+    await runMode({ ...mode, apiPort, frontendPort }, corsOriginPort);
   }
   console.log("ui playwright smoke ok");
 }
 
-async function runMode(mode) {
+async function runMode(mode, corsOriginPort) {
   const modeRoot = join(root, mode.name);
   const generatorsDir = await mergeGenerators(join(modeRoot, "generators"));
   const runsDir = join(modeRoot, "runs");
@@ -51,8 +111,9 @@ async function runMode(mode) {
     "--runs-dir",
     runsDir,
     "--cors-origin",
-    `http://127.0.0.1:${uiPort}`,
+    `http://127.0.0.1:${corsOriginPort}`,
   ];
+  await releaseSmokePort(mode.apiPort);
   const qcg = spawn(qcgBinary, qcgArgs, { stdio: ["ignore", "pipe", "pipe"] });
   captureOutput(qcg, `${mode.name} qcg`);
   let frontend;
@@ -60,6 +121,7 @@ async function runMode(mode) {
   try {
     await waitForUrl(`${apiBase}/healthz`, 30000);
     if (mode.frontend === "vite") {
+      await releaseSmokePort(mode.frontendPort);
       frontend = spawn(
         process.execPath,
         [viteCli, "--host", "127.0.0.1", "--port", String(mode.frontendPort), "--strictPort"],
@@ -484,6 +546,7 @@ try {
   if (browser) {
     await browser.close();
   }
+  await Promise.all([...smokePortProbes.keys()].map(releaseSmokePort));
   await rm(root, { recursive: true, force: true });
 }
 
