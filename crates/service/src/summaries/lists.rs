@@ -248,20 +248,41 @@ fn census_page(
     page: &RunPage,
     census: Census,
 ) -> Result<api::RunListResponse, ServiceError> {
-    let revision = store.index_revision();
-    let names = run_dir_names(runs_dir, cap, store)?;
-    store.prune(runs_dir, &names.iter().map(String::as_str).collect());
-    let mut facts = match census {
-        Census::Exclusive { .. } => store.known_facts(None),
-        Census::Shared(Some(scope)) => store.known_facts(Some(scope)),
-        Census::Shared(None) => Default::default(),
+    let mut revision = store.index_revision();
+    let (names, mut facts, mut rebuild_shared) = match census {
+        Census::Shared(Some(scope)) => match store.complete_facts(scope) {
+            // The caller holds this generation's shared lease, so a complete
+            // index is authoritative without another directory enumeration.
+            Some((index_revision, facts)) => {
+                revision = index_revision;
+                (None, facts, false)
+            }
+            None => {
+                let names = run_dir_names(runs_dir, cap, store)?;
+                store.prune(runs_dir, &names.iter().map(String::as_str).collect());
+                let facts = store.known_facts(Some(scope));
+                (Some(names), facts, true)
+            }
+        },
+        Census::Exclusive { .. } => {
+            let names = run_dir_names(runs_dir, cap, store)?;
+            store.prune(runs_dir, &names.iter().map(String::as_str).collect());
+            (Some(names), store.known_facts(None), false)
+        }
+        Census::Shared(None) => {
+            let names = run_dir_names(runs_dir, cap, store)?;
+            store.prune(runs_dir, &names.iter().map(String::as_str).collect());
+            (Some(names), Default::default(), false)
+        }
     };
-    facts.retain(|name, _| names.contains(name));
-    for name in &names {
-        if !facts.contains_key(name)
-            && let Some(item) = read_run(runs_dir, name, store)?
-        {
-            facts.insert(item.run_id, (item.started_at, item.generator_id));
+    if let Some(names) = names {
+        facts.retain(|name, _| names.contains(name));
+        for name in &names {
+            if !facts.contains_key(name)
+                && let Some(item) = read_run(runs_dir, name, store)?
+            {
+                facts.insert(item.run_id, (item.started_at, item.generator_id));
+            }
         }
     }
     'order: loop {
@@ -302,11 +323,13 @@ fn census_page(
             }
             let Some(item) = read_run(runs_dir, name, store)? else {
                 facts.remove(name);
+                rebuild_shared = true;
                 continue;
             };
             if (&item.started_at, &item.generator_id) != (started, generator) {
                 // The journal was replaced: order again from what was read.
                 facts.insert(item.run_id, (item.started_at, item.generator_id));
+                rebuild_shared = true;
                 continue 'order;
             }
             if page.state.is_none_or(|state| item.state == state) {
@@ -323,8 +346,15 @@ fn census_page(
                 (rebuild || store.has_complete_index(IndexScope::Exclusive))
                     .then_some(IndexScope::Exclusive),
             ),
-            Census::Shared(Some(scope)) => store.rebuild_index(facts, revision, Some(scope)),
-            Census::Shared(None) => {}
+            Census::Shared(Some(scope)) if rebuild_shared => {
+                store.rebuild_index(facts, revision, Some(scope));
+            }
+            Census::Shared(Some(scope)) if !store.has_complete_index(scope) => {
+                // Another local reader invalidated the cached facts while this
+                // page was being assembled; recensus under the held lease.
+                return census_page(runs_dir, cap, store, page, Census::Shared(Some(scope)));
+            }
+            Census::Shared(Some(_)) | Census::Shared(None) => {}
         }
         return Ok(response(items, page.limit));
     }

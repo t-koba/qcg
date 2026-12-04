@@ -533,6 +533,7 @@ async fn pages_match_the_full_census_reference_on_a_randomized_store() {
         }
         let census = service.list_run_items().await.unwrap();
         assert_eq!(census.len(), 48);
+        assert_eq!(service.list_run_page(page(1)).await.unwrap().items.len(), 1);
         let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00+00:00").unwrap();
         for descending in [false, true] {
             for generator_id in [None, Some("beta".to_string())] {
@@ -839,10 +840,114 @@ async fn shared_limit_one_measurement() {
     }
     warm.sort_unstable();
     println!(
-        "shared limit=1: cold {cold} us ({initial} entries); warm p50 {} us, p95 {} us ({} entries over {PAGES} pages)",
+        "shared unfiltered limit=1: cold {cold} us ({initial} entries); warm p50 {} us, p95 {} us ({} entries over {PAGES} pages)",
         warm[PAGES / 2],
         warm[(PAGES * 95).div_ceil(100) - 1],
         store.enumerated.load(Ordering::Relaxed) - initial,
+    );
+    type MeasurementQuery = (&'static str, fn() -> RunPage);
+    let queries: [MeasurementQuery; 3] = [
+        ("state", || RunPage {
+            state: Some(RunStatus::Succeeded),
+            ..page(1)
+        }),
+        ("generator_id", || RunPage {
+            generator_id: Some("demo".into()),
+            ..page(1)
+        }),
+        ("since", || RunPage {
+            since: Some(chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()),
+            ..page(1)
+        }),
+    ];
+    for (name, query) in queries {
+        let before = store.enumerated.load(Ordering::Relaxed);
+        let mut warm = Vec::new();
+        for _ in 0..PAGES {
+            let start = std::time::Instant::now();
+            assert_eq!(ids(&reader, query()).await, ["run-00000"]);
+            warm.push(start.elapsed().as_micros());
+        }
+        warm.sort_unstable();
+        let enumerated = store.enumerated.load(Ordering::Relaxed) - before;
+        assert_eq!(enumerated, 0);
+        println!(
+            "shared filtered {name} limit=1: warm p50 {} us, p95 {} us ({enumerated} entries over {PAGES} pages)",
+            warm[PAGES / 2],
+            warm[(PAGES * 95).div_ceil(100) - 1],
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_filtered_pages_reuse_generation_checked_membership() {
+    let root = temp_run_dir("run-page-shared-filtered-cache");
+    let _guard = TempGuard(root.clone());
+    for index in 0..8 {
+        let generator = if index % 2 == 0 { "demo" } else { "other" };
+        let status = [
+            "success", "failed", "success", "success", "failed", "success", "success", "failed",
+        ][index];
+        write_run(
+            &root,
+            &format!("run-{index:03}"),
+            &format!("2026-01-{:02}T00:00:00Z", index + 1),
+            generator,
+            Some(status),
+        );
+    }
+    let reader = service(&root);
+    assert_eq!(ids(&reader, page(1)).await, ["run-000"]);
+    let store = &reader.inner.read_store;
+    let enumerated = store.enumerated.load(Ordering::Relaxed);
+    assert_eq!(enumerated, 8);
+
+    let queries = [
+        (
+            RunPage {
+                state: Some(RunStatus::Succeeded),
+                ..page(1)
+            },
+            "run-000",
+        ),
+        (
+            RunPage {
+                generator_id: Some("other".into()),
+                ..page(1)
+            },
+            "run-001",
+        ),
+        (
+            RunPage {
+                since: Some(chrono::DateTime::parse_from_rfc3339("2026-01-05T00:00:00Z").unwrap()),
+                ..page(1)
+            },
+            "run-004",
+        ),
+        (
+            RunPage {
+                state: Some(RunStatus::Succeeded),
+                cursor: Some(("2026-01-01T00:00:00Z".into(), "run-000".into())),
+                ..page(1)
+            },
+            "run-002",
+        ),
+    ];
+    for (query, expected) in queries {
+        assert_eq!(ids(&reader, query).await, [expected]);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+    }
+
+    // The filtered lookahead remains a fresh validation, not a cached answer.
+    corrupt(&root, "run-002");
+    assert!(
+        reader
+            .list_run_page(RunPage {
+                state: Some(RunStatus::Succeeded),
+                ..page(1)
+            })
+            .await
+            .is_err()
     );
 }
 

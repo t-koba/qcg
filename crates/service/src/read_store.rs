@@ -27,6 +27,7 @@ use std::{
 };
 
 const READ_CONCURRENCY: usize = 8;
+pub(crate) type RunFacts = BTreeMap<String, (String, String)>;
 
 // Upper-bound accounting includes collection storage and string capacities,
 // rather than assuming a fixed multiple of the serialized JSON length.
@@ -124,7 +125,7 @@ struct Cache {
     recency: BTreeMap<(Instant, Utf8PathBuf), ()>,
     bytes: usize,
     full_count: usize,
-    facts: BTreeMap<String, (String, String)>,
+    facts: RunFacts,
     order: BTreeSet<(String, String)>,
     index_bytes: usize,
     complete: Option<IndexScope>,
@@ -227,13 +228,19 @@ impl ReadStore {
     pub fn index_revision(&self) -> u64 {
         self.lock().revision
     }
-    pub fn known_facts(&self, scope: Option<IndexScope>) -> BTreeMap<String, (String, String)> {
+    pub fn known_facts(&self, scope: Option<IndexScope>) -> RunFacts {
         let cache = self.lock();
         if scope.is_none() || cache.complete == scope {
             cache.facts.clone()
         } else {
             BTreeMap::new()
         }
+    }
+    /// Snapshot facts only when the requested membership generation is complete.
+    pub fn complete_facts(&self, scope: IndexScope) -> Option<(u64, RunFacts)> {
+        let cache = self.lock();
+        (cache.complete == Some(scope) && cache.writers == 0)
+            .then(|| (cache.revision, cache.facts.clone()))
     }
     pub fn has_complete_index(&self, scope: IndexScope) -> bool {
         self.lock().complete == Some(scope)
@@ -305,12 +312,7 @@ impl ReadStore {
             + started.len()
             + 2048
     }
-    pub fn rebuild_index(
-        &self,
-        facts: BTreeMap<String, (String, String)>,
-        revision: u64,
-        complete: Option<IndexScope>,
-    ) {
+    pub fn rebuild_index(&self, facts: RunFacts, revision: u64, complete: Option<IndexScope>) {
         let Ok(mut cache) = self.entries.try_lock() else {
             return;
         };
