@@ -1,13 +1,32 @@
 # qcg
 
-qcg is a contract-driven harness for bounded, purpose-specialized generation. A
-generator is a directory containing a declarative `qcg.toml` plus optional
-prompts, templates, resources, and browser assets. Each generator can use only
-the inputs, resources, steps, permissions, and outputs declared by its
-contract. Generated artifacts are not limited to configuration: a contract may
-produce source code, documents, media, archives, deployment inputs, or any
-other declared file while retaining the same capability, budget, provenance,
-and human-approval boundaries.
+qcg is a contract-driven harness for bounded, purpose-specialized generation.
+
+## Core concepts
+
+- **Generator:** A named, versioned package directory rooted at `qcg.toml`, with
+  optional prompts, templates, resources, and assets.
+- **Contract:** The generator's declarative `qcg.toml` manifest. It declares
+  accepted inputs, flow steps, available resources, permissions and approval
+  rules, budgets, and output collection; qcg validates and enforces these
+  declarations.
+- **Step:** A typed operation (flow node) in the contract's `[[flow]]`.
+  Dependencies and conditions determine when it runs.
+- **Resource:** A named content source declared by the contract, such as a
+  package file or directory or a remote URL, that a run resolves for use by
+  steps under the declared trust and visibility policy.
+- **Run:** One execution of a selected generator with inputs. It has its own
+  ID, workspace, and journal, which records its lifecycle and provenance.
+- **Step output and artifact:** When a step declares an `output` alias, qcg
+  exposes its value as `steps.<alias>.output` for later steps. An artifact is
+  a file qcg collects from the run workspace under a step's
+  `artifact` declaration or `[outputs.extras]`, then records with its path and
+  SHA-256 in `outputs.json`. Artifacts can be source code, documents, media,
+  archives, deployment inputs, or any other declared file.
+
+See the [contract reference](docs/contract-reference.md) for manifest details,
+the [DAG flow guide](docs/dag-flow-guide.md) for step execution, and the
+[run-event reference](docs/run-event-reference.md) for durable run records.
 
 LLM, web-search, and generic MCP connection profiles are configured in the
 unified `providers.toml` registry. MCP tools are declared by a generator and
