@@ -788,11 +788,16 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
     let root = temp_run_dir("page-index-secondary-budget");
     let _guard = TempGuard(root.clone());
     for index in 0..6 {
+        let generator = if matches!(index, 2 | 4) {
+            "demo"
+        } else {
+            "other"
+        };
         write_run(
             &root,
             &format!("r{index}"),
-            "2026-01-01T00:00:00Z",
-            "demo",
+            &format!("2026-01-{:02}T00:00:00Z", index + 1),
+            generator,
             Some("success"),
         );
     }
@@ -846,16 +851,17 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
     ];
     for query in queries {
         let generator_filtered = query.generator_id.is_some();
+        let demo_filtered = query.generator_id.as_deref() == Some("demo");
         let before_keys = store.filtered_keys_scanned.load(Ordering::Relaxed);
-        let want = if query.generator_id.as_deref() == Some("absent") {
-            0
-        } else {
-            6
+        let want = match query.generator_id.as_deref() {
+            Some("demo") => 2,
+            Some("absent") => 0,
+            _ => 6,
         };
         let before = store.enumerated.load(Ordering::Relaxed);
         let items = service.list_run_page(query).await.unwrap().items;
         assert_eq!(items.len(), want);
-        if want == 6 {
+        if demo_filtered {
             assert!(
                 items.iter().all(|item| item.generator_id == "demo"),
                 "fallback scan must return the correct generator rows"
@@ -879,6 +885,71 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
     // own cap, so a smaller cap must re-enumerate and error rather than
     // return a partial page.
     assert!(crate::summaries::shared_items_page(&root, 2, store, &page(10)).is_err());
+    assert!(
+        !store.has_generator_order(),
+        "a changed scan cap must not bypass the global-order fallback"
+    );
+
+    // The first two global keys do not match; fallback must advance past that
+    // batch, keep global ordering, and return a cursor for the last match.
+    let generator_page = |cursor| RunPage {
+        generator_id: Some("demo".into()),
+        cursor,
+        ..page(1)
+    };
+    let before_scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
+    let before_reads = store.list_reads.load(Ordering::Relaxed);
+    let before_enumerated = store.enumerated.load(Ordering::Relaxed);
+    let first = service.list_run_page(generator_page(None)).await.unwrap();
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r2"]
+    );
+    let cursor = first
+        .next_cursor
+        .expect("the matching lookahead needs a cursor");
+    assert_eq!(cursor, format!("{}|r2", first.items[0].started_at));
+    let scanned = store.filtered_keys_scanned.load(Ordering::Relaxed) - before_scanned;
+    assert!(
+        (5..=6).contains(&scanned),
+        "fallback should scan the nonmatching batch once and continue to its lookahead, got {scanned}"
+    );
+    assert_eq!(store.list_reads.load(Ordering::Relaxed) - before_reads, 2);
+    assert_eq!(store.enumerated.load(Ordering::Relaxed), before_enumerated);
+    let (started_at, run_id) = cursor.split_once('|').unwrap();
+
+    let before_scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
+    let before_enumerated = store.enumerated.load(Ordering::Relaxed);
+    let second = service
+        .list_run_page(generator_page(Some((started_at.into(), run_id.into()))))
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r4"]
+    );
+    assert!(second.next_cursor.is_none());
+    assert_eq!(
+        store.filtered_keys_scanned.load(Ordering::Relaxed) - before_scanned,
+        3,
+        "continuation resumes after the prior match without replaying earlier keys"
+    );
+    assert_eq!(store.enumerated.load(Ordering::Relaxed), before_enumerated);
+
+    // A matching limit+1 lookahead must be read freshly, not served from cache.
+    corrupt(&root, "r4");
+    assert!(
+        service.list_run_page(generator_page(None)).await.is_err(),
+        "corrupt matching lookahead must fail rather than return a partial page"
+    );
 }
 
 #[tokio::test]
