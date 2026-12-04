@@ -136,27 +136,27 @@ fn tool(duration: u64, id: &str, result: &str) -> Event {
     )
 }
 
-fn llm(duration: u64, cost: u64) -> Event {
+fn llm_with_accounting(duration: u64, input_tokens: u64, cost: u64) -> Event {
     (
         "llm_call",
         json!({"node": "z-first", "provider": "demo", "model": "test",
-        "max_tokens": 100, "tokens": {"input": cost, "output": 1, "cached_input": 0, "cache_creation_input": 0}, "cost_microusd": cost,
+        "max_tokens": 100, "tokens": {"input": input_tokens, "output": 1, "cached_input": 0, "cache_creation_input": 0}, "cost_microusd": cost,
         "inference": {"operation": "chat", "started_at": "2026-01-01T00:00:00Z",
             "duration_ns": duration}}),
     )
 }
 
 #[test]
-fn matches_identical_behavior_and_ignores_accounting() {
+fn reports_accounting_separately_from_identical_behavior() {
     let runs = Runs::new();
-    for (id, duration, cost) in [(REFERENCE, 1, 10), (CANDIDATE, 20, 50)] {
+    for (id, duration, input_tokens, cost) in [(REFERENCE, 1, 10, 50), (CANDIDATE, 20, 50, 10)] {
         runs.seed(
             id,
             identity(),
             &[
                 started("z-first", 1),
                 tool(duration, id, RESULT),
-                llm(duration, cost),
+                llm_with_accounting(duration, input_tokens, cost),
                 finished("z-first", OUTPUT),
                 (
                     "user_answered",
@@ -170,15 +170,27 @@ fn matches_identical_behavior_and_ignores_accounting() {
     let before = std::fs::read(runs.0.join(REFERENCE).join("meta/journal.jsonl")).unwrap();
     let output = safe_report(runs.compare(CANDIDATE, true));
     assert_eq!(output, safe_report(runs.compare(CANDIDATE, true)));
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["comparable"], true);
+    assert!(report["first_divergence"].is_null());
     assert_eq!(
-        serde_json::from_str::<Value>(&output).unwrap(),
-        json!({
-            "reference": {"run_id": REFERENCE, "status": "success", "unresolved_effect": false},
-            "candidate": {"run_id": CANDIDATE, "status": "success", "unresolved_effect": false},
-            "comparable": true, "reasons": [], "first_divergence": null, "later_divergences": 0,
-        })
+        report["metrics"]["tokens_input"],
+        json!({"reference": 10, "candidate": 50,
+            "delta": {"direction": "increase", "magnitude": 40}})
     );
-    assert!(safe_report(runs.compare(CANDIDATE, false)).contains("Observed step behavior matches"));
+    assert_eq!(
+        report["metrics"]["cost_microusd"],
+        json!({"reference": 50, "candidate": 10,
+            "delta": {"direction": "decrease", "magnitude": 40}})
+    );
+    assert_eq!(
+        report["metrics"]["tokens_output"]["delta"],
+        json!({"direction": "unchanged"})
+    );
+    let text = safe_report(runs.compare(CANDIDATE, false));
+    assert!(text.contains("Observed step behavior matches"));
+    assert!(text.contains("tokens_input: 10 -> 50 (delta +40)"));
+    assert!(text.contains("cost_microusd: 50 -> 10 (delta -40)"));
     assert_eq!(
         std::fs::read(runs.0.join(REFERENCE).join("meta/journal.jsonl")).unwrap(),
         before
@@ -534,6 +546,7 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
 fn assert_incomparable(report: &Value, reason: &str) {
     assert_eq!(report["comparable"], false);
     assert_eq!(report["reasons"], json!([reason]));
+    assert!(report["metrics"].is_null());
     assert!(report["first_divergence"].is_null());
     assert_eq!(report["later_divergences"], 0);
 }
@@ -662,6 +675,10 @@ fn cohort_counts_only_first_divergences_in_stable_order() {
     );
     assert!(rows[0]["first_divergence"].is_null());
     assert_eq!(rows[0]["comparable"], true);
+    assert_eq!(
+        rows[0]["metrics"]["cost_microusd"]["delta"],
+        json!({"direction": "unchanged"})
+    );
     assert_eq!(rows[1]["first_divergence"]["node"], "z-first");
     assert_eq!(rows[1]["later_divergences"], 1);
     assert_incomparable(&rows[3], "Recorded inputs differ.");

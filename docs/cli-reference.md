@@ -209,10 +209,18 @@ JSON event output go to stdout.
   remain visible as metadata but do not claim a payload change. Text reports
   `Payload changed (values redacted)` in that case. Neither format prints
   payload fingerprints or raw
-  inputs, outputs, answers, errors, or tool payloads. Timing and cost fields
-  are ignored. JSON includes `reference` and `candidate` run IDs, statuses,
-  and `unresolved_effect` flags, `comparable`, `reasons`, `first_divergence`
-  (null when none), and `later_divergences`.
+  inputs, outputs, answers, errors, or tool payloads. Timing and cost do not
+  affect behavioral divergence. For comparable runs with recorded terminal
+  metrics, both formats also show reference and candidate totals and deltas
+  for duration (ms), executed and failed steps, LLM calls, input/output tokens,
+  and cost (microusd). JSON represents each delta by direction and unsigned
+  magnitude, avoiding signed overflow; `metrics` is null when the task contexts
+  differ or either metrics record is unavailable. These recorded totals are
+  observations, not causal or quality judgments. `cost_microusd` is qcg's
+  journaled charge estimate and may understate spend when calls are unpriced;
+  see `qcg runs costs` for pricing warnings. JSON includes `reference` and
+  `candidate` run IDs, statuses, and `unresolved_effect` flags, `comparable`,
+  `reasons`, `first_divergence` (null when none), and `later_divergences`.
 - `qcg runs compare-set <reference-id> <candidate-id>... [--runs-dir DIR] [--json]`
   applies the same read-only comparison independently to each candidate. Supply
   at least one candidate and use distinct IDs. Only the named runs are read;

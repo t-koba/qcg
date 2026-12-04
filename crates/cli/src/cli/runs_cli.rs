@@ -2,12 +2,12 @@ use anyhow::{Context, Result};
 use api::{RunEvent, RunEventData, RunStartedEventData};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::Contract;
-use model::NodePath;
+use model::{NodePath, RunMetrics};
 use serde::Serialize;
 use serde_json::{Value, json};
 use service::{
     RunSummary, list_run_summaries, load_run_contract, read_run_events, resolve_run_dir,
-    run_summary, terminal_run_summary,
+    run_summary, terminal_metrics, terminal_run_summary,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -249,11 +249,64 @@ struct Comparison<'a> {
     reasons: Vec<&'static str>,
     first_divergence: Option<Divergence<'a>>,
     later_divergences: usize,
+    metrics: Option<RunMetricsComparison>,
+}
+
+#[derive(Serialize)]
+struct RunMetricsComparison {
+    duration_ms: MetricComparison,
+    steps_executed: MetricComparison,
+    steps_failed: MetricComparison,
+    llm_calls: MetricComparison,
+    tokens_input: MetricComparison,
+    tokens_output: MetricComparison,
+    cost_microusd: MetricComparison,
+}
+
+#[derive(Serialize)]
+struct MetricComparison {
+    reference: u64,
+    candidate: u64,
+    delta: MetricDelta,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "direction", content = "magnitude", rename_all = "snake_case")]
+enum MetricDelta {
+    Increase(u64),
+    Decrease(u64),
+    Unchanged,
+}
+
+impl MetricComparison {
+    fn new(reference: u64, candidate: u64) -> Self {
+        let delta = match candidate.cmp(&reference) {
+            std::cmp::Ordering::Greater => MetricDelta::Increase(candidate - reference),
+            std::cmp::Ordering::Less => MetricDelta::Decrease(reference - candidate),
+            std::cmp::Ordering::Equal => MetricDelta::Unchanged,
+        };
+        Self {
+            reference,
+            candidate,
+            delta,
+        }
+    }
+}
+
+impl std::fmt::Display for MetricDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Increase(magnitude) => write!(f, "+{magnitude}"),
+            Self::Decrease(magnitude) => write!(f, "-{magnitude}"),
+            Self::Unchanged => f.write_str("0"),
+        }
+    }
 }
 
 struct CompletedRun {
     summary: RunSummary,
     events: Vec<RunEvent>,
+    metrics: Option<RunMetrics>,
 }
 
 fn compare_completed<'a, 'r: 'a>(
@@ -279,12 +332,18 @@ fn compare_completed<'a, 'r: 'a>(
             candidate: &candidate.summary.status,
         });
     }
+    let metrics = run_metrics_comparison(
+        reference.metrics.as_ref(),
+        candidate.metrics.as_ref(),
+        comparable,
+    );
     Ok(Comparison {
         candidate: RunReport::from(&candidate.summary),
         comparable,
         reasons,
         first_divergence: first,
         later_divergences: later,
+        metrics,
     })
 }
 
@@ -298,6 +357,36 @@ fn write_effect_warning(out: &mut impl Write, label: &str, run: RunReport<'_>) -
         writeln!(
             out,
             "warning: {label} run has an unresolved external effect; qcg has not proved that the effect stopped"
+        )?;
+    }
+    Ok(())
+}
+
+fn write_metric(out: &mut impl Write, name: &str, metric: &MetricComparison) -> Result<()> {
+    writeln!(
+        out,
+        "  {name}: {} -> {} (delta {})",
+        metric.reference, metric.candidate, metric.delta
+    )?;
+    Ok(())
+}
+
+fn write_run_metrics(out: &mut impl Write, comparison: &Comparison<'_>) -> Result<()> {
+    if !comparison.comparable {
+        writeln!(out, "Run metrics not compared (task contexts differ).")?;
+    } else if let Some(metrics) = &comparison.metrics {
+        writeln!(out, "Run metrics (reference -> candidate):")?;
+        write_metric(out, "duration_ms", &metrics.duration_ms)?;
+        write_metric(out, "steps_executed", &metrics.steps_executed)?;
+        write_metric(out, "steps_failed", &metrics.steps_failed)?;
+        write_metric(out, "llm_calls", &metrics.llm_calls)?;
+        write_metric(out, "tokens_input", &metrics.tokens_input)?;
+        write_metric(out, "tokens_output", &metrics.tokens_output)?;
+        write_metric(out, "cost_microusd", &metrics.cost_microusd)?;
+    } else {
+        writeln!(
+            out,
+            "Run metrics unavailable (terminal metrics were not recorded)."
         )?;
     }
     Ok(())
@@ -347,7 +436,30 @@ fn write_comparison(out: &mut impl Write, comparison: &Comparison<'_>) -> Result
             }
         }
     }
+    write_run_metrics(out, comparison)?;
     Ok(())
+}
+
+fn run_metrics_comparison(
+    reference: Option<&RunMetrics>,
+    candidate: Option<&RunMetrics>,
+    comparable: bool,
+) -> Option<RunMetricsComparison> {
+    if !comparable {
+        return None;
+    }
+    let (Some(reference), Some(candidate)) = (reference, candidate) else {
+        return None;
+    };
+    Some(RunMetricsComparison {
+        duration_ms: MetricComparison::new(reference.duration_ms, candidate.duration_ms),
+        steps_executed: MetricComparison::new(reference.steps_executed, candidate.steps_executed),
+        steps_failed: MetricComparison::new(reference.steps_failed, candidate.steps_failed),
+        llm_calls: MetricComparison::new(reference.llm_calls, candidate.llm_calls),
+        tokens_input: MetricComparison::new(reference.tokens_input, candidate.tokens_input),
+        tokens_output: MetricComparison::new(reference.tokens_output, candidate.tokens_output),
+        cost_microusd: MetricComparison::new(reference.cost_microusd, candidate.cost_microusd),
+    })
 }
 
 fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<CompletedRun> {
@@ -372,7 +484,12 @@ fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<Compl
     let summary = terminal_run_summary(&dir)
         .map_err(|_| anyhow::anyhow!("cannot summarize {side} run {id:?}"))?
         .with_context(|| format!("{side} run {id:?} must be terminal"))?;
-    Ok(CompletedRun { summary, events })
+    let metrics = terminal_metrics(&events);
+    Ok(CompletedRun {
+        summary,
+        events,
+        metrics,
+    })
 }
 
 fn admissions(events: &[RunEvent]) -> impl Iterator<Item = &RunStartedEventData> {
@@ -1294,4 +1411,32 @@ pub(crate) fn find_pricing(
             _ => None,
         }
     })
+}
+
+#[cfg(test)]
+mod metric_comparison_tests {
+    use super::*;
+
+    #[test]
+    fn metric_deltas_are_directional_without_signed_overflow() {
+        let decrease = MetricComparison::new(u64::MAX, 0);
+        assert_eq!(decrease.delta.to_string(), format!("-{}", u64::MAX));
+        assert_eq!(
+            serde_json::to_value(&decrease).unwrap()["delta"],
+            json!({"direction": "decrease", "magnitude": u64::MAX})
+        );
+        let increase = MetricComparison::new(0, u64::MAX);
+        assert_eq!(increase.delta.to_string(), format!("+{}", u64::MAX));
+        assert!(matches!(
+            MetricComparison::new(7, 7).delta,
+            MetricDelta::Unchanged
+        ));
+    }
+
+    #[test]
+    fn metric_comparison_requires_comparable_runs_and_both_records() {
+        let metrics = RunMetrics::default();
+        assert!(run_metrics_comparison(Some(&metrics), None, true).is_none());
+        assert!(run_metrics_comparison(Some(&metrics), Some(&metrics), false).is_none());
+    }
 }
