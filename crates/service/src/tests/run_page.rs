@@ -821,12 +821,13 @@ async fn shared_limit_one_measurement() {
     let root = temp_run_dir("run-page-measurement");
     let _guard = TempGuard(root.clone());
     for i in 0..RUNS {
+        let tail = i + 1 == RUNS;
         write_run(
             &root,
             &format!("run-{i:05}"),
             "2026-01-01T00:00:00Z",
-            "demo",
-            Some("success"),
+            if tail { "rare" } else { "demo" },
+            Some(if tail { "failed" } else { "success" }),
         );
     }
     let reader = service(&root);
@@ -877,6 +878,49 @@ async fn shared_limit_one_measurement() {
         assert_eq!(enumerated, 0);
         println!(
             "shared filtered {name} limit=1: warm p50 {} us, p95 {} us ({enumerated} entries over {PAGES} pages)",
+            warm[PAGES / 2],
+            warm[(PAGES * 95).div_ceil(100) - 1],
+        );
+    }
+    let sparse_queries: [(&'static str, fn() -> RunPage, u64); 2] = [
+        (
+            "state=failed",
+            || RunPage {
+                state: Some(RunStatus::Failed),
+                ..page(1)
+            },
+            RUNS,
+        ),
+        (
+            "generator_id=rare",
+            || RunPage {
+                generator_id: Some("rare".into()),
+                ..page(1)
+            },
+            1,
+        ),
+    ];
+    for (name, query, reads_per_page) in sparse_queries {
+        let before_scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
+        let before_reads = store.list_reads.load(Ordering::Relaxed);
+        let before_enumerated = store.enumerated.load(Ordering::Relaxed);
+        let mut warm = Vec::new();
+        for _ in 0..PAGES {
+            let start = std::time::Instant::now();
+            assert_eq!(ids(&reader, query()).await, ["run-09999"]);
+            warm.push(start.elapsed().as_micros());
+        }
+        warm.sort_unstable();
+        let scanned = store.filtered_keys_scanned.load(Ordering::Relaxed) - before_scanned;
+        let reads = store.list_reads.load(Ordering::Relaxed) - before_reads;
+        assert_eq!(scanned, RUNS * PAGES as u64);
+        assert_eq!(reads, reads_per_page * PAGES as u64);
+        assert_eq!(
+            store.enumerated.load(Ordering::Relaxed) - before_enumerated,
+            0
+        );
+        println!(
+            "shared sparse filtered {name} limit=1: warm p50 {} us, p95 {} us ({scanned} ordered keys scanned; {reads} fresh list reads over {PAGES} pages)",
             warm[PAGES / 2],
             warm[(PAGES * 95).div_ceil(100) - 1],
         );

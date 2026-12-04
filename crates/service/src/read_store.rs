@@ -183,6 +183,8 @@ pub(crate) struct ReadStore {
     pub enumerated: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub list_reads: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub filtered_keys_scanned: std::sync::atomic::AtomicU64,
 }
 impl ReadStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -205,6 +207,8 @@ impl ReadStore {
             enumerated: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             list_reads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            filtered_keys_scanned: std::sync::atomic::AtomicU64::new(0),
         }
     }
     pub fn read(&self, directory: &Utf8Path) -> Result<Arc<RunReadView>, ServiceError> {
@@ -307,11 +311,17 @@ impl ReadStore {
             return None;
         }
         let mut next = None;
+        #[cfg(test)]
+        let mut scanned = 0usize;
         let candidates = cache
             .ordered_keys(cursor.as_ref(), page.descending)
             .take(count)
             .enumerate()
             .filter_map(|(i, key)| {
+                #[cfg(test)]
+                {
+                    scanned = i + 1;
+                }
                 if i + 1 == count {
                     next = Some(key.clone());
                 }
@@ -322,6 +332,9 @@ impl ReadStore {
                     .then(|| (key.clone(), generator.clone()))
             })
             .collect();
+        #[cfg(test)]
+        self.filtered_keys_scanned
+            .fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);
         *cursor = next;
         Some(candidates)
     }
