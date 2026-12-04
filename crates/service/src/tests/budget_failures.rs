@@ -106,10 +106,14 @@ enabled = false
             assert_eq!(facts.resource, resource);
             assert_eq!(facts.allowed, 1);
             assert!(facts.used > facts.allowed);
-            // Admission refusal precedes provider dispatch and changes no spent usage.
-            assert_eq!(snapshot.metrics.as_ref().unwrap().llm_calls, 0);
-            assert_eq!(snapshot.metrics.as_ref().unwrap().tokens_total, 0);
-            assert_eq!(snapshot.metrics.as_ref().unwrap().cost_microusd, 0);
+            // run_error omits metrics, while run_finished records the zero usage.
+            let metrics = snapshot.metrics.as_ref();
+            assert_eq!(metrics.is_none(), repair, "{resource} repair={repair}");
+            if let Some(metrics) = metrics {
+                assert_eq!(metrics.llm_calls, 0);
+                assert_eq!(metrics.tokens_total, 0);
+                assert_eq!(metrics.cost_microusd, 0);
+            }
             let events: Vec<Value> = read_journal_string(&service, id.clone())
                 .await
                 .lines()
@@ -136,6 +140,7 @@ enabled = false
                 *facts
             );
             let reread = service.snapshot(id.clone()).await.unwrap();
+            assert_eq!(reread.metrics.is_none(), repair);
             assert_eq!(reread.step_summaries[path].reason.as_ref(), Some(detail));
             service.shutdown_active_runs().await.unwrap();
             drop(service);
@@ -144,6 +149,7 @@ enabled = false
             wait_for_store_lock_release(root.join("runs")).await;
             let reopened = test_service(vec![root.join("generators")], root.join("runs"));
             let restored = reopened.snapshot(id).await.unwrap();
+            assert_eq!(restored.metrics.is_none(), repair);
             assert_eq!(restored.step_summaries[path].reason.as_ref(), Some(detail));
             reopened.shutdown_active_runs().await.unwrap();
         }
