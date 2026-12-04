@@ -4930,8 +4930,11 @@ required = false
 ```
 
 Artifacts are collected from the run workspace and hashed in `outputs.json`.
-`description` is displayed by clients. `preview` is `auto`, `text`, `image`,
-`html`, `json`, `markdown`, `pdf`, `audio`, `video`, or `none`; it controls
+The manifest lists unique collected paths in lexicographic order.
+`[runtime].output_artifact_limit`, when set, bounds the number of unique
+collected paths; it does not inspect workspace files that no output declaration
+collects. `description` is displayed by clients. `preview` is `auto`, `text`,
+`image`, `html`, `json`, `markdown`, `pdf`, `audio`, `video`, or `none`; it controls
 browser presentation and must be compatible with the artifact MIME type.
 Symlinks and paths that resolve outside the workspace are rejected.
 

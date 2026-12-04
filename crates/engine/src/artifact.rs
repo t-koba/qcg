@@ -16,7 +16,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("node.txt"), "node").unwrap();
         std::fs::write(root.join("extra.txt"), "extra").unwrap();
-        let manifest: contract::Manifest = toml::from_str(
+        let mut manifest: contract::Manifest = toml::from_str(
             r#"
 [generator]
 id = "trace"
@@ -40,6 +40,14 @@ required = true
         ]));
         let outputs = collect_outputs(&root, &manifest, &vars, &crate::TemplateService).unwrap();
         assert_eq!(outputs.artifacts.len(), 2);
+        assert_eq!(
+            outputs
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.path.as_str())
+                .collect::<Vec<_>>(),
+            ["extra.txt", "node.txt"]
+        );
         let trace = vars.read_trace();
         for (owner, field) in [("render", "file"), ("@outputs", "extra")] {
             let owner = contract::ReadOwner::Node(owner.into());
@@ -52,6 +60,15 @@ required = true
             );
         }
         assert!(!trace.owners.contains(&contract::ReadOwner::Unscoped));
+
+        manifest.runtime.output_artifact_limit = Some(1);
+        let error = collect_outputs(&root, &manifest, &vars, &crate::TemplateService)
+            .expect_err("a third unique collected path must exceed the configured limit");
+        assert!(
+            error
+                .to_string()
+                .contains("output artifact count exceeds 1")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

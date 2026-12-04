@@ -113,10 +113,36 @@ JSON event output go to stdout.
   `fixtures/generators/hello-template/suite.json` for a minimal example.
   Semantic judges are out of mechanism: use an external `command` step or
   guardrail when meaning must be judged, with explicit timeout and byte limits.
-  Assertions stay declared-only evaluator policy: only asserted artifact
-  paths, manifest pointers, and capped event counts are checked, so an extra
-  file, manifest artifact, or uncapped event passes unless the suite caps it
-  with an explicit `event_count` `max` (or equivalent assertion).
+  Assertions are declared-only: uncapped events are not rejected by default,
+  and workspace files outside the collected artifact manifest are not checked.
+  To enforce an exact collected artifact-path inventory without pinning dynamic
+  content hashes, set `output_artifact_limit` to the expected unique-path count
+  in the generator contract and use these assertions in a case:
+
+  ```toml
+  [runtime]
+  output_artifact_limit = 2
+  ```
+
+  ```json
+  [
+    {
+      "type": "manifest_pointer",
+      "pointer": "/artifacts/0/path",
+      "equals": "report.md"
+    },
+    {
+      "type": "manifest_pointer",
+      "pointer": "/artifacts/1/path",
+      "equals": "summary.json"
+    }
+  ]
+  ```
+
+  `outputs.json` lists unique collected artifact paths in lexicographic order.
+  A third unique collected path exceeds the runtime limit and fails the run; a missing
+  or substituted expected path fails its pointer assertion. This checks the
+  collected `OutputManifest`, not arbitrary uncollected workspace files.
   `event_sequence` is a subsequence match: kinds listed in order pass with
   interleaved noise between them, so cap the noise kind with an explicit
   `event_count` `max` when extras must fail.

@@ -637,6 +637,53 @@ mod tests {
     }
 
     #[test]
+    fn manifest_pointer_can_assert_artifact_paths_without_hashes() {
+        let mut manifest = OutputManifest {
+            artifacts: ["report.md", "summary.json"]
+                .map(|path| model::OutputArtifact {
+                    path: path.into(),
+                    sha256: format!("sha-{path}"),
+                    bytes: path.len() as u64,
+                    label: path.into(),
+                    required: true,
+                    mime: None,
+                    description: String::new(),
+                    preview: model::ArtifactPreview::None,
+                })
+                .to_vec(),
+        };
+        let assertions = [
+            EvalAssertion::ManifestPointer {
+                pointer: "/artifacts/0/path".into(),
+                equals: serde_json::json!("report.md"),
+            },
+            EvalAssertion::ManifestPointer {
+                pointer: "/artifacts/1/path".into(),
+                equals: serde_json::json!("summary.json"),
+            },
+        ];
+        let root = Utf8PathBuf::from(".");
+        let runtime = RuntimeLimits::default();
+        let failures = evaluate_assertions(&assertions, root.as_path(), &manifest, &runtime, &[])
+            .expect("path assertions should evaluate");
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+
+        manifest.artifacts[0].sha256 = "new-content-hash".into();
+        manifest.artifacts[0].bytes += 100;
+        let failures = evaluate_assertions(&assertions, root.as_path(), &manifest, &runtime, &[])
+            .expect("path assertions should ignore content metadata");
+        assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+
+        let wrong_path = [EvalAssertion::ManifestPointer {
+            pointer: "/artifacts/0/path".into(),
+            equals: serde_json::json!("unexpected.md"),
+        }];
+        let failures = evaluate_assertions(&wrong_path, root.as_path(), &manifest, &runtime, &[])
+            .expect("a wrong path should be an assertion failure");
+        assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
     fn duplicate_effect_passes_uncapped_but_trips_explicit_max() {
         // Replay of the duplicate-write probe through the real eval gate:
         // two `step_finished` events with identical checked artifact content
