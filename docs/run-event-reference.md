@@ -165,7 +165,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `step_retry` | `attempt`, `max_attempts`, `error` |
 | `step_finished` | `status` |
 | `step_replayed` | `status` |
-| `step_skipped` | `reason` |
+| `step_skipped` | `reason`; optional: `metrics` |
 | `foreach_iteration` | `index` |
 | `foreach_budget_exhausted` | `requested_iterations`, `executed_iterations`, `max_iterations` |
 | `repair_attempt_started` | `repair`, `recheck`, `attempt`, `max_attempts` |
@@ -197,9 +197,9 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `dry_run` | `kind`, `target` |
 | `artifact` | `path`, `sha256`, `bytes`, `label`, `required` |
 | `run_waiting` | `question_id`, `question` |
-| `run_error` | `error` |
-| `run_canceled` | `reason` |
-| `run_interrupted` | `reason` |
+| `run_error` | `error`; optional: `reason`, `metrics` |
+| `run_canceled` | `reason`; optional: `metrics` |
+| `run_interrupted` | `reason`; optional: `metrics` |
 | `run_finished` | `status`, `metrics` |
 | `lagged` | `action` |
 
@@ -287,12 +287,14 @@ defaults, matching, bounds, and duplicate-dispatch uncertainty.
 
 ## Cost metrics
 
-Every terminal event (`run_finished`, `run_error`, `run_canceled`,
-`run_interrupted`) carries a `metrics` object with accumulated step counts,
+`run_finished` carries a `metrics` object with accumulated step counts,
 `llm_calls`, `tokens_input`, `tokens_output`, `tokens_cached_input`,
-`tokens_cache_creation_input`,
-`tokens_total`, `cost_microusd`, and `duration_ms`. Totals on failed or
-canceled runs therefore stay queryable without replaying `llm_call` rows.
+`tokens_cache_creation_input`, `tokens_total`, `cost_microusd`, and
+`duration_ms`. `run_error`, `run_canceled`, and `run_interrupted` include
+`metrics` when the writer can attach them. Service-side recovery or control
+records may omit metrics; omission means unknown, never zero, and consumers do
+not fall back to earlier terminal records. A terminal run with omitted metrics
+has unavailable totals rather than fabricated accounting.
 
 `llm_call.tokens` reports total `input`, `output`, `reasoning` (included in
 `output`), `cached_input` (cache reads), and `cache_creation_input` (cache writes).

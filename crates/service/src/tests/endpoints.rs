@@ -85,9 +85,53 @@ async fn snapshot_and_cost_endpoint_expose_terminal_metrics() {
         .run_cost_metrics(id)
         .await
         .expect("cost metrics should load");
-    assert_eq!(costs.cost_usd, 0.0);
+    assert_eq!(costs.cost_usd, Some(0.0));
     assert!(costs.priced);
-    assert_eq!(costs.metrics.tokens_total, 0);
+    assert_eq!(costs.metrics.unwrap().tokens_total, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
+    let root = temp_run_dir("missing-terminal-metrics");
+    let _ = std::fs::remove_dir_all(&root);
+    let service = test_service(vec![], root.clone());
+    let id = "recovery-error";
+    let meta = root.join(id).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal_path = meta.join("journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, id, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "recovery-fixture@0.1.0",
+                "generator_path": root.as_str(),
+                "contract_sha256": "test", "inputs": {},
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock"}),
+        )
+        .unwrap();
+    drop(journal);
+    engine::JournalWriter::append_single_event(
+        &journal_path,
+        id,
+        "run_error",
+        json!({"error": "recovery stopped"}),
+        engine::JournalLimits::default(),
+        None,
+    )
+    .unwrap();
+
+    let costs = service
+        .run_cost_metrics(id.into())
+        .await
+        .expect("terminal run cost metrics should load");
+    assert!(costs.metrics.is_none());
+    assert!(costs.cost_usd.is_none());
+    assert!(costs.priced);
+    let response = serde_json::to_value(&costs).unwrap();
+    assert!(response["metrics"].is_null());
+    assert!(response["cost_usd"].is_null());
     let _ = std::fs::remove_dir_all(&root);
 }
 

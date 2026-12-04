@@ -333,6 +333,38 @@ fn run_snapshot_step_summaries_schema_is_typed_and_required() {
 }
 
 #[test]
+fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
+    let schemas = &api::openapi_components()["schemas"];
+    for name in ["RunErrorEventData", "ReasonEventData"] {
+        let schema = &schemas[name];
+        let metrics = &schema["properties"]["metrics"];
+        assert!(metrics.to_string().contains("null"), "{name}: {metrics}");
+        assert!(
+            !schema["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&Value::String("metrics".into())))
+        );
+    }
+    let cost = &schemas["RunCostMetrics"];
+    for field in ["metrics", "cost_usd"] {
+        assert!(
+            cost["properties"][field].to_string().contains("null"),
+            "RunCostMetrics.{field} must be nullable"
+        );
+        assert!(
+            !cost["required"]
+                .as_array()
+                .is_some_and(|required| required.contains(&Value::String(field.into())))
+        );
+    }
+    assert!(
+        schemas["RunFinishedEventData"]["required"]
+            .as_array()
+            .is_some_and(|required| required.contains(&Value::String("metrics".into())))
+    );
+}
+
+#[test]
 fn elapsed_event_schema_is_required_and_nullable_and_wire_values_validate() {
     let schema = &api::openapi_components()["schemas"]["ElapsedAccountedEventData"];
     let required = schema["required"].as_array().expect("required properties");

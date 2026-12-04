@@ -133,13 +133,13 @@ pub(crate) struct EvalCaseReport {
     pub(crate) passed: bool,
     pub(crate) failures: Vec<String>,
     #[serde(default)]
-    pub(crate) tokens_total: u64,
+    pub(crate) tokens_total: Option<u64>,
     #[serde(default)]
-    pub(crate) cost_microusd: u64,
+    pub(crate) cost_microusd: Option<u64>,
     #[serde(default)]
-    pub(crate) duration_ms: u64,
+    pub(crate) duration_ms: Option<u64>,
     #[serde(default)]
-    pub(crate) llm_calls: u64,
+    pub(crate) llm_calls: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -148,13 +148,13 @@ pub(crate) struct EvalBaselineComparison {
     pass_rate_delta: f64,
     regressed_cases: Vec<String>,
     #[serde(default)]
-    baseline_cost_microusd_p50: u64,
+    baseline_cost_microusd_p50: Option<u64>,
     #[serde(default)]
-    cost_microusd_p50_delta: i64,
+    cost_microusd_p50_delta: Option<i64>,
     #[serde(default)]
-    baseline_duration_ms_p50: u64,
+    baseline_duration_ms_p50: Option<u64>,
     #[serde(default)]
-    duration_ms_p50_delta: i64,
+    duration_ms_p50_delta: Option<i64>,
 }
 
 /// Execute the suite, write `report.json`, and print the report. Returns
@@ -208,10 +208,10 @@ pub(crate) async fn run_eval(
                             &result.events,
                         )?,
                         passed: false,
-                        tokens_total: metrics.0,
-                        cost_microusd: metrics.1,
-                        duration_ms: metrics.2,
-                        llm_calls: metrics.3,
+                        tokens_total: metrics.map(|metrics| metrics.0),
+                        cost_microusd: metrics.map(|metrics| metrics.1),
+                        duration_ms: metrics.map(|metrics| metrics.2),
+                        llm_calls: metrics.map(|metrics| metrics.3),
                     }
                 }
                 Err(error) => EvalCaseReport {
@@ -219,10 +219,10 @@ pub(crate) async fn run_eval(
                     repetition,
                     passed: false,
                     failures: vec![format!("run failed: {error}")],
-                    tokens_total: 0,
-                    cost_microusd: 0,
-                    duration_ms: 0,
-                    llm_calls: 0,
+                    tokens_total: None,
+                    cost_microusd: None,
+                    duration_ms: None,
+                    llm_calls: None,
                 },
             };
             reports.push(EvalCaseReport {
@@ -382,26 +382,26 @@ fn compare_eval_baseline(
         &baseline
             .cases
             .iter()
-            .map(|case| case.cost_microusd)
+            .filter_map(|case| case.cost_microusd)
             .collect::<Vec<_>>(),
     );
     let current_cost_p50 = percentile_u64(
         &reports
             .iter()
-            .map(|case| case.cost_microusd)
+            .filter_map(|case| case.cost_microusd)
             .collect::<Vec<_>>(),
     );
     let baseline_duration_p50 = percentile_u64(
         &baseline
             .cases
             .iter()
-            .map(|case| case.duration_ms)
+            .filter_map(|case| case.duration_ms)
             .collect::<Vec<_>>(),
     );
     let current_duration_p50 = percentile_u64(
         &reports
             .iter()
-            .map(|case| case.duration_ms)
+            .filter_map(|case| case.duration_ms)
             .collect::<Vec<_>>(),
     );
     Ok(EvalBaselineComparison {
@@ -409,49 +409,46 @@ fn compare_eval_baseline(
         pass_rate_delta: pass_rate - baseline.pass_rate,
         regressed_cases,
         baseline_cost_microusd_p50: baseline_cost_p50,
-        cost_microusd_p50_delta: current_cost_p50 as i64 - baseline_cost_p50 as i64,
+        cost_microusd_p50_delta: current_cost_p50
+            .zip(baseline_cost_p50)
+            .map(|(current, baseline)| current as i64 - baseline as i64),
         baseline_duration_ms_p50: baseline_duration_p50,
-        duration_ms_p50_delta: current_duration_p50 as i64 - baseline_duration_p50 as i64,
+        duration_ms_p50_delta: current_duration_p50
+            .zip(baseline_duration_p50)
+            .map(|(current, baseline)| current as i64 - baseline as i64),
     })
 }
 
-/// Median (p50) of a value list; empty input yields 0.
-pub(crate) fn percentile_u64(values: &[u64]) -> u64 {
+/// Median (p50) of recorded values; no observations stays unavailable.
+pub(crate) fn percentile_u64(values: &[u64]) -> Option<u64> {
     if values.is_empty() {
-        return 0;
+        return None;
     }
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
-    sorted[sorted.len() / 2]
+    Some(sorted[sorted.len() / 2])
 }
 
-/// Terminal metrics from the terminal run event (finished or error).
-fn eval_terminal_metrics(events: &[api::RunEvent]) -> (u64, u64, u64, u64) {
-    use api::RunEventData;
-    for event in events.iter().rev() {
-        match &event.data {
-            RunEventData::RunFinished(data) => {
-                let metrics = &data.metrics;
-                return (
-                    metrics.tokens_input.saturating_add(metrics.tokens_output),
-                    metrics.cost_microusd,
-                    metrics.duration_ms,
-                    metrics.llm_calls,
-                );
-            }
-            RunEventData::RunError(data) => {
-                let metrics = &data.metrics;
-                return (
-                    metrics.tokens_input.saturating_add(metrics.tokens_output),
-                    metrics.cost_microusd,
-                    metrics.duration_ms,
-                    metrics.llm_calls,
-                );
-            }
-            _ => {}
+/// Recorded metrics from the latest terminal run event, when present.
+fn eval_terminal_metrics(events: &[api::RunEvent]) -> Option<(u64, u64, u64, u64)> {
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| api::is_terminal_event_kind(&event.kind))?;
+    let metrics = match &event.data {
+        api::RunEventData::RunFinished(data) => Some(&data.metrics),
+        api::RunEventData::RunError(data) => data.metrics.as_ref(),
+        api::RunEventData::RunCanceled(data) | api::RunEventData::RunInterrupted(data) => {
+            data.metrics.as_ref()
         }
-    }
-    (0, 0, 0, 0)
+        _ => None,
+    }?;
+    Some((
+        metrics.tokens_input.saturating_add(metrics.tokens_output),
+        metrics.cost_microusd,
+        metrics.duration_ms,
+        metrics.llm_calls,
+    ))
 }
 
 /// Aggregate per-case pass counts across repetitions; a case passing at least
@@ -625,6 +622,12 @@ mod tests {
         kinded(seq, "step_finished")
     }
 
+    fn typed_event(seq: u64, kind: &str, data: Value) -> api::RunEvent {
+        let mut event = kinded(seq, kind);
+        event.data = api::RunEventData::parse(kind, data).unwrap();
+        event
+    }
+
     fn metered(seq: u64, kind: &str, calls: u64) -> api::RunEvent {
         let mut event = kinded(seq, kind);
         event.data = api::RunEventData::Unknown(serde_json::json!({
@@ -705,6 +708,64 @@ mod tests {
             "cap failure must name the bound, got: {}",
             failures[0]
         );
+    }
+
+    #[test]
+    fn absent_latest_terminal_metrics_stay_unavailable() {
+        let recorded = typed_event(
+            0,
+            "run_finished",
+            serde_json::json!({
+                "status": "success",
+                "metrics": model::RunMetrics::default(),
+            }),
+        );
+        let absent = typed_event(1, "run_error", serde_json::json!({"error": "recovery"}));
+        assert_eq!(eval_terminal_metrics(&[recorded, absent]), None);
+    }
+
+    #[test]
+    fn baseline_metric_deltas_are_unavailable_when_current_metrics_are_missing() {
+        let path = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("qcg-eval-baseline-{}.json", uuid::Uuid::now_v7())),
+        )
+        .unwrap();
+        let baseline = serde_json::json!({
+            "suite": "suite",
+            "generator": "demo",
+            "passed": 1,
+            "total": 1,
+            "pass_rate": 1.0,
+            "min_pass_rate": 1.0,
+            "repetitions": 1,
+            "cases": [{
+                "name": "case",
+                "repetition": 0,
+                "passed": true,
+                "failures": [],
+                "tokens_total": 10,
+                "cost_microusd": 12,
+                "duration_ms": 34,
+                "llm_calls": 1,
+            }],
+        });
+        std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let current = [EvalCaseReport {
+            name: "case".into(),
+            repetition: 0,
+            passed: true,
+            failures: vec![],
+            tokens_total: None,
+            cost_microusd: None,
+            duration_ms: None,
+            llm_calls: None,
+        }];
+        let comparison = compare_eval_baseline(path.as_path(), 1.0, &current).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(comparison.baseline_cost_microusd_p50, Some(12));
+        assert_eq!(comparison.cost_microusd_p50_delta, None);
+        assert_eq!(comparison.baseline_duration_ms_p50, Some(34));
+        assert_eq!(comparison.duration_ms_p50_delta, None);
     }
 
     #[test]

@@ -2449,9 +2449,9 @@ async fn cost_metrics_endpoint_reports_terminal_totals() {
     let costs: api::RunCostMetrics =
         serde_json::from_slice(&body).expect("metrics body should parse");
     assert_eq!(costs.run_id, run_id);
-    assert_eq!(costs.cost_usd, 0.0);
+    assert_eq!(costs.cost_usd, Some(0.0));
     assert!(costs.priced);
-    assert_eq!(costs.metrics.llm_calls, 0);
+    assert_eq!(costs.metrics.unwrap().llm_calls, 0);
     let _ = std::fs::remove_dir_all(&runs);
 }
 

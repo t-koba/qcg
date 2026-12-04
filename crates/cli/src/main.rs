@@ -1914,40 +1914,40 @@ content = "result"
                 repetition: 0,
                 passed: true,
                 failures: vec![],
-                tokens_total: 0,
-                cost_microusd: 0,
-                duration_ms: 0,
-                llm_calls: 0,
+                tokens_total: Some(0),
+                cost_microusd: Some(0),
+                duration_ms: Some(0),
+                llm_calls: Some(0),
             },
             EvalCaseReport {
                 name: "stable".into(),
                 repetition: 1,
                 passed: true,
                 failures: vec![],
-                tokens_total: 0,
-                cost_microusd: 0,
-                duration_ms: 0,
-                llm_calls: 0,
+                tokens_total: Some(0),
+                cost_microusd: Some(0),
+                duration_ms: Some(0),
+                llm_calls: Some(0),
             },
             EvalCaseReport {
                 name: "flaky".into(),
                 repetition: 0,
                 passed: true,
                 failures: vec![],
-                tokens_total: 0,
-                cost_microusd: 0,
-                duration_ms: 0,
-                llm_calls: 0,
+                tokens_total: Some(0),
+                cost_microusd: Some(0),
+                duration_ms: Some(0),
+                llm_calls: Some(0),
             },
             EvalCaseReport {
                 name: "flaky".into(),
                 repetition: 1,
                 passed: false,
                 failures: vec!["boom".into()],
-                tokens_total: 0,
-                cost_microusd: 0,
-                duration_ms: 0,
-                llm_calls: 0,
+                tokens_total: Some(0),
+                cost_microusd: Some(0),
+                duration_ms: Some(0),
+                llm_calls: Some(0),
             },
         ];
         let (summary, flaky) = summarize_eval_cases(&suite, &reports);
@@ -1955,8 +1955,8 @@ content = "result"
         assert!(!summary[0].flaky);
         assert!(summary[1].flaky);
         assert_eq!(flaky, vec!["flaky".to_string()]);
-        assert_eq!(percentile_u64(&[3, 1, 2]), 2);
-        assert_eq!(percentile_u64(&[]), 0);
+        assert_eq!(percentile_u64(&[3, 1, 2]), Some(2));
+        assert_eq!(percentile_u64(&[]), None);
     }
 
     #[test]

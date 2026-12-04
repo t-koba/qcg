@@ -277,6 +277,10 @@ pub fn run_event_reference_markdown() -> String {
             markdown.push_str("; optional: `inference`");
         } else if event == "llm_memo" {
             markdown.push_str("; optional: `anthropic_continuation`, `reused_from`");
+        } else if event == "run_error" {
+            markdown.push_str("; optional: `reason`, `metrics`");
+        } else if matches!(event, "run_canceled" | "run_interrupted" | "step_skipped") {
+            markdown.push_str("; optional: `metrics`");
         } else if matches!(event, "run_started" | "run_resumed") {
             markdown.push_str("; optional: `step_budget_baseline` (`version`, `used`, `charged`)");
         }

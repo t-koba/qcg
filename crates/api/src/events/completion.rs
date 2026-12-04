@@ -10,9 +10,9 @@ pub struct RunErrorEventData {
     /// an elapsed-deadline stop), when the writer attached one.
     #[serde(default)]
     pub reason: Option<FailureDetail>,
-    /// Accumulated cost metrics, present when the writer attached them.
-    #[serde(default)]
-    pub metrics: RunMetrics,
+    /// Accumulated cost metrics, when the writer attached them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<RunMetrics>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, JsonSchema)]

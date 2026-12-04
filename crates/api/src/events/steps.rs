@@ -77,9 +77,9 @@ pub struct StepReplayedEventData {
 #[serde(deny_unknown_fields)]
 pub struct ReasonEventData {
     pub reason: FailureDetail,
-    /// Accumulated cost metrics, present when the writer attached them.
-    #[serde(default)]
-    pub metrics: RunMetrics,
+    /// Accumulated cost metrics, when the writer attached them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<RunMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]

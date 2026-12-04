@@ -109,7 +109,8 @@ event, artifact, and journal routes. Principal paths include:
   `llm_calls`, `cost_microusd`, `cost_usd`, `duration_ms`) with a `priced`
   flag that is false when billed calls lacked contract pricing, the run
   recorded an unmetered hosted-search charge, or its pricing contract cannot
-  be resolved
+  be resolved. `metrics` and `cost_usd` are null when a terminal record has no
+  recorded totals; the API never substitutes zero for unknown accounting.
 
 ### Listing runs
 

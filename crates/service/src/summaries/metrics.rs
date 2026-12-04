@@ -13,9 +13,9 @@ use super::state::fold_run_state;
 use super::summary::run_meta_dir;
 use policy::JOURNAL_POLL_CHANNEL_CAPACITY;
 
-/// Cost metrics for one run: exact terminal totals when finished, otherwise a
-/// live synthesis from the folded budget. Returns `None` only for an empty
-/// journal with no recorded activity.
+/// Cost metrics for one run: exact terminal totals when present, otherwise a
+/// live synthesis from the folded budget. A terminal event without metrics
+/// stays unavailable rather than being reported as zero or live totals.
 pub fn read_run_metrics(run_dir: &Utf8Path) -> Result<Option<RunMetrics>, ServiceError> {
     let events = read_durable_run_events(run_dir)?;
     let state = fold_run_state(run_dir)?;
@@ -28,8 +28,8 @@ pub fn read_run_metrics_from_view(
     events: &[RunEvent],
     state: &engine::RunState,
 ) -> Result<Option<RunMetrics>, ServiceError> {
-    if let Some(metrics) = terminal_metrics(events) {
-        return Ok(Some(metrics));
+    if state.terminal.is_some() {
+        return Ok(terminal_metrics(events));
     }
     if state.last_seq == 0 {
         return Ok(None);
@@ -37,17 +37,21 @@ pub fn read_run_metrics_from_view(
     Ok(Some(live_metrics(&state.budget)))
 }
 
-/// Latest terminal metrics from already-parsed events, if any terminal event
-/// carries them.
+/// Metrics on the latest terminal event. Missing metrics on that event are
+/// meaningful and must not fall back to an earlier terminal record.
 pub fn terminal_metrics(events: &[RunEvent]) -> Option<RunMetrics> {
-    events.iter().rev().find_map(|event| match &event.data {
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| api::is_terminal_event_kind(&event.kind))?;
+    match &event.data {
         RunEventData::RunFinished(data) => Some(data.metrics.clone()),
-        RunEventData::RunError(data) => Some(data.metrics.clone()),
+        RunEventData::RunError(data) => data.metrics.clone(),
         RunEventData::RunCanceled(data) | RunEventData::RunInterrupted(data) => {
-            Some(data.metrics.clone())
+            data.metrics.clone()
         }
         _ => None,
-    })
+    }
 }
 
 /// Best-effort totals for a run that has not terminated yet. The duration
@@ -362,5 +366,57 @@ mod tests {
             .expect("stream should close after the failure marker");
         assert!(end.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod terminal_metrics_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(seq: u64, kind: &str, payload: serde_json::Value) -> RunEvent {
+        RunEvent {
+            seq,
+            ts: String::new(),
+            run_id: "run".into(),
+            trace_id: String::new(),
+            span_id: String::new(),
+            parent_span_id: None,
+            path: None,
+            kind: kind.into(),
+            data: RunEventData::parse(kind, payload).unwrap(),
+        }
+    }
+
+    #[test]
+    fn latest_terminal_without_metrics_does_not_fall_back_to_prior_totals() {
+        let events = [
+            event(
+                1,
+                "run_finished",
+                json!({"status": "success", "metrics": RunMetrics::default()}),
+            ),
+            event(2, "run_error", json!({"error": "recovery stopped"})),
+        ];
+        assert!(terminal_metrics(&events).is_none());
+
+        let mut state = engine::RunState::default();
+        state.last_seq = 2;
+        state.terminal = Some(engine::TerminalState::Failed);
+        assert!(
+            read_run_metrics_from_view(&events, &state)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn canceled_terminal_without_metrics_stays_unavailable() {
+        let canceled = event(
+            1,
+            "run_canceled",
+            json!({"reason": {"code": "canceled", "message": "canceled"}}),
+        );
+        assert!(terminal_metrics(&[canceled]).is_none());
     }
 }

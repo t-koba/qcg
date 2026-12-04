@@ -41,6 +41,19 @@ impl Runs {
         }
     }
 
+    fn seed_recovery_error(&self, id: &str, identity: Value) {
+        self.seed(id, identity, &[], None);
+        engine::JournalWriter::append_single_event(
+            &self.0.join(id).join("meta/journal.jsonl"),
+            id,
+            "run_error",
+            json!({"error": "recovery stopped"}),
+            engine::JournalLimits::default(),
+            None,
+        )
+        .unwrap();
+    }
+
     fn append(&self, id: &str, kind: &str, data: Value) {
         let path = self.0.join(id).join("meta/journal.jsonl");
         let journal = JournalWriter::create(&path, id, false, None).unwrap();
@@ -204,6 +217,27 @@ fn reports_accounting_separately_from_identical_behavior() {
         std::fs::read(runs.0.join(REFERENCE).join("meta/journal.jsonl")).unwrap(),
         before
     );
+}
+
+#[test]
+fn absent_terminal_metrics_stay_unavailable_in_pairwise_and_cohort_reports() {
+    let runs = Runs::new();
+    for id in [REFERENCE, CANDIDATE, "candidate-two"] {
+        runs.seed_recovery_error(id, identity());
+    }
+
+    let pairwise = runs.report(CANDIDATE);
+    assert_eq!(pairwise["comparable"], true);
+    assert!(pairwise["metrics"].is_null());
+
+    let cohort: Value = serde_json::from_str(&safe_report(
+        runs.compare_set(&[CANDIDATE, "candidate-two"], true),
+    ))
+    .unwrap();
+    for row in cohort["candidates"].as_array().unwrap() {
+        assert_eq!(row["comparable"], true);
+        assert!(row["metrics"].is_null());
+    }
 }
 
 #[test]

@@ -300,14 +300,17 @@ pub struct RunListItem {
     pub seq: u64,
 }
 
-/// Per-run cost metrics with a USD estimate for display.
+/// Per-run cost metrics with nullable totals and a USD estimate for display.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunCostMetrics {
     pub run_id: String,
     pub state: RunStatus,
-    pub metrics: RunMetrics,
-    /// `cost_microusd / 1_000_000`, for display only.
-    pub cost_usd: f64,
+    #[serde(default)]
+    pub metrics: Option<RunMetrics>,
+    /// `cost_microusd / 1_000_000`, for display only; absent when metrics
+    /// are unavailable.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
     /// False when a billed call lacked contract pricing, search is unmetered,
     /// or the pricing contract cannot be resolved; the total may understate.
     pub priced: bool,

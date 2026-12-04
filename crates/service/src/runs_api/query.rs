@@ -823,8 +823,7 @@ impl LocalService {
         let state = &view.state;
         let journal_events = &view.events;
         let metrics = crate::summaries::read_run_metrics_from_view(journal_events, state)
-            .map_err(api_internal)?
-            .unwrap_or_default();
+            .map_err(api_internal)?;
         let memory_state = self
             .inner
             .runs
@@ -851,8 +850,10 @@ impl LocalService {
                 .map(crate::lifecycle::terminal_status)
                 .or(memory_state)
                 .unwrap_or(RunStatus::Queued),
-            metrics: metrics.clone(),
-            cost_usd: metrics.cost_microusd as f64 / 1_000_000.0,
+            cost_usd: metrics
+                .as_ref()
+                .map(|metrics| metrics.cost_microusd as f64 / 1_000_000.0),
+            metrics,
             priced,
         })
     }
