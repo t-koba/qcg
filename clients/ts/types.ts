@@ -1130,7 +1130,10 @@ type QcgModel113 = QcgModel36 | QcgModel123 | QcgModel121 | QcgModel50 | QcgMode
 
 type QcgModel114 = {
     failures: Array<QcgModel120>;
-    metrics: QcgModel119;
+    /**
+     * Accumulated cost metrics, when the writer attached them.
+     */
+    metrics?: QcgModel119 | null;
     reason: QcgModel38 | null;
     status: QcgModel109;
 };

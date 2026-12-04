@@ -436,7 +436,7 @@ fn eval_terminal_metrics(events: &[api::RunEvent]) -> Option<(u64, u64, u64, u64
         .rev()
         .find(|event| api::is_terminal_event_kind(&event.kind))?;
     let metrics = match &event.data {
-        api::RunEventData::RunFinished(data) => Some(&data.metrics),
+        api::RunEventData::RunFinished(data) => data.metrics.as_ref(),
         api::RunEventData::RunError(data) => data.metrics.as_ref(),
         api::RunEventData::RunCanceled(data) | api::RunEventData::RunInterrupted(data) => {
             data.metrics.as_ref()

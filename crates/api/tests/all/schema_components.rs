@@ -335,7 +335,11 @@ fn run_snapshot_step_summaries_schema_is_typed_and_required() {
 #[test]
 fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
     let schemas = &api::openapi_components()["schemas"];
-    for name in ["RunErrorEventData", "ReasonEventData"] {
+    for name in [
+        "RunFinishedEventData",
+        "RunErrorEventData",
+        "ReasonEventData",
+    ] {
         let schema = &schemas[name];
         let metrics = &schema["properties"]["metrics"];
         assert!(metrics.to_string().contains("null"), "{name}: {metrics}");
@@ -357,10 +361,14 @@ fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
                 .is_some_and(|required| required.contains(&Value::String(field.into())))
         );
     }
+    let finished: api::RunFinishedEventData =
+        serde_json::from_value(serde_json::json!({"status": "success"})).unwrap();
+    assert!(finished.metrics.is_none());
     assert!(
-        schemas["RunFinishedEventData"]["required"]
-            .as_array()
-            .is_some_and(|required| required.contains(&Value::String("metrics".into())))
+        serde_json::to_value(finished)
+            .unwrap()
+            .get("metrics")
+            .is_none()
     );
 }
 

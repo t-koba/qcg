@@ -3567,7 +3567,15 @@
             "type": "array"
           },
           "metrics": {
-            "$ref": "#/components/schemas/RunMetrics"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Accumulated cost metrics, when the writer attached them."
           },
           "reason": {
             "anyOf": [
@@ -3585,8 +3593,7 @@
           }
         },
         "required": [
-          "status",
-          "metrics"
+          "status"
         ],
         "type": "object"
       },

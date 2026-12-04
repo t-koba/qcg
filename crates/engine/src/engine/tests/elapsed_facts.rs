@@ -116,7 +116,7 @@ fn pre_start_elapsed_expiry_has_a_distinct_public_failure_reason() {
             path: model::NodePath::root("runtime"),
             failure: before_start,
         }],
-        metrics: model::RunMetrics::default(),
+        metrics: Some(model::RunMetrics::default()),
     };
     let encoded = serde_json::to_value(summary).unwrap();
     assert_eq!(

@@ -15,6 +15,7 @@ fn run_event_reference_matches_generated_markdown() {
     let expected = format!("\n{}", api::run_event_reference_markdown());
     assert_eq!(block.trim_end(), expected.trim_end());
     assert!(block.contains("`web_search` (`calls`, `cost_microusd`, `events`, `citations`)"));
+    assert!(block.contains("| `run_finished` | `status`; optional: `metrics` |"));
     assert!(block.contains(
         "| `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |"
     ));

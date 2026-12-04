@@ -45,7 +45,7 @@ pub fn terminal_metrics(events: &[RunEvent]) -> Option<RunMetrics> {
         .rev()
         .find(|event| api::is_terminal_event_kind(&event.kind))?;
     match &event.data {
-        RunEventData::RunFinished(data) => Some(data.metrics.clone()),
+        RunEventData::RunFinished(data) => data.metrics.clone(),
         RunEventData::RunError(data) => data.metrics.clone(),
         RunEventData::RunCanceled(data) | RunEventData::RunInterrupted(data) => {
             data.metrics.clone()

@@ -30,7 +30,9 @@ pub struct RunFinishedEventData {
     pub reason: Option<FailureDetail>,
     #[serde(default)]
     pub failures: Vec<RunNodeFailureEventData>,
-    pub metrics: RunMetrics,
+    /// Accumulated cost metrics, when the writer attached them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<RunMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]

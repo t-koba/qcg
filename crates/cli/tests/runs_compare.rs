@@ -222,21 +222,43 @@ fn reports_accounting_separately_from_identical_behavior() {
 #[test]
 fn absent_terminal_metrics_stay_unavailable_in_pairwise_and_cohort_reports() {
     let runs = Runs::new();
-    for id in [REFERENCE, CANDIDATE, "candidate-two"] {
-        runs.seed_recovery_error(id, identity());
-    }
+    runs.seed(REFERENCE, identity(), &[], Some("success"));
+    runs.seed(CANDIDATE, identity(), &[], None);
+    let journal = runs.0.join(CANDIDATE).join("meta/journal.jsonl");
+    JournalWriter::append_single_event(
+        &journal,
+        CANDIDATE,
+        "run_finished",
+        json!({"status": "success"}),
+        engine::JournalLimits::default(),
+        None,
+    )
+    .unwrap();
+    let terminal = std::fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_owned();
+    assert!(terminal.contains("\"t\":\"run_finished\""));
+    assert!(!terminal.contains("\"metrics\""));
+    runs.seed_recovery_error("recovery-error", identity());
 
     let pairwise = runs.report(CANDIDATE);
     assert_eq!(pairwise["comparable"], true);
-    assert!(pairwise["metrics"].is_null());
+    assert_eq!(pairwise["candidate"]["status"], "success");
+    assert_eq!(pairwise.get("metrics"), Some(&Value::Null));
 
     let cohort: Value = serde_json::from_str(&safe_report(
-        runs.compare_set(&[CANDIDATE, "candidate-two"], true),
+        runs.compare_set(&[CANDIDATE, "recovery-error"], true),
     ))
     .unwrap();
-    for row in cohort["candidates"].as_array().unwrap() {
+    let rows = cohort["candidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, status) in rows.iter().zip(["success", "failed"]) {
         assert_eq!(row["comparable"], true);
-        assert!(row["metrics"].is_null());
+        assert_eq!(row["candidate"]["status"], status);
+        assert_eq!(row.get("metrics"), Some(&Value::Null));
     }
 }
 

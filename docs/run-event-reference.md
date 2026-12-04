@@ -200,7 +200,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `run_error` | `error`; optional: `reason`, `metrics` |
 | `run_canceled` | `reason`; optional: `metrics` |
 | `run_interrupted` | `reason`; optional: `metrics` |
-| `run_finished` | `status`, `metrics` |
+| `run_finished` | `status`; optional: `metrics` |
 | `lagged` | `action` |
 
 Engine-written `run_started` and `run_resumed` events may carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Historical records omit it; their `run_resumed` markers are not treated as budget boundaries. The fold validates each baseline against prior history and fails closed when legacy usage is ambiguous.
@@ -287,14 +287,16 @@ defaults, matching, bounds, and duplicate-dispatch uncertainty.
 
 ## Cost metrics
 
-`run_finished` carries a `metrics` object with accumulated step counts,
+`run_finished` may carry a `metrics` object with accumulated step counts,
 `llm_calls`, `tokens_input`, `tokens_output`, `tokens_cached_input`,
 `tokens_cache_creation_input`, `tokens_total`, `cost_microusd`, and
-`duration_ms`. `run_error`, `run_canceled`, and `run_interrupted` include
-`metrics` when the writer can attach them. Service-side recovery or control
-records may omit metrics; omission means unknown, never zero, and consumers do
-not fall back to earlier terminal records. A terminal run with omitted metrics
-has unavailable totals rather than fabricated accounting.
+`duration_ms`. Terminal metric attachment is best-effort: a recorded
+`run_finished` can omit `metrics` when synthesis fails, while its terminal
+`status` remains readable. `run_error`, `run_canceled`, and `run_interrupted`
+also include `metrics` when the writer can attach them. On any terminal event,
+omission means unknown, never zero, and consumers do not fall back to earlier
+terminal records. A terminal run with omitted metrics has unavailable totals
+rather than fabricated accounting.
 
 `llm_call.tokens` reports total `input`, `output`, `reasoning` (included in
 `output`), `cached_input` (cache reads), and `cache_creation_input` (cache writes).
