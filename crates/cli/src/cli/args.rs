@@ -354,6 +354,9 @@ pub(crate) enum RunsCommand {
         candidate_id: String,
         #[arg(long = "runs-dir", default_value = ".data/runs")]
         runs_dir: Utf8PathBuf,
+        /// Allow generator, contract, and package differences for the same task.
+        #[arg(long)]
+        allow_variant: bool,
         #[arg(long)]
         json: bool,
     },
@@ -364,6 +367,9 @@ pub(crate) enum RunsCommand {
         candidate_ids: Vec<String>,
         #[arg(long = "runs-dir", default_value = ".data/runs")]
         runs_dir: Utf8PathBuf,
+        /// Allow generator, contract, and package differences for the same task.
+        #[arg(long)]
+        allow_variant: bool,
         #[arg(long)]
         json: bool,
     },

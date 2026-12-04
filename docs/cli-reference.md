@@ -186,14 +186,21 @@ JSON event output go to stdout.
   read-only per-node LLM cost facts (`node_costs` folded from `llm_call` events:
   calls, tokens, microUSD); `--json --diagnose` returns
   `{summary, diagnosis}` with no threshold judgement.
-- `qcg runs compare <reference-id> <candidate-id> [--runs-dir DIR] [--json]`
-  reads two terminal run journals without changing either run, contacting a
-  provider, or replaying any work. Successful, failed, canceled, and interrupted
-  runs qualify; an unsettled run is an error. Runs are incomparable if their
-  recorded generator, contract, package, inputs, resource pins, or supplied or
-  recorded answers and confirmations differ. A missing package SHA-256, private
-  answers that cannot be compared, or patched task state also make the runs
-  incomparable.
+- `qcg runs compare <reference-id> <candidate-id> [--allow-variant] [--runs-dir DIR] [--json]`
+  reads two explicitly named terminal run journals without changing either run,
+  contacting a provider, or replaying any work. Successful, failed, canceled, and
+  interrupted runs qualify; an unsettled run is an error. By default, generator,
+  contract, and package identities must match. Use `--allow-variant` to compare
+  an explicit baseline and candidate with different generator identities.
+  Only generator, contract, and package identity differences are allowed by
+  this flag. Both runs still need a recorded package SHA-256, matching recorded
+  inputs and resource pins, and matching supplied and recorded answers and
+  confirmations. Private answers that cannot be compared and patched task state
+  still make the runs incomparable.
+  With `--allow-variant`, identity differences are listed separately in text
+  and in the JSON `variant_reasons` field (omitted when there are none). Other
+  blockers still appear in `reasons` and prevent behavioral and metrics
+  comparison. The report does not show identity values, paths, or hashes.
   Step lifecycle and outcome events are aligned in journal order within each
   node path, including foreach iteration indexes, so a different interleaving
   across parallel nodes does not itself introduce a difference. The report
@@ -221,9 +228,10 @@ JSON event output go to stdout.
   see `qcg runs costs` for pricing warnings. JSON includes `reference` and
   `candidate` run IDs, statuses, and `unresolved_effect` flags, `comparable`,
   `reasons`, `first_divergence` (null when none), and `later_divergences`.
-- `qcg runs compare-set <reference-id> <candidate-id>... [--runs-dir DIR] [--json]`
-  applies the same read-only comparison independently to each candidate. Supply
-  at least one candidate and use distinct IDs. Only the named runs are read;
+- `qcg runs compare-set <reference-id> <candidate-id>... [--allow-variant] [--runs-dir DIR] [--json]`
+  applies the same read-only comparison, including `--allow-variant` if set,
+  independently to each candidate. Supply at least one candidate and use
+  distinct IDs. Only the named runs are read;
   repeated IDs and missing, unreadable, or nonterminal runs fail the command
   without a partial report. Incomparable candidates are reported with reasons
   and do not prevent the remaining comparisons.

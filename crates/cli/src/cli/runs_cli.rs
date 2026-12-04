@@ -141,11 +141,12 @@ pub(crate) fn compare_runs(
     runs_dir: &Utf8Path,
     reference_id: &str,
     candidate_id: &str,
+    allow_variant: bool,
     json_output: bool,
 ) -> Result<()> {
     let reference = read_completed_run(runs_dir, reference_id, "reference")?;
     let candidate = read_completed_run(runs_dir, candidate_id, "candidate")?;
-    let comparison = compare_completed(&reference, &candidate, &mut None)?;
+    let comparison = compare_completed(&reference, &candidate, allow_variant, &mut None)?;
     if json_output {
         let mut report = serde_json::to_value(comparison)?;
         report["reference"] = json!(RunReport::from(&reference.summary));
@@ -166,6 +167,7 @@ pub(crate) fn compare_run_set(
     runs_dir: &Utf8Path,
     reference_id: &str,
     candidate_ids: &[String],
+    allow_variant: bool,
     json_output: bool,
 ) -> Result<()> {
     let mut ids = BTreeSet::new();
@@ -188,7 +190,8 @@ pub(crate) fn compare_run_set(
     }
     for id in ids {
         let candidate = read_completed_run(runs_dir, id, "candidate")?;
-        let comparison = compare_completed(&reference, &candidate, &mut reference_nodes)?;
+        let comparison =
+            compare_completed(&reference, &candidate, allow_variant, &mut reference_nodes)?;
         if let Some(first) = &comparison.first_divergence {
             *pattern_counts.entry(Pattern::from(first)).or_default() += 1;
         }
@@ -247,6 +250,8 @@ struct Comparison<'a> {
     candidate: RunReport<'a>,
     comparable: bool,
     reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    variant_reasons: Vec<&'static str>,
     first_divergence: Option<Divergence<'a>>,
     later_divergences: usize,
     metrics: Option<RunMetricsComparison>,
@@ -312,9 +317,11 @@ struct CompletedRun {
 fn compare_completed<'a, 'r: 'a>(
     reference: &'r CompletedRun,
     candidate: &'a CompletedRun,
+    allow_variant: bool,
     reference_nodes: &mut Option<NodeObservations<'r>>,
 ) -> Result<Comparison<'a>> {
-    let reasons = comparability_reasons(&reference.events, &candidate.events);
+    let (reasons, variant_reasons) =
+        comparison_reasons(&reference.events, &candidate.events, allow_variant);
     let comparable = reasons.is_empty();
     let (mut first, later) = if comparable {
         let reference_nodes = match reference_nodes {
@@ -341,6 +348,7 @@ fn compare_completed<'a, 'r: 'a>(
         candidate: RunReport::from(&candidate.summary),
         comparable,
         reasons,
+        variant_reasons,
         first_divergence: first,
         later_divergences: later,
         metrics,
@@ -393,6 +401,12 @@ fn write_run_metrics(out: &mut impl Write, comparison: &Comparison<'_>) -> Resul
 }
 
 fn write_comparison(out: &mut impl Write, comparison: &Comparison<'_>) -> Result<()> {
+    if !comparison.variant_reasons.is_empty() {
+        writeln!(out, "Variant identity differences (--allow-variant):")?;
+        for reason in &comparison.variant_reasons {
+            writeln!(out, "  - {reason}")?;
+        }
+    }
     let later = comparison.later_divergences;
     match &comparison.first_divergence {
         Some(Divergence::NodeObservation {
@@ -553,23 +567,39 @@ fn recorded_responses<'a>(
     responses
 }
 
-fn comparability_reasons(reference: &[RunEvent], candidate: &[RunEvent]) -> Vec<&'static str> {
+fn comparison_reasons(
+    reference: &[RunEvent],
+    candidate: &[RunEvent],
+    allow_variant: bool,
+) -> (Vec<&'static str>, Vec<&'static str>) {
     let Some((a, b)) = admissions(reference)
         .next()
         .zip(admissions(candidate).next())
     else {
-        return vec!["Run identity is missing."];
+        return (vec!["Run identity is missing."], Vec::new());
     };
     let mut reasons = Vec::new();
+    let mut variant_reasons = Vec::new();
+    let identity_reasons = if allow_variant {
+        &mut variant_reasons
+    } else {
+        &mut reasons
+    };
     if admissions_differ(reference, candidate, |data| Some(&data.generator)) {
-        reasons.push("Generator identities differ.");
+        identity_reasons.push("Generator identities differ.");
     }
     if admissions_differ(reference, candidate, |data| Some(&data.contract_sha256)) {
-        reasons.push("Contract identities differ.");
+        identity_reasons.push("Contract identities differ.");
     }
-    match (&a.package_sha256, &b.package_sha256) {
+    let is_sha256 = |sha: &str| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    match (a.package_sha256.as_deref(), b.package_sha256.as_deref()) {
         (None, _) | (_, None) => reasons.push("Package identity is unknown (missing SHA-256)."),
-        (Some(a), Some(b)) if a != b => reasons.push("Package identities differ."),
+        (Some(a), Some(b)) if !is_sha256(a) || !is_sha256(b) => {
+            reasons.push("Package identity is invalid (expected a SHA-256).");
+        }
+        (Some(a), Some(b)) if a != b => {
+            identity_reasons.push("Package identities differ.");
+        }
         _ => {}
     }
     if admissions_differ(reference, candidate, |data| Some(&data.inputs)) {
@@ -613,7 +643,7 @@ fn comparability_reasons(reference: &[RunEvent], candidate: &[RunEvent]) -> Vec<
     if events().any(|event| event.kind == "state_patched") {
         reasons.push("Patched task state cannot be compared.");
     }
-    reasons
+    (reasons, variant_reasons)
 }
 
 type NodeObservations<'a> = BTreeMap<NodePath, Vec<(u64, Observation<'a>)>>;
@@ -1438,5 +1468,63 @@ mod metric_comparison_tests {
         let metrics = RunMetrics::default();
         assert!(run_metrics_comparison(Some(&metrics), None, true).is_none());
         assert!(run_metrics_comparison(Some(&metrics), Some(&metrics), false).is_none());
+    }
+
+    #[test]
+    fn variant_mode_never_overrides_private_answer_safeguards() {
+        fn event(kind: &str, seq: u64, data: RunEventData) -> RunEvent {
+            RunEvent {
+                seq,
+                ts: String::new(),
+                run_id: "run".into(),
+                trace_id: String::new(),
+                span_id: String::new(),
+                parent_span_id: None,
+                path: None,
+                kind: kind.into(),
+                data,
+            }
+        }
+        let run_started = |generator: &str, contract: &str, package: &str| {
+            RunEventData::parse(
+                "run_started",
+                json!({
+                    "generator": generator,
+                    "generator_path": "/not-reported",
+                    "contract_sha256": contract,
+                    "package_sha256": package,
+                    "inputs": {},
+                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "elapsed_budget_mode": "wall_clock",
+                }),
+            )
+            .unwrap()
+        };
+        let private_answer = || {
+            RunEventData::Unknown(json!({
+                "question_id": "private-question",
+                "values": {"answer": "same"},
+                "private_mcp_answer_commitment": "private",
+            }))
+        };
+        let reference = vec![
+            event(
+                "run_started",
+                1,
+                run_started("demo@1", &"a".repeat(64), &"b".repeat(64)),
+            ),
+            event("user_answered", 2, private_answer()),
+        ];
+        let candidate = vec![
+            event(
+                "run_started",
+                1,
+                run_started("demo@2", &"c".repeat(64), &"d".repeat(64)),
+            ),
+            event("user_answered", 2, private_answer()),
+        ];
+        let (reasons, variants) = comparison_reasons(&reference, &candidate, true);
+        assert!(reasons.contains(&"Private user answers cannot be compared."));
+        assert_eq!(variants.len(), 3);
     }
 }

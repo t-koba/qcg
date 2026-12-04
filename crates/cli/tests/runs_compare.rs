@@ -48,14 +48,20 @@ impl Runs {
     }
 
     fn compare(&self, candidate: &str, json_output: bool) -> Output {
-        self.run_compare("compare", &[candidate], json_output)
+        self.run_compare("compare", &[candidate], false, json_output)
     }
 
     fn compare_set(&self, candidates: &[&str], json_output: bool) -> Output {
-        self.run_compare("compare-set", candidates, json_output)
+        self.run_compare("compare-set", candidates, false, json_output)
     }
 
-    fn run_compare(&self, command: &str, candidates: &[&str], json_output: bool) -> Output {
+    fn run_compare(
+        &self,
+        command: &str,
+        candidates: &[&str],
+        allow_variant: bool,
+        json_output: bool,
+    ) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_qcg"));
         cmd.args(["runs", command, REFERENCE])
             .args(candidates)
@@ -64,6 +70,9 @@ impl Runs {
             // Neither comparison needs provider configuration or a store census.
             .env("PROVIDERS", self.0.join("nonexistent.toml"))
             .env("MAX_DIRECTORY_SCAN_ENTRIES", "1");
+        if allow_variant {
+            cmd.arg("--allow-variant");
+        }
         if json_output {
             cmd.arg("--json");
         }
@@ -245,13 +254,25 @@ fn reports_earliest_observation_and_payload_change_without_values() {
 }
 
 #[test]
-fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
+fn compares_variants_only_with_opt_in_and_redacts_the_report() {
     let runs = Runs::new();
     let pins = ["0137", "9126"];
-    for (id, pin) in [REFERENCE, CANDIDATE].into_iter().zip(pins) {
+    let mut variant = identity();
+    variant["generator"] = json!("demo@2.0.0");
+    variant["generator_path"] = json!("/unused/variant");
+    variant["contract_sha256"] = json!("c".repeat(64));
+    variant["package_sha256"] = json!("d".repeat(64));
+    let mut other_task = variant.clone();
+    other_task["inputs"]["source"] = json!(PRIVATE);
+    for (id, start, pin) in [
+        (REFERENCE, identity(), pins[0]),
+        (CANDIDATE, variant, pins[1]),
+        ("exact", identity(), pins[1]),
+        ("other-task", other_task, pins[1]),
+    ] {
         runs.seed(
             id,
-            identity(),
+            start,
             &[
                 finished("pin", pin),
                 (
@@ -262,25 +283,49 @@ fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
             Some("success"),
         );
     }
+    let identity_differences = json!([
+        "Generator identities differ.",
+        "Contract identities differ.",
+        "Package identities differ.",
+    ]);
+    let ids = ["other-task", CANDIDATE, "exact"];
     let hex_digest = regex::Regex::new(r"[[:xdigit:]]{64}").unwrap();
-    for json_output in [true, false] {
-        for (output, cohort) in [
-            (runs.compare(CANDIDATE, json_output), false),
-            (runs.compare_set(&[CANDIDATE], json_output), true),
-        ] {
+    for (command, candidates, cohort) in [
+        ("compare", &[CANDIDATE][..], false),
+        ("compare-set", &ids[..], true),
+    ] {
+        let candidate_path = if cohort { "/candidates/0" } else { "" };
+        let strict: Value = serde_json::from_str(&safe_report(
+            runs.run_compare(command, candidates, false, true),
+        ))
+        .unwrap();
+        let strict_row = strict.pointer(candidate_path).unwrap();
+        assert_eq!(strict_row["comparable"], false);
+        assert_eq!(strict_row["reasons"], identity_differences);
+        assert!(strict_row.get("variant_reasons").is_none());
+        assert!(strict_row["first_divergence"].is_null());
+        assert!(strict_row["metrics"].is_null());
+
+        for json_output in [true, false] {
+            let output = runs.run_compare(command, candidates, true, json_output);
             let stderr = String::from_utf8(output.stderr.clone()).unwrap();
             let stdout = safe_report(output);
             for stream in [&stdout, &stderr] {
-                assert!(!hex_digest.is_match(stream), "leaked a payload fingerprint");
-                assert!(!pins.iter().any(|pin| stream.contains(pin)), "leaked a PIN");
+                assert!(!hex_digest.is_match(stream), "leaked a hash or fingerprint");
+                for hidden in pins
+                    .into_iter()
+                    .chain(["/unused/", "demo@2.0.0", runs.0.as_str()])
+                {
+                    assert!(!stream.contains(hidden), "leaked {hidden}");
+                }
             }
             if json_output {
                 let report: Value = serde_json::from_str(&stdout).unwrap();
-                let row = if cohort {
-                    &report["candidates"][0]
-                } else {
-                    &report
-                };
+                let row = report.pointer(candidate_path).unwrap();
+                assert_eq!(row["comparable"], true);
+                assert_eq!(row["reasons"], json!([]));
+                assert_eq!(row["variant_reasons"], identity_differences);
+                assert!(row["metrics"].is_object());
                 assert_eq!(
                     row["first_divergence"],
                     json!({"kind": "node_observation", "node": "pin", "observation": 1,
@@ -288,8 +333,20 @@ fn does_not_print_low_entropy_payloads_or_their_fingerprints() {
                         "reference": {"kind": "step_finished", "status": "success"},
                         "candidate": {"kind": "step_finished", "status": "success"}})
                 );
+                if cohort {
+                    assert_eq!(strict["patterns"][0]["count"], 1);
+                    assert_eq!(report["patterns"].as_array().unwrap().len(), 1);
+                    assert_eq!(report["patterns"][0]["count"], 2);
+                    assert!(report["candidates"][1].get("variant_reasons").is_none());
+                    let blocked = &report["candidates"][2];
+                    assert_incomparable(blocked, "Recorded inputs differ.");
+                    assert_eq!(blocked["variant_reasons"], identity_differences);
+                }
             } else {
+                assert!(stdout.contains("Variant identity differences (--allow-variant):"));
+                assert!(stdout.contains("Package identities differ."));
                 assert!(stdout.contains("Payload changed (values redacted)"));
+                assert!(stdout.contains("Run metrics (reference -> candidate):"));
             }
         }
     }
@@ -470,51 +527,46 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
     };
     let responses = [resource("matching"), answer(ANSWER), confirmation(true)];
     runs.seed(REFERENCE, identity(), &responses, Some("success"));
-    for (key, value, reason) in [
-        (
-            "generator",
-            json!("another@1.0.0"),
-            "Generator identities differ.",
-        ),
-        (
-            "contract_sha256",
-            json!("c".repeat(64)),
-            "Contract identities differ.",
-        ),
-        (
-            "package_sha256",
-            json!("c".repeat(64)),
-            "Package identities differ.",
-        ),
+    let variant_report = |id: &str| {
+        serde_json::from_str::<Value>(&safe_report(runs.run_compare("compare", &[id], true, true)))
+            .unwrap()
+    };
+    for (index, (key, value, strict_reason, variant_reason)) in [
         (
             "package_sha256",
             Value::Null,
             "Package identity is unknown (missing SHA-256).",
+            "Package identity is unknown (missing SHA-256).",
+        ),
+        (
+            "package_sha256",
+            json!(""),
+            "Package identity is invalid (expected a SHA-256).",
+            "Package identity is invalid (expected a SHA-256).",
         ),
         (
             "inputs",
             json!({"source": "other"}),
+            "Recorded inputs differ.",
             "Recorded inputs differ.",
         ),
         (
             "answers",
             json!({"preset": "other"}),
             "Initial answers differ.",
+            "Initial answers differ.",
         ),
         (
             "confirmations",
             json!({"preset": false}),
             "Initial confirmations differ.",
+            "Initial confirmations differ.",
         ),
-    ] {
-        let id = format!(
-            "context-{key}-{}",
-            if value.is_null() {
-                "unknown"
-            } else {
-                "different"
-            }
-        );
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("context-{index}");
         let mut start = identity();
         if value.is_null() {
             start.as_object_mut().unwrap().remove(key);
@@ -522,7 +574,8 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
             start[key] = value;
         }
         runs.seed(&id, start, &responses, Some("failed"));
-        assert_incomparable(&runs.report(&id), reason);
+        assert_incomparable(&runs.report(&id), strict_reason);
+        assert_incomparable(&variant_report(&id), variant_reason);
     }
     for (index, event, reason) in [
         (0, resource("different"), "Recorded resource pins differ."),
@@ -538,9 +591,38 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
         events[index] = event;
         runs.seed(&id, identity(), &events, Some("failed"));
         assert_incomparable(&runs.report(&id), reason);
+        assert_incomparable(&variant_report(&id), reason);
     }
+    let mut patched = responses.to_vec();
+    patched.push(("state_patched", json!({"inputs": {"source": PRIVATE}})));
+    runs.seed("patched", identity(), &patched, Some("success"));
+    assert_incomparable(
+        &variant_report("patched"),
+        "Patched task state cannot be compared.",
+    );
+
     let text = safe_report(runs.compare("response-1", false));
     assert!(text.contains("incomparable") && text.contains("Recorded user answers differ."));
+}
+
+#[test]
+fn refuses_equal_invalid_package_identities() {
+    let runs = Runs::new();
+    let mut invalid = identity();
+    invalid["package_sha256"] = json!("not-a-sha256");
+    for id in [REFERENCE, CANDIDATE] {
+        runs.seed(id, invalid.clone(), &[], Some("failed"));
+    }
+    let reason = "Package identity is invalid (expected a SHA-256).";
+    assert_incomparable(&runs.report(CANDIDATE), reason);
+    let variant: Value = serde_json::from_str(&safe_report(runs.run_compare(
+        "compare",
+        &[CANDIDATE],
+        true,
+        true,
+    )))
+    .unwrap();
+    assert_incomparable(&variant, reason);
 }
 
 fn assert_incomparable(report: &Value, reason: &str) {
