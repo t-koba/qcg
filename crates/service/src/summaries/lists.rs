@@ -1,5 +1,6 @@
 use super::super::run_dirs::{is_regular_file, journal_is_empty};
 use super::super::types::ServiceError;
+use crate::read_store::{IndexScope, ReadStore};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::collections::BTreeSet;
 
@@ -53,7 +54,7 @@ pub fn list_run_summaries(
 fn run_dir_names(
     runs_dir: &Utf8Path,
     cap: usize,
-    store: &crate::read_store::ReadStore,
+    store: &ReadStore,
 ) -> Result<BTreeSet<String>, ServiceError> {
     let _ = store;
     let entries = match std::fs::read_dir(runs_dir) {
@@ -88,7 +89,7 @@ fn run_dir_names(
 fn read_run(
     runs_dir: &Utf8Path,
     name: &str,
-    store: &crate::read_store::ReadStore,
+    store: &ReadStore,
 ) -> Result<Option<api::RunListItem>, ServiceError> {
     let path = runs_dir.join(name);
     let journal = run_meta_dir(&path).join("journal.jsonl");
@@ -113,6 +114,12 @@ pub struct RunPage {
     pub descending: bool,
 }
 
+impl RunPage {
+    pub(crate) fn is_unfiltered(&self) -> bool {
+        self.state.is_none() && self.generator_id.is_none() && self.since.is_none()
+    }
+}
+
 /// Lists one page ordered by `(started_at, run_id)`. Names come from a
 /// directory read; per-run ordering facts are remembered in `store`, so a
 /// warm request re-reads only the runs it examines to fill the page (fresh
@@ -120,10 +127,16 @@ pub struct RunPage {
 pub(crate) fn list_items_page(
     runs_dir: &Utf8Path,
     cap: usize,
-    store: &crate::read_store::ReadStore,
+    store: &ReadStore,
     page: &RunPage,
 ) -> Result<api::RunListResponse, ServiceError> {
-    census_page(runs_dir, cap, store, page, false)
+    census_page(
+        runs_dir,
+        cap,
+        store,
+        page,
+        Census::Exclusive { rebuild: false },
+    )
 }
 
 /// Exclusive, unfiltered pages may use bounded membership, but every candidate
@@ -131,15 +144,55 @@ pub(crate) fn list_items_page(
 pub(crate) fn indexed_items_page(
     runs_dir: &Utf8Path,
     cap: usize,
-    store: &crate::read_store::ReadStore,
+    store: &ReadStore,
     page: &RunPage,
 ) -> Result<api::RunListResponse, ServiceError> {
     let lease = crate::run_dirs::try_lock_store_maintenance(runs_dir)?;
     if lease.is_none() {
         store.invalidate_index();
-        return census_page(runs_dir, cap, store, page, false);
+        return census_page(
+            runs_dir,
+            cap,
+            store,
+            page,
+            Census::Exclusive { rebuild: false },
+        );
     }
-    if let Some(keys) = store.candidates(page) {
+    indexed_or_census(runs_dir, cap, store, page, IndexScope::Exclusive)
+}
+
+pub(crate) fn shared_items_page(
+    runs_dir: &Utf8Path,
+    cap: usize,
+    store: &ReadStore,
+    page: &RunPage,
+) -> Result<api::RunListResponse, ServiceError> {
+    let Some((_lease, generation)) = crate::run_dirs::read_membership(runs_dir)? else {
+        // No stable lock: neither reuse cached membership nor publish a census.
+        return census_page(runs_dir, cap, store, page, Census::Shared(None));
+    };
+    let Some(generation) = generation else {
+        // Keep the shared lease through this census, but do not trust or publish
+        // an index until the durable generation is readable.
+        return census_page(runs_dir, cap, store, page, Census::Shared(None));
+    };
+    let scope = IndexScope::Shared { generation, cap };
+    // The shared lease covers both planning and all fresh row reads.
+    if page.is_unfiltered() {
+        indexed_or_census(runs_dir, cap, store, page, scope)
+    } else {
+        census_page(runs_dir, cap, store, page, Census::Shared(Some(scope)))
+    }
+}
+
+fn indexed_or_census(
+    runs_dir: &Utf8Path,
+    cap: usize,
+    store: &ReadStore,
+    page: &RunPage,
+    scope: IndexScope,
+) -> Result<api::RunListResponse, ServiceError> {
+    if let Some(keys) = store.candidates(page, scope) {
         let mut items = Vec::new();
         let mut valid = true;
         for (started, name) in keys {
@@ -167,7 +220,11 @@ pub(crate) fn indexed_items_page(
         store.invalidate_index();
         // Replacements must not supply stale ordering facts to the rebuild.
     }
-    census_page(runs_dir, cap, store, page, true)
+    let census = match scope {
+        IndexScope::Exclusive => Census::Exclusive { rebuild: true },
+        scope => Census::Shared(Some(scope)),
+    };
+    census_page(runs_dir, cap, store, page, census)
 }
 
 fn response(mut items: Vec<api::RunListItem>, limit: usize) -> api::RunListResponse {
@@ -179,17 +236,26 @@ fn response(mut items: Vec<api::RunListItem>, limit: usize) -> api::RunListRespo
     api::RunListResponse { items, next_cursor }
 }
 
+enum Census {
+    Exclusive { rebuild: bool },
+    Shared(Option<IndexScope>),
+}
+
 fn census_page(
     runs_dir: &Utf8Path,
     cap: usize,
-    store: &crate::read_store::ReadStore,
+    store: &ReadStore,
     page: &RunPage,
-    rebuild: bool,
+    census: Census,
 ) -> Result<api::RunListResponse, ServiceError> {
     let revision = store.index_revision();
     let names = run_dir_names(runs_dir, cap, store)?;
     store.prune(runs_dir, &names.iter().map(String::as_str).collect());
-    let mut facts = store.known_facts();
+    let mut facts = match census {
+        Census::Exclusive { .. } => store.known_facts(None),
+        Census::Shared(Some(scope)) => store.known_facts(Some(scope)),
+        Census::Shared(None) => Default::default(),
+    };
     facts.retain(|name, _| names.contains(name));
     for name in &names {
         if !facts.contains_key(name)
@@ -250,7 +316,16 @@ fn census_page(
                 }
             }
         }
-        store.rebuild_index(facts, revision, rebuild || store.has_complete_index());
+        match census {
+            Census::Exclusive { rebuild } => store.rebuild_index(
+                facts,
+                revision,
+                (rebuild || store.has_complete_index(IndexScope::Exclusive))
+                    .then_some(IndexScope::Exclusive),
+            ),
+            Census::Shared(Some(scope)) => store.rebuild_index(facts, revision, Some(scope)),
+            Census::Shared(None) => {}
+        }
         return Ok(response(items, page.limit));
     }
 }

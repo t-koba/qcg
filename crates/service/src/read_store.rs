@@ -112,6 +112,12 @@ struct Entry {
     bytes: usize,
     used: Instant,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexScope {
+    Exclusive,
+    Shared { generation: uuid::Uuid, cap: usize },
+}
+
 #[derive(Debug, Default)]
 struct Cache {
     views: BTreeMap<Utf8PathBuf, Entry>,
@@ -121,7 +127,7 @@ struct Cache {
     facts: BTreeMap<String, (String, String)>,
     order: BTreeSet<(String, String)>,
     index_bytes: usize,
-    complete: bool,
+    complete: Option<IndexScope>,
     disabled: bool,
     writers: usize,
     revision: u64,
@@ -190,7 +196,7 @@ impl ReadStore {
     }
     pub fn invalidate_index(&self) {
         let mut cache = self.lock();
-        cache.complete = false;
+        cache.complete = None;
         cache.facts.clear();
         cache.order.clear();
         cache.index_bytes = 0;
@@ -200,7 +206,7 @@ impl ReadStore {
     /// membership after rebuilding from authoritative journals.
     pub fn disable_index(&self) {
         let mut cache = self.lock();
-        cache.complete = false;
+        cache.complete = None;
         cache.disabled = true;
         cache.facts.clear();
         cache.order.clear();
@@ -221,18 +227,26 @@ impl ReadStore {
     pub fn index_revision(&self) -> u64 {
         self.lock().revision
     }
-    pub fn has_complete_index(&self) -> bool {
+    pub fn known_facts(&self, scope: Option<IndexScope>) -> BTreeMap<String, (String, String)> {
         let cache = self.lock();
-        cache.complete && !cache.disabled
+        if scope.is_none() || cache.complete == scope {
+            cache.facts.clone()
+        } else {
+            BTreeMap::new()
+        }
     }
-    pub fn known_facts(&self) -> BTreeMap<String, (String, String)> {
-        self.lock().facts.clone()
+    pub fn has_complete_index(&self, scope: IndexScope) -> bool {
+        self.lock().complete == Some(scope)
     }
     /// Clone only limit+1 keys using a tree range, never a history scan.
-    pub fn candidates(&self, page: &crate::summaries::RunPage) -> Option<Vec<(String, String)>> {
+    pub fn candidates(
+        &self,
+        page: &crate::summaries::RunPage,
+        scope: IndexScope,
+    ) -> Option<Vec<(String, String)>> {
         use std::ops::Bound::{Excluded, Unbounded};
         let cache = self.entries.try_lock().ok()?;
-        if !cache.complete || cache.disabled || cache.writers != 0 {
+        if cache.complete != Some(scope) || cache.writers != 0 {
             return None;
         }
         let count = page.limit.saturating_add(1);
@@ -264,7 +278,7 @@ impl ReadStore {
             cache.facts.clear();
             cache.order.clear();
             cache.index_bytes = 0;
-            cache.complete = false;
+            cache.complete = None;
             return false;
         }
         while cache
@@ -295,7 +309,7 @@ impl ReadStore {
         &self,
         facts: BTreeMap<String, (String, String)>,
         revision: u64,
-        complete: bool,
+        complete: Option<IndexScope>,
     ) {
         let Ok(mut cache) = self.entries.try_lock() else {
             return;
@@ -303,7 +317,7 @@ impl ReadStore {
         if cache.revision != revision || cache.writers != 0 {
             return;
         }
-        cache.complete = false;
+        cache.complete = None;
         cache.facts.clear();
         cache.order.clear();
         cache.index_bytes = 0;
@@ -312,7 +326,9 @@ impl ReadStore {
                 return;
             }
         }
-        cache.complete = complete && !cache.disabled;
+        if !cache.disabled {
+            cache.complete = complete;
+        }
     }
     pub fn forget_view(&self, directory: &Utf8Path) {
         self.lock()
@@ -591,7 +607,7 @@ impl Drop for MembershipWrite {
         let mut cache = self.0.lock();
         cache.writers -= 1;
         if !self.1 {
-            cache.complete = false;
+            cache.complete = None;
         }
         cache.revision = cache.revision.wrapping_add(1);
     }

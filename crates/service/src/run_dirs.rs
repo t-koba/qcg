@@ -68,6 +68,7 @@ pub(crate) fn clear_fork_admission_pending(run_dir: &Utf8Path) -> Result<(), Ser
     if !fork_admission_pending(run_dir)? {
         return Ok(());
     }
+    let _membership = change_run_membership(run_dir)?;
     let marker = fork_admission_marker(run_dir);
     std::fs::remove_file(marker)?;
     crate::fork_commit::sync_fork_dir(&run_meta_dir(run_dir))?;
@@ -597,8 +598,8 @@ pub(crate) async fn lock_run_execution(
 pub(crate) fn try_lock_run_execution(
     run_dir: &Utf8Path,
 ) -> Result<Option<RunExecutionLock>, ServiceError> {
-    let metadata = run_meta_dir(run_dir);
-    std::fs::create_dir_all(&metadata)?;
+    ensure_run_directory(run_dir)?;
+    create_directory_if_missing(&run_meta_dir(run_dir))?;
     try_lock_existing_run_execution(run_dir)
 }
 
@@ -676,13 +677,183 @@ pub fn try_lock_store_maintenance(
     Ok(try_lock_file(file)?.map(|file| StoreMaintenanceLock(file, runs_dir.to_owned())))
 }
 
+/// Stable inode, separate from the durable generation record. Membership is
+/// the innermost lease: take it after other store/run leases, never across an
+/// await, and never acquire run leases from a membership reader or writer.
+#[derive(Debug)]
+pub(crate) struct MembershipLock(File);
+
+impl Drop for MembershipLock {
+    fn drop(&mut self) {
+        unlock_advisory_file(&self.0, "run membership");
+    }
+}
+
+const MEMBERSHIP_LOCK: &str = ".membership.lock";
+const MEMBERSHIP_GENERATION: &str = ".membership.generation";
+
+fn open_membership_file(runs_dir: &Utf8Path, name: &str) -> Result<File, ServiceError> {
+    let path = runs_dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(ServiceError::invalid(format!(
+                "`{path}` is not a plain file"
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    open_lock_file(&path)
+}
+
+fn membership_generation(runs_dir: &Utf8Path) -> Option<uuid::Uuid> {
+    use std::io::Read as _;
+    let path = runs_dir.join(MEMBERSHIP_GENERATION);
+    if !is_regular_file(&path).ok()? {
+        return None;
+    }
+    // Read one extra byte to reject oversized records without allocating.
+    let mut bytes = [0; 48];
+    let mut file = File::open(path).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    if file.read(&mut [0]).ok()? != 0 {
+        return None;
+    }
+    let (token, digest) = bytes.split_at(16);
+    (Sha256::digest(token)[..] == *digest)
+        .then(|| uuid::Uuid::from_slice(token).expect("fixed-length generation"))
+}
+
+fn advance_membership_generation(runs_dir: &Utf8Path) -> Result<(), ServiceError> {
+    let mut file = open_membership_file(runs_dir, MEMBERSHIP_GENERATION)?;
+    let generation = uuid::Uuid::now_v7();
+    let mut record = [0; 48];
+    record[..16].copy_from_slice(generation.as_bytes());
+    record[16..].copy_from_slice(&Sha256::digest(generation.as_bytes()));
+    // In-place under the stable lock: an interrupted write cannot accompany a
+    // visible mutation, and a torn record cannot prove cache membership.
+    file.write_all(&record)?;
+    file.set_len(record.len() as u64)?;
+    file.sync_all()?;
+    crate::fork_commit::sync_fork_dir(runs_dir)?;
+    Ok(())
+}
+
+pub(crate) fn init_membership_generation(runs_dir: &Utf8Path) -> Result<(), ServiceError> {
+    let lock = open_membership_file(runs_dir, MEMBERSHIP_LOCK)?;
+    lock.lock()?;
+    let _lease = MembershipLock(lock);
+    if membership_generation(runs_dir).is_none() {
+        advance_membership_generation(runs_dir)?;
+    }
+    Ok(())
+}
+
+/// A missing, corrupt, or inaccessible generation cannot authorize indexing.
+#[cfg(test)]
+pub(crate) fn try_read_membership(runs_dir: &Utf8Path) -> Option<(MembershipLock, uuid::Uuid)> {
+    let path = runs_dir.join(MEMBERSHIP_LOCK);
+    if !is_regular_file(&path).ok()? {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    file.try_lock_shared().ok()?;
+    let lease = MembershipLock(file);
+    Some((lease, membership_generation(runs_dir)?))
+}
+
+/// Acquires the shared lease for a list census or indexed page. This may wait
+/// for a membership writer; callers run it on a blocking worker and retain the
+/// lease through all candidate validation. Missing coordination permits only
+/// an uncached census, while lock failures are surfaced rather than racing a
+/// writer.
+pub(crate) fn read_membership(
+    runs_dir: &Utf8Path,
+) -> Result<Option<(MembershipLock, Option<uuid::Uuid>)>, ServiceError> {
+    let path = runs_dir.join(MEMBERSHIP_LOCK);
+    if !is_regular_file(&path)? {
+        return Ok(None);
+    }
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.lock_shared()?;
+    let lease = MembershipLock(file);
+    Ok(Some((lease, membership_generation(runs_dir))))
+}
+
+/// Membership is coordinated only when the stable lock inode exists. An
+/// exclusive-only root without `.membership.lock` performs its directory
+/// mutation without creating shared coordination; a present but non-plain
+/// lock still fails closed. Callers hold the returned lease only for the
+/// synchronous mutation on the same thread, never across an `.await`.
+pub(crate) fn change_run_membership(
+    run_dir: &Utf8Path,
+) -> Result<Option<MembershipLock>, ServiceError> {
+    let runs_dir = run_dir
+        .parent()
+        .ok_or_else(|| ServiceError::invalid("run directory has no parent"))?;
+    let runs_dir = if runs_dir.as_str().is_empty() {
+        Utf8Path::new(".")
+    } else {
+        runs_dir
+    };
+    let lock_path = runs_dir.join(MEMBERSHIP_LOCK);
+    match std::fs::symlink_metadata(&lock_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if !meta.is_file() => {
+            return Err(ServiceError::invalid(format!(
+                "`{lock_path}` is not a plain file"
+            )));
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = open_membership_file(runs_dir, MEMBERSHIP_LOCK)?;
+    file.lock()?;
+    let lease = MembershipLock(file);
+    advance_membership_generation(runs_dir)?;
+    Ok(Some(lease))
+}
+
+pub(crate) fn remove_run_directory(run_dir: &Utf8Path) -> Result<(), ServiceError> {
+    let _membership = change_run_membership(run_dir)?;
+    std::fs::remove_dir_all(run_dir)?;
+    Ok(())
+}
+
+// An empty directory still counts towards the capped membership census.
+fn ensure_run_directory(run_dir: &Utf8Path) -> Result<bool, ServiceError> {
+    if is_regular_directory(run_dir)? {
+        return Ok(false);
+    }
+    let _membership = change_run_membership(run_dir)?;
+    match std::fs::create_dir(run_dir) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && is_regular_directory(run_dir)? =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn create_directory_if_missing(path: &Utf8Path) -> Result<(), ServiceError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn prepare_api_run_directory(run_dir: &Utf8Path) -> Result<(), ServiceError> {
-    let metadata = run_meta_dir(run_dir);
-    std::fs::create_dir_all(&metadata)?;
+    ensure_run_directory(run_dir)?;
+    create_directory_if_missing(&run_meta_dir(run_dir))?;
     OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(metadata.join("journal.jsonl"))?;
+        .open(run_meta_dir(run_dir).join("journal.jsonl"))?;
     Ok(())
 }
 
@@ -745,18 +916,7 @@ pub(crate) fn prepare_checkpoint_fork_prepared_with_limits(
     // An incomplete admission may retain its directory for a cancel mailbox.
     // Record actual create-dir ownership before populating; whole-directory
     // cleanup is permitted only for a fresh target, never a pre-existing one.
-    let created_fresh = match std::fs::create_dir(target_dir) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !is_regular_directory(target_dir)? {
-                return Err(ServiceError::Invalid(
-                    "fork target is not a regular directory".into(),
-                ));
-            }
-            false
-        }
-        Err(error) => return Err(ServiceError::Io(error)),
-    };
+    let created_fresh = ensure_run_directory(target_dir)?;
     let result = prepare_api_run_directory(target_dir).and_then(|()| {
         // The empty journal is ignored by list readers. Publish the marker
         // before the first copied event can make this look like a live run.
@@ -779,7 +939,7 @@ pub(crate) fn prepare_checkpoint_fork_prepared_with_limits(
         Ok(staged)
     });
     let staged = result.map_err(|error| {
-        if created_fresh && let Err(cleanup) = std::fs::remove_dir_all(target_dir) {
+        if created_fresh && let Err(cleanup) = remove_run_directory(target_dir) {
             return ServiceError::Invalid(format!(
                 "{error}; failed to clean fresh fork: {cleanup}"
             ));
@@ -1378,6 +1538,15 @@ fn wipe_incomplete_run_dir(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     // Enumerated no-follow deletion preserves concurrent mailbox publication.
     // Recurse only into real ancestors of keep; remove links as links.
     fn wipe_except(dir: &Utf8Path, keep: &Utf8Path) -> Result<(), ServiceError> {
+        if Some(dir) == keep.parent() {
+            // Remove the journal before a pending marker can disappear, even when a
+            // contended list falls back to an unlocked census or cleanup stops early.
+            match std::fs::remove_file(dir.join("journal.jsonl")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1417,6 +1586,7 @@ fn wipe_incomplete_run_dir(run_dir: &Utf8Path) -> Result<(), ServiceError> {
         }
         Ok(())
     }
+    let _membership = change_run_membership(run_dir)?;
     wipe_except(run_dir, &keep)?;
     // Remove only empty directories; concurrent mailbox publication survives.
     // No-follow probing must not mistake a linked mailbox for absence.
@@ -1774,7 +1944,7 @@ const CANCEL_TMP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// publication use directory-relative names to resist pathname swaps.
 #[cfg(unix)]
 fn open_control_dir_pinned(dir: &Utf8Path) -> Result<File, ServiceError> {
-    std::fs::create_dir_all(dir)?;
+    create_directory_if_missing(dir)?;
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -1856,13 +2026,15 @@ pub(crate) fn request_remote_cancel_with_id(
         ));
     }
     let dir = control_dir(run_dir);
+    ensure_run_directory(run_dir)?;
+    create_directory_if_missing(&run_meta_dir(run_dir))?;
     // Unix pins staging, publication, and retry reads to one directory inode.
     #[cfg(unix)]
     let control_fd = open_control_dir_pinned(&dir)?;
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(&dir)?;
-        // create_dir_all follows links: refuse a symlinked mailbox.
+        create_directory_if_missing(&dir)?;
+        // Creation accepts an existing directory: refuse a symlinked mailbox.
         refuse_symlink(&dir, false, || {
             format!("cancel control directory `{dir}` is a symlink; refusing publish")
         })?;

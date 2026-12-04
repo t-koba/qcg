@@ -176,8 +176,28 @@ impl LocalService {
                 },
             });
         }
-        self.inner.runs.write().await.remove(id);
-        std::fs::remove_dir_all(&run_dir).map_err(api_internal)?;
+        // Do not hold the async map lock and membership together. If the
+        // filesystem mutation fails, the next list still rebuilds from disk.
+        // The membership fence and removal wait on a blocking thread so a
+        // contended shared census never parks a Tokio worker; ordinary
+        // contention waits rather than becoming a new Conflict.
+        if self.inner.run_store_mode == RunStoreMode::SharedFilesystem {
+            let dir_for_delete = run_dir.clone();
+            self.blocking_work(move || crate::run_dirs::remove_run_directory(&dir_for_delete))
+                .await
+                .map_err(api_internal)?;
+            self.inner.runs.write().await.remove(id);
+        } else {
+            self.inner.runs.write().await.remove(id);
+            let dir_for_delete = run_dir.clone();
+            self.blocking_work(move || {
+                // Exclusive stores have no membership coordination to fence;
+                // still wait off the executor for the directory removal.
+                std::fs::remove_dir_all(&dir_for_delete).map_err(crate::types::ServiceError::Io)
+            })
+            .await
+            .map_err(api_internal)?;
+        }
         self.inner.queue_notify.notify_waiters();
         Ok(())
     }

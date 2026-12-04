@@ -42,10 +42,15 @@ canonicalize-based checks, and non-Unix targets map modes onto the read-only
 flag only — see `docs/security.md` "Platform guarantees" for the normative
 definition. The default `exclusive` run store
 takes one directory lock. `shared-filesystem` enables active-active services
-when the underlying storage provides reliable advisory locks: run-level leases
-prevent duplicate execution, abandoned work is rescanned every 5 seconds by
-default (`SHARED_RESCAN_SECS`, default `5`, range `1..=3600`), and non-owner
-services follow the durable journal for SSE delivery (roughly the
+when the underlying storage provides coherent file reads and reliable shared
+and exclusive advisory locks. The runs directory is QCG-managed: use QCG
+commands and APIs for changes, not manual additions, edits, or removals (including
+hidden coordination files). Stop all peers before restoring a store from backup
+or upgrading from a version that does not maintain the membership generation.
+Shared-mode startup fails if its coordination metadata cannot be initialized.
+Run-level leases prevent duplicate execution. Abandoned work is rescanned every
+5 seconds by default (`SHARED_RESCAN_SECS`, default `5`, range `1..=3600`), and
+non-owner services follow the durable journal for SSE delivery (roughly the
 `JOURNAL_POLL_INTERVAL_MS` cadence, 250 ms by default, rather than the rescan
 interval). Each process
 carries an owner id; answers, approvals, and cancel requests are journaled
@@ -1629,21 +1634,29 @@ bounded by their byte charge instead. Journal views share an indexed LRU;
 oversized views are returned without retention. The budget excludes transient
 request/parser buffers and is not a total process RSS limit.
 
-Server `GET /api/runs` pages use a fresh directory census under
-`MAX_DIRECTORY_SCAN_ENTRIES` in shared-filesystem mode and for any state,
-generator or since filter. Ordering facts are learned from journals; every run
-examined to fill a page (including the lookahead row) is refreshed, including
-its invalidation sidecar. Unchanged journals reuse revision-bound projections;
-changed compact views are rebuilt from the opened journal. Parse failures never
+Server `GET /api/runs` pages use a directory census under
+`MAX_DIRECTORY_SCAN_ENTRIES` for any state, generator or since filter and
+whenever the ordered index cannot be used. Ordering facts are learned from
+journals; every run examined to fill a page (including the lookahead row) is
+refreshed, including its invalidation sidecar. Unchanged journals reuse
+revision-bound projections; changed compact views are rebuilt from the opened
+journal. Parse failures never
 serve stale selected results.
 
-In exclusive mode, unfiltered pages can instead seek `(started_at, run_id)` in
+Unfiltered pages can instead seek `(started_at, run_id)` in
 a bounded, rebuildable ordered index, selecting only `limit + 1` keys. Every
 candidate is still refreshed and its key checked. Missing or replaced candidates
-invalidate the index and fall back to the capped census. Fresh API start/fork
-identities are inserted immediately after their durable queue event; concurrent
-or incomplete membership writes force a census until resolved. Direct-run
-execution disables this fast path until restart because its writers are not
+invalidate the index and fall back to the capped census. In shared-filesystem
+mode, QCG writers advance a durable membership generation under an exclusive
+lease before changing membership. Readers reuse the index only under a shared
+lease with a matching generation and hold the lease through candidate validation.
+A changed or unreadable generation uses a capped census without reusing or
+publishing the shared index. Readers wait for a busy lease on a blocking worker,
+so a census never races an active membership mutation.
+In exclusive mode, fresh API start/fork identities are inserted immediately
+after their durable queue event; concurrent or incomplete membership writes
+force a census until resolved. Direct-run execution disables this fast path
+until restart because its writers are not
 tracked admissions. Busy maintenance or insufficient cache budget also falls
 back to the census. The service GC path invalidates ordering metadata; deletions
 by other maintenance operations are detected when their key is selected, and

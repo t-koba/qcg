@@ -79,10 +79,34 @@ bytes. The next requests took 1,164.851 and 1,106.930 ms; each hit all 10,001
 entries, with no eviction, journal-parser bytes read or events applied. The
 instrumented parser read 28,883,104 journal bytes on the cold request. This is
 synthetic host-specific evidence, not production latency; an earlier synthetic
-study measured 15,425.261 ms median at 10,001 runs. Every request still
-enumerates the directory, opens/fingerprints every eligible journal, reads
-invalidation sidecars and filters/sorts all items. This is not O(page), a
-persistent catalog or a bound on total RSS.
+study measured 15,425.261 ms median at 10,001 runs. Those handler measurements
+predate the shared-filesystem index and do not represent its warm page path.
+
+### Shared-filesystem `limit=1` pages
+
+```sh
+cargo test --locked --offline -p service tests::run_page::shared_limit_one_measurement \
+  -- --ignored --exact --nocapture
+```
+
+One baseline sample and one sample of the final generation-checked
+implementation in the same Linux sandbox, in Rust's unoptimized test profile,
+with 10,000 two-event terminal journals and one reader. Fixture setup and
+service construction are outside the timer; the OS page cache is not cleared.
+The measurement is of `LocalService::list_run_page`, not HTTP. It times one
+cold page and 21 consecutive warm requests for the same first page. The
+corresponding command records are `1621913bc843433e8973dc70859f7e93` (before)
+and `1294d87722664b5f8ff2262c5081c7b5` (final implementation).
+
+| Shared paging sample | Cold (ms) | Warm p50 (ms) | Warm p95 (ms) | Entries enumerated across 21 warm pages |
+| --- | ---: | ---: | ---: | ---: |
+| Before (census each page) | 5,105.966 | 107.788 | 117.628 | 210,000 |
+| Generation-checked index | 4,458.543 | 0.252 | 0.342 | 0 |
+
+All cold samples enumerated 10,000 entries. These are local measurements, not
+a claim about cold-start improvement, write contention, or network storage
+latency. The warm path still checks the journal and invalidation sidecar for
+the page row and its lookahead.
 
 The recorded environment and bounds identify the debug
 binary, host, versions, retention configuration and counter definitions.

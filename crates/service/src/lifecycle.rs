@@ -207,6 +207,11 @@ impl LocalService {
             RunStoreMode::Exclusive => lock_runs_directory(&runs_dir)?,
             RunStoreMode::SharedFilesystem => lock_runs_directory_shared(&runs_dir)?,
         });
+        if run_store_mode == RunStoreMode::SharedFilesystem {
+            // Establish shared coordination before recovery can change run
+            // visibility or another peer can observe an unversioned store.
+            crate::run_dirs::init_membership_generation(&runs_dir)?;
+        }
         let (runs, effects) = rehydrate_runs_with_effects(
             &runs_dir,
             max_tracked_runs,
@@ -1254,12 +1259,11 @@ impl LocalService {
         let directory = self.inner.runs_dir.clone();
         let cap = self.inner.deployment_policy.max_directory_scan_entries;
         let store = self.inner.read_store.clone();
-        let indexed = self.inner.run_store_mode == RunStoreMode::Exclusive
-            && page.state.is_none()
-            && page.generator_id.is_none()
-            && page.since.is_none();
+        let mode = self.inner.run_store_mode;
         self.blocking_read(move || {
-            if indexed {
+            if mode == RunStoreMode::SharedFilesystem {
+                crate::summaries::shared_items_page(&directory, cap, &store, &page)
+            } else if page.is_unfiltered() {
                 crate::summaries::indexed_items_page(&directory, cap, &store, &page)
             } else {
                 crate::summaries::list_items_page(&directory, cap, &store, &page)
@@ -2113,42 +2117,66 @@ impl LocalService {
         // skips the append entirely instead of relying on a failed append to
         // leave both intact.
         if !admitted {
-            match engine::JournalWriter::append_single_event_if(
-                &journal_path,
-                &run_id,
-                "run_queued",
-                json!({
-                    "generator": format!("{}@{}", contract.manifest.generator.id, contract.manifest.generator.version),
-                    "generator_path": &run.generator_path,
-                    "contract_sha256": &contract.sha256,
-                    "inputs": &canonical_direct_inputs,
-                    "answers": &run.answers,
-                    "confirmations": &run.confirmations,
-                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": self.inner.deployment_policy.elapsed_budget_mode,
-                    "retention_days": contract.manifest.retention.days,
-                    "effective_max_total_steps": policy.max_total_steps,
-                    "effective_policy_origin": policy.origin,
-                }),
-                journal_limits,
-                Some(events.clone()),
-                |state| {
-                    if state.last_seq == 0 {
-                        Ok(())
-                    } else {
-                        Err(engine::JournalError::PreconditionFailed(
-                            "direct run journal already has an admission".into(),
-                        ))
-                    }
-                },
-            ) {
-                Ok(_) | Err(engine::JournalError::PreconditionFailed(_)) => {}
-                Err(error) => {
-                    return Err(api_internal(format!(
-                        "cannot journal direct run admission: {error}"
-                    )));
-                }
-            }
+            // One blocking closure acquires the membership lease, bumps the
+            // generation, and performs the journal append; the lease is never
+            // held across an `.await` and ordinary contention waits rather
+            // than becoming a new Conflict. Exclusive-only roots without a
+            // lock perform the append without creating shared coordination.
+            let dir_for_admission = run_dir.to_owned();
+            let journal_path_for_admission = journal_path.clone();
+            let run_id_for_admission = run_id.clone();
+            let contract_for_admission = contract.clone();
+            let inputs_for_admission = canonical_direct_inputs.clone();
+            let answers_for_admission = run.answers.clone();
+            let confirmations_for_admission = run.confirmations.clone();
+            let generator_path_for_admission = run.generator_path.clone();
+            let elapsed_for_admission = self.inner.deployment_policy.elapsed_budget_mode;
+            let retention_for_admission = contract.manifest.retention.days;
+            let max_steps_for_admission = policy.max_total_steps;
+            let origin_for_admission = policy.origin.clone();
+            let events_for_admission = events.clone();
+            self.blocking_work(move || {
+                    let _lease =
+                        crate::run_dirs::change_run_membership(&dir_for_admission)?;
+                    engine::JournalWriter::append_single_event_if(
+                        &journal_path_for_admission,
+                        &run_id_for_admission,
+                        "run_queued",
+                        json!({
+                            "generator": format!("{}@{}", contract_for_admission.manifest.generator.id, contract_for_admission.manifest.generator.version),
+                            "generator_path": &generator_path_for_admission,
+                            "contract_sha256": &contract_for_admission.sha256,
+                            "inputs": &inputs_for_admission,
+                            "answers": &answers_for_admission,
+                            "confirmations": &confirmations_for_admission,
+                            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                            "elapsed_budget_mode": elapsed_for_admission,
+                            "retention_days": retention_for_admission,
+                            "effective_max_total_steps": max_steps_for_admission,
+                            "effective_policy_origin": origin_for_admission,
+                        }),
+                        journal_limits,
+                        Some(events_for_admission.clone()),
+                        |state| {
+                            if state.last_seq == 0 {
+                                Ok(())
+                            } else {
+                                Err(engine::JournalError::PreconditionFailed(
+                                    "direct run journal already has an admission".into(),
+                                ))
+                            }
+                        },
+                    )
+                    .map(|_| ())
+                    .or_else(|error| match error {
+                        engine::JournalError::PreconditionFailed(_) => Ok(()),
+                        error => Err(crate::types::ServiceError::Invalid(format!(
+                            "cannot journal direct run admission: {error}"
+                        ))),
+                    })
+                })
+                .await
+                .map_err(api_internal)?;
         }
         let engine = Engine::new(app_registry(Arc::clone(&runtime)))
             .with_container_timeouts(self.inner.deployment_policy.container_timeouts)

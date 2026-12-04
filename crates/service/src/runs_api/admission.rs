@@ -15,9 +15,19 @@ fn verify_fork_source_identity(state: &engine::RunState, source_id: &str) -> Res
 
 /// Refused-admission shutdown with ownership cleanup: only this admission's own
 /// directory is removed, adopted ones survive. Cleanup failure is Internal (E03/E04).
-fn refused_shutdown(own_dir: Option<&Utf8Path>) -> Result<ApiError, ApiError> {
+/// The membership fence and directory removal wait on a blocking thread so a
+/// contended shared census never parks a Tokio worker; no new Conflict is
+/// introduced for ordinary lock contention.
+async fn refused_shutdown(
+    own_dir: Option<&Utf8Path>,
+    service: &LocalService,
+) -> Result<ApiError, ApiError> {
     if let Some(dir) = own_dir {
-        std::fs::remove_dir_all(dir).map_err(api_internal)?;
+        let owned = dir.to_owned();
+        service
+            .blocking_work(move || crate::run_dirs::remove_run_directory(&owned))
+            .await
+            .map_err(api_internal)?;
     }
     Ok(ApiError::Unavailable {
         detail: "server is shutting down".into(),
@@ -25,12 +35,17 @@ fn refused_shutdown(own_dir: Option<&Utf8Path>) -> Result<ApiError, ApiError> {
 }
 
 /// Capacity refusal with the same ownership rule; message identical across paths (E03).
-fn refused_capacity(
+async fn refused_capacity(
     own_dir: Option<&Utf8Path>,
     max_tracked_runs: usize,
+    service: &LocalService,
 ) -> Result<ApiError, ApiError> {
     if let Some(dir) = own_dir {
-        std::fs::remove_dir_all(dir).map_err(api_internal)?;
+        let owned = dir.to_owned();
+        service
+            .blocking_work(move || crate::run_dirs::remove_run_directory(&owned))
+            .await
+            .map_err(api_internal)?;
     }
     Ok(ApiError::Unavailable {
         detail: format!(
@@ -97,18 +112,51 @@ impl LocalService {
         // idempotent/rejected admissions that never write a new identity.
         let mut membership = (self.inner.run_store_mode == RunStoreMode::Exclusive)
             .then(|| self.inner.read_store.membership_write());
-        if let Some(payload) = queued_payload
-            && let Err(error) = write_run_event(&staged, "run_queued", payload)
-        {
-            // Remove only this admission's own directory, never an adopted or
-            // retained incomplete fork directory (or its cancel mailbox).
-            if created_fresh && let Err(cleanup_error) = std::fs::remove_dir_all(&staged.run_dir) {
-                let directory = if is_fork { "fork" } else { "fresh run" };
-                return Err(api_internal(format!(
-                    "{error}; failed to clean {directory} directory: {cleanup_error}"
-                )));
+        if let Some(payload) = queued_payload {
+            if self.inner.run_store_mode == RunStoreMode::SharedFilesystem {
+                // One blocking closure acquires the membership lease, bumps
+                // the generation, and performs the journal mutation; the lease
+                // is never held across an `.await` and ordinary contention
+                // waits rather than becoming a new Conflict.
+                let staged_for_write = staged.clone();
+                let dir_for_write = staged.run_dir.clone();
+                let fresh = created_fresh;
+                let fork_flag = is_fork;
+                self.blocking_work(move || {
+                    let _lease = crate::run_dirs::change_run_membership(&dir_for_write)?;
+                    if let Err(error) =
+                        crate::run_dirs::write_run_event(&staged_for_write, "run_queued", payload)
+                    {
+                        // Only our own fresh directory can be removed. The
+                        // same lease fences both a partial append and its
+                        // cleanup without a second generation bump.
+                        if fresh && let Err(cleanup_error) = std::fs::remove_dir_all(&dir_for_write)
+                        {
+                            let directory = if fork_flag { "fork" } else { "fresh run" };
+                            return Err(crate::types::ServiceError::Invalid(format!(
+                                "{error}; failed to clean {directory} directory: {cleanup_error}"
+                            )));
+                        }
+                        return Err(error);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(api_internal)?;
+            } else if let Err(error) = write_run_event(&staged, "run_queued", payload) {
+                // Exclusive stores have no `.membership.lock` to fence; a
+                // present lock would still be fenced by the helpers below, but
+                // the append itself needs no blocking wait here.
+                if created_fresh
+                    && let Err(cleanup_error) = std::fs::remove_dir_all(&staged.run_dir)
+                {
+                    let directory = if is_fork { "fork" } else { "fresh run" };
+                    return Err(api_internal(format!(
+                        "{error}; failed to clean {directory} directory: {cleanup_error}"
+                    )));
+                }
+                return Err(api_internal(error));
             }
-            return Err(api_internal(error));
         }
         if is_fork && fork_payload.is_some() {
             // Reuse forks are fresh starts, not checkpoint-tree publications.
@@ -138,14 +186,23 @@ impl LocalService {
                     return Err(api_internal(error));
                 }
             }
-            if let Err(error) = crate::run_dirs::clear_fork_admission_pending(&staged.run_dir) {
-                // A committed queue without a cleared marker must be settled
-                // as refused before returning, preserving the prior admission
-                // contract if the marker removal itself was not durable.
-                Self::settle_refused_admission(&staged.run_dir);
-                return Err(api_internal(format!(
-                    "fork queue was committed but its visibility marker could not be cleared: {error}"
-                )));
+            {
+                let dir_for_clear = staged.run_dir.clone();
+                if let Err(error) = self
+                    .blocking_work(move || {
+                        crate::run_dirs::clear_fork_admission_pending(&dir_for_clear)
+                    })
+                    .await
+                    .map_err(api_internal)
+                {
+                    // A committed queue without a cleared marker must be settled
+                    // as refused before returning, preserving the prior admission
+                    // contract if the marker removal itself was not durable.
+                    Self::settle_refused_admission(&staged.run_dir);
+                    return Err(api_internal(format!(
+                        "fork queue was committed but its visibility marker could not be cleared: {error}"
+                    )));
+                }
             }
         }
         if let Some(membership) = &mut membership {
@@ -265,9 +322,9 @@ impl LocalService {
                 verify_live_admission_from_snapshot(snapshot, identity, run_dir)?;
                 Ok(Some(run_id.to_owned()))
             }
-            Err(ProbeRejection::Shutdown) => Err(refused_shutdown(own_dir)?),
+            Err(ProbeRejection::Shutdown) => Err(refused_shutdown(own_dir, self).await?),
             Err(ProbeRejection::Capacity) => {
-                Err(refused_capacity(own_dir, self.inner.max_tracked_runs)?)
+                Err(refused_capacity(own_dir, self.inner.max_tracked_runs, self).await?)
             }
         }
     }
@@ -325,8 +382,9 @@ impl LocalService {
             runs.retain(|_, record| !record.state.is_terminal());
         }
         if runs.len() >= self.inner.max_tracked_runs {
+            let max_tracked_runs = self.inner.max_tracked_runs;
             drop(runs);
-            return Err(refused_capacity(own_dir, self.inner.max_tracked_runs)?);
+            return Err(refused_capacity(own_dir, max_tracked_runs, self).await?);
         }
         runs.insert(run_id, staged);
         Ok(AdmissionVerdict::Inserted)
@@ -529,8 +587,17 @@ impl LocalService {
         // Adoption: a retry bound to this run id by an expired idempotency
         // claim resumes the orphaned directory instead of creating a second
         // run. Same key and digest imply identical canonical inputs.
-        let adopt_snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(&run_dir, &run_id)
-            .map_err(api_internal)?;
+        // Adoption reads and any incomplete wipe wait off the executor so a
+        // contended shared census never parks a Tokio worker.
+        let adopt_snapshot = {
+            let dir_for_adopt = run_dir.clone();
+            let id_for_adopt = run_id.clone();
+            self.blocking_work(move || {
+                crate::run_dirs::try_adopt_run_dir_with_snapshot(&dir_for_adopt, &id_for_adopt)
+            })
+            .await
+            .map_err(api_internal)?
+        };
         let adopted = adopt_snapshot.adopted;
         if adopted {
             let state = adopt_snapshot
@@ -570,8 +637,15 @@ impl LocalService {
         // `created_fresh` is exactly `!adopted` after this block: only this
         // admission's own fresh directory is ever removed on failure, never
         // an adopted one (E03).
-        if !adopted && let Err(error) = prepare_api_run_directory(&run_dir) {
-            return Err(api_internal(error));
+        if !adopted {
+            let dir_for_prepare = run_dir.clone();
+            if let Err(error) = self
+                .blocking_work(move || prepare_api_run_directory(&dir_for_prepare))
+                .await
+                .map_err(api_internal)
+            {
+                return Err(api_internal(error));
+            }
         }
         let created_fresh = !adopted;
         if created_fresh {
@@ -593,7 +667,12 @@ impl LocalService {
                     );
                 }
                 Err(error) => {
-                    std::fs::remove_dir_all(&run_dir).map_err(api_internal)?;
+                    let dir_for_cleanup = run_dir.clone();
+                    self.blocking_work(move || {
+                        crate::run_dirs::remove_run_directory(&dir_for_cleanup)
+                    })
+                    .await
+                    .map_err(api_internal)?;
                     return Err(api_internal(error));
                 }
             }
@@ -927,8 +1006,17 @@ impl LocalService {
         let _admission = self.acquire_admission_shard(&run_dir).await?;
         // Re-checked under the admission lock so a drain racing the first
         // probe cannot be missed (E05).
-        let adopt_snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(&run_dir, &run_id)
-            .map_err(api_internal)?;
+        // Adoption reads and any incomplete wipe wait off the executor so a
+        // contended shared census never parks a Tokio worker.
+        let adopt_snapshot = {
+            let dir_for_adopt = run_dir.clone();
+            let id_for_adopt = run_id.clone();
+            self.blocking_work(move || {
+                crate::run_dirs::try_adopt_run_dir_with_snapshot(&dir_for_adopt, &id_for_adopt)
+            })
+            .await
+            .map_err(api_internal)?
+        };
         if adopt_snapshot.adopted {
             let lineage = adopt_snapshot
                 .events
@@ -1014,18 +1102,34 @@ impl LocalService {
             if let Some(bind) = bind.take() {
                 bind()?;
             }
-            let (fresh, staged_source) =
-                crate::run_dirs::prepare_checkpoint_fork_prepared_with_limits(
-                    source_dir,
-                    source_id,
-                    &run_dir,
-                    &run_id,
-                    request.at_seq,
-                    &request.state_patch,
-                    prepared,
-                    engine::JournalLimits::from(&contract.manifest.runtime),
-                )
-                .map_err(api_internal)?;
+            // Preparation fences membership; wait off the async executor
+            // so a contended shared census never parks a Tokio worker. One
+            // blocking closure acquires, bumps, and performs the directory
+            // and journal mutation without holding a lock across `.await`.
+            let (fresh, staged_source) = {
+                let source_dir_owned = source_dir.to_owned();
+                let source_id_owned = source_id.to_owned();
+                let run_dir_owned = run_dir.clone();
+                let run_id_owned = run_id.clone();
+                let at_seq = request.at_seq;
+                let state_patch = request.state_patch.clone();
+                let prepared_owned = prepared.cloned();
+                let limits = engine::JournalLimits::from(&contract.manifest.runtime);
+                self.blocking_work(move || {
+                    crate::run_dirs::prepare_checkpoint_fork_prepared_with_limits(
+                        &source_dir_owned,
+                        &source_id_owned,
+                        &run_dir_owned,
+                        &run_id_owned,
+                        at_seq,
+                        &state_patch,
+                        prepared_owned.as_ref(),
+                        limits,
+                    )
+                })
+                .await
+                .map_err(api_internal)?
+            };
             created_fresh = fresh;
             let source_dir = staged_source
                 .as_ref()
@@ -1039,7 +1143,12 @@ impl LocalService {
                 Ok(pinned) => contract = pinned,
                 Err(error) => {
                     if created_fresh {
-                        std::fs::remove_dir_all(&run_dir).map_err(api_internal)?;
+                        let dir_for_cleanup = run_dir.clone();
+                        self.blocking_work(move || {
+                            crate::run_dirs::remove_run_directory(&dir_for_cleanup)
+                        })
+                        .await
+                        .map_err(api_internal)?;
                     }
                     return Err(api_internal(error));
                 }
@@ -1085,8 +1194,16 @@ impl LocalService {
                             )));
                         }
                         Ok(_) => {
-                            if created_fresh
-                                && let Err(cleanup_error) = std::fs::remove_dir_all(&run_dir)
+                            // Removal fences membership; wait off the async
+                            // executor so a contended shared census never parks
+                            // a Tokio worker.
+                            let dir_for_cleanup = run_dir.clone();
+                            if let Err(cleanup_error) = self
+                                .blocking_work(move || {
+                                    crate::run_dirs::remove_run_directory(&dir_for_cleanup)
+                                })
+                                .await
+                                .map_err(api_internal)
                             {
                                 return Err(api_internal(format!(
                                     "{error}; failed to clean incomplete fork `{run_id}`: {cleanup_error}"

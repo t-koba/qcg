@@ -1,4 +1,5 @@
 use super::support::*;
+use crate::read_store::IndexScope;
 use crate::*;
 use api::{RunListItem, RunStatus};
 use camino::Utf8Path;
@@ -123,20 +124,38 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
         assert!(ids(&service, page(10)).await.is_empty());
         assert!(service.run_dir_for("child").await.is_err());
 
-        journal
-            .event(
-                "run_queued",
-                json!({
-                    "generator": "demo@1.0.0", "generator_path": "demo",
-                    "contract_sha256": "test", "inputs": {},
-                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                    "priority": 0, "parent_run_id": "source",
-                }),
-            )
+        {
+            let _membership = crate::run_dirs::change_run_membership(&run_dir).unwrap();
+            journal
+                .event(
+                    "run_queued",
+                    json!({
+                        "generator": "demo@1.0.0", "generator_path": "demo",
+                        "contract_sha256": "test", "inputs": {},
+                        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+                        "priority": 0, "parent_run_id": "source",
+                    }),
+                )
+                .unwrap();
+        }
+        // Crash between the child's durable queue and its visibility commit.
+        // Another reader can rebuild and cache the hidden child during this window.
+        assert!(ids(&service, page(10)).await.is_empty());
+        let _admission = crate::run_dirs::try_lock_run_admission(&run_dir)
+            .unwrap()
             .unwrap();
-        crate::run_dirs::clear_fork_admission_pending(&run_dir).unwrap();
-        service.inner.read_store.invalidate_index();
+        assert!(
+            crate::run_dirs::try_adopt_run_dir_with_snapshot(&run_dir, "child")
+                .unwrap()
+                .adopted
+        );
+        // Exclusive has no shared generation to invalidate the hidden census;
+        // the adopting service inserts via its in-memory barrier in production.
+        // Force the authoritative re-census the direct file adoption implies.
+        if mode == RunStoreMode::Exclusive {
+            service.inner.read_store.invalidate_index();
+        }
         assert_eq!(ids(&service, page(10)).await, ["child"]);
         assert_eq!(service.run_dir_for("child").await.unwrap(), run_dir);
     }
@@ -238,15 +257,7 @@ async fn warm_page_requests_do_no_journal_reads_proportional_to_history() {
             );
         }
         assert_eq!(store.list_reads.load(Ordering::Relaxed) - reads, 4);
-        let scanned = store.enumerated.load(Ordering::Relaxed) - enumerated;
-        assert_eq!(
-            scanned,
-            if mode == RunStoreMode::Exclusive {
-                0
-            } else {
-                120
-            }
-        );
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
         assert_eq!(store.applied.load(Ordering::Relaxed), applied);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
         // A restarted service re-learns the facts lazily from the same store.
@@ -261,49 +272,90 @@ async fn warm_page_requests_do_no_journal_reads_proportional_to_history() {
 }
 
 #[tokio::test]
-async fn changes_by_another_process_are_visible_on_the_next_request() {
-    let root = temp_run_dir("run-page-shared");
+async fn shared_generation_failures_and_interrupted_writes_force_capped_censuses() {
+    use crate::run_dirs::{change_run_membership, init_membership_generation};
+
+    let root = temp_run_dir("run-page-membership-failures");
     let _guard = TempGuard(root.clone());
-    let service = service(&root);
-    let active = write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", None);
-    write_run(&root, "b", "2099-01-02T00:00:00Z", "demo", Some("success"));
-    let states = |items: Vec<RunListItem>| {
-        items
-            .into_iter()
-            .map(|item| (item.run_id, item.state))
-            .collect::<Vec<_>>()
-    };
-    let list = || async { states(service.list_run_page(page(10)).await.unwrap().items) };
-    assert_eq!(
-        list().await,
-        [
-            ("a".into(), RunStatus::Running),
-            ("b".into(), RunStatus::Succeeded)
-        ]
+    write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let reader = service(&root);
+    let store = &reader.inner.read_store;
+    let scanned = || store.enumerated.load(Ordering::Relaxed);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+
+    // Simulate a writer crash after the generation is durable but before it
+    // changes membership. Once the OS releases its lease, the next page must
+    // census the unchanged store and rebuild under the advanced generation.
+    let lease = change_run_membership(&root.join("b")).unwrap();
+    let before = scanned();
+    drop(lease);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned() - before, 1);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned() - before, 1);
+
+    let generation = root.join(".membership.generation");
+    let before = scanned();
+    std::fs::remove_file(&generation).unwrap();
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    init_membership_generation(&root).unwrap();
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    let mut record = std::fs::read(&generation).unwrap();
+    record[0] ^= 1;
+    std::fs::write(&generation, record).unwrap();
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned() - before, 4);
+
+    // A generation write failure must leave the run itself intact.
+    std::fs::remove_file(&generation).unwrap();
+    std::fs::create_dir(&generation).unwrap();
+    let error = reader.delete_run("a").await.unwrap_err();
+    assert!(
+        error.to_string().contains(".membership.generation"),
+        "{error}"
     );
-    // Update: an append to an already-listed run.
-    active
-        .event("run_finished", json!({"status": "success"}))
-        .unwrap();
-    assert_eq!(list().await[0].1, RunStatus::Succeeded);
-    // Add: a new directory.
-    write_run(&root, "c", "2099-01-03T00:00:00Z", "other", Some("failed"));
-    assert_eq!(ids(&service, page(10)).await, ["a", "b", "c"]);
-    let other = RunPage {
-        generator_id: Some("other".into()),
-        ..page(10)
-    };
-    assert_eq!(ids(&service, other).await, ["c"]);
-    // Delete and garbage-collect.
-    std::fs::remove_dir_all(root.join("b")).unwrap();
-    assert_eq!(ids(&service, page(10)).await, ["a", "c"]);
-    assert_eq!(gc_run_directories(&root, 0, 0, true, 100).unwrap().len(), 2);
-    assert!(ids(&service, page(10)).await.is_empty());
-    // A directory that stops being a run (journal emptied) is excluded.
-    write_run(&root, "d", "2099-01-04T00:00:00Z", "demo", Some("success"));
-    assert_eq!(ids(&service, page(10)).await, ["d"]);
-    std::fs::write(root.join("d/meta/journal.jsonl"), []).unwrap();
-    assert!(ids(&service, page(10)).await.is_empty());
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    std::fs::remove_dir(&generation).unwrap();
+
+    // An unadmitted directory still counts against the entry cap.
+    let capped = || crate::summaries::shared_items_page(&root, 1, store, &page(1));
+    init_membership_generation(&root).unwrap();
+    assert_eq!(capped().unwrap().items[0].run_id, "a");
+    crate::run_dirs::prepare_api_run_directory(&root.join("b")).unwrap();
+    assert!(
+        capped()
+            .unwrap_err()
+            .to_string()
+            .contains("more than 1 entries")
+    );
+}
+
+#[tokio::test]
+async fn a_peer_process_exit_after_advancing_generation_invalidates_a_warm_index() {
+    const CHILD_ROOT: &str = "QCG_TEST_MEMBERSHIP_EXIT_ROOT";
+    if let Ok(root) = std::env::var(CHILD_ROOT) {
+        let _lease =
+            crate::run_dirs::change_run_membership(&Utf8Path::new(&root).join("unused")).unwrap();
+        // The OS releases the lock without running the guard destructor.
+        std::process::exit(74);
+    }
+    let root = temp_run_dir("run-page-membership-process-exit");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let reader = service(&root);
+    let scanned = || reader.inner.read_store.enumerated.load(Ordering::Relaxed);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned(), 1);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::run_page::a_peer_process_exit_after_advancing_generation_invalidates_a_warm_index"])
+        .env(CHILD_ROOT, &root)
+        .output().unwrap();
+    assert_eq!(status.status.code(), Some(74), "{status:?}");
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned(), 2);
+    assert_eq!(ids(&reader, page(1)).await, ["a"]);
+    assert_eq!(scanned(), 2);
 }
 
 #[tokio::test]
@@ -328,6 +380,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
     };
     let owner = make_service();
     let peer = make_service();
+    let scanned = || peer.inner.read_store.enumerated.load(Ordering::Relaxed);
     assert!(ids(&peer, page(10)).await.is_empty());
 
     let id = owner
@@ -342,6 +395,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].run_id, id);
     assert_eq!(listed[0].state, RunStatus::Waiting);
+    assert_eq!(scanned(), 1); // Exactly one census after peer admission.
 
     let question = owner
         .snapshot(id.clone())
@@ -363,9 +417,32 @@ async fn peer_service_list_observes_membership_and_state_changes() {
     let listed = peer.list_run_page(page(10)).await.unwrap().items;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].state, RunStatus::Succeeded);
+    assert_eq!(scanned(), 1); // State-only appends refresh rows without a census.
 
     wait_for_run_execution_lease(&runs.join(&id)).await;
+    let child = owner
+        .fork_run(
+            &id,
+            api::ForkRun {
+                at_seq: owner.snapshot(id.clone()).await.unwrap().seq,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let listed = ids(&peer, page(10)).await;
+    assert!(listed.len() == 2 && listed.contains(&id) && listed.contains(&child));
+    assert_eq!(scanned(), 3);
+
     owner.delete_run(&id).await.unwrap();
+    assert_eq!(ids(&peer, page(10)).await, std::slice::from_ref(&child));
+    assert_eq!(scanned(), 4);
+    wait_for_terminal_snapshot(&owner, &child).await;
+    wait_for_run_execution_lease(&runs.join(&child)).await;
+    assert_eq!(
+        gc_run_directories(&runs, 0, 0, true, 100).unwrap(),
+        [runs.join(&child)]
+    );
     assert!(ids(&peer, page(10)).await.is_empty());
 }
 
@@ -541,10 +618,22 @@ async fn exclusive_candidates_refresh_updates_deletion_and_gc() {
     // The lookahead, not only the returned row, must invalidate on removal.
     std::fs::remove_dir_all(root.join("b")).unwrap();
     assert_eq!(ids(&service, page(1)).await, ["a"]);
-    assert!(service.inner.read_store.candidates(&page(1)).is_some());
+    assert!(
+        service
+            .inner
+            .read_store
+            .candidates(&page(1), IndexScope::Exclusive)
+            .is_some()
+    );
     // The service's GC invalidates even if the removed keys are off-page.
     service.collect_retained_runs().await.unwrap();
-    assert!(service.inner.read_store.candidates(&page(1)).is_none());
+    assert!(
+        service
+            .inner
+            .read_store
+            .candidates(&page(1), IndexScope::Exclusive)
+            .is_none()
+    );
     drop(active);
     gc_run_directories(&root, 0, 0, true, 100).unwrap();
     assert!(ids(&service, page(10)).await.is_empty());
@@ -575,7 +664,7 @@ async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
         let before = store.enumerated.load(Ordering::Relaxed);
         assert_eq!(ids(&service, query).await, ["a"]);
         assert!(store.enumerated.load(Ordering::Relaxed) > before);
-        assert!(store.candidates(&page(1)).is_some());
+        assert!(store.candidates(&page(1), IndexScope::Exclusive).is_some());
     }
     let before = store.enumerated.load(Ordering::Relaxed);
     assert_eq!(ids(&service, page(1)).await, ["a"]);
@@ -584,10 +673,10 @@ async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
     let before = store.enumerated.load(Ordering::Relaxed);
     assert_eq!(ids(&service, page(1)).await, ["a"]);
     assert!(store.enumerated.load(Ordering::Relaxed) > before);
-    assert!(store.candidates(&page(1)).is_none());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
     drop(lease);
     ids(&service, page(1)).await;
-    assert!(store.candidates(&page(1)).is_some());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_some());
     // The real direct-run entry disables membership before even loading a
     // contract, including when admission fails or the caller is cancelled.
     assert!(
@@ -608,7 +697,7 @@ async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
     );
     write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
     assert_eq!(ids(&service, page(10)).await, ["a", "b"]);
-    assert!(store.candidates(&page(1)).is_none());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
 }
 
 #[tokio::test]
@@ -620,23 +709,23 @@ async fn membership_barriers_reject_racing_rebuilds_and_cancelled_admissions() {
     let store = &service.inner.read_store;
     ids(&service, page(1)).await;
     let old_revision = store.index_revision();
-    let old_facts = store.known_facts();
+    let old_facts = store.known_facts(None);
     let mut writer = store.membership_write();
     write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
-    assert!(store.candidates(&page(1)).is_none());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
     assert_eq!(ids(&service, page(10)).await, ["a", "b"]);
-    assert!(store.candidates(&page(1)).is_none());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
     writer.admitted(&root.join("b"));
     drop(writer);
     // A census started before admission cannot replace the inserted identity.
-    store.rebuild_index(old_facts, old_revision, true);
+    store.rebuild_index(old_facts, old_revision, Some(IndexScope::Exclusive));
     let before = store.enumerated.load(Ordering::Relaxed);
     assert_eq!(ids(&service, page(10)).await, ["a", "b"]);
     assert_eq!(store.enumerated.load(Ordering::Relaxed), before);
     let writer = store.membership_write();
     write_run(&root, "c", "2026-01-03T00:00:00Z", "demo", Some("success"));
     drop(writer); // Cancelled after durable preparation: invalidate, then rebuild.
-    assert!(store.candidates(&page(1)).is_none());
+    assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
     assert_eq!(ids(&service, page(10)).await, ["a", "b", "c"]);
 }
 
@@ -671,7 +760,7 @@ async fn index_budget_exhaustion_uses_the_capped_census_without_losing_rows() {
         let before = store.enumerated.load(Ordering::Relaxed);
         assert_eq!(ids(&service, page(10)).await.len(), 6);
         assert_eq!(store.enumerated.load(Ordering::Relaxed) - before, 6);
-        assert!(store.candidates(&page(1)).is_none());
+        assert!(store.candidates(&page(1), IndexScope::Exclusive).is_none());
         assert!(store.retained_bytes() <= 4096);
     }
     // Cache/index exhaustion does not turn the scan cap into a partial result.
@@ -716,4 +805,239 @@ async fn api_start_and_fork_insert_durable_identities_without_a_rebuild() {
     assert_eq!(listed.len(), 2);
     assert_eq!(store.enumerated.load(Ordering::Relaxed), before);
     service.shutdown_token().cancel();
+}
+
+/// Bounded single-reader shared paging measurement; fixture setup is not timed.
+#[tokio::test]
+#[ignore = "creates 10,000 run directories for a targeted performance measurement"]
+async fn shared_limit_one_measurement() {
+    const RUNS: u64 = 10_000;
+    const PAGES: usize = 21;
+    let root = temp_run_dir("run-page-measurement");
+    let _guard = TempGuard(root.clone());
+    for i in 0..RUNS {
+        write_run(
+            &root,
+            &format!("run-{i:05}"),
+            "2026-01-01T00:00:00Z",
+            "demo",
+            Some("success"),
+        );
+    }
+    let reader = service(&root);
+    let store = &reader.inner.read_store;
+    let cold = std::time::Instant::now();
+    assert_eq!(ids(&reader, page(1)).await, ["run-00000"]);
+    let cold = cold.elapsed().as_micros();
+    let initial = store.enumerated.load(Ordering::Relaxed);
+    assert_eq!(initial, RUNS);
+    let mut warm = Vec::new();
+    for _ in 0..PAGES {
+        let start = std::time::Instant::now();
+        assert_eq!(ids(&reader, page(1)).await, ["run-00000"]);
+        warm.push(start.elapsed().as_micros());
+    }
+    warm.sort_unstable();
+    println!(
+        "shared limit=1: cold {cold} us ({initial} entries); warm p50 {} us, p95 {} us ({} entries over {PAGES} pages)",
+        warm[PAGES / 2],
+        warm[(PAGES * 95).div_ceil(100) - 1],
+        store.enumerated.load(Ordering::Relaxed) - initial,
+    );
+}
+
+#[tokio::test]
+async fn shared_page_waits_for_membership_writer_before_censusing() {
+    let root = temp_run_dir("run-page-reader-waits-for-writer");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
+    let service = service(&root);
+    assert_eq!(ids(&service, page(10)).await, ["a"]);
+
+    let child = root.join("b");
+    let lease = crate::run_dirs::change_run_membership(&child)
+        .unwrap()
+        .expect("shared root has membership coordination");
+    std::fs::create_dir(&child).unwrap();
+    // Simulate the interval between durable directory creation and journal
+    // publication. A page must wait for the writer rather than census this
+    // incomplete candidate without the lease.
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release = std::thread::spawn(move || {
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lease);
+    });
+    let mut listing = Box::pin(service.list_run_page(page(10)));
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(50), &mut listing)
+        .await
+        .is_err();
+    write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let _ = release_tx.send(());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut listing).await;
+    release
+        .join()
+        .expect("membership writer releaser should exit");
+
+    assert!(
+        pending,
+        "shared page must wait for an active membership writer"
+    );
+    let response = result
+        .expect("page should complete after the writer releases the lease")
+        .expect("stable shared census should succeed");
+    assert_eq!(
+        response
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+}
+
+#[tokio::test]
+async fn shared_writer_waits_off_executor_thread() {
+    // A cold 10k census can hold the shared lease for seconds. A writer that
+    // waited with `File::lock()` on a Tokio worker would stall timers on a
+    // current-thread runtime; the fixed paths wait on a blocking thread.
+    let root = temp_run_dir("run-page-writer-off-thread");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let service = service(&root);
+    // The shared service initializer must have created the stable lock inode.
+    assert!(
+        crate::run_dirs::try_read_membership(&root).is_some(),
+        "shared membership should be initialized"
+    );
+    let (reader_lease, _) =
+        crate::run_dirs::try_read_membership(&root).expect("membership should be readable");
+    // Release from another OS thread as a deadlock guard: if a regression
+    // blocks the current-thread executor, the lock eventually clears and the
+    // test reports the stalled timer instead of hanging indefinitely.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(reader_lease);
+    });
+    let probe = root.join("writer-probe");
+    let writer_service = service.clone();
+    let mut writer = Box::pin(writer_service.blocking_work(move || {
+        let Some(_lease) = crate::run_dirs::change_run_membership(&probe)? else {
+            return Ok(false);
+        };
+        Ok(true)
+    }));
+    let timer_start = std::time::Instant::now();
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(50), &mut writer)
+        .await
+        .is_err();
+    let timer = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::time::sleep(std::time::Duration::from_millis(50)),
+    )
+    .await;
+    let timer_elapsed = timer_start.elapsed();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), &mut writer)
+        .await
+        .expect("writer should complete after the reader is released")
+        .expect("blocking writer should not fail");
+    release.join().expect("reader lease releaser should exit");
+    assert!(
+        pending,
+        "shared writer should wait while the reader lease is held"
+    );
+    assert!(
+        timer.is_ok(),
+        "current-thread timer must progress while writer waits"
+    );
+    assert!(
+        timer_elapsed < std::time::Duration::from_millis(200),
+        "timer stalled while writer waited: {timer_elapsed:?}"
+    );
+    assert!(
+        completed,
+        "shared writer should bump the generation while coordinated"
+    );
+}
+
+#[tokio::test]
+async fn exclusive_helpers_avoid_creating_shared_coordination() {
+    let root = temp_run_dir("run-page-exclusive-no-coordination");
+    let _guard = TempGuard(root.clone());
+    let _service = service_mode(&root, RunStoreMode::Exclusive);
+    // Exclusive-only roots start without the stable lock inode.
+    assert!(
+        !root.join(".membership.lock").exists(),
+        "exclusive root should not create a membership lock"
+    );
+    // Membership helpers must not create shared coordination when none exists.
+    let bumped = crate::run_dirs::change_run_membership(&root.join("a")).unwrap();
+    assert!(
+        bumped.is_none(),
+        "exclusive change without a lock should not bump"
+    );
+    assert!(!root.join(".membership.lock").exists());
+    assert!(!root.join(".membership.generation").exists());
+    crate::run_dirs::prepare_api_run_directory(&root.join("b")).unwrap();
+    assert!(root.join("b").is_dir());
+    assert!(
+        !root.join(".membership.lock").exists(),
+        "prepare must not create a membership lock in an exclusive root"
+    );
+    crate::run_dirs::remove_run_directory(&root.join("b")).unwrap();
+    assert!(!root.join(".membership.lock").exists());
+    // Malformed present coordination must still fail closed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target", root.join(".membership.lock")).unwrap();
+        assert!(
+            crate::run_dirs::change_run_membership(&root.join("c")).is_err(),
+            "symlinked lock must fail closed"
+        );
+        std::fs::remove_file(root.join(".membership.lock")).unwrap();
+        std::fs::create_dir(root.join(".membership.lock")).unwrap();
+        assert!(
+            crate::run_dirs::change_run_membership(&root.join("c")).is_err(),
+            "directory lock must fail closed"
+        );
+        std::fs::remove_dir(root.join(".membership.lock")).unwrap();
+    }
+    // A page with no stable lock can only use a capped census, without caching.
+    let shared_root = temp_run_dir("run-page-shared-unavailable");
+    let _shared_guard = TempGuard(shared_root.clone());
+    write_run(
+        &shared_root,
+        "a",
+        "2026-01-02T00:00:00Z",
+        "demo",
+        Some("success"),
+    );
+    assert!(
+        crate::run_dirs::try_read_membership(&shared_root).is_none(),
+        "uninitialized root should have no membership proof"
+    );
+    let store = crate::read_store::ReadStore::new(100, 10 * 1024 * 1024);
+    let response =
+        crate::summaries::shared_items_page(&shared_root, 100, &store, &page(10)).unwrap();
+    assert_eq!(
+        response
+            .items
+            .iter()
+            .map(|item| &item.run_id)
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+    // A shared service must not start if it cannot establish the stable lock.
+    std::fs::create_dir(shared_root.join(".membership.lock")).unwrap();
+    assert!(
+        LocalService::with_generator_roots_policy_and_store_mode(
+            vec![],
+            shared_root.clone(),
+            None,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            RunStoreMode::SharedFilesystem,
+            ServiceDeploymentPolicy::default(),
+        )
+        .is_err()
+    );
 }

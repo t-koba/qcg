@@ -210,7 +210,7 @@ fn sweep(
             continue;
         }
         if delete {
-            std::fs::remove_dir_all(&path)?;
+            crate::run_dirs::remove_run_directory(&path)?;
         }
         selected.push(path);
     }
