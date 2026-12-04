@@ -724,7 +724,9 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
     )
     .expect("fixture contract should load");
     let run_id = "adopt-single-read-1";
-    let run_dir = root.join("runs").join(run_id);
+    let runs_dir = root.join("runs");
+    std::fs::create_dir_all(&runs_dir).expect("runs directory should prepare");
+    let run_dir = runs_dir.join(run_id);
     prepare_api_run_directory(&run_dir).expect("run directory should prepare");
     let (events, _) = broadcast::channel(8);
     let record = RunRecord {
