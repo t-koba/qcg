@@ -307,6 +307,69 @@ async fn changes_by_another_process_are_visible_on_the_next_request() {
 }
 
 #[tokio::test]
+async fn peer_service_list_observes_membership_and_state_changes() {
+    let root = temp_run_dir("run-page-shared-peers");
+    let _guard = TempGuard(root.clone());
+    let runs = root.join("runs");
+    let generators = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/generators")
+        .to_owned();
+    let make_service = || {
+        LocalService::with_generator_roots_policy_and_store_mode(
+            vec![generators.clone()],
+            runs.clone(),
+            None,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            RunStoreMode::SharedFilesystem,
+            ServiceDeploymentPolicy::default(),
+        )
+        .unwrap()
+    };
+    let owner = make_service();
+    let peer = make_service();
+    assert!(ids(&peer, page(10)).await.is_empty());
+
+    let id = owner
+        .start_run(api::StartRun {
+            generator_id: "ask-user".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
+    let listed = peer.list_run_page(page(10)).await.unwrap().items;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].run_id, id);
+    assert_eq!(listed[0].state, RunStatus::Waiting);
+
+    let question = owner
+        .snapshot(id.clone())
+        .await
+        .unwrap()
+        .question
+        .expect("owner should observe the durable question");
+    owner
+        .answer(
+            id.clone(),
+            question.id,
+            api::AnswerPayload {
+                values: std::collections::BTreeMap::from([("answer".into(), json!("brief"))]),
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_terminal_snapshot(&owner, &id).await;
+    let listed = peer.list_run_page(page(10)).await.unwrap().items;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, RunStatus::Succeeded);
+
+    wait_for_run_execution_lease(&runs.join(&id)).await;
+    owner.delete_run(&id).await.unwrap();
+    assert!(ids(&peer, page(10)).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
         let root = temp_run_dir("run-page-replaced");
