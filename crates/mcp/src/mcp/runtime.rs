@@ -609,25 +609,28 @@ impl McpRuntime {
                 .await
                 .map_err(auth_error)?;
         let persistent_store = self.store(profile)?;
-        // Reuse this snapshot during initialization: a second load could expose a
-        // token after the no-token decision without triggering issuer discovery.
+        // This read only decides whether discovery is needed. The no-token fast
+        // path keeps its empty snapshot so a concurrent save cannot skip discovery.
         let initial_credentials = persistent_store.load().await.map_err(auth_error)?;
         let has_stored_token = initial_credentials
             .as_ref()
             .is_some_and(|credentials| credentials.token_response.is_some());
-        let issuer = if prepare_for_authorization || has_stored_token {
+        let (issuer, credentials) = if prepare_for_authorization || has_stored_token {
             let resolution = manager.resolve_metadata().await.map_err(auth_error)?;
             let issuer = resolution.metadata.issuer.clone();
             manager.set_metadata(resolution.metadata);
-            issuer
+            // Metadata lookup can take a network round trip. Re-read afterward
+            // so a newer token is validated, not cleared as a stale snapshot.
+            let credentials = persistent_store.load().await.map_err(auth_error)?;
+            (issuer, credentials)
         } else {
-            None
+            (None, initial_credentials)
         };
         manager.set_credential_store(
             AuthorizationSessionCredentialStore::with_initial_credentials(
                 persistent_store,
                 issuer,
-                initial_credentials,
+                credentials,
             ),
         );
         if manager.initialize_from_store().await.map_err(auth_error)? {
@@ -1313,6 +1316,99 @@ mod tests {
         assert!(matches!(results.1, Err(McpError::TimedOut { seconds: 1 })));
         assert!(matches!(results.2, Err(McpError::TimedOut { seconds: 1 })));
         assert!(matches!(results.3, Err(McpError::TimedOut { seconds: 1 })));
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_manager_reloads_credentials_after_issuer_discovery() {
+        use axum::{Json, Router, routing::get};
+        use rmcp::transport::auth::{OAuthTokenResponse, StoredCredentials};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let resource = format!("http://localhost:{}/mcp", address.port());
+        let issuer = format!("http://localhost:{}/issuer", address.port());
+        let spec: McpServerSpec = toml::from_str(&format!(
+            r#"
+                id = "oauth-discovery-race"
+                url = "{resource}"
+                allowed_hosts = ["localhost"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 5
+            "#
+        ))
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let profile = runtime.resolve("oauth-discovery-race").unwrap().clone();
+        let store = runtime.store(&profile).unwrap();
+        let stored = |issuer: &str, access_token: &str| {
+            let token_response: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }))
+            .unwrap();
+            StoredCredentials::new(
+                "registered-client".into(),
+                Some(token_response),
+                vec![],
+                None,
+            )
+            .with_issuer(Some(issuer.into()))
+        };
+        store
+            .save(stored("https://old-issuer.example.com", "stale-token"))
+            .await
+            .unwrap();
+
+        let discovery_store = store.clone();
+        let current_credentials = stored(&issuer, "current-token");
+        let discovery_resource = resource.clone();
+        let discovery_issuer = issuer.clone();
+        let metadata_issuer = issuer.clone();
+        let app = Router::new()
+            .route("/mcp", get(|| async { axum::http::StatusCode::NOT_FOUND }))
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(move || {
+                    let store = discovery_store.clone();
+                    let credentials = current_credentials.clone();
+                    let resource = discovery_resource.clone();
+                    let issuer = discovery_issuer.clone();
+                    async move {
+                        store.save(credentials).await.unwrap();
+                        Json(serde_json::json!({
+                            "resource": resource,
+                            "authorization_servers": [issuer]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server/issuer",
+                get(move || {
+                    let issuer = metadata_issuer.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "issuer": issuer,
+                            "authorization_endpoint": format!("{issuer}/authorize"),
+                            "token_endpoint": format!("{issuer}/token")
+                        }))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let state = runtime
+            .authorization_manager(&profile, false)
+            .await
+            .unwrap();
+        assert!(matches!(state, OAuthState::Authorized(_)));
+        let persisted = store.load().await.unwrap().unwrap();
+        assert_eq!(persisted.issuer.as_deref(), Some(issuer.as_str()));
+        assert!(persisted.token_response.is_some());
+        server.abort();
     }
 
     #[cfg(feature = "mcp-oauth")]
