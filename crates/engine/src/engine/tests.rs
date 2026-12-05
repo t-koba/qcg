@@ -246,16 +246,17 @@ fn checkpoint_accounting_enforces_output_bounds() {
         output_artifact_limit: Some(2),
         ..RuntimeLimits::default()
     };
+    let limits = crate::OutputLimits::from_runtime(&limits).unwrap();
     let mut accounting = CheckpointAccounting::default();
     accounting
-        .record(camino::Utf8Path::new("one.txt"), 4, &limits)
+        .record(camino::Utf8Path::new("one.txt"), 4, limits)
         .expect("first output should fit");
     let error = accounting
-        .record(camino::Utf8Path::new("two.txt"), 2, &limits)
+        .record(camino::Utf8Path::new("two.txt"), 2, limits)
         .expect_err("total output limit should be enforced");
     assert!(error.to_string().contains("output bytes exceed 5"));
     let error = accounting
-        .record(camino::Utf8Path::new("too-large"), 5, &limits)
+        .record(camino::Utf8Path::new("too-large"), 5, limits)
         .expect_err("per-file output limit should be enforced");
     assert!(error.to_string().contains("exceeds 4 bytes"));
 }
@@ -8331,3 +8332,5 @@ mod saved_interactions;
 mod budget_failures;
 
 mod elapsed_facts;
+
+mod collection_policy;

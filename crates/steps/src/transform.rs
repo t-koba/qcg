@@ -134,7 +134,8 @@ impl StepExecutor for TransformStep {
             .resolve_write(&target)
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
         let transform_limit = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
-        let output_limit = ctx.run.contract.manifest.runtime.output_file_limit_bytes;
+        let limits = ctx.collection_limits(node)?;
+        let output_limit = limits.output_file_limit_bytes;
         let mut value_output = None;
         match transform {
             "inject_secrets" => {
@@ -266,7 +267,7 @@ impl StepExecutor for TransformStep {
                     &source_path,
                     &target_path,
                     transform_limit,
-                    ctx.run.contract.manifest.runtime.file_count_limit,
+                    limits.file_count_limit,
                 )
                 .await?
             }

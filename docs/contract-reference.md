@@ -4931,9 +4931,7 @@ required = false
 
 Artifacts are collected from the run workspace and hashed in `outputs.json`.
 The manifest lists unique collected paths in lexicographic order.
-`[runtime].output_artifact_limit`, when set, bounds the number of unique
-collected paths; it does not inspect workspace files that no output declaration
-collects. `description` is displayed by clients. `preview` is `auto`, `text`,
+`description` is displayed by clients. `preview` is `auto`, `text`,
 `image`, `html`, `json`, `markdown`, `pdf`, `audio`, `video`, or `none`; it controls
 browser presentation and must be compatible with the artifact MIME type.
 Symlinks and paths that resolve outside the workspace are rejected.
@@ -4956,6 +4954,30 @@ fields are rejected when their structs define a closed schema.
    `journal_event_limit_bytes`, `journal_total_limit_bytes`,
    `journal_event_count_limit`,
    `state_limit_bytes`, `template_output_limit_bytes`, and `template_fuel`.
+   For `file_count_limit`, `output_file_limit_bytes`, `output_total_limit_bytes`,
+   and `output_artifact_limit`, omission inherits the matching
+   [`[operational_limits]`](llm-provider-guide.md#operational-limits)
+   value, if configured. Explicit values at or below it are used as written;
+   a larger value is a contract validation error. If neither value is set,
+   that particular bound is absent. Inheritance does not change the contract
+   or its digest.
+
+   - `file_count_limit` bounds supplied file inputs in active stages and
+     directory entries visited per output glob walk (including the root,
+     directories, and entries that do not match). It also bounds tool input
+     trees and zip scans that use the runtime file-count limit.
+   - `output_file_limit_bytes` bounds individual collected and checkpointed
+     files and the serialized `outputs.json` file.
+   - `output_total_limit_bytes` bounds the sum of output bytes, and
+     `output_artifact_limit` bounds unique paths. Final artifact collection
+     and checkpoint accounting apply these separately, not as a shared quota.
+     Resume revalidates checkpoint files, and output-manifest reads validate
+     artifact sizes, totals, and counts. Reads without a contract use the
+     deployment bounds.
+
+   These are collection and checkpoint bounds, not a general filesystem
+   quota. They do not cap files written outside those operations.
+
    `command_output_limit_bytes` bounds combined stdout and stderr for each
    ordinary command and check; omission uses 16 MiB. A limit violation fails
    rather than silently truncating output. `exec` resources and command

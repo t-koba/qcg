@@ -665,6 +665,18 @@ impl StepContext<'_> {
             .map_err(|error| StepError::from_gateway(&node.id, error))
     }
 
+    pub fn collection_limits(
+        &self,
+        node: &NodeDef,
+    ) -> Result<contract::CollectionLimits, StepError> {
+        self.run
+            .contract
+            .manifest
+            .runtime
+            .collection_limits()
+            .step_err(&node.id)
+    }
+
     pub fn render_inline(&self, node: &NodeDef, source: &str) -> Result<String, StepError> {
         self.run
             .templates

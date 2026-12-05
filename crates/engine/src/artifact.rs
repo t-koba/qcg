@@ -72,6 +72,56 @@ required = true
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn glob_replacement_reuses_the_exact_artifacts_byte_allowance() {
+        let root = temp_workspace().join(format!("replacement-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("z.txt"), b"123").unwrap();
+        std::fs::write(root.join("a.txt"), b"12").unwrap();
+        let manifest: contract::Manifest = toml::from_str(
+            r#"
+[generator]
+id = "replacement"
+name = "Replacement"
+version = "0.1.0"
+[runtime]
+output_total_limit_bytes = 5
+output_artifact_limit = 2
+[[flow]]
+id = "render"
+type = "render"
+artifact = { label = "node" }
+params = { template = "source.j2", output_file = "z.txt" }
+[[outputs.extras]]
+glob = "*.txt"
+label = "extra"
+"#,
+        )
+        .unwrap();
+        let collect = || {
+            collect_outputs(
+                &root,
+                &manifest,
+                &contract::ValueBag::default(),
+                &crate::TemplateService,
+            )
+        };
+
+        let outputs = collect().unwrap();
+        assert_eq!(
+            outputs
+                .artifacts
+                .iter()
+                .map(|a| (a.path.as_str(), a.bytes, a.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("a.txt", 2, "extra"), ("z.txt", 3, "extra")]
+        );
+
+        std::fs::write(root.join("a.txt"), b"123").unwrap();
+        assert_eq!(collect().unwrap_err().to_string(), "output bytes exceed 5");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn collision_manifest(paths: &[&str]) -> OutputManifest {
         serde_json::from_value(serde_json::json!({"artifacts": paths.iter().map(|p|
             serde_json::json!({"path": p, "sha256": "unused", "bytes": 1, "label": p,

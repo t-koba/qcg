@@ -4043,7 +4043,7 @@ fn subscription_auth_section_is_strict_and_keeps_shipped_defaults() {
 }
 
 #[test]
-fn operational_limits_section_is_strict_with_defaults_as_floor() {
+fn operational_limits_section_is_strict_and_preserves_defaults() {
     let file = ProvidersFile::parse(
         "[operational_limits]\nagent_tool_calls = 4\nretry_backoff_ms = 100\n",
     )
@@ -4051,28 +4051,13 @@ fn operational_limits_section_is_strict_with_defaults_as_floor() {
     let limits = file
         .operational_limits
         .expect("the section must be retained for installation");
-    assert_eq!(limits.agent_tool_calls, 4);
-    assert_eq!(limits.retry_backoff_ms, 100);
-    assert_eq!(limits.agent_iterations, policy::MAX_AGENT_ITERATIONS);
     assert_eq!(
-        limits.max_skill_library_entries,
-        policy::DEFAULT_MAX_SKILL_LIBRARY_ENTRIES
-    );
-    assert_eq!(
-        limits.audit_tool_value_bytes,
-        policy::TOOL_EVENT_VALUE_LIMIT_BYTES
-    );
-    assert_eq!(
-        limits.direct_mcp_tool_value_bytes,
-        policy::DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES
-    );
-    assert_eq!(
-        limits.provider_request_timeout_seconds,
-        policy::DEFAULT_PROVIDER_REQUEST_TIMEOUT_SECONDS
-    );
-    assert_eq!(
-        limits.catalog_fetch_timeout_seconds,
-        policy::DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS
+        limits,
+        policy::OperationalLimits {
+            agent_tool_calls: 4,
+            retry_backoff_ms: 100,
+            ..Default::default()
+        }
     );
 
     for key in ["max_calls", "max_skill_library_files"] {
@@ -4132,13 +4117,16 @@ fn operational_limits_section_is_strict_with_defaults_as_floor() {
         3
     );
 
-    for (key, value) in [
-        ("provider_request_timeout_seconds", "0"),
-        ("catalog_fetch_timeout_seconds", "0"),
+    for key in [
+        "provider_request_timeout_seconds",
+        "catalog_fetch_timeout_seconds",
+        "audit_tool_value_bytes",
+        "agent_tool_calls",
+        "max_skill_library_entries",
+        "output_artifact_limit",
     ] {
-        let text = format!("[operational_limits]\n{key} = {value}\n");
-        let error = ProvidersFile::parse(&text)
-            .expect_err("a zero timeout would mean no bound and must refuse the registry");
+        let text = format!("[operational_limits]\n{key} = 0\n");
+        let error = ProvidersFile::parse(&text).expect_err("a zero bound must refuse the registry");
         assert!(error.contains(key), "{error}");
     }
     for key in [
@@ -4150,24 +4138,29 @@ fn operational_limits_section_is_strict_with_defaults_as_floor() {
             .expect_err("an unknown timeout key must refuse the registry");
         assert!(error.contains("unknown field"), "{error}");
     }
+}
 
-    let zero_audit = ProvidersFile::parse("[operational_limits]\naudit_tool_value_bytes = 0\n")
-        .expect_err("a zero audit ceiling must refuse the registry");
-    assert!(
-        zero_audit.contains("audit_tool_value_bytes"),
-        "{zero_audit}"
-    );
-
-    let zero = ProvidersFile::parse("[operational_limits]\nagent_tool_calls = 0\n")
-        .expect_err("a zero count must refuse the registry");
-    assert!(zero.contains("agent_tool_calls"), "{zero}");
-
-    let zero_ceiling =
-        ProvidersFile::parse("[operational_limits]\nmax_skill_library_entries = 0\n")
-            .expect_err("a zero skill library ceiling must refuse the registry");
-    assert!(
-        zero_ceiling.contains("max_skill_library_entries"),
-        "{zero_ceiling}"
+#[test]
+fn operational_limits_section_accepts_output_bounds() {
+    let file = ProvidersFile::parse(
+        r#"
+[operational_limits]
+file_count_limit = 64
+output_file_limit_bytes = 4096
+output_total_limit_bytes = 16384
+output_artifact_limit = 16
+"#,
+    )
+    .expect("nonzero output bounds must parse");
+    assert_eq!(
+        file.operational_limits,
+        Some(policy::OperationalLimits {
+            file_count_limit: Some(64),
+            output_file_limit_bytes: Some(4096),
+            output_total_limit_bytes: Some(16384),
+            output_artifact_limit: Some(16),
+            ..Default::default()
+        })
     );
 }
 

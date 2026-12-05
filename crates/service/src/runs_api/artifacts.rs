@@ -17,27 +17,37 @@ impl LocalService {
         limits: Option<&crate::package::ArtifactZipLimits>,
     ) -> Result<(OutputManifest, Utf8PathBuf), ApiError> {
         let run_dir = self.run_dir_for(id).await?;
+        // Use the cached run's resolved runtime bounds when present; reads
+        // genuinely lacking a contract stay deployment-bound.
+        let runtime = self
+            .inner
+            .runs
+            .read()
+            .await
+            .get(id)
+            .map(|record| record.contract.manifest.runtime.clone())
+            .unwrap_or_default();
         let Some(limits) = limits else {
             return Ok((
-                engine::read_output_manifest(&run_meta_dir(&run_dir)).map_err(api_internal)?,
+                engine::read_output_manifest_with_limits(&run_meta_dir(&run_dir), &runtime)
+                    .map_err(api_internal)?,
                 run_dir,
             ));
         };
         let eff = limits.effective();
-        let capped = usize::try_from(eff.max_bytes.unwrap()).map_err(api_internal)?;
+        let capped = eff.max_bytes.unwrap();
         let path = run_meta_dir(&run_dir).join("outputs.json");
         let file = std::fs::File::open(&path).map_err(api_internal)?;
         let staged = file.metadata().map_err(api_internal)?.len();
-        check_json_size(staged, capped as u64)?;
-        let raw = files::read_bounded(&path, Some(capped)).map_err(api_internal)?;
-        let manifest: OutputManifest = serde_json::from_slice(&raw).map_err(api_internal)?;
+        check_json_size(staged, capped)?;
+        let manifest = engine::read_output_manifest_file_with_runtime(file, &runtime, Some(capped))
+            .map_err(api_internal)?;
         if manifest.artifacts.len() > eff.max_entries.unwrap() {
             return Err(ApiError::invalid_field(
                 "artifacts",
                 "artifact count exceeds limit",
             ));
         }
-        engine::validate_output_manifest_paths(&manifest).map_err(api_internal)?;
         Ok((manifest, run_dir))
     }
     pub async fn snapshot_with_limits(
@@ -46,7 +56,7 @@ impl LocalService {
         limits: &crate::package::ArtifactZipLimits,
     ) -> Result<RunSnapshot, ApiError> {
         let eff = limits.effective();
-        let limit = usize::try_from(eff.max_bytes.unwrap()).map_err(api_internal)?;
+        let limit = eff.max_bytes.unwrap();
         let memory = self.inner.runs.read().await.get(&id).cloned();
         let run_dir = match &memory {
             Some(r) => r.run_dir.clone(),
@@ -56,7 +66,19 @@ impl LocalService {
         #[cfg(test)]
         crate::tests::terminal_manifest::after_first_read(&run_dir);
         let artifacts = match memory.as_ref().and_then(|r| r.artifacts.clone()) {
-            Some(m) => Some(m),
+            Some(m) => {
+                // The cached manifest bypasses the deployment-validated disk read, so
+                // enforce the effective per-run size/total/count/path policy here
+                // without mutating the contract or its digest.
+                let runtime = &memory
+                    .as_ref()
+                    .expect("cached manifest implies cached record")
+                    .contract
+                    .manifest
+                    .runtime;
+                engine::validate_output_manifest_with_runtime(&m, runtime).map_err(api_internal)?;
+                Some(m)
+            }
             None => {
                 let path = run_meta_dir(&run_dir).join("outputs.json");
                 match std::fs::File::open(&path) {
@@ -64,23 +86,36 @@ impl LocalService {
                     Err(e) => return Err(api_internal(e)),
                     Ok(f) => {
                         let staged = f.metadata().map_err(api_internal)?.len();
-                        check_json_size(staged, limit as u64)?;
-                        let raw = files::read_bounded(&path, Some(limit)).map_err(api_internal)?;
-                        let m: OutputManifest =
-                            serde_json::from_slice(&raw).map_err(api_internal)?;
-                        Some(m)
+                        // Byte caps stay checked before a single content byte is buffered:
+                        // `staged` is the exact file length and `limit` is always set via
+                        // `effective()`, so `take(limit.saturating_add(1))` below cannot
+                        // overflow and an oversized file is refused before deserialization.
+                        // The single engine reader enforces the cached run's resolved
+                        // runtime bounds plus the route cap; without a record the
+                        // default runtime keeps the deployment-bound read.
+                        check_json_size(staged, limit)?;
+                        let runtime = memory
+                            .as_ref()
+                            .map(|record| record.contract.manifest.runtime.clone())
+                            .unwrap_or_default();
+                        let manifest = engine::read_output_manifest_file_with_runtime(
+                            f,
+                            &runtime,
+                            Some(limit),
+                        )
+                        .map_err(api_internal)?;
+                        Some(manifest)
                     }
                 }
             }
         };
-        if let Some(m) = &artifacts {
-            if m.artifacts.len() > eff.max_entries.unwrap() {
-                return Err(ApiError::invalid_field(
-                    "artifacts",
-                    "artifact count exceeds limit",
-                ));
-            }
-            engine::validate_output_manifest_paths(m).map_err(api_internal)?;
+        if let Some(m) = &artifacts
+            && m.artifacts.len() > eff.max_entries.unwrap()
+        {
+            return Err(ApiError::invalid_field(
+                "artifacts",
+                "artifact count exceeds limit",
+            ));
         }
         #[cfg(test)]
         crate::tests::terminal_manifest::after_first_read(&run_dir);

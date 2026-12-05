@@ -322,7 +322,7 @@ defaults rather than ceilings: an explicit provider row `timeout_seconds`
 always wins, and both catalog network paths use the one configured value.
 Contracts declare their own values (`max_calls`,
 `max_iterations`, `fallback_models`, `max_results`, `retry.max_attempts`,
-`retry.backoff_ms`, runtime output limits, and `[audit].max_tool_value_bytes`);
+`retry.backoff_ms`, and `[audit].max_tool_value_bytes`);
 a declared value above the effective ceiling is refused at validation and at
 execution, never silently clamped. The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a
@@ -331,6 +331,17 @@ contracts are validated (CLI local runs preload it before `Contract::load`;
 `serve` installs it while resolving server policy) and frozen when the registry
 is parsed, so validation and execution observe the same values for the process.
 `retry_backoff_ms = 0` means no delay and is valid.
+
+Four optional `[operational_limits]` keys set collection and checkpoint
+bounds: `file_count_limit`, `output_file_limit_bytes`,
+`output_total_limit_bytes`, and `output_artifact_limit`. Each accepts a
+positive integer and is unset by default. A configured value is both the
+fallback when the matching `[runtime]` key is omitted and the maximum
+explicit value the contract may declare. Validation rejects larger values;
+it does not clamp them. If the deployment key is unset, only an explicit
+`[runtime]` value sets that bound. These are not general filesystem quotas;
+see the [runtime reference](contract-reference.md#runtime-budget-failure-journal-assets)
+for what they count.
 
 ### ChatGPT subscription authentication
 

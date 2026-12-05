@@ -86,11 +86,12 @@ impl StepExecutor for CheckToolStep {
                     format!("tool input path is not readable in workspace: {error}"),
                 )
             })?;
+            let limits = ctx.collection_limits(node)?;
             ensure_bounded_file_tree(
                 &ctx.run.fs,
                 &input_path,
                 ctx.run.contract.manifest.runtime.file_input_limit_bytes,
-                ctx.run.contract.manifest.runtime.file_count_limit,
+                limits.file_count_limit,
             )
             .map_err(|error| StepError::failed(&node.id, error))?;
             let snapshot_root = ctx
@@ -104,7 +105,7 @@ impl StepExecutor for CheckToolStep {
                     &input_path,
                     &snapshot_dest,
                     ctx.run.contract.manifest.runtime.file_input_limit_bytes,
-                    ctx.run.contract.manifest.runtime.file_count_limit,
+                    limits.file_count_limit,
                 )
                 .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
             (

@@ -126,28 +126,12 @@ impl GeneratorMetadataRule {
                 manifest.runtime.file_input_limit_bytes,
             ),
             (
-                "runtime.file_count_limit",
-                manifest.runtime.file_count_limit,
-            ),
-            (
                 "runtime.input_total_limit_bytes",
                 manifest.runtime.input_total_limit_bytes,
             ),
             (
                 "runtime.template_output_limit_bytes",
                 manifest.runtime.template_output_limit_bytes,
-            ),
-            (
-                "runtime.output_file_limit_bytes",
-                manifest.runtime.output_file_limit_bytes,
-            ),
-            (
-                "runtime.output_total_limit_bytes",
-                manifest.runtime.output_total_limit_bytes,
-            ),
-            (
-                "runtime.output_artifact_limit",
-                manifest.runtime.output_artifact_limit,
             ),
             (
                 "runtime.template_source_limit_bytes",
@@ -192,6 +176,7 @@ impl GeneratorMetadataRule {
                 )));
             }
         }
+        manifest.runtime.collection_limits()?;
         // http_redirect_limit allows zero (follow no redirects); None means unlimited.
         if manifest.runtime.template_fuel == 0 {
             return Err(ContractError::Invalid(

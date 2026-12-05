@@ -229,7 +229,7 @@ impl StepExecutor for PatchStep {
         }
         let edits = files::parse_edits(&raw)
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-        let limits = patch_limits(ctx);
+        let limits = patch_limits(ctx, node)?;
         let target = ctx
             .run
             .fs
@@ -274,21 +274,21 @@ fn patch_params(node: &NodeDef) -> Result<PatchParams, StepError> {
     Ok(params)
 }
 
-fn patch_limits(ctx: &StepContext<'_>) -> files::PatchLimits {
+fn patch_limits(ctx: &StepContext<'_>, node: &NodeDef) -> Result<files::PatchLimits, StepError> {
     let runtime = &ctx.run.contract.manifest.runtime;
-    files::PatchLimits {
+    let limits = ctx.collection_limits(node)?;
+    Ok(files::PatchLimits {
         max_edits: runtime
             .patch_hunks_limit
             .unwrap_or(policy::DEFAULT_PATCH_EDITS),
         max_patch_bytes: runtime
             .patch_bytes_limit
             .unwrap_or(policy::DEFAULT_PATCH_BYTES),
-        max_result_bytes: runtime.output_file_limit_bytes.unwrap_or(
-            runtime
-                .output_total_limit_bytes
-                .unwrap_or(policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES),
-        ),
-    }
+        max_result_bytes: limits
+            .output_file_limit_bytes
+            .or(limits.output_total_limit_bytes)
+            .unwrap_or(policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES),
+    })
 }
 
 fn patch_error_message(error: &files::AnchoredPatchError) -> String {

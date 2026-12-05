@@ -55,6 +55,7 @@ impl StepExecutor for CheckContractStep {
             .run
             .metadata
             .join(format!(".part-{}", uuid::Uuid::now_v7()));
+        let limits = ctx.collection_limits(node)?;
         let loaded = ctx
             .run
             .fs
@@ -62,7 +63,7 @@ impl StepExecutor for CheckContractStep {
                 &generator_dir,
                 &snapshot,
                 ctx.run.contract.manifest.runtime.file_input_limit_bytes,
-                ctx.run.contract.manifest.runtime.file_count_limit,
+                limits.file_count_limit,
             )
             .map_err(|error| StepError::failed(&node.id, error.to_string()))
             .and_then(|()| {

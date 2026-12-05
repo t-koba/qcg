@@ -143,7 +143,7 @@ pub(crate) async fn write_transform_output(
     {
         return Err(StepError::failed(
             node_id,
-            format!("transform output exceeds runtime.output_file_limit_bytes ({limit} bytes)"),
+            format!("transform output exceeds effective output_file_limit_bytes ({limit} bytes)"),
         ));
     }
     write_atomic(fs, path, bytes, None)

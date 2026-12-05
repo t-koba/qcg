@@ -214,9 +214,14 @@ impl LocalService {
             Some(record) => record.run_dir.clone(),
             None => self.run_dir_for(id).await?,
         };
+        // Resolve the cached run's runtime bounds when present; reads genuinely
+        // lacking a contract stay deployment-bound.
+        let runtime = memory
+            .as_ref()
+            .map(|record| record.contract.manifest.runtime.clone())
+            .unwrap_or_default();
         let directory = run_dir.clone();
         let limits = *limits;
-        use std::io::Read as _;
         let (manifest, manifest_len, journal_len, audit_len, disk_state, journal_events, verified) =
             self.blocking_work(move || {
                 let meta = run_meta_dir(&directory);
@@ -263,15 +268,15 @@ impl LocalService {
                 let manifest: Option<OutputManifest> = match std::fs::File::open(&out_path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(ServiceError::Io(e)),
-                    Ok(mut f) => {
+                    Ok(f) => {
                         let len = f.metadata().map_err(ServiceError::Io)?.len();
                         check_bundle_limits(len, 0, &limits)?;
                         manifest_len = len;
-                        let len = usize::try_from(len)
-                            .map_err(|_| ServiceError::Invalid("bundle size overflow".into()))?;
-                        let mut raw = vec![0; len];
-                        f.read_exact(&mut raw)?;
-                        Some(serde_json::from_slice(&raw).map_err(ServiceError::Json)?)
+                        Some(engine::read_output_manifest_file_with_runtime(
+                            f,
+                            &runtime,
+                            Some(len),
+                        )?)
                     }
                 };
                 #[cfg(test)]
@@ -410,10 +415,34 @@ impl LocalService {
         crate::tests::terminal_manifest::after_first_read(&run_dir);
         let directory = run_dir.clone();
         let artifacts = match memory.as_ref().and_then(|record| record.artifacts.clone()) {
-            Some(artifacts) => Some(artifacts),
+            Some(artifacts) => {
+                // In-memory manifests bypass the deployment-validated disk read, so
+                // enforce the effective per-run runtime (explicit or deployment) here
+                // without mutating the contract or its digest.
+                if let Some(record) = memory.as_ref() {
+                    engine::validate_output_manifest_with_runtime(
+                        &artifacts,
+                        &record.contract.manifest.runtime,
+                    )
+                    .map_err(api_internal)?;
+                }
+                Some(artifacts)
+            }
             None => {
-                self.blocking_read(move || read_optional_output_manifest(&directory))
-                    .await?
+                let manifest = self
+                    .blocking_read(move || read_optional_output_manifest(&directory))
+                    .await?;
+                // A disk read that still has a cached contract tightens its
+                // deployment check to the effective per-run runtime. Without a
+                // record the deployment-validated read above stands alone.
+                if let (Some(manifest), Some(record)) = (&manifest, memory.as_ref()) {
+                    engine::validate_output_manifest_with_runtime(
+                        manifest,
+                        &record.contract.manifest.runtime,
+                    )
+                    .map_err(api_internal)?;
+                }
+                manifest
             }
         };
         #[cfg(test)]

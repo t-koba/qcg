@@ -1,6 +1,4 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use model::OutputArtifact;
-use sha2::{Digest, Sha256};
 
 pub fn resolve_artifact_path(
     workspace: &Utf8Path,
@@ -46,78 +44,4 @@ pub(crate) fn validate_relative_artifact_path(
         ));
     }
     Ok(())
-}
-
-pub(crate) fn build_artifact(
-    workspace: &Utf8Path,
-    path: &Utf8Path,
-    metadata: ArtifactMetadata<'_>,
-    file_limit: Option<u64>,
-) -> Result<OutputArtifact, std::io::Error> {
-    let mut file = std::fs::File::open(path)?;
-    let mut digest = Sha256::new();
-    let bytes = {
-        let mut writer = DigestWriter {
-            digest: &mut digest,
-            bytes: 0,
-            limit: file_limit,
-        };
-        std::io::copy(&mut file, &mut writer)?;
-        writer.bytes
-    };
-    let sha256 = hex::encode(digest.finalize());
-    let rel = path
-        .strip_prefix(workspace)
-        .map_err(std::io::Error::other)?;
-    let rel = policy::portable_relative_path(rel);
-    Ok(OutputArtifact {
-        path: rel,
-        sha256,
-        bytes,
-        label: metadata.label.to_string(),
-        required: metadata.required,
-        mime: metadata.mime.map(str::to_string),
-        description: metadata.description.to_string(),
-        preview: metadata.preview,
-    })
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ArtifactMetadata<'a> {
-    pub(crate) label: &'a str,
-    pub(crate) required: bool,
-    pub(crate) mime: Option<&'a str>,
-    pub(crate) description: &'a str,
-    pub(crate) preview: model::ArtifactPreview,
-}
-
-struct DigestWriter<'a> {
-    digest: &'a mut Sha256,
-    bytes: u64,
-    limit: Option<u64>,
-}
-
-impl std::io::Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let next =
-            self.bytes
-                .checked_add(u64::try_from(bytes.len()).map_err(|_| {
-                    std::io::Error::other("artifact byte count does not fit in u64")
-                })?)
-                .ok_or_else(|| std::io::Error::other("artifact byte count overflowed"))?;
-        if let Some(limit) = self.limit
-            && next > limit
-        {
-            return Err(std::io::Error::other(format!(
-                "artifact file exceeds {limit} bytes"
-            )));
-        }
-        self.digest.update(bytes);
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }

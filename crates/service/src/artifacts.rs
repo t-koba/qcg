@@ -59,16 +59,8 @@ pub(crate) fn collect_verified_with_limits(
     run_dir: &Utf8Path,
     limits: &ArtifactZipLimits,
 ) -> Result<Vec<VerifiedArtifact>, ServiceError> {
-    let manifest: OutputManifest = match limits.max_bytes {
-        Some(limit) => {
-            let capped = usize::try_from(limit)
-                .map_err(|_| ServiceError::Invalid("artifact manifest limit overflowed".into()))?;
-            let raw =
-                files::read_bounded(&run_meta_dir(run_dir).join("outputs.json"), Some(capped))?;
-            serde_json::from_slice(&raw).map_err(ServiceError::Json)?
-        }
-        None => engine::read_output_manifest(&run_meta_dir(run_dir))?,
-    };
+    let file = File::open(run_meta_dir(run_dir).join("outputs.json"))?;
+    let manifest = engine::read_output_manifest_file(file, limits.max_bytes)?;
     if let Some(limit) = limits.max_entries
         && manifest.artifacts.len() > limit
     {

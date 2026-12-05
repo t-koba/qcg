@@ -577,11 +577,11 @@ pub(crate) fn resolve_patch_limits(
             format!("resolved patch_bytes_limit {max_patch_bytes} is outside mechanism bounds"),
         ));
     }
-    let max_result_bytes = runtime.output_file_limit_bytes.unwrap_or(
-        runtime
-            .output_total_limit_bytes
-            .unwrap_or(policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES),
-    );
+    let limits = ctx.collection_limits(node)?;
+    let max_result_bytes = limits
+        .output_file_limit_bytes
+        .or(limits.output_total_limit_bytes)
+        .unwrap_or(policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES);
     // Q01: the effective patch target ceiling applies regardless of higher
     // caller output limits; fail fast with the ceiling displayed.
     if max_result_bytes > policy::operational_limits().patch_target_bytes {

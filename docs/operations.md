@@ -412,27 +412,40 @@ SHA-256 instead of printing base64.
 
 ## Required limits for production
 
-Runtime, LLM, and resource byte/count limits are explicit-only: `None`
-(omitted) means no mechanistic limit. The HTTP body limit, the package
-entry count, and the package expanded bytes are the exceptions: they
-default to 16 MiB per body, 1000 entries, and 10 MiB.
-Defaults favor local development; production operators must set bounds
-or a single oversized input, artifact, or LLM context can exhaust
-memory or disk. Minimum set:
+LLM and resource byte/count limits are explicit-only: `None` (omitted) means
+no mechanistic limit. Most `[runtime]` byte/count limits are also explicit-only,
+except the four collection/checkpoint bounds named below. When
+`[operational_limits]` configures one of those four, its value is both the default
+for an omitted `[runtime]` key and the ceiling for an explicit one: an explicit
+value at or below the ceiling is used as written, a larger value is a contract
+validation error, never a silent clamp. Inheritance does not change the contract
+or its digest. The HTTP body limit, package entry count, and package expanded
+bytes also have defaults of 16 MiB per body, 1000 entries, and 10 MiB. Defaults
+favor local development; production operators must set bounds or a single
+oversized input, artifact, or LLM context can exhaust memory or disk. Minimum set:
 
-- `[runtime]` in `qcg.toml`: `file_input_limit_bytes`, `file_count_limit`,
-  `input_total_limit_bytes`, `output_file_limit_bytes`,
-  `output_total_limit_bytes`, `output_artifact_limit`,
-  `command_input_limit_bytes`, `command_output_limit_bytes`,
-  `http_body_limit_bytes`, `template_source_limit_bytes`,
-  `template_context_limit_bytes`, `template_output_limit_bytes`,
-  `state_limit_bytes`, plus `journal_event_limit_bytes`,
-  `journal_total_limit_bytes`, and `journal_event_count_limit`.
-  Command stdout and stderr share a 16 MiB default capture limit;
+- `[runtime]` in `qcg.toml`: `file_input_limit_bytes`,
+  `input_total_limit_bytes`, `command_input_limit_bytes`,
+  `command_output_limit_bytes`, `http_body_limit_bytes`,
+  `template_source_limit_bytes`, `template_context_limit_bytes`,
+  `template_output_limit_bytes`, `state_limit_bytes`, and the journal byte/count
+  limits. Do not set production defaults for the four collection/checkpoint
+  bounds here. A per-generator value may supply a bound when no deployment
+  default is configured or tighten a configured one; a value above a configured
+  deployment ceiling is refused. Use `[operational_limits]` for deployment-wide
+  defaults.
+- `[operational_limits]` in `providers.toml`: set `file_count_limit`,
+  `output_file_limit_bytes`, `output_total_limit_bytes`, and
+  `output_artifact_limit`. Each configured value supplies the deployment-wide
+  default for its omitted `[runtime]` counterpart and the maximum explicit
+  `[runtime]` value the deployment accepts. These bounds cover
+  collection/checkpoint work, not arbitrary writes; use filesystem quotas
+  separately to bound all disk writes.
+- Command stdout and stderr share a 16 MiB default capture limit;
   `command_output_limit_bytes` overrides it. Exceeding the limit fails the
   command rather than silently truncating it. The separate stdin limit remains
   explicit-only. `exec` resource `params.max_bytes` overrides the command
-  default, subject to any explicit runtime output limit.
+  default, subject to any explicit runtime command-output limit.
 - LLM nodes: `max_context_bytes` / `max_context_tokens`, and
   `max_media_bytes` when `params.media` is declared.
 - Resources: explicit `params` bounds (`max_bytes` for `file`, `url`,

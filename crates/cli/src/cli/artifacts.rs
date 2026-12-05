@@ -26,11 +26,14 @@ pub(crate) fn read_declared_artifact(
     let artifact = declared_artifact(manifest, path)?;
     let declared = usize::try_from(artifact.bytes)
         .map_err(|_| format!("artifact `{path}` byte count does not fit this platform"))?;
-    if let Some(limit) = runtime.output_file_limit_bytes
+    let limits = runtime
+        .collection_limits()
+        .map_err(|error| error.to_string())?;
+    if let Some(limit) = limits.output_file_limit_bytes
         && artifact.bytes > limit as u64
     {
         return Err(format!(
-            "artifact `{path}` exceeds runtime.output_file_limit_bytes ({limit})"
+            "artifact `{path}` exceeds the effective output_file_limit_bytes ({limit})"
         ));
     }
     let bytes = files::read_bounded(&output_root.join(&artifact.path), Some(declared))

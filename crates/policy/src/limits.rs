@@ -208,14 +208,18 @@ pub const DEFAULT_MCP_TIMEOUT_SECONDS: u64 = 120;
 /// Default cap, in bytes, for MCP responses.
 pub const DEFAULT_MCP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Deployment ceilings for the twelve operational limits shared by contract
-/// validation and execution. This is policy, not mechanism: the configured
+/// Deployment ceilings for operational limits shared by contract validation
+/// and execution. This is policy, not mechanism: the configured
 /// values are the effective ceilings themselves. Defaults preserve today's
 /// values; a deployment may tighten or raise a ceiling in `providers.toml`.
 /// Contracts may declare values up to the effective ceiling; values above it
 /// are refused at validation and at runtime, never silently clamped. The
 /// provider timeout is the fallback for rows omitting `timeout_seconds` (an
 /// explicit row value wins); the catalog timeout applies to both network paths.
+///
+/// The optional collection and checkpoint bounds are both defaults for omitted
+/// `[runtime]` values and ceilings for explicit values. `None` preserves
+/// explicit-only behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationalLimits {
@@ -261,6 +265,18 @@ pub struct OperationalLimits {
     /// `mcp.call` events. Defaults to today's 64 KiB shipped detail limit.
     #[serde(default = "default_direct_mcp_tool_value_bytes")]
     pub direct_mcp_tool_value_bytes: usize,
+    /// Deployment bound for `[runtime].file_count_limit`.
+    #[serde(default)]
+    pub file_count_limit: Option<usize>,
+    /// Deployment bound for `[runtime].output_file_limit_bytes`.
+    #[serde(default)]
+    pub output_file_limit_bytes: Option<usize>,
+    /// Deployment bound for `[runtime].output_total_limit_bytes`.
+    #[serde(default)]
+    pub output_total_limit_bytes: Option<usize>,
+    /// Deployment bound for `[runtime].output_artifact_limit`.
+    #[serde(default)]
+    pub output_artifact_limit: Option<usize>,
 }
 
 const fn default_agent_tool_calls() -> usize {
@@ -302,29 +318,15 @@ const fn default_direct_mcp_tool_value_bytes() -> usize {
 
 impl Default for OperationalLimits {
     fn default() -> Self {
-        Self {
-            agent_tool_calls: default_agent_tool_calls(),
-            agent_iterations: default_agent_iterations(),
-            fallback_models: default_fallback_models(),
-            max_skill_library_entries: default_max_skill_library_entries(),
-            web_search_results: default_web_search_results(),
-            retry_attempts: default_retry_attempts(),
-            retry_backoff_ms: default_retry_backoff_ms(),
-            provider_request_timeout_seconds: default_provider_request_timeout_seconds(),
-            catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
-            patch_target_bytes: default_patch_target_bytes(),
-            audit_tool_value_bytes: default_audit_tool_value_bytes(),
-            direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
-        }
+        DEFAULT_DEPLOYMENT_LIMITS
     }
 }
 
 impl OperationalLimits {
     /// Refuse only intrinsic ill-formedness: every count, byte target and
-    /// timeout must be nonzero (a zero timeout would mean no bound); any
-    /// `retry_backoff_ms` is valid (zero means no delay). There is no legacy
-    /// upper bound: the configured values are the effective ceilings, so a
-    /// deployment may raise them above the defaults.
+    /// timeout must be nonzero when configured; any `retry_backoff_ms` is
+    /// valid (zero means no delay). There is no legacy upper bound: a
+    /// deployment may raise limits above the defaults.
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("agent_tool_calls", self.agent_tool_calls),
@@ -347,7 +349,18 @@ impl OperationalLimits {
                 "direct_mcp_tool_value_bytes",
                 self.direct_mcp_tool_value_bytes,
             ),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            [
+                ("file_count_limit", self.file_count_limit),
+                ("output_file_limit_bytes", self.output_file_limit_bytes),
+                ("output_total_limit_bytes", self.output_total_limit_bytes),
+                ("output_artifact_limit", self.output_artifact_limit),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| value.map(|value| (name, value))),
+        ) {
             if value == 0 {
                 return Err(format!("{name} must be at least 1"));
             }
@@ -360,18 +373,22 @@ impl OperationalLimits {
 /// Preserves today's values; kept as a `const` so reads never freeze the
 /// process-wide installation (see `operational_limits`).
 const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
-    agent_tool_calls: MAX_AGENT_TOOL_CALLS,
-    agent_iterations: MAX_AGENT_ITERATIONS,
-    fallback_models: MAX_FALLBACK_MODELS,
-    max_skill_library_entries: DEFAULT_MAX_SKILL_LIBRARY_ENTRIES,
-    web_search_results: MAX_WEB_SEARCH_RESULTS,
-    retry_attempts: MAX_RETRY_ATTEMPTS,
-    retry_backoff_ms: MAX_RETRY_BACKOFF_MS,
-    provider_request_timeout_seconds: DEFAULT_PROVIDER_REQUEST_TIMEOUT_SECONDS,
-    catalog_fetch_timeout_seconds: DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS,
-    patch_target_bytes: MAX_PATCH_TARGET_BYTES,
-    audit_tool_value_bytes: TOOL_EVENT_VALUE_LIMIT_BYTES,
-    direct_mcp_tool_value_bytes: DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES,
+    agent_tool_calls: default_agent_tool_calls(),
+    agent_iterations: default_agent_iterations(),
+    fallback_models: default_fallback_models(),
+    max_skill_library_entries: default_max_skill_library_entries(),
+    web_search_results: default_web_search_results(),
+    retry_attempts: default_retry_attempts(),
+    retry_backoff_ms: default_retry_backoff_ms(),
+    provider_request_timeout_seconds: default_provider_request_timeout_seconds(),
+    catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
+    patch_target_bytes: default_patch_target_bytes(),
+    audit_tool_value_bytes: default_audit_tool_value_bytes(),
+    direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
+    file_count_limit: None,
+    output_file_limit_bytes: None,
+    output_total_limit_bytes: None,
+    output_artifact_limit: None,
 };
 
 static DEPLOYMENT_LIMITS: OnceLock<OperationalLimits> = OnceLock::new();
@@ -539,6 +556,10 @@ mod operational_limits_tests {
                 patch_target_bytes: 8 * 1024 * 1024,
                 audit_tool_value_bytes: 32 * 1024,
                 direct_mcp_tool_value_bytes: 64 * 1024,
+                file_count_limit: None,
+                output_file_limit_bytes: None,
+                output_total_limit_bytes: None,
+                output_artifact_limit: None,
             }
         );
         assert_eq!(
@@ -663,36 +684,29 @@ mod operational_limits_tests {
                 .expect("raising above the defaults must be allowed");
         }
 
-        // Zero counts (and a zero patch target) stay refused; zero backoff
+        // Zero counts, byte bounds, and timeouts stay refused; zero backoff
         // remains valid because it means no delay.
-        for (json, expected) in [
-            (r#"{"agent_tool_calls": 0}"#, "agent_tool_calls"),
-            (r#"{"agent_iterations": 0}"#, "agent_iterations"),
-            (r#"{"fallback_models": 0}"#, "fallback_models"),
-            (
-                r#"{"max_skill_library_entries": 0}"#,
-                "max_skill_library_entries",
-            ),
-            (r#"{"web_search_results": 0}"#, "web_search_results"),
-            (r#"{"retry_attempts": 0}"#, "retry_attempts"),
-            (
-                r#"{"provider_request_timeout_seconds": 0}"#,
-                "provider_request_timeout_seconds",
-            ),
-            (
-                r#"{"catalog_fetch_timeout_seconds": 0}"#,
-                "catalog_fetch_timeout_seconds",
-            ),
-            (r#"{"patch_target_bytes": 0}"#, "patch_target_bytes"),
-            (r#"{"audit_tool_value_bytes": 0}"#, "audit_tool_value_bytes"),
-            (
-                r#"{"direct_mcp_tool_value_bytes": 0}"#,
-                "direct_mcp_tool_value_bytes",
-            ),
+        for key in [
+            "agent_tool_calls",
+            "agent_iterations",
+            "fallback_models",
+            "max_skill_library_entries",
+            "web_search_results",
+            "retry_attempts",
+            "provider_request_timeout_seconds",
+            "catalog_fetch_timeout_seconds",
+            "patch_target_bytes",
+            "audit_tool_value_bytes",
+            "direct_mcp_tool_value_bytes",
+            "file_count_limit",
+            "output_file_limit_bytes",
+            "output_total_limit_bytes",
+            "output_artifact_limit",
         ] {
-            let limits: OperationalLimits = serde_json::from_str(json).unwrap();
+            let limits: OperationalLimits =
+                serde_json::from_str(&format!(r#"{{"{key}": 0}}"#)).unwrap();
             let error = limits.validate().expect_err("zero value must be refused");
-            assert!(error.contains(expected), "{error}");
+            assert!(error.contains(key), "{error}");
         }
         let zero_backoff: OperationalLimits =
             serde_json::from_str(r#"{"retry_backoff_ms": 0}"#).unwrap();

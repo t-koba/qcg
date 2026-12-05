@@ -3,6 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+use super::contract::ContractError;
 use super::resources::{default_max_total_steps, default_template_fuel, default_timeout_seconds};
 
 /// Byte bound on contract-supplied model instruction text: the fill/agent
@@ -358,19 +359,19 @@ pub struct RuntimeLimits {
     /// Explicit max only. `None` means no mechanistic limit.
     #[serde(default)]
     pub file_input_limit_bytes: Option<usize>,
-    /// Explicit max only. `None` means no mechanistic limit.
+    /// Inherits the matching deployment bound when omitted.
     #[serde(default)]
     pub file_count_limit: Option<usize>,
     /// Explicit max only. `None` means no mechanistic limit.
     #[serde(default)]
     pub input_total_limit_bytes: Option<usize>,
-    /// Explicit max only. `None` means no mechanistic limit.
+    /// Inherits the matching deployment bound when omitted.
     #[serde(default)]
     pub output_file_limit_bytes: Option<usize>,
-    /// Explicit max only. `None` means no mechanistic limit.
+    /// Inherits the matching deployment bound when omitted.
     #[serde(default)]
     pub output_total_limit_bytes: Option<usize>,
-    /// Explicit max only. `None` means no mechanistic limit.
+    /// Inherits the matching deployment bound when omitted.
     #[serde(default)]
     pub output_artifact_limit: Option<usize>,
     /// Explicit max only. `None` means no mechanistic limit.
@@ -409,7 +410,58 @@ pub struct RuntimeLimits {
     pub template_fuel: u64,
 }
 
+/// Resolved collection and checkpoint bounds; never part of the contract data.
+#[derive(Debug, Clone, Copy)]
+pub struct CollectionLimits {
+    pub file_count_limit: Option<usize>,
+    pub output_file_limit_bytes: Option<usize>,
+    pub output_total_limit_bytes: Option<usize>,
+    pub output_artifact_limit: Option<usize>,
+}
+
 impl RuntimeLimits {
+    pub fn collection_limits(&self) -> Result<CollectionLimits, ContractError> {
+        let deployment = policy::operational_limits();
+        let resolve = |name: &str, explicit: Option<usize>, ceiling| {
+            if let (Some(value), Some(max)) = (explicit, ceiling)
+                && value > max
+            {
+                return Err(ContractError::Invalid(format!(
+                    "runtime field `{name}` value {value} exceeds deployment ceiling operational_limits.{name} ({max})"
+                )));
+            }
+            let effective = explicit.or(ceiling);
+            if effective == Some(0) {
+                return Err(ContractError::Invalid(format!(
+                    "runtime field `{name}` must be greater than zero"
+                )));
+            }
+            Ok(effective)
+        };
+        Ok(CollectionLimits {
+            file_count_limit: resolve(
+                "file_count_limit",
+                self.file_count_limit,
+                deployment.file_count_limit,
+            )?,
+            output_file_limit_bytes: resolve(
+                "output_file_limit_bytes",
+                self.output_file_limit_bytes,
+                deployment.output_file_limit_bytes,
+            )?,
+            output_total_limit_bytes: resolve(
+                "output_total_limit_bytes",
+                self.output_total_limit_bytes,
+                deployment.output_total_limit_bytes,
+            )?,
+            output_artifact_limit: resolve(
+                "output_artifact_limit",
+                self.output_artifact_limit,
+                deployment.output_artifact_limit,
+            )?,
+        })
+    }
+
     /// Resolve an optional command-specific override, then the runtime limit.
     pub fn command_output_limit(&self, override_limit: Option<usize>) -> Option<usize> {
         Some(

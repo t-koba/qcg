@@ -1,4 +1,4 @@
-use crate::{FilePin, JournalWriter, NodeOutcome, RunState, StepError};
+use crate::{FilePin, JournalWriter, NodeOutcome, OutputLimits, RunState, StepError};
 use contract::RuntimeLimits;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -46,9 +46,10 @@ impl JournalReplay {
         &self,
         workspace: &camino::Utf8Path,
         metadata: &camino::Utf8Path,
-        limits: &RuntimeLimits,
+        runtime: &RuntimeLimits,
         accounting: &Arc<Mutex<CheckpointAccounting>>,
     ) -> Result<BTreeMap<String, String>, EngineError> {
+        let limits = OutputLimits::from_runtime(runtime)?;
         // One collection walk over successful steps and historical pins
         // builds the deduplicated blob set, the workspace-projection set,
         // and the success set together (E06). Verification then runs in two
@@ -134,7 +135,7 @@ impl JournalReplay {
         let mut verified_digests: HashSet<String> = HashSet::new();
         for (path, digest) in &blobs {
             if !verified_digests.contains(digest) {
-                verify_pinned_blob(metadata, path, digest, limits)?;
+                verify_pinned_blob(metadata, path, digest, limits.file_bytes)?;
                 verified_digests.insert(digest.clone());
             }
         }
@@ -169,7 +170,7 @@ impl JournalReplay {
                         "cannot safely resume: output `{path}` is not a directly rooted regular file: {error}"
                     ))
                 })?;
-                let digest = match hash_file(&candidate, limits.output_file_limit_bytes) {
+                let digest = match hash_file(&candidate, limits.file_bytes) {
                     Ok(digest) => digest,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => {
@@ -222,22 +223,21 @@ impl JournalReplay {
                     }
                 }
             }
-            let digest =
-                hash_file(&candidate, limits.output_file_limit_bytes).map_err(|error| {
-                    // Mirror the blob-side distinction (E06): a missing
-                    // workspace projection and an unreadable one direct the
-                    // operator differently, so they must not collapse into
-                    // one "unavailable" message.
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        EngineError::Failed(format!(
-                            "cannot safely resume: output `{path}` is missing: {error}"
-                        ))
-                    } else {
-                        EngineError::Failed(format!(
-                            "cannot safely resume: output `{path}` is unreadable: {error}"
-                        ))
-                    }
-                })?;
+            let digest = hash_file(&candidate, limits.file_bytes).map_err(|error| {
+                // Mirror the blob-side distinction (E06): a missing
+                // workspace projection and an unreadable one direct the
+                // operator differently, so they must not collapse into
+                // one "unavailable" message.
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    EngineError::Failed(format!(
+                        "cannot safely resume: output `{path}` is missing: {error}"
+                    ))
+                } else {
+                    EngineError::Failed(format!(
+                        "cannot safely resume: output `{path}` is unreadable: {error}"
+                    ))
+                }
+            })?;
             match self.state.latest_file_pins.get(path.as_str()) {
                 // The workspace must project the latest pinned revision;
                 // matching an older revision is a rollback (rewind), not
@@ -389,7 +389,7 @@ fn verify_pinned_blob(
     metadata: &camino::Utf8Path,
     path: &camino::Utf8Path,
     sha256: &str,
-    limits: &RuntimeLimits,
+    file_limit: Option<u64>,
 ) -> Result<(), EngineError> {
     // Blob digests name store paths: validate hex shape before any stat so
     // a malformed journal pin cannot probe arbitrary paths (E06).
@@ -410,7 +410,7 @@ fn verify_pinned_blob(
             "cannot safely resume: historical blob for `{path}` is not a directly rooted regular file: {error}"
         ))
     })?;
-    let digest = hash_file(&blob, limits.output_file_limit_bytes).map_err(|error| {
+    let digest = hash_file(&blob, file_limit).map_err(|error| {
         // A permission (or other non-NotFound) failure is unreadable, not
         // missing: conflating them would misdirect the operator toward
         // restoring a blob that is present but inaccessible (E06).

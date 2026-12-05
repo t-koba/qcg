@@ -49,9 +49,43 @@ pub fn read_output_manifest_with_limits(
     workspace: &Utf8Path,
     runtime: &RuntimeLimits,
 ) -> io::Result<OutputManifest> {
-    let limits = OutputLimits::from_runtime(runtime)?;
     let file = std::fs::File::open(workspace.join("outputs.json"))?;
-    let manifest = if let Some(limit) = limits.file_bytes {
+    read_output_manifest_file_with_runtime(file, runtime, None)
+}
+
+/// Reads a run's manifest without a contract in hand, applying deployment
+/// bounds and an optional additional byte cap for API or archive reads.
+pub fn read_output_manifest_file(
+    file: std::fs::File,
+    max_bytes: Option<u64>,
+) -> io::Result<OutputManifest> {
+    read_output_manifest_file_with_runtime(file, &RuntimeLimits::default(), max_bytes)
+}
+
+/// Reads a run's manifest with the cached run's resolved runtime bounds plus
+/// an optional external byte cap (usually the route cap). Reads genuinely
+/// lacking a contract pass `RuntimeLimits::default()` to stay
+/// deployment-bound.
+pub fn read_output_manifest_file_with_runtime(
+    file: std::fs::File,
+    runtime: &RuntimeLimits,
+    max_bytes: Option<u64>,
+) -> io::Result<OutputManifest> {
+    read_manifest(file, OutputLimits::from_runtime(runtime)?, max_bytes)
+}
+
+fn read_manifest(
+    file: std::fs::File,
+    limits: OutputLimits,
+    max_bytes: Option<u64>,
+) -> io::Result<OutputManifest> {
+    let file_cap = match (limits.file_bytes, max_bytes) {
+        (Some(limit), Some(cap)) => Some(limit.min(cap)),
+        (limit, cap) => limit.or(cap),
+    };
+    let manifest = if let Some(limit) = file_cap {
+        let _limit = usize::try_from(limit)
+            .map_err(|_| io::Error::other("output manifest limit does not fit in usize"))?;
         let mut bytes = Vec::new();
         let mut limited = file.take(limit.saturating_add(1));
         std::io::Read::read_to_end(&mut limited, &mut bytes)?;
@@ -67,6 +101,18 @@ pub fn read_output_manifest_with_limits(
     .map_err(std::io::Error::other)?;
     validate_output_manifest(&manifest, limits)?;
     Ok(manifest)
+}
+
+/// Validates an in-memory manifest against the effective collection and
+/// checkpoint bounds for `runtime` without mutating the contract or its digest.
+/// Deployment values supply defaults and ceilings; an explicit higher contract
+/// value was already refused at validation and is refused here, never clamped.
+pub fn validate_output_manifest_with_runtime(
+    manifest: &OutputManifest,
+    runtime: &RuntimeLimits,
+) -> io::Result<()> {
+    let limits = OutputLimits::from_runtime(runtime)?;
+    validate_output_manifest(manifest, limits)
 }
 
 pub fn validate_output_manifest_paths(manifest: &OutputManifest) -> io::Result<()> {

@@ -153,6 +153,23 @@ async fn run_async() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
     init_tracing(cli.verbose, cli.log_format);
     let providers_path = cli.providers.clone();
+    if let Command::Runs {
+        command:
+            RunsCommand::List { .. }
+            | RunsCommand::Show { .. }
+            | RunsCommand::Compare { .. }
+            | RunsCommand::CompareSet { .. }
+            | RunsCommand::Costs { .. }
+            | RunsCommand::Replay { .. }
+            | RunsCommand::Continue { .. }
+            | RunsCommand::Fork { .. }
+            | RunsCommand::Export { .. },
+    } = &cli.command
+    {
+        // Run reads can validate output manifests before a router is built.
+        preload_operational_limits_for_contracts(providers_path.as_deref())?;
+    }
+
     match cli.command {
         Command::Auth { command } => {
             cli::auth::run(command, providers_path.as_deref()).await?;

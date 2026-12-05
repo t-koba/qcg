@@ -76,9 +76,8 @@ impl Manifest {
         // HTTP/CLI raw JSON number bounds are enforced before conversion to
         // `Value`; callers supplying pre-parsed values have lost token text.
         validate_input_sizes(&values, &self.runtime)?;
-        // File inputs count toward `runtime.file_count_limit` exactly like
-        // collected artifacts and tool files do; only files in active
-        // stages count, because inactive stages never materialize.
+        let file_count_limit = self.runtime.collection_limits()?.file_count_limit;
+        // Only files in active stages count; inactive stages never materialize.
         let mut file_inputs = 0_usize;
         for stage in &self.inputs.stages {
             let bag = crate::ValueBag::with_inputs(values.clone());
@@ -110,7 +109,7 @@ impl Manifest {
                     file_inputs = file_inputs.checked_add(1).ok_or_else(|| {
                         ContractError::Invalid("input file count overflowed usize".into())
                     })?;
-                    if let Some(limit) = self.runtime.file_count_limit
+                    if let Some(limit) = file_count_limit
                         && file_inputs > limit
                     {
                         return Err(ContractError::Invalid(format!(

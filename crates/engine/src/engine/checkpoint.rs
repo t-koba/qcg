@@ -1,4 +1,4 @@
-use crate::{FilePin, ResourceSnapshot, RunState};
+use crate::{FilePin, OutputLimits, ResourceSnapshot, RunState};
 use camino::Utf8PathBuf;
 use contract::RuntimeLimits;
 use sha2::{Digest, Sha256};
@@ -28,37 +28,9 @@ impl CheckpointAccounting {
         &mut self,
         path: &camino::Utf8Path,
         bytes: u64,
-        limits: &RuntimeLimits,
+        limits: OutputLimits,
     ) -> Result<Option<u64>, EngineError> {
-        let file_limit = limits
-            .output_file_limit_bytes
-            .map(|limit| {
-                u64::try_from(limit).map_err(|_| {
-                    EngineError::Failed(
-                        "runtime.output_file_limit_bytes does not fit in u64".into(),
-                    )
-                })
-            })
-            .transpose()?;
-        let total_limit = limits
-            .output_total_limit_bytes
-            .map(|limit| {
-                u64::try_from(limit).map_err(|_| {
-                    EngineError::Failed(
-                        "runtime.output_total_limit_bytes does not fit in u64".into(),
-                    )
-                })
-            })
-            .transpose()?;
-        if file_limit == Some(0)
-            || total_limit == Some(0)
-            || limits.output_artifact_limit == Some(0)
-        {
-            return Err(EngineError::Failed(
-                "runtime output limits must be greater than zero".into(),
-            ));
-        }
-        if let Some(limit) = file_limit
+        if let Some(limit) = limits.file_bytes
             && bytes > limit
         {
             return Err(EngineError::Failed(format!(
@@ -72,7 +44,7 @@ impl CheckpointAccounting {
             .len()
             .checked_add(if previous.is_some() { 0 } else { 1 })
             .ok_or_else(|| EngineError::Failed("output artifact count overflowed".into()))?;
-        if let Some(limit) = limits.output_artifact_limit
+        if let Some(limit) = limits.artifact_count
             && next_count > limit
         {
             return Err(EngineError::Failed(format!(
@@ -86,7 +58,7 @@ impl CheckpointAccounting {
         let next_total = total_without_previous
             .checked_add(bytes)
             .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
-        if let Some(limit) = total_limit
+        if let Some(limit) = limits.total_bytes
             && next_total > limit
         {
             return Err(EngineError::Failed(format!("output bytes exceed {limit}")));
@@ -117,9 +89,10 @@ pub(crate) fn pin_files(
     workspace: &camino::Utf8Path,
     metadata: &camino::Utf8Path,
     files: &[Utf8PathBuf],
-    limits: &RuntimeLimits,
+    runtime: &RuntimeLimits,
     accounting: &Arc<Mutex<CheckpointAccounting>>,
 ) -> Result<Vec<FilePin>, EngineError> {
+    let limits = OutputLimits::from_runtime(runtime)?;
     let canonical_workspace = dunce::canonicalize(workspace)?;
     let canonical_workspace = Utf8PathBuf::from_path_buf(canonical_workspace).map_err(|path| {
         EngineError::Failed(format!(
@@ -174,7 +147,7 @@ pub(crate) fn pin_files(
         .iter()
         .map(|relative| {
             let source = workspace.join(relative);
-            let digest = hash_file(&source, limits.output_file_limit_bytes)?;
+            let digest = hash_file(&source, limits.file_bytes)?;
             let previous = {
                 let mut accounting = accounting.lock().map_err(|error| {
                     EngineError::Failed(format!(
@@ -187,7 +160,7 @@ pub(crate) fn pin_files(
                 metadata,
                 &digest.sha256,
                 &source,
-                limits.output_file_limit_bytes,
+                limits.file_bytes,
             ) {
                 let mut accounting = accounting.lock().map_err(|poison| {
                     EngineError::Failed(format!(
@@ -248,7 +221,7 @@ fn persist_checkpoint_blob(
     metadata: &camino::Utf8Path,
     sha256: &str,
     source: &camino::Utf8Path,
-    file_limit: Option<usize>,
+    file_limit: Option<u64>,
 ) -> Result<(), EngineError> {
     let blobs = metadata.join("checkpoint-blobs");
     std::fs::create_dir_all(&blobs)?;
@@ -310,12 +283,7 @@ fn persist_checkpoint_blob(
         let mut writer = LimitedFileWriter {
             file,
             bytes: 0,
-            limit: file_limit
-                .map(|limit| {
-                    u64::try_from(limit)
-                        .map_err(|_| std::io::Error::other("output file limit does not fit in u64"))
-                })
-                .transpose()?,
+            limit: file_limit,
         };
         std::io::copy(&mut input, &mut writer)?;
         Ok(())
@@ -341,7 +309,7 @@ pub(crate) fn is_symlink_no_follow(path: &camino::Utf8Path) -> Result<bool, std:
 
 pub(crate) fn hash_file(
     path: &camino::Utf8Path,
-    file_limit: Option<usize>,
+    file_limit: Option<u64>,
 ) -> Result<FileDigest, std::io::Error> {
     // Open with O_NOFOLLOW on Unix so a terminal symlink is refused instead
     // of followed: verification must hash the pinned file itself, never a
@@ -391,12 +359,7 @@ pub(crate) fn hash_file(
         let mut writer = Sha256Writer {
             digest: &mut digest,
             bytes: 0,
-            limit: file_limit
-                .map(|limit| {
-                    u64::try_from(limit)
-                        .map_err(|_| std::io::Error::other("output file limit does not fit in u64"))
-                })
-                .transpose()?,
+            limit: file_limit,
         };
         std::io::copy(&mut file, &mut writer)?;
         writer.bytes

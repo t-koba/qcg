@@ -1,12 +1,11 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::{Manifest, RuntimeLimits, ValueBag};
 use model::{OutputArtifact, OutputManifest};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read};
 
-use super::resolve::{
-    ArtifactMetadata, build_artifact, resolve_artifact_path, validate_relative_artifact_path,
-};
+use super::resolve::{resolve_artifact_path, validate_relative_artifact_path};
 
 pub(crate) const MAX_ARTIFACT_GLOB_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_PATH_BYTES: usize = 4 * 1024;
@@ -19,8 +18,11 @@ pub fn collect_outputs(
     templates: &crate::TemplateService,
 ) -> Result<OutputManifest, std::io::Error> {
     let limits = OutputLimits::from_runtime(&manifest.runtime)?;
-    let mut artifacts = BTreeMap::new();
-    let mut accounting = OutputAccounting::new(limits);
+    let mut collection = OutputCollection {
+        limits,
+        artifacts: BTreeMap::new(),
+        total_bytes: 0,
+    };
     for node in manifest.flow.iter().filter(|node| node.artifact.is_some()) {
         let declaration = node.artifact.as_ref().ok_or_else(|| {
             std::io::Error::other(format!("node `{}` lost its artifact declaration", node.id))
@@ -39,7 +41,14 @@ pub fn collect_outputs(
                 &manifest.runtime,
             )
             .map_err(std::io::Error::other)?;
-        collect_exact(
+        let path = match resolve_artifact_path(workspace, &path) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !declaration.required => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        collection.collect_file(
             workspace,
             &path,
             ArtifactMetadata {
@@ -49,9 +58,6 @@ pub fn collect_outputs(
                 description: &declaration.description,
                 preview: declaration.preview,
             },
-            &mut artifacts,
-            &mut accounting,
-            limits.file_bytes,
         )?;
     }
     for extra in &manifest.outputs.extras {
@@ -66,7 +72,7 @@ pub fn collect_outputs(
         let matches = matching_files(
             workspace,
             &pattern,
-            manifest.runtime.file_count_limit,
+            limits.file_count,
             limits.artifact_count,
         )?;
         if matches.is_empty() && extra.required {
@@ -76,7 +82,7 @@ pub fn collect_outputs(
             ));
         }
         for path in matches {
-            let artifact = build_artifact(
+            collection.collect_file(
                 workspace,
                 &path,
                 ArtifactMetadata {
@@ -86,13 +92,11 @@ pub fn collect_outputs(
                     description: &extra.description,
                     preview: extra.preview,
                 },
-                limits.file_bytes,
             )?;
-            insert_artifact(&mut artifacts, &mut accounting, artifact)?;
         }
     }
     let outputs = OutputManifest {
-        artifacts: artifacts.into_values().collect(),
+        artifacts: collection.artifacts.into_values().collect(),
     };
     super::validate_output_manifest_paths(&outputs)?;
     Ok(outputs)
@@ -100,6 +104,7 @@ pub fn collect_outputs(
 
 #[derive(Clone, Copy)]
 pub(crate) struct OutputLimits {
+    file_count: Option<usize>,
     pub(crate) file_bytes: Option<u64>,
     pub(crate) total_bytes: Option<u64>,
     pub(crate) artifact_count: Option<usize>,
@@ -107,17 +112,7 @@ pub(crate) struct OutputLimits {
 
 impl OutputLimits {
     pub(crate) fn from_runtime(runtime: &RuntimeLimits) -> Result<Self, std::io::Error> {
-        for (name, value) in [
-            ("output_file_limit_bytes", runtime.output_file_limit_bytes),
-            ("output_total_limit_bytes", runtime.output_total_limit_bytes),
-            ("output_artifact_limit", runtime.output_artifact_limit),
-        ] {
-            if value == Some(0) {
-                return Err(std::io::Error::other(format!(
-                    "runtime.{name} must be greater than zero"
-                )));
-            }
-        }
+        let limits = runtime.collection_limits().map_err(io::Error::other)?;
         let to_u64 = |name, value: Option<usize>| {
             value
                 .map(u64::try_from)
@@ -125,81 +120,129 @@ impl OutputLimits {
                 .map_err(|_| std::io::Error::other(format!("runtime.{name} does not fit in u64")))
         };
         Ok(Self {
-            file_bytes: to_u64("output_file_limit_bytes", runtime.output_file_limit_bytes)?,
-            total_bytes: to_u64("output_total_limit_bytes", runtime.output_total_limit_bytes)?,
-            artifact_count: runtime.output_artifact_limit,
+            file_count: limits.file_count_limit,
+            file_bytes: to_u64("output_file_limit_bytes", limits.output_file_limit_bytes)?,
+            total_bytes: to_u64("output_total_limit_bytes", limits.output_total_limit_bytes)?,
+            artifact_count: limits.output_artifact_limit,
         })
+    }
+
+    fn check_candidate_bytes(&self, used_bytes: u64, bytes: u64) -> io::Result<u64> {
+        if let Some(limit) = self.file_bytes
+            && bytes > limit
+        {
+            return Err(io::Error::other(format!(
+                "artifact file exceeds {limit} bytes"
+            )));
+        }
+        let total = used_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| io::Error::other("output byte accounting overflowed"))?;
+        if let Some(limit) = self.total_bytes
+            && total > limit
+        {
+            return Err(io::Error::other(format!("output bytes exceed {limit}")));
+        }
+        Ok(total)
     }
 }
 
-struct OutputAccounting {
+struct OutputCollection {
     limits: OutputLimits,
+    artifacts: BTreeMap<String, OutputArtifact>,
     total_bytes: u64,
 }
 
-impl OutputAccounting {
-    fn new(limits: OutputLimits) -> Self {
-        Self {
-            limits,
-            total_bytes: 0,
+impl OutputCollection {
+    fn collect_file(
+        &mut self,
+        workspace: &Utf8Path,
+        path: &Utf8Path,
+        metadata: ArtifactMetadata<'_>,
+    ) -> io::Result<()> {
+        let relative = path.strip_prefix(workspace).map_err(io::Error::other)?;
+        let key = policy::portable_relative_path(relative);
+        let previous = self.artifacts.get(&key);
+        let used_bytes = self
+            .total_bytes
+            .checked_sub(previous.map_or(0, |old| old.bytes))
+            .ok_or_else(|| io::Error::other("output byte accounting underflowed"))?;
+        let next_count = self
+            .artifacts
+            .len()
+            .checked_add(usize::from(previous.is_none()))
+            .ok_or_else(|| io::Error::other("output artifact count overflowed"))?;
+        if let Some(limit) = self.limits.artifact_count
+            && next_count > limit
+        {
+            return Err(io::Error::other(format!(
+                "output artifact count exceeds {limit}"
+            )));
         }
+
+        let file = std::fs::File::open(path)?;
+        let known_bytes = file.metadata()?.len();
+        let (bytes, sha256) = hash_candidate(file, known_bytes, self.limits, used_bytes)?;
+
+        self.total_bytes = self.limits.check_candidate_bytes(used_bytes, bytes)?;
+        self.artifacts.insert(
+            key.clone(),
+            OutputArtifact {
+                path: key,
+                sha256,
+                bytes,
+                label: metadata.label.to_string(),
+                required: metadata.required,
+                mime: metadata.mime.map(str::to_string),
+                description: metadata.description.to_string(),
+                preview: metadata.preview,
+            },
+        );
+        Ok(())
     }
 }
 
-fn insert_artifact(
-    artifacts: &mut BTreeMap<String, OutputArtifact>,
-    accounting: &mut OutputAccounting,
-    artifact: OutputArtifact,
-) -> Result<(), std::io::Error> {
-    let path = artifact.path.clone();
-    let previous_bytes = artifacts.get(&path).map_or(0, |old| old.bytes);
-    let next_count = artifacts
-        .len()
-        .checked_add(if artifacts.contains_key(&path) { 0 } else { 1 })
-        .ok_or_else(|| std::io::Error::other("output artifact count overflowed"))?;
-    if let Some(limit) = accounting.limits.artifact_count
-        && next_count > limit
-    {
-        return Err(std::io::Error::other(format!(
-            "output artifact count exceeds {limit}"
-        )));
-    }
-    let total_without_previous = accounting
+struct ArtifactMetadata<'a> {
+    label: &'a str,
+    required: bool,
+    mime: Option<&'a str>,
+    description: &'a str,
+    preview: model::ArtifactPreview,
+}
+
+fn hash_candidate(
+    mut reader: impl Read,
+    known_bytes: u64,
+    limits: OutputLimits,
+    used_bytes: u64,
+) -> io::Result<(u64, String)> {
+    limits.check_candidate_bytes(used_bytes, known_bytes)?;
+    let allowance = limits
         .total_bytes
-        .checked_sub(previous_bytes)
-        .ok_or_else(|| std::io::Error::other("output byte accounting underflowed"))?;
-    let next_total = total_without_previous
-        .checked_add(artifact.bytes)
-        .ok_or_else(|| std::io::Error::other("output byte accounting overflowed"))?;
-    if let Some(limit) = accounting.limits.total_bytes
-        && next_total > limit
-    {
-        return Err(std::io::Error::other(format!(
-            "output bytes exceed {limit}"
-        )));
+        .unwrap_or(u64::MAX)
+        .checked_sub(used_bytes)
+        .ok_or_else(|| io::Error::other("output byte accounting underflowed"))?
+        .min(limits.file_bytes.unwrap_or(u64::MAX));
+    let mut digest = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = [0_u8; 8192];
+    loop {
+        // One byte beyond the allowance distinguishes EOF from a file that grew.
+        let read_size = (allowance - bytes)
+            .saturating_add(1)
+            .min(buffer.len() as u64) as usize;
+        let n = match reader.read(&mut buffer[..read_size]) {
+            Ok(0) => return Ok((bytes, hex::encode(digest.finalize()))),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        bytes = bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("artifact byte count overflowed"))?;
+        limits.check_candidate_bytes(used_bytes, bytes)?;
+        digest.update(&buffer[..n]);
     }
-    accounting.total_bytes = next_total;
-    artifacts.insert(path, artifact);
-    Ok(())
-}
-
-fn collect_exact(
-    workspace: &Utf8Path,
-    relative: &str,
-    metadata: ArtifactMetadata<'_>,
-    artifacts: &mut BTreeMap<String, OutputArtifact>,
-    accounting: &mut OutputAccounting,
-    file_limit: Option<u64>,
-) -> Result<(), std::io::Error> {
-    match resolve_artifact_path(workspace, relative) {
-        Ok(path) => {
-            let artifact = build_artifact(workspace, &path, metadata, file_limit)?;
-            insert_artifact(artifacts, accounting, artifact)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !metadata.required => {}
-        Err(error) => return Err(error),
-    }
-    Ok(())
 }
 
 pub(crate) fn matching_files(
@@ -304,4 +347,79 @@ pub(crate) fn glob_matches(pattern: &[u8], path: &[u8]) -> Result<bool, io::Erro
         }
     }
     Ok(matches[index(0, 0)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn artifact_count_refuses_new_paths_before_opening_them() {
+        let root = camino::Utf8PathBuf::from("workspace");
+        let existing = OutputArtifact {
+            path: "existing.txt".into(),
+            sha256: "0".repeat(64),
+            bytes: 1,
+            label: "existing".into(),
+            required: true,
+            mime: None,
+            description: String::new(),
+            preview: Default::default(),
+        };
+        let mut collection = OutputCollection {
+            limits: OutputLimits {
+                file_count: None,
+                file_bytes: None,
+                total_bytes: None,
+                artifact_count: Some(1),
+            },
+            artifacts: BTreeMap::from([(existing.path.clone(), existing)]),
+            total_bytes: 1,
+        };
+        let error = collection
+            .collect_file(
+                &root,
+                &root.join("missing.txt"),
+                ArtifactMetadata {
+                    label: "new",
+                    required: true,
+                    mime: None,
+                    description: "",
+                    preview: Default::default(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "output artifact count exceeds 1");
+    }
+
+    #[test]
+    fn candidate_hash_reads_only_through_the_first_over_budget_byte() {
+        let mut limits = OutputLimits {
+            file_count: None,
+            file_bytes: Some(64),
+            total_bytes: Some(10),
+            artifact_count: None,
+        };
+        let data = [0; 64];
+        for (known_bytes, consumed) in [(64, 0), (2, 3)] {
+            // Eight bytes are already collected; two remain. The second case
+            // models a file that grew after its length was sampled.
+            let mut reader = io::Cursor::new(data);
+            let error = hash_candidate(&mut reader, known_bytes, limits, 8).unwrap_err();
+            assert_eq!(error.to_string(), "output bytes exceed 10");
+            assert_eq!(reader.position(), consumed);
+        }
+
+        limits.file_bytes = Some(2);
+        let mut reader = io::Cursor::new(data);
+        let error = hash_candidate(&mut reader, 2, limits, 8).unwrap_err();
+        assert_eq!(error.to_string(), "artifact file exceeds 2 bytes");
+        assert_eq!(reader.position(), 3);
+
+        limits.total_bytes = None;
+        let mut reader = io::Cursor::new(data);
+        let error = hash_candidate(&mut reader, 0, limits, u64::MAX).unwrap_err();
+        assert_eq!(error.to_string(), "output byte accounting overflowed");
+        assert_eq!(reader.position(), 1);
+    }
 }
