@@ -49,15 +49,26 @@ fn collection_policy_defaults_and_ceilings() {
     assert!(inputs.resolve_inputs(values.clone()).is_ok());
 
     let mut cases = Vec::new();
-    for (name, sizes, error) in [
-        ("file", &[1025][..], Some("exceeds 1024 bytes")),
-        ("total", &[601, 600][..], Some("output bytes exceed 1200")),
+    for (name, sizes, error, replay_error) in [
+        (
+            "file",
+            &[1025][..],
+            Some("exceeds 1024 bytes"),
+            Some("per-blob verification bound of 1024 bytes"),
+        ),
+        (
+            "total",
+            &[601, 600][..],
+            Some("output bytes exceed 1200"),
+            Some("remaining aggregate output allowance"),
+        ),
         (
             "count",
             &[1, 1, 1][..],
             Some("output artifact count exceeds 2"),
+            Some("output artifact count exceeds 2"),
         ),
-        ("fits", &[1024, 176][..], None),
+        ("fits", &[1024, 176][..], None, None),
     ] {
         let workspace = root.join(name);
         let metadata = root.join(format!("{name}-meta"));
@@ -107,6 +118,7 @@ fn collection_policy_defaults_and_ceilings() {
             outputs,
             JournalReplay::from_state(state),
             error,
+            replay_error,
         ));
     }
 
@@ -148,7 +160,7 @@ fn collection_policy_defaults_and_ceilings() {
     values.remove("four");
     assert_refused(inputs.resolve_inputs(values), "input file count 3");
 
-    for (workspace, metadata, paths, manifest, outputs, replay, error) in cases {
+    for (workspace, metadata, paths, manifest, outputs, replay, error, replay_error) in cases {
         let accounting = || Arc::new(std::sync::Mutex::new(CheckpointAccounting::default()));
         let collected = collect_outputs(
             &workspace,
@@ -171,7 +183,10 @@ fn collection_policy_defaults_and_ceilings() {
         if let Some(error) = error {
             assert_refused(collected, error);
             assert_refused(pinned, error);
-            assert_refused(verified, error);
+            assert_refused(
+                verified,
+                replay_error.expect("failing cases have replay errors"),
+            );
             assert_refused(read, error);
             assert_refused(capped_read, error);
             assert_refused(written, error);
