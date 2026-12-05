@@ -308,15 +308,19 @@ impl McpRuntime {
         {
             return Ok(true);
         }
-        self.store(profile)?
-            .load()
-            .await
-            .map(|credentials| {
-                credentials.is_some_and(|credentials| {
-                    credentials.token_response.is_some() && credentials.issuer.is_some()
-                })
-            })
-            .map_err(auth_error)
+        let seconds = profile.spec.timeout_seconds;
+        let store = self.store(profile)?;
+        let load = store.load();
+        let credentials = match deadline_after(tokio::time::Instant::now(), seconds) {
+            Some(deadline) => tokio::time::timeout_at(deadline, load)
+                .await
+                .map_err(|_| McpError::TimedOut { seconds })?
+                .map_err(auth_error)?,
+            None => load.await.map_err(auth_error)?,
+        };
+        Ok(credentials.is_some_and(|credentials| {
+            credentials.token_response.is_some() && credentials.issuer.is_some()
+        }))
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
@@ -1295,6 +1299,35 @@ mod tests {
 
         assert!(matches!(result, Err(McpError::Canceled)));
         assert!(session_cancellation.is_cancelled());
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_status_timeout_bounds_pending_oauth_store() {
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "pending-status-store"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
+            "pending-status-store".into(),
+            ProfileCredentialStore::PendingForTest,
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.is_authorized("pending-status-store"),
+        )
+        .await
+        .expect("authorization status must not outlive its profile timeout");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
     }
 
     #[cfg(feature = "mcp-oauth")]
