@@ -276,3 +276,13 @@ pub fn span_id_for_scope(run_id: &str, scope: &str) -> String {
     }
     format!("{state:016x}")
 }
+
+/// Build the W3C trace-context parent for a run scope represented by qcg's
+/// existing trace and span identifiers.
+pub fn traceparent_for_scope(run_id: &str, scope: &str) -> String {
+    format!(
+        "00-{}-{}-01",
+        trace_id_for_run(run_id),
+        span_id_for_scope(run_id, scope)
+    )
+}

@@ -2,9 +2,10 @@ use crate::bounded_http::BoundedHttpClient;
 use crate::bounded_stdio::CloseReceipt;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelTaskParams, CancelTaskRequest,
-    CancelledNotification, CancelledNotificationParam, ClientRequest, GetExtensions, GetTaskParams,
-    GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams, ProtocolVersion,
-    RequestId, ServerResult, TaskPayload, Tool, UpdateTaskParams, UpdateTaskRequest,
+    CancelledNotification, CancelledNotificationParam, ClientRequest, GetExtensions, GetMeta,
+    GetTaskParams, GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams,
+    ProtocolVersion, RequestId, ServerResult, TaskPayload, Tool, UpdateTaskParams,
+    UpdateTaskRequest,
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt as _, Peer, PeerRequestOptions, RoleClient,
@@ -317,7 +318,14 @@ impl McpSession {
             task,
             task_input_requests,
             poll_empty_task_input,
+            traceparent,
         } = input;
+        let traceparent = self
+            .profile
+            .spec
+            .propagate_trace_context
+            .then_some(traceparent)
+            .flatten();
         if let Some(handle) = task
             && (handle.task_id().is_empty()
                 || self.supports_tasks() != Some(true)
@@ -336,6 +344,7 @@ impl McpSession {
                         input_responses,
                         task_input_requests,
                         poll_empty_task_input,
+                        traceparent.as_deref(),
                     )
                     .await;
             }
@@ -347,7 +356,10 @@ impl McpSession {
             let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
             params.input_responses = input_responses;
             params.request_state = request_state;
-            match self.start_tool_call(params, &sensitive_values).await? {
+            match self
+                .start_tool_call(params, &sensitive_values, traceparent.as_deref())
+                .await?
+            {
                 ToolCallResult::TaskStarted(handle) => {
                     if self.supports_tasks() != Some(true) {
                         self.best_effort_cancel_task(&handle);
@@ -362,7 +374,9 @@ impl McpSession {
                             self.best_effort_cancel_task(&handle);
                             return Err(McpError::TaskUnrecoverable);
                         }
-                        let result = self.poll_task(&handle, None, None, false).await?;
+                        let result = self
+                            .poll_task(&handle, None, None, false, traceparent.as_deref())
+                            .await?;
                         if matches!(result, ToolCallResult::InputRequired(_)) {
                             self.best_effort_cancel_task(&handle);
                         }
@@ -442,6 +456,7 @@ impl McpSession {
         &self,
         params: CallToolRequestParams,
         sensitive_values: &[String],
+        traceparent: Option<&str>,
     ) -> Result<ToolCallResult, McpError> {
         let client = self.client.as_ref().expect("active MCP client");
         let (request, generation) = self.track_tool_call(params);
@@ -450,7 +465,7 @@ impl McpSession {
                 self.cancel_transport();
                 return Err(McpError::Canceled);
             }
-            result = send_private_request(client.peer(), request.into(), None) => {
+            result = send_private_request(client.peer(), request.into(), None, traceparent) => {
                 result.map_err(|error| guarded_service_error(error, "tools/call", sensitive_values))?
             }
         };
@@ -516,6 +531,7 @@ impl McpSession {
         mut input_responses: Option<InputResponses>,
         expected_input_requests: Option<&BTreeMap<String, Value>>,
         poll_empty_task_input: bool,
+        traceparent: Option<&str>,
     ) -> Result<ToolCallResult, McpError> {
         let peer = self.client.as_ref().expect("active MCP client").peer();
         let task_id = handle.task_id();
@@ -529,6 +545,7 @@ impl McpSession {
                     peer,
                     GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
                     handle.session_pin(),
+                    traceparent,
                 )
                 .await
                 .map_err(|error| {
@@ -619,6 +636,7 @@ impl McpSession {
                                     ))
                                     .into(),
                                     handle.session_pin(),
+                                    traceparent,
                                 )
                                 .await
                                 .map_err(|error| {
@@ -772,7 +790,11 @@ async fn send_private_request(
     peer: &Peer<RoleClient>,
     mut request: ClientRequest,
     pin: Option<&TaskSessionPin>,
+    traceparent: Option<&str>,
 ) -> Result<ServerResult, ServiceError> {
+    if let Some(traceparent) = traceparent {
+        request.get_meta_mut().set_traceparent(traceparent);
+    }
     if let Some(pin) = pin {
         request.extensions_mut().insert(pin.clone());
     }
@@ -812,6 +834,7 @@ async fn send_task_cancel(peer: &Peer<RoleClient>, handle: &McpTaskHandle) {
         peer,
         CancelTaskRequest::new(CancelTaskParams::new(handle.task_id())).into(),
         handle.session_pin(),
+        None,
     )
     .await;
 }
@@ -855,6 +878,8 @@ pub struct McpCallInput<'a> {
     /// Continue polling on empty task input within the call timeout. Enable
     /// only when the caller does not need to surface URL-consent retries.
     pub poll_empty_task_input: bool,
+    /// Current qcg run/step context; sent only when the server profile opts in.
+    pub traceparent: Option<String>,
 }
 
 enum ToolCallResult {
@@ -956,6 +981,10 @@ mod tests {
     use serde_json::json;
 
     fn stdio_task_profile() -> McpProfile {
+        stdio_task_profile_with_trace_context(false)
+    }
+
+    fn stdio_task_profile_with_trace_context(propagate_trace_context: bool) -> McpProfile {
         McpProfile {
             spec: Arc::new(
                 serde_json::from_value(json!({
@@ -964,6 +993,7 @@ mod tests {
                     "transport": "stdio",
                     "command": ["test-stdio"],
                     "timeout_seconds": 2,
+                    "propagate_trace_context": propagate_trace_context,
                 }))
                 .unwrap(),
             ),
@@ -983,7 +1013,10 @@ mod tests {
     async fn connect_task_stdio(
         profile: McpProfile,
         empty_then_repeat_after_update: bool,
-    ) -> (McpSession, tokio::task::JoinHandle<Vec<String>>) {
+    ) -> (
+        McpSession,
+        tokio::task::JoinHandle<(Vec<String>, Vec<Value>)>,
+    ) {
         use rmcp::model::{
             CreateTaskResult, DetailedTask, GetTaskResult, InputRequest, Task, TaskStatus,
         };
@@ -994,6 +1027,7 @@ mod tests {
             let (reader, mut writer) = tokio::io::split(server);
             let mut lines = BufReader::new(reader).lines();
             let mut requests = Vec::new();
+            let mut metadata = Vec::new();
             let task = Task::new(
                 "stdio-private-task",
                 TaskStatus::Working,
@@ -1062,13 +1096,20 @@ mod tests {
                     _ => panic!("unexpected request method: {method}"),
                 };
                 requests.push(method.to_owned());
+                metadata.push(
+                    request
+                        .get("params")
+                        .and_then(|params| params.get("_meta"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
                 writer
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .unwrap();
             }
-            requests
+            (requests, metadata)
         });
         let session = McpSession::serve(
             profile,
@@ -1081,6 +1122,101 @@ mod tests {
         .unwrap();
         assert_eq!(session.supports_tasks(), Some(true));
         (session, server)
+    }
+
+    #[tokio::test]
+    async fn traceparent_is_opt_in_for_tool_calls_and_task_continuations() {
+        const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+
+        for enabled in [false, true] {
+            let profile = stdio_task_profile_with_trace_context(enabled);
+            let (session, peer) = connect_task_stdio(profile, false).await;
+            let tool_args = json!({
+                "prompt": "not-trace-metadata",
+                "authorization": "test-credential-value",
+            });
+            let McpCallOutcome::TaskStarted(handle) = session
+                .call_tool_with_input(
+                    "task",
+                    tool_args,
+                    McpCallInput {
+                        traceparent: Some(TRACEPARENT.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected a task handle");
+            };
+            let McpCallOutcome::InputRequired(required) = session
+                .call_tool_with_input(
+                    "task",
+                    json!({}),
+                    McpCallInput {
+                        task: Some(&handle),
+                        traceparent: Some(TRACEPARENT.to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected task input");
+            };
+            let responses = BTreeMap::from([(
+                "approval".into(),
+                json!({"action": "accept", "content": {"approved": true}}),
+            )]);
+            assert!(matches!(
+                session
+                    .call_tool_with_input(
+                        "task",
+                        json!({}),
+                        McpCallInput {
+                            input_responses: Some(responses),
+                            task: Some(&handle),
+                            task_input_requests: Some(&required.input_requests),
+                            traceparent: Some(TRACEPARENT.to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                McpCallOutcome::Complete(_)
+            ));
+            session.close().await.unwrap();
+
+            let (methods, metadata) = peer.await.unwrap();
+            assert_eq!(
+                methods,
+                [
+                    "initialize",
+                    "tools/call",
+                    "tasks/get",
+                    "tasks/get",
+                    "tasks/update",
+                    "tasks/get",
+                ]
+            );
+            assert!(
+                metadata[0].get("traceparent").is_none(),
+                "handshake has no run context"
+            );
+            for meta in metadata.iter().skip(1) {
+                if enabled {
+                    assert_eq!(meta["traceparent"], TRACEPARENT);
+                    assert!(meta.get("tracestate").is_none());
+                    assert!(meta.get("baggage").is_none());
+                    assert!(meta.get("arguments").is_none());
+                    assert!(meta.get("inputResponses").is_none());
+                    assert!(!meta.to_string().contains("not-trace-metadata"));
+                    assert!(!meta.to_string().contains("test-credential-value"));
+                } else {
+                    assert!(meta.get("traceparent").is_none());
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1156,8 +1292,9 @@ mod tests {
 
         issuer.close().await.unwrap();
         other.close().await.unwrap();
+        let (issuer_methods, _) = issuer_peer.await.unwrap();
         assert_eq!(
-            issuer_peer.await.unwrap(),
+            issuer_methods,
             [
                 "initialize",
                 "tools/call",
@@ -1167,7 +1304,8 @@ mod tests {
                 "tasks/get",
             ]
         );
-        assert_eq!(other_peer.await.unwrap(), ["initialize"]);
+        let (other_methods, _) = other_peer.await.unwrap();
+        assert_eq!(other_methods, ["initialize"]);
     }
 
     #[tokio::test]
@@ -1218,8 +1356,9 @@ mod tests {
         assert_eq!(repeated.input_requests, first.input_requests);
 
         session.close().await.unwrap();
+        let (methods, _) = peer.await.unwrap();
         assert_eq!(
-            peer.await.unwrap(),
+            methods,
             [
                 "initialize",
                 "tools/call",

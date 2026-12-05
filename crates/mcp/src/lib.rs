@@ -17,6 +17,7 @@ mod tests {
             transport: McpTransport::StreamableHttp,
             lifecycle: McpLifecycle::Initialize,
             url: Some("https://agent.tinyfish.ai/mcp".into()),
+            propagate_trace_context: false,
             allow_plaintext_private_http: false,
             deny_private_ips: false,
             command: vec![],
@@ -53,6 +54,10 @@ mod tests {
         "#;
         let default: McpServerSpec = toml::from_str(spec).unwrap();
         assert!(!default.deny_private_ips);
+        assert!(!default.propagate_trace_context);
+        let trace_opted_in: McpServerSpec =
+            toml::from_str(&format!("{spec}\npropagate_trace_context = true")).unwrap();
+        assert!(trace_opted_in.propagate_trace_context);
         let opted_in: McpServerSpec =
             toml::from_str(&format!("{spec}\ndeny_private_ips = true")).unwrap();
         assert!(
@@ -1028,6 +1033,7 @@ mod tests {
             transport: McpTransport::Stdio,
             lifecycle: McpLifecycle::Initialize,
             url: None,
+            propagate_trace_context: false,
             allow_plaintext_private_http: false,
             deny_private_ips: false,
             command: vec!["demo-server".into(), "--stdio".into()],

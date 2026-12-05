@@ -188,6 +188,10 @@ pub(crate) async fn execute_direct_mcp_call(
                         task: resume.task.as_ref(),
                         task_input_requests: resume.task_input_requests.as_ref(),
                         poll_empty_task_input: !resume.url_consent,
+                        traceparent: Some(api::traceparent_for_scope(
+                            &ctx.run.run_id,
+                            &format!("step:{}", node.id),
+                        )),
                     },
                 ),
             ) => outcome,

@@ -763,6 +763,7 @@ impl McpAgentTools {
         alias: &str,
         args: Value,
         resume: &mut McpResumeInput,
+        traceparent: String,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<McpCallOutcome, StepError> {
         let tool = self.tools.get(alias).ok_or_else(|| {
@@ -794,6 +795,7 @@ impl McpAgentTools {
                     task: resume.task.as_ref(),
                     task_input_requests: resume.task_input_requests.as_ref(),
                     poll_empty_task_input: !resume.url_consent,
+                    traceparent: Some(traceparent.clone()),
                 },
             ) => result,
         };

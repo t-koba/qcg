@@ -385,6 +385,7 @@ pub(crate) async fn execute_mcp_tool(
                 alias,
                 args.clone(),
                 &mut resume,
+                api::traceparent_for_scope(&ctx.run.run_id, &format!("step:{}", node.id)),
                 &ctx.run.cancellation,
             )
             .await;

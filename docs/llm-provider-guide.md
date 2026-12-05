@@ -590,6 +590,13 @@ only binds a model-visible alias to a fixed `server` and remote `tool` name.
 The same runtime supports unrelated MCP servers and tools without adding
 provider-specific code to qcg.
 
+`propagate_trace_context = true` opts this server into receiving qcg's active
+W3C `traceparent` in `_meta` on `tools/call`, `tasks/get`, and `tasks/update`.
+It defaults to `false`; enable it only for peers trusted to learn a per-run
+correlation identifier. qcg does not send `tracestate`, baggage, prompts, or
+credentials in this metadata. Discovery and lifecycle negotiation are not
+traced to the peer.
+
 ### Streamable HTTP
 
 ```toml
@@ -607,6 +614,8 @@ max_response_bytes = 4194304
 tools_list_page_limit = 100
 oauth_state_ttl_seconds = 600
 task_poll_interval_ms = 250
+# For trusted peers only; false when omitted.
+# propagate_trace_context = true
 ```
 
 `transport` defaults to `streamable_http`. The URL must be an HTTP(S) URL

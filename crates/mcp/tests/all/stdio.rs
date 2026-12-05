@@ -28,6 +28,7 @@ fn spec(id: &str, command: Vec<String>) -> McpServerSpec {
         transport: McpTransport::Stdio,
         lifecycle: mcp::McpLifecycle::Initialize,
         url: None,
+        propagate_trace_context: false,
         allow_plaintext_private_http: false,
         deny_private_ips: false,
         command,

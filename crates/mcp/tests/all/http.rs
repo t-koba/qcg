@@ -234,6 +234,7 @@ fn spec_with_lifecycle(id: &str, url: &str, lifecycle: McpLifecycle) -> McpServe
         transport: McpTransport::StreamableHttp,
         lifecycle,
         url: Some(url.to_string()),
+        propagate_trace_context: false,
         allow_plaintext_private_http: false,
         deny_private_ips: false,
         command: vec![],

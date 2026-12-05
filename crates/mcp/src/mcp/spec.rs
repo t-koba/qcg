@@ -55,6 +55,10 @@ pub struct McpServerSpec {
     pub lifecycle: McpLifecycle,
     #[serde(default)]
     pub url: Option<String>,
+    /// Opt in to sending the active qcg W3C `traceparent` to this peer.
+    /// Baggage and vendor `tracestate` are never propagated.
+    #[serde(default)]
+    pub propagate_trace_context: bool,
     /// Allows credential-free HTTP to a literal private IP for a regular remote row.
     #[serde(default)]
     pub allow_plaintext_private_http: bool,
@@ -134,6 +138,7 @@ impl std::fmt::Debug for McpServerSpec {
             .field("transport", &self.transport)
             .field("lifecycle", &self.lifecycle)
             .field("url", &self.url.as_ref().map(|_| "<configured>"))
+            .field("propagate_trace_context", &self.propagate_trace_context)
             .field(
                 "allow_plaintext_private_http",
                 &self.allow_plaintext_private_http,

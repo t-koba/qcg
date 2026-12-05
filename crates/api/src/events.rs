@@ -32,6 +32,25 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn traceparent_uses_the_existing_run_and_step_identifiers() {
+        let run_id = "run-1";
+        let scope = "step:node";
+        let traceparent = traceparent_for_scope(run_id, scope);
+        let fields = traceparent.split('-').collect::<Vec<_>>();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0], "00");
+        assert_eq!(fields[1], trace_id_for_run(run_id));
+        assert_eq!(fields[2], span_id_for_scope(run_id, scope));
+        assert_eq!(fields[3], "01");
+        assert_eq!(fields[1].len(), 32);
+        assert_eq!(fields[2].len(), 16);
+        assert!(fields[1].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(fields[2].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(fields[1], "00000000000000000000000000000000");
+        assert_ne!(fields[2], "0000000000000000");
+    }
+
+    #[test]
     fn run_event_decodes_flat_step_finished_into_closed_data() {
         let value = json!({
             "t": "step_finished",
