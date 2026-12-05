@@ -59,8 +59,7 @@ impl BoundedHttpClient {
         paused_cancel: bool,
     ) -> Result<Self, reqwest::Error> {
         let mut builder = client_builder(timeout_seconds, deny_private_ips)
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0);
+            .redirect(reqwest::redirect::Policy::none());
         if paused_cancel {
             builder = builder.retry(reqwest::retry::never());
         }
@@ -620,5 +619,56 @@ mod tests {
             Some("application/jsonp"),
             JSON_MIME_TYPE
         ));
+    }
+
+    #[tokio::test]
+    async fn default_http_client_reuses_keep_alive_connections() {
+        use axum::extract::{ConnectInfo, State};
+        use axum::routing::post;
+        use axum::{Router, http::StatusCode};
+        use std::collections::BTreeSet;
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+
+        let peers = Arc::new(Mutex::new(BTreeSet::<SocketAddr>::new()));
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(
+                    |State(peers): State<Arc<Mutex<BTreeSet<SocketAddr>>>>,
+                     ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                        peers.lock().unwrap().insert(peer);
+                        StatusCode::ACCEPTED
+                    },
+                ),
+            )
+            .with_state(peers.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = BoundedHttpClient::new(2, 1024, false).unwrap();
+        let uri = Arc::<str>::from(format!("http://{address}/mcp"));
+        for _ in 0..2 {
+            let message = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .unwrap();
+            client
+                .post_message(uri.clone(), message, None, None, HashMap::new())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(peers.lock().unwrap().len(), 1);
+        server.abort();
     }
 }
