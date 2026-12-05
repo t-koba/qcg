@@ -307,7 +307,11 @@ impl McpRuntime {
         self.store(profile)?
             .load()
             .await
-            .map(|credentials| credentials.is_some())
+            .map(|credentials| {
+                credentials.is_some_and(|credentials| {
+                    credentials.token_response.is_some() && credentials.issuer.is_some()
+                })
+            })
             .map_err(auth_error)
     }
 
@@ -1114,6 +1118,39 @@ mod tests {
         // Session Drop returns the count instead.
         owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn oauth_status_is_false_for_portable_client_without_a_token() {
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "oauth"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+            "#,
+        )
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let profile = runtime.resolve("oauth").unwrap();
+        runtime
+            .store(profile)
+            .unwrap()
+            .save(
+                rmcp::transport::auth::StoredCredentials::new(
+                    "https://client.example.com/oauth/client.json".into(),
+                    None,
+                    vec![],
+                    None,
+                )
+                .with_issuer(Some("https://auth.example.com".into())),
+            )
+            .await
+            .unwrap();
+
+        assert!(!runtime.is_authorized("oauth").await.unwrap());
     }
 
     #[cfg(feature = "mcp-oauth")]
