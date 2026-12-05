@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 
 use super::types::EngineError;
@@ -22,6 +23,73 @@ pub(crate) fn default_metadata_dir(workspace: &camino::Utf8Path, run_id: &str) -
 pub(crate) struct CheckpointAccounting {
     bytes_by_path: BTreeMap<String, u64>,
     total_bytes: u64,
+    path_locks: Arc<PathLockTable>,
+}
+
+#[derive(Default)]
+struct PathLockTable {
+    locked: Mutex<BTreeSet<String>>,
+    cvar: Condvar,
+}
+
+struct SamePathGuard {
+    table: Arc<PathLockTable>,
+    key: String,
+}
+
+impl PathLockTable {
+    fn acquire(self: &Arc<Self>, path: &str) -> Result<SamePathGuard, EngineError> {
+        let mut locked = self.locked.lock().map_err(|error| {
+            EngineError::Failed(format!("checkpoint path-lock table was poisoned: {error}"))
+        })?;
+        while locked.contains(path) {
+            locked = self.cvar.wait(locked).map_err(|error| {
+                EngineError::Failed(format!("checkpoint path-lock table was poisoned: {error}"))
+            })?;
+        }
+        locked.insert(path.to_owned());
+        drop(locked);
+        Ok(SamePathGuard {
+            table: Arc::clone(self),
+            key: path.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    fn try_acquire(self: &Arc<Self>, path: &str) -> Result<Option<SamePathGuard>, EngineError> {
+        let mut locked = self.locked.lock().map_err(|error| {
+            EngineError::Failed(format!("checkpoint path-lock table was poisoned: {error}"))
+        })?;
+        if locked.contains(path) {
+            return Ok(None);
+        }
+        locked.insert(path.to_owned());
+        drop(locked);
+        Ok(Some(SamePathGuard {
+            table: Arc::clone(self),
+            key: path.to_owned(),
+        }))
+    }
+
+    #[cfg(test)]
+    fn is_empty_for_test(&self) -> bool {
+        self.locked
+            .lock()
+            .map(|locked| locked.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for SamePathGuard {
+    fn drop(&mut self) {
+        if let Ok(mut locked) = self.table.locked.lock() {
+            locked.remove(&self.key);
+            drop(locked);
+            self.table.cvar.notify_all();
+        }
+        // If the table is poisoned, leave it poisoned so later acquires fail
+        // closed instead of proceeding without a same-path lock.
+    }
 }
 
 impl CheckpointAccounting {
@@ -104,44 +172,66 @@ fn total_limit_error(limit: u64) -> EngineError {
     EngineError::Failed(format!("output bytes exceed {limit}"))
 }
 
-fn hash_and_record(
+fn hash_and_persist(
     accounting: &Mutex<CheckpointAccounting>,
     path: &camino::Utf8Path,
     limits: OutputLimits,
     hash: impl FnOnce(Option<u64>) -> io::Result<Option<FileDigest>>,
-) -> Result<(FileDigest, Option<u64>), EngineError> {
-    let lock = || {
+    persist: impl FnOnce(&FileDigest) -> Result<(), EngineError>,
+) -> Result<FileDigest, EngineError> {
+    let lock_accounting = || {
         accounting.lock().map_err(|error| {
             EngineError::Failed(format!("checkpoint accounting mutex was poisoned: {error}"))
         })
     };
-    // Hold the aggregate allowance stable through hashing and recording. Without
-    // an aggregate cap, parallel hashes don't need to take the lock until record.
-    let (guard, aggregate_bound) = if let Some(limit) = limits.total_bytes {
-        let guard = lock()?;
+    // Serialize only operations on this path. The accounting mutex is held
+    // through aggregate-bounded hashing and recording, then released for blob
+    // persistence so distinct paths remain concurrent.
+    let table = {
+        let guard = lock_accounting()?;
+        guard.path_locks.clone()
+    };
+    let _same_path = table.acquire(path.as_str())?;
+    let (digest, previous) = if let Some(limit) = limits.total_bytes {
+        // Keep the aggregate allowance stable while hashing; otherwise parallel
+        // paths could each consume the same remaining allowance before record.
+        let mut guard = lock_accounting()?;
         let previous = guard.bytes_by_path.get(path.as_str()).copied();
         let remaining = limit - guard.total_without_previous(previous, Some(limit))?;
-        let bound = limits
+        let aggregate_bound = limits
             .file_bytes
             .is_none_or(|file_limit| remaining < file_limit)
-            .then_some((remaining, limit));
-        (Some(guard), bound)
+            .then_some(remaining);
+        let hash_limit = aggregate_bound.or(limits.file_bytes);
+        let digest = hash(hash_limit)?.ok_or_else(|| match aggregate_bound {
+            Some(_) => total_limit_error(limit),
+            None => file_limit_error(limits.file_bytes).into(),
+        })?;
+        let previous = guard.record(path, digest.bytes, limits)?;
+        (digest, previous)
     } else {
-        (None, None)
+        // Without an aggregate cap, hash outside the global mutex so unrelated
+        // paths can be processed in parallel.
+        let digest = hash(limits.file_bytes)?.ok_or_else(|| file_limit_error(limits.file_bytes))?;
+        let previous = {
+            let mut guard = lock_accounting()?;
+            guard.record(path, digest.bytes, limits)?
+        };
+        (digest, previous)
     };
-    let hash_limit = aggregate_bound
-        .map(|(remaining, _)| remaining)
-        .or(limits.file_bytes);
-    let digest = hash(hash_limit)?.ok_or_else(|| match aggregate_bound {
-        Some((_, limit)) => total_limit_error(limit),
-        None => file_limit_error(limits.file_bytes).into(),
-    })?;
-    let mut guard = match guard {
-        Some(guard) => guard,
-        None => lock()?,
-    };
-    let previous = guard.record(path, digest.bytes, limits)?;
-    Ok((digest, previous))
+    if let Err(error) = persist(&digest) {
+        let mut guard = accounting.lock().map_err(|rollback_error| {
+            EngineError::Failed(format!(
+                "checkpoint accounting mutex was poisoned while rolling back `{path}`: {rollback_error}; \
+                 original persist error: {error}"
+            ))
+        })?;
+        // The same-path guard prevents another replacement from changing this
+        // entry before rollback; other paths may account concurrently.
+        guard.rollback(path, digest.bytes, previous);
+        return Err(error);
+    }
+    Ok(digest)
 }
 
 pub(crate) fn pin_files(
@@ -206,36 +296,19 @@ pub(crate) fn pin_files(
         .iter()
         .map(|relative| {
             let source = workspace.join(relative);
-            let (digest, previous) = hash_and_record(accounting, relative, limits, |limit| {
-                hash_file_bounded(&source, limit)
-            })?;
-            persist_pin(metadata, &source, relative, accounting, digest, previous)
+            let digest = hash_and_persist(
+                accounting,
+                relative,
+                limits,
+                |limit| hash_file_bounded(&source, limit),
+                |digest| persist_checkpoint_blob(metadata, &source, digest),
+            )?;
+            Ok(FilePin {
+                path: relative.to_path_buf(),
+                sha256: digest.sha256,
+            })
         })
         .collect()
-}
-
-fn persist_pin(
-    metadata: &camino::Utf8Path,
-    source: &camino::Utf8Path,
-    relative: &camino::Utf8Path,
-    accounting: &Mutex<CheckpointAccounting>,
-    digest: FileDigest,
-    previous: Option<u64>,
-) -> Result<FilePin, EngineError> {
-    if let Err(error) = persist_checkpoint_blob(metadata, source, &digest) {
-        let mut accounting = accounting.lock().map_err(|poison| {
-            EngineError::Failed(format!(
-                "checkpoint accounting mutex was poisoned while rolling back `{relative}`: {poison}; \
-                 original persist error: {error}"
-            ))
-        })?;
-        accounting.rollback(relative, digest.bytes, previous);
-        return Err(error);
-    }
-    Ok(FilePin {
-        path: relative.to_path_buf(),
-        sha256: digest.sha256,
-    })
 }
 
 /// Pins the files one attempt produced. Every site that journals an
@@ -466,6 +539,7 @@ mod tests {
                 .record(camino::Utf8Path::new("other.txt"), 3, limits)
                 .unwrap();
         }
+        let path_locks = accounting.lock().unwrap().path_locks.clone();
 
         for (path, file_limit, expected_read, error) in [
             (new, 9, 4, "output bytes exceed 10"),
@@ -478,13 +552,22 @@ mod tests {
                 input: &[b'x'; 32][..],
                 consumed: 0,
             };
-            let result = hash_and_record(&accounting, path, limits, |limit| {
-                assert!(matches!(
-                    accounting.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                ));
-                hash_reader(&mut reader, limit)
-            });
+            let result = hash_and_persist(
+                &accounting,
+                path,
+                limits,
+                |limit| {
+                    // Aggregate bounds stay locked through hashing; path locks
+                    // remain independent of the accounting mutex.
+                    assert!(matches!(
+                        accounting.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    assert!(path_locks.locked.lock().unwrap().contains(path.as_str()));
+                    hash_reader(&mut reader, limit)
+                },
+                |_| panic!("over-budget content must not be persisted"),
+            );
             assert!(result.err().unwrap().to_string().contains(error));
             assert_eq!(reader.consumed, expected_read);
             let guard = accounting.lock().unwrap();
@@ -500,22 +583,29 @@ mod tests {
             input: &input[..],
             consumed: 0,
         };
-        let (digest, previous) = hash_and_record(&accounting, replace, limits, |limit| {
-            hash_reader(&mut reader, limit)
-        })
+        let digest = hash_and_persist(
+            &accounting,
+            replace,
+            limits,
+            |limit| hash_reader(&mut reader, limit),
+            |_| Ok(()),
+        )
         .unwrap();
         assert_eq!(reader.consumed, 7);
         assert_eq!(digest.bytes, 7);
         assert_eq!(digest.sha256, hex::encode(Sha256::digest(input)));
-        assert_eq!(previous, Some(4));
 
         let mut reader = CountingReader {
             input: &input[..],
             consumed: 0,
         };
-        let result = hash_and_record(&accounting, new, limits, |limit| {
-            hash_reader(&mut reader, limit)
-        });
+        let result = hash_and_persist(
+            &accounting,
+            new,
+            limits,
+            |limit| hash_reader(&mut reader, limit),
+            |_| panic!("over-budget content must not be persisted"),
+        );
         assert!(
             result
                 .err()
@@ -553,12 +643,14 @@ mod tests {
             let accounting = Mutex::new(CheckpointAccounting {
                 bytes_by_path,
                 total_bytes,
+                ..Default::default()
             });
-            let result = hash_and_record(
+            let result = hash_and_persist(
                 &accounting,
                 camino::Utf8Path::new("replace.txt"),
                 limits,
                 |_| panic!("invalid accounting must fail before hashing"),
+                |_| panic!("invalid accounting must fail before persistence"),
             );
             assert!(result.err().unwrap().to_string().contains(error));
             assert_eq!(accounting.lock().unwrap().total_bytes, total_bytes);
@@ -575,6 +667,7 @@ mod tests {
         let accounting = Mutex::new(CheckpointAccounting {
             bytes_by_path: BTreeMap::from([("replace.txt".into(), 4), ("other.txt".into(), 7)]),
             total_bytes: 11,
+            ..Default::default()
         });
         let path = camino::Utf8Path::new("replace.txt");
         let input = b"new";
@@ -582,13 +675,16 @@ mod tests {
             input: &input[..],
             consumed: 0,
         };
-        let (digest, previous) = hash_and_record(&accounting, path, limits, |limit| {
-            hash_reader(&mut reader, limit)
-        })
+        let digest = hash_and_persist(
+            &accounting,
+            path,
+            limits,
+            |limit| hash_reader(&mut reader, limit),
+            |_| Ok(()),
+        )
         .unwrap();
         assert_eq!(reader.consumed, input.len());
         assert_eq!(digest.bytes, input.len() as u64);
-        assert_eq!(previous, Some(4));
         let guard = accounting.lock().unwrap();
         assert_eq!(guard.total_bytes, 10);
         assert_eq!(guard.bytes_by_path["replace.txt"], 3);
@@ -599,7 +695,7 @@ mod tests {
     fn checkpoint_hash_without_aggregate_cap_does_not_hold_accounting_lock() {
         let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
         let accounting = Mutex::new(CheckpointAccounting::default());
-        let (digest, _) = hash_and_record(
+        let digest = hash_and_persist(
             &accounting,
             camino::Utf8Path::new("new.txt"),
             limits,
@@ -608,9 +704,368 @@ mod tests {
                 assert_eq!(limit, None);
                 hash_reader(&b"unbounded"[..], limit)
             },
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(accounting.lock().unwrap().total_bytes, digest.bytes);
+    }
+
+    #[test]
+    fn checkpoint_same_path_replacement_keeps_the_last_successful_accounting() {
+        let path = camino::Utf8Path::new("replace.txt");
+        for total_limit in [None, Some(10)] {
+            let limits = OutputLimits::from_runtime(&RuntimeLimits {
+                output_total_limit_bytes: total_limit,
+                ..RuntimeLimits::default()
+            })
+            .unwrap();
+            for outcomes in [[false, true], [true, false]] {
+                let accounting = Mutex::new(CheckpointAccounting {
+                    bytes_by_path: BTreeMap::from([
+                        ("replace.txt".into(), 2),
+                        ("other.txt".into(), 3),
+                    ]),
+                    total_bytes: 5,
+                    ..Default::default()
+                });
+                let mut expected_bytes = 2;
+                for (succeeds, input) in outcomes.into_iter().zip([&b"first"[..], &b"next"[..]]) {
+                    let result = hash_and_persist(
+                        &accounting,
+                        path,
+                        limits,
+                        |limit| hash_reader(input, limit),
+                        |_| {
+                            // Same-path serialization is per-path: the global
+                            // accounting mutex is released during persist so
+                            // distinct paths persist concurrently, while the
+                            // per-path lock stays held.
+                            assert!(accounting.try_lock().is_ok());
+                            assert!(
+                                accounting
+                                    .lock()
+                                    .unwrap()
+                                    .path_locks
+                                    .locked
+                                    .lock()
+                                    .unwrap()
+                                    .contains(path.as_str())
+                            );
+                            if succeeds {
+                                Ok(())
+                            } else {
+                                Err(io::Error::other("persist failed").into())
+                            }
+                        },
+                    );
+                    if succeeds {
+                        expected_bytes = input.len() as u64;
+                        assert_eq!(result.unwrap().bytes, expected_bytes);
+                    } else {
+                        assert!(
+                            matches!(result, Err(EngineError::Io(err)) if err.to_string() == "persist failed")
+                        );
+                    }
+                    let guard = accounting.lock().unwrap();
+                    assert_eq!(guard.total_bytes, expected_bytes + 3);
+                    assert_eq!(guard.bytes_by_path["replace.txt"], expected_bytes);
+                    assert_eq!(guard.bytes_by_path["other.txt"], 3);
+                    assert!(
+                        guard.path_locks.is_empty_for_test(),
+                        "path-lock table must be cleaned after success and error"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_same_path_concurrent_failure_then_success_serializes() {
+        use std::sync::mpsc;
+        let path = camino::Utf8Path::new("replace.txt");
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(10),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let accounting = Mutex::new(CheckpointAccounting {
+            bytes_by_path: BTreeMap::from([("replace.txt".into(), 2), ("other.txt".into(), 3)]),
+            total_bytes: 5,
+            ..Default::default()
+        });
+        let (a_entered_tx, a_entered_rx) = mpsc::channel::<()>();
+        let path_locks = accounting.lock().unwrap().path_locks.clone();
+        let (b_checked_tx, b_checked_rx) = mpsc::channel::<bool>();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log_a = Arc::clone(&log);
+        let log_b = Arc::clone(&log);
+        let acc = &accounting;
+        std::thread::scope(|scope| {
+            let handle_a = scope.spawn(move || {
+                hash_and_persist(
+                    acc,
+                    path,
+                    limits,
+                    |limit| {
+                        a_entered_tx.send(()).unwrap();
+                        hash_reader(&b"first"[..], limit)
+                    },
+                    |_| {
+                        log_a.lock().unwrap().push("a_persist_enter".into());
+                        // Ensure B has started and is blocked on the same-path
+                        // lock before failing, so B's work must follow A's.
+                        assert!(b_checked_rx.recv().unwrap());
+                        log_a.lock().unwrap().push("a_persist_fail".into());
+                        Err::<(), EngineError>(io::Error::other("persist failed").into())
+                    },
+                )
+            });
+            // Force A to acquire the per-path lock first.
+            a_entered_rx.recv().unwrap();
+            let table_b = Arc::clone(&path_locks);
+            let handle_b = scope.spawn(move || {
+                let blocked = table_b.try_acquire(path.as_str()).unwrap().is_none();
+                b_checked_tx.send(blocked).unwrap();
+                assert!(
+                    blocked,
+                    "same-path pin must wait for the in-progress persist"
+                );
+                hash_and_persist(
+                    acc,
+                    path,
+                    limits,
+                    |limit| {
+                        log_b.lock().unwrap().push("b_hash".into());
+                        hash_reader(&b"next"[..], limit)
+                    },
+                    |_| {
+                        log_b.lock().unwrap().push("b_persist".into());
+                        Ok(())
+                    },
+                )
+            });
+            let result_a = handle_a.join().unwrap();
+            assert!(
+                matches!(result_a, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+            );
+            let digest_b = handle_b.join().unwrap().unwrap();
+            assert_eq!(digest_b.bytes, 4);
+        });
+        // B's hashing must have run after A's persist failed (serialization),
+        // never interleaved with it.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "a_persist_enter".to_string(),
+                "a_persist_fail".to_string(),
+                "b_hash".to_string(),
+                "b_persist".to_string()
+            ]
+        );
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.bytes_by_path["replace.txt"], 4);
+        assert_eq!(guard.total_bytes, 7);
+        assert!(
+            guard.path_locks.is_empty_for_test(),
+            "path-lock table must be cleaned after concurrent same-path error"
+        );
+    }
+
+    #[test]
+    fn checkpoint_same_path_concurrent_success_then_failure_keeps_first() {
+        use std::sync::mpsc;
+        let path = camino::Utf8Path::new("replace.txt");
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(10),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let accounting = Mutex::new(CheckpointAccounting {
+            bytes_by_path: BTreeMap::from([("replace.txt".into(), 2), ("other.txt".into(), 3)]),
+            total_bytes: 5,
+            ..Default::default()
+        });
+        let (a_entered_tx, a_entered_rx) = mpsc::channel::<()>();
+        let path_locks = accounting.lock().unwrap().path_locks.clone();
+        let (b_checked_tx, b_checked_rx) = mpsc::channel::<bool>();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log_a = Arc::clone(&log);
+        let log_b = Arc::clone(&log);
+        let acc = &accounting;
+        std::thread::scope(|scope| {
+            let handle_a = scope.spawn(move || {
+                hash_and_persist(
+                    acc,
+                    path,
+                    limits,
+                    |limit| {
+                        a_entered_tx.send(()).unwrap();
+                        hash_reader(&b"first"[..], limit)
+                    },
+                    |_| {
+                        log_a.lock().unwrap().push("a_persist_enter".into());
+                        // Ensure B has started and is blocked on the same-path
+                        // lock before succeeding, so B's failure must follow.
+                        assert!(b_checked_rx.recv().unwrap());
+                        log_a.lock().unwrap().push("a_persist_ok".into());
+                        Ok(())
+                    },
+                )
+            });
+            // Force A to acquire the per-path lock first.
+            a_entered_rx.recv().unwrap();
+            let table_b = Arc::clone(&path_locks);
+            let handle_b = scope.spawn(move || {
+                let blocked = table_b.try_acquire(path.as_str()).unwrap().is_none();
+                b_checked_tx.send(blocked).unwrap();
+                assert!(
+                    blocked,
+                    "same-path pin must wait for the in-progress persist"
+                );
+                hash_and_persist(
+                    acc,
+                    path,
+                    limits,
+                    |limit| {
+                        log_b.lock().unwrap().push("b_hash".into());
+                        hash_reader(&b"next"[..], limit)
+                    },
+                    |_| {
+                        log_b.lock().unwrap().push("b_persist_fail".into());
+                        Err::<(), EngineError>(io::Error::other("persist failed").into())
+                    },
+                )
+            });
+            let digest_a = handle_a.join().unwrap().unwrap();
+            assert_eq!(digest_a.bytes, 5);
+            let result_b = handle_b.join().unwrap();
+            assert!(
+                matches!(result_b, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+            );
+        });
+        // B's hashing must have run after A's persist succeeded, never
+        // interleaved with it; the failed replacement rolls back to A's bytes.
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "a_persist_enter".to_string(),
+                "a_persist_ok".to_string(),
+                "b_hash".to_string(),
+                "b_persist_fail".to_string()
+            ]
+        );
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.bytes_by_path["replace.txt"], 5);
+        assert_eq!(guard.total_bytes, 8);
+        assert!(
+            guard.path_locks.is_empty_for_test(),
+            "path-lock table must be cleaned after concurrent same-path error"
+        );
+    }
+
+    #[test]
+    fn checkpoint_distinct_path_pin_progresses_during_persistence() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(100),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        let path_locks = accounting.lock().unwrap().path_locks.clone();
+        let digest_a = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("a.txt"),
+            limits,
+            |limit| hash_reader(&b"data-a"[..], limit),
+            |_| {
+                // Run B's distinct-path persistence inside A's persistence.
+                // This proves the accounting mutex is free and different path
+                // locks do not block one another, without a timeout or barrier.
+                assert!(accounting.try_lock().is_ok());
+                let digest_b = hash_and_persist(
+                    &accounting,
+                    camino::Utf8Path::new("b.txt"),
+                    limits,
+                    |limit| hash_reader(&b"data-b"[..], limit),
+                    |_| {
+                        assert!(accounting.try_lock().is_ok());
+                        let locked = path_locks.locked.lock().unwrap();
+                        assert!(locked.contains("a.txt"));
+                        assert!(locked.contains("b.txt"));
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(digest_b.bytes, 6);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(digest_a.bytes, 6);
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 12);
+        assert_eq!(guard.bytes_by_path["a.txt"], 6);
+        assert_eq!(guard.bytes_by_path["b.txt"], 6);
+        assert!(guard.path_locks.is_empty_for_test());
+    }
+
+    #[test]
+    fn checkpoint_path_table_poison_fails_closed() {
+        // Poisoning the per-path table must fail closed instead of silently
+        // recreating an unlocked path.
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        let table = accounting.lock().unwrap().path_locks.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = table.locked.lock().unwrap();
+            panic!("poison path-lock table");
+        }));
+        assert!(table.locked.lock().is_err());
+        let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
+        let result = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("a.txt"),
+            limits,
+            |_| panic!("poisoned table must fail before hashing"),
+            |_| panic!("poisoned table must fail before persistence"),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("path-lock table was poisoned")
+        );
+        // Accounting is untouched; no unlocked path was created.
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 0);
+        assert!(guard.bytes_by_path.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_accounting_poison_fails_closed_without_unlocked_path() {
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        let table = accounting.lock().unwrap().path_locks.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = accounting.lock().unwrap();
+            panic!("poison accounting");
+        }));
+        assert!(accounting.lock().is_err());
+        let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
+        let result = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("a.txt"),
+            limits,
+            |_| panic!("poisoned accounting must fail before hashing"),
+            |_| panic!("poisoned accounting must fail before persistence"),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("accounting mutex was poisoned")
+        );
+        // No per-path lock leaked while failing closed.
+        assert!(table.is_empty_for_test());
     }
 
     #[test]
@@ -668,14 +1123,16 @@ mod tests {
             let accounting = Mutex::new(before);
 
             std::fs::write(&source, b"data").unwrap();
-            let (digest, replaced) = hash_and_record(&accounting, relative, limits, |limit| {
-                hash_file_bounded(&source, limit)
-            })
-            .unwrap();
-            assert_eq!(replaced, previous);
-            std::fs::write(&source, changed).unwrap();
-
-            let result = persist_pin(&metadata, &source, relative, &accounting, digest, replaced);
+            let result = hash_and_persist(
+                &accounting,
+                relative,
+                limits,
+                |limit| hash_file_bounded(&source, limit),
+                |digest| {
+                    std::fs::write(&source, changed).unwrap();
+                    persist_checkpoint_blob(&metadata, &source, digest)
+                },
+            );
             assert!(
                 matches!(result, Err(EngineError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
             );
