@@ -28,7 +28,7 @@ use super::runtime::McpClient;
 use super::transport::McpLifecycle;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
-    reject_credential_reflection,
+    reject_credential_reflection, reject_credential_reflection_in_encoded,
 };
 
 /// Deterministic failure in the owned session close path, for tests only.
@@ -470,7 +470,7 @@ impl McpSession {
         sensitive_values: &[String],
     ) -> Result<(), McpError> {
         let encoded =
-            serde_json::to_vec(value).map_err(|error| McpError::Transport(error.to_string()))?;
+            serde_json::to_string(value).map_err(|error| McpError::Transport(error.to_string()))?;
         if encoded.len() > self.profile.spec.max_response_bytes {
             return Err(McpError::Transport(format!(
                 "MCP server `{}` {label} exceeded {} bytes",
@@ -478,7 +478,7 @@ impl McpSession {
                 self.profile.spec.max_response_bytes
             )));
         }
-        reject_credential_reflection(value, sensitive_values)
+        reject_credential_reflection_in_encoded(&encoded, sensitive_values)
     }
 
     async fn start_tool_call(
@@ -1640,9 +1640,27 @@ mod tests {
             #[cfg(feature = "test-probe")]
             force_session_bound_task_handles_for_test: false,
         };
-        assert!(matches!(
-            session.check_tool_response(&json!({"value":"123456789"}), "tool result", &[]),
-            Err(McpError::Transport(message)) if message.contains("exceeded 8 bytes")
-        ));
+        session
+            .check_tool_response(&json!("123456"), "tool result", &[])
+            .expect("exactly eight encoded bytes fit the configured limit");
+        let unicode = json!("雪雪");
+        assert_eq!(serde_json::to_vec(&unicode).unwrap().len(), 8);
+        session
+            .check_tool_response(&unicode, "tool result", &[])
+            .expect("UTF-8 response bytes are counted against the configured limit");
+        let reflected = session
+            .check_tool_response(&json!("secret"), "tool result", &["secret".into()])
+            .expect_err("a response must not reflect credential material");
+        assert!(
+            reflected
+                .to_string()
+                .contains("reflected credential material")
+        );
+        assert!(!reflected.to_string().contains("secret"));
+        let oversized = session
+            .check_tool_response(&json!("123456789"), "tool result", &["123456789".into()])
+            .expect_err("the response size check must precede reflection scanning");
+        assert!(oversized.to_string().contains("exceeded 8 bytes"));
+        assert!(!oversized.to_string().contains("123456789"));
     }
 }

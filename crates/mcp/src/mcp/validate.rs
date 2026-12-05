@@ -127,12 +127,20 @@ pub(crate) fn reject_credential_reflection<T: Serialize + ?Sized>(
     }
     let encoded =
         serde_json::to_string(value).map_err(|error| McpError::Transport(error.to_string()))?;
-    if contains_sensitive_value(&encoded, sensitive_values) {
-        return Err(McpError::Transport(
+    reject_credential_reflection_in_encoded(&encoded, sensitive_values)
+}
+
+pub(crate) fn reject_credential_reflection_in_encoded(
+    encoded: &str,
+    sensitive_values: &[String],
+) -> Result<(), McpError> {
+    if contains_sensitive_value(encoded, sensitive_values) {
+        Err(McpError::Transport(
             "MCP server reflected credential material in a response".into(),
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn contains_sensitive_value(text: &str, sensitive_values: &[String]) -> bool {
