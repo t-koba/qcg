@@ -981,15 +981,22 @@ mod tests {
     use serde_json::json;
 
     fn stdio_task_profile() -> McpProfile {
-        stdio_task_profile_with_trace_context(false)
+        stdio_task_profile_with_trace_context(false, McpLifecycle::Initialize)
     }
 
-    fn stdio_task_profile_with_trace_context(propagate_trace_context: bool) -> McpProfile {
+    fn stdio_task_profile_with_trace_context(
+        propagate_trace_context: bool,
+        lifecycle: McpLifecycle,
+    ) -> McpProfile {
+        let lifecycle = match lifecycle {
+            McpLifecycle::Initialize => "initialize",
+            McpLifecycle::Discover => "discover",
+        };
         McpProfile {
             spec: Arc::new(
                 serde_json::from_value(json!({
                     "id": "stdio-task",
-                    "lifecycle": "initialize",
+                    "lifecycle": lifecycle,
                     "transport": "stdio",
                     "command": ["test-stdio"],
                     "timeout_seconds": 2,
@@ -1056,6 +1063,13 @@ mod tests {
                         "protocolVersion": request["params"]["protocolVersion"],
                         "capabilities": {"extensions": {(rmcp::model::TASKS_EXTENSION_ID): {}}},
                         "serverInfo": {"name": "test-stdio", "version": "1"}
+                    }),
+                    "server/discover" => json!({
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {"extensions": {(rmcp::model::TASKS_EXTENSION_ID): {}}},
+                        "ttlMs": 0,
+                        "cacheScope": "private"
                     }),
                     "notifications/initialized" => continue,
                     "tools/call" => json!(CreateTaskResult::new(task.clone())),
@@ -1128,92 +1142,99 @@ mod tests {
     async fn traceparent_is_opt_in_for_tool_calls_and_task_continuations() {
         const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
 
-        for enabled in [false, true] {
-            let profile = stdio_task_profile_with_trace_context(enabled);
-            let (session, peer) = connect_task_stdio(profile, false).await;
-            let tool_args = json!({
-                "prompt": "not-trace-metadata",
-                "authorization": "test-credential-value",
-            });
-            let McpCallOutcome::TaskStarted(handle) = session
-                .call_tool_with_input(
-                    "task",
-                    tool_args,
-                    McpCallInput {
-                        traceparent: Some(TRACEPARENT.to_owned()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("expected a task handle");
-            };
-            let McpCallOutcome::InputRequired(required) = session
-                .call_tool_with_input(
-                    "task",
-                    json!({}),
-                    McpCallInput {
-                        task: Some(&handle),
-                        traceparent: Some(TRACEPARENT.to_owned()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("expected task input");
-            };
-            let responses = BTreeMap::from([(
-                "approval".into(),
-                json!({"action": "accept", "content": {"approved": true}}),
-            )]);
-            assert!(matches!(
-                session
+        for (lifecycle, first_method) in [
+            (McpLifecycle::Initialize, "initialize"),
+            (McpLifecycle::Discover, "server/discover"),
+        ] {
+            for enabled in [false, true] {
+                let profile = stdio_task_profile_with_trace_context(enabled, lifecycle);
+                let (session, peer) = connect_task_stdio(profile, false).await;
+                let tool_args = json!({
+                    "prompt": "not-trace-metadata",
+                    "authorization": "test-credential-value",
+                });
+                let McpCallOutcome::TaskStarted(handle) = session
                     .call_tool_with_input(
                         "task",
-                        json!({}),
+                        tool_args,
                         McpCallInput {
-                            input_responses: Some(responses),
-                            task: Some(&handle),
-                            task_input_requests: Some(&required.input_requests),
                             traceparent: Some(TRACEPARENT.to_owned()),
                             ..Default::default()
                         },
                     )
                     .await
-                    .unwrap(),
-                McpCallOutcome::Complete(_)
-            ));
-            session.close().await.unwrap();
+                    .unwrap()
+                else {
+                    panic!("expected a task handle");
+                };
+                let McpCallOutcome::InputRequired(required) = session
+                    .call_tool_with_input(
+                        "task",
+                        json!({}),
+                        McpCallInput {
+                            task: Some(&handle),
+                            traceparent: Some(TRACEPARENT.to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected task input");
+                };
+                let responses = BTreeMap::from([(
+                    "approval".into(),
+                    json!({"action": "accept", "content": {"approved": true}}),
+                )]);
+                assert!(matches!(
+                    session
+                        .call_tool_with_input(
+                            "task",
+                            json!({}),
+                            McpCallInput {
+                                input_responses: Some(responses),
+                                task: Some(&handle),
+                                task_input_requests: Some(&required.input_requests),
+                                traceparent: Some(TRACEPARENT.to_owned()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    McpCallOutcome::Complete(_)
+                ));
+                session.close().await.unwrap();
 
-            let (methods, metadata) = peer.await.unwrap();
-            assert_eq!(
-                methods,
-                [
-                    "initialize",
-                    "tools/call",
-                    "tasks/get",
-                    "tasks/get",
-                    "tasks/update",
-                    "tasks/get",
-                ]
-            );
-            assert!(
-                metadata[0].get("traceparent").is_none(),
-                "handshake has no run context"
-            );
-            for meta in metadata.iter().skip(1) {
-                if enabled {
-                    assert_eq!(meta["traceparent"], TRACEPARENT);
-                    assert!(meta.get("tracestate").is_none());
-                    assert!(meta.get("baggage").is_none());
-                    assert!(meta.get("arguments").is_none());
-                    assert!(meta.get("inputResponses").is_none());
-                    assert!(!meta.to_string().contains("not-trace-metadata"));
-                    assert!(!meta.to_string().contains("test-credential-value"));
-                } else {
-                    assert!(meta.get("traceparent").is_none());
+                let (methods, metadata) = peer.await.unwrap();
+                assert_eq!(methods[0], first_method);
+                assert_eq!(
+                    &methods[1..],
+                    [
+                        "tools/call",
+                        "tasks/get",
+                        "tasks/get",
+                        "tasks/update",
+                        "tasks/get"
+                    ]
+                );
+                assert!(
+                    metadata[0].get("traceparent").is_none(),
+                    "lifecycle request has no run context"
+                );
+                for meta in metadata.iter().skip(1) {
+                    if enabled {
+                        assert_eq!(meta["traceparent"], TRACEPARENT);
+                        assert!(meta.get("tracestate").is_none());
+                        assert!(meta.get("baggage").is_none());
+                        assert!(meta.get("arguments").is_none());
+                        assert!(meta.get("inputResponses").is_none());
+                        assert!(!meta.to_string().contains("not-trace-metadata"));
+                        assert!(!meta.to_string().contains("test-credential-value"));
+                    } else {
+                        assert!(meta.get("traceparent").is_none());
+                        assert!(meta.get("tracestate").is_none());
+                        assert!(meta.get("baggage").is_none());
+                    }
                 }
             }
         }
