@@ -76,6 +76,19 @@ impl HttpStreamAccumulator {
         }
     }
 
+    /// A validated snapshot, not a sum of the provider's cumulative updates.
+    pub(crate) fn reported_usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::Chat(accumulator) if !accumulator.usage_invalid => accumulator.usage.clone(),
+            Self::Anthropic(accumulator) if !accumulator.usage_invalid => Some(TokenUsage {
+                output: accumulator.output_tokens?,
+                ..accumulator.input_usage.clone()?
+            }),
+            // Responses supplies usage only in the terminal response.
+            _ => None,
+        }
+    }
+
     pub(crate) fn finish(self) -> Result<ChatResponse, LlmError> {
         match self {
             Self::Chat(accumulator) => accumulator.finish(),

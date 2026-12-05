@@ -521,6 +521,7 @@ mod tests {
             event.data,
             RunEventData::LlmRouteFailed(LlmRouteFailedEventData {
                 kind: LlmRouteFailureKind::HttpStatus(503),
+                tokens: None,
                 ..
             })
         ));

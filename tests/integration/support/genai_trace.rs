@@ -14,6 +14,7 @@ pub fn records() -> Vec<Value> {
         "t": "llm_route_failed", "provider": "primary-alias", "model": "v1", "attempt": 1,
         "kind": {"http_status": 503}, "fallback_taken": true,
         "retry_decisions": [retry(json!({"http_status": 503}), "sent", "next_route", 1)],
+        "tokens": {"input": 11, "output": 0},
         "inference": {"operation": "chat", "started_at": "2026-01-01T00:00:00.1Z", "duration_ns": 123}
     });
     let success = json!({
@@ -28,6 +29,7 @@ pub fn records() -> Vec<Value> {
     let mut legacy = success.clone();
     legacy.as_object_mut().unwrap().remove("inference");
     let mut untimed = primary_failure.clone();
+    untimed.as_object_mut().unwrap().remove("tokens");
     untimed["inference"]
         .as_object_mut()
         .unwrap()
@@ -128,8 +130,8 @@ pub fn assert_trace(payload: &Value, records: &[Value]) {
             );
             if failed {
                 assert_eq!(attr("error.type").unwrap()["stringValue"], "503");
-                assert!(attr("gen_ai.usage.input_tokens").is_none());
-                assert!(attr("gen_ai.usage.output_tokens").is_none());
+                assert_eq!(attr("gen_ai.usage.input_tokens").unwrap()["intValue"], "11");
+                assert_eq!(attr("gen_ai.usage.output_tokens").unwrap()["intValue"], "0");
             } else {
                 assert!(attr("error.type").is_none());
                 assert_eq!(

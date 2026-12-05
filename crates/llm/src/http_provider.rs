@@ -801,76 +801,90 @@ impl HttpProvider {
         // assumption: the loop drains the gate after every ingest, and no
         // single ingest can block waiting for that drain.
         let (gate_tx, mut gate_rx) = mpsc::channel::<ChatStreamEvent>(64);
-        let response = loop {
-            let Some(event) = stream.next().await else {
-                break accumulator.finish()?;
-            };
-            let event = event.map_err(|error| {
-                if let sse_stream::Error::Body(error) = error
-                    && let Ok(error) = error.downcast::<SseBodyError>()
-                {
-                    return match *error {
-                        SseBodyError::Http(error) => llm_response_error(error),
-                        SseBodyError::LimitExceeded => LlmError::invalid_response(format!(
-                            "{} provider stream exceeded response_body_limit_bytes ({})",
-                            self.spec.id, self.response_body_limit_bytes
-                        )),
-                    };
-                }
-                LlmError::invalid_response(self.message("returned invalid SSE"))
-            })?;
-            let Some(data) = event.data else {
-                continue;
-            };
-            if data.trim() == "[DONE]" {
-                break accumulator.finish()?;
-            }
-            let value = self
-                .screened_json(&data, credential.as_deref(), "stream")?
-                .map_err(|_| {
-                    LlmError::invalid_response(
-                        self.message("returned invalid JSON in its SSE stream"),
-                    )
+        // Keep validated usage available when the accumulator cannot build a
+        // completion; an invalid usage update clears the snapshot.
+        let mut usage = None;
+        async {
+            let response = loop {
+                let Some(event) = stream.next().await else {
+                    break accumulator.finish()?;
+                };
+                let event = event.map_err(|error| {
+                    if let sse_stream::Error::Body(error) = error
+                        && let Ok(error) = error.downcast::<SseBodyError>()
+                    {
+                        return match *error {
+                            SseBodyError::Http(error) => llm_response_error(error),
+                            SseBodyError::LimitExceeded => LlmError::invalid_response(format!(
+                                "{} provider stream exceeded response_body_limit_bytes ({})",
+                                self.spec.id, self.response_body_limit_bytes
+                            )),
+                        };
+                    }
+                    LlmError::invalid_response(self.message("returned invalid SSE"))
                 })?;
-            if value
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| {
-                    kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
-                })
-            {
-                return Err(LlmError::new(self.message("stream reported an error")));
-            }
-            if let Some(response) = accumulator.ingest(value, &gate_tx).await? {
+                let Some(data) = event.data else {
+                    continue;
+                };
+                if data.trim() == "[DONE]" {
+                    break accumulator.finish()?;
+                }
+                let value = self
+                    .screened_json(&data, credential.as_deref(), "stream")?
+                    .map_err(|_| {
+                        LlmError::invalid_response(
+                            self.message("returned invalid JSON in its SSE stream"),
+                        )
+                    })?;
+                if value
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
+                    })
+                {
+                    return Err(LlmError::new(self.message("stream reported an error")));
+                }
+                let ingested = accumulator.ingest(value, &gate_tx).await;
+                usage = match &ingested {
+                    Ok(Some(response)) => Some(response.usage.clone()),
+                    _ => accumulator.reported_usage(),
+                };
+                let completed = ingested?;
                 self.forward_gated_text(&mut gate_rx, &mut credential_gate, &events)
                     .await?;
-                break response;
+                if let Some(response) = completed {
+                    break response;
+                }
+            };
+            let response = if self.spec.api == ApiFlavor::AnthropicMessages {
+                crate::anthropic::seal_response(req, response)?
+            } else {
+                response
+            };
+            if credential.as_deref().is_some_and(|key| {
+                !key.is_empty()
+                    && json_contains_credential(
+                        &serde_json::to_value(&response).unwrap_or(Value::Null),
+                        key,
+                        0,
+                    )
+            }) {
+                return Err(LlmError::new(
+                    self.message("stream contained its configured credential"),
+                ));
             }
-            self.forward_gated_text(&mut gate_rx, &mut credential_gate, &events)
-                .await?;
-        };
-        let response = if self.spec.api == ApiFlavor::AnthropicMessages {
-            crate::anthropic::seal_response(req, response)?
-        } else {
-            response
-        };
-        if credential.as_deref().is_some_and(|key| {
-            !key.is_empty()
-                && json_contains_credential(
-                    &serde_json::to_value(&response).unwrap_or(Value::Null),
-                    key,
-                    0,
-                )
-        }) {
-            return Err(LlmError::new(
-                self.message("stream contained its configured credential"),
-            ));
+            self.flush_gate_tail(&mut credential_gate, &events).await?;
+            events
+                .send(ChatStreamEvent::Completed { response })
+                .await
+                .map_err(|_| LlmError::new("LLM stream receiver closed"))
         }
-        self.flush_gate_tail(&mut credential_gate, &events).await?;
-        events
-            .send(ChatStreamEvent::Completed { response })
-            .await
-            .map_err(|_| LlmError::new("LLM stream receiver closed"))
+        .await
+        .map_err(|mut error| {
+            error.stream_usage = usage.map(Box::new);
+            error
+        })
     }
 
     /// Forwards ingest-emitted deltas through the credential gate, releasing
@@ -1275,6 +1289,49 @@ mod loopback_stream_tests {
         let result = result.expect("raw stream must return without waiting for EOF");
         let (published, completed) = collect_text(&mut receiver);
         (result, published, completed)
+    }
+
+    #[tokio::test]
+    async fn failed_sse_reports_only_valid_provider_usage() {
+        let invalid = json!({"prompt_tokens": -1, "completion_tokens": 1});
+        for (updates, expected) in [
+            (
+                vec![json!({"prompt_tokens": 17, "completion_tokens": 5})],
+                Some((17, 5)),
+            ),
+            (
+                vec![json!({"prompt_tokens": 0, "completion_tokens": 0})],
+                Some((0, 0)),
+            ),
+            (vec![invalid.clone()], None),
+            (
+                vec![
+                    json!({"prompt_tokens": 17, "completion_tokens": 5}),
+                    invalid,
+                ],
+                None,
+            ),
+            (
+                vec![json!({"prompt_tokens": 1, "completion_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 2}})],
+                None,
+            ),
+            (Vec::new(), None),
+        ] {
+            let mut chunks = updates
+                .into_iter()
+                .map(|usage| format!("data: {}\n\n", json!({"usage": usage})))
+                .collect::<Vec<_>>();
+            chunks.push("data: {\"type\":\"error\",\"message\":\"private-body\"}\n\n".into());
+            let (result, _, completed) = run_raw_stream(chunks, 4096).await;
+            let error = result.unwrap_err();
+            assert!(error.message.ends_with("stream reported an error"));
+            assert_eq!(
+                error.stream_usage.map(|usage| (usage.input, usage.output)),
+                expected
+            );
+            assert!(!completed);
+        }
     }
 
     async fn assert_raw_stream_limit(body_parts: Vec<String>, limit: usize) {

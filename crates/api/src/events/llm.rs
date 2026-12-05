@@ -241,6 +241,9 @@ pub struct LlmRouteFailedEventData {
     /// Absent on historical records and when dispatch was not established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<LlmInferenceEventData>,
+    /// Known provider token usage from failed streaming attempts on this route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TokenUsageEventData>,
     pub attempt: usize,
     pub kind: LlmRouteFailureKind,
     #[serde(default)]

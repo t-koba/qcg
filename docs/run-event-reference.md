@@ -190,7 +190,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `agent_handoff` | `agent`, `tool_call_id` |
 | `context_compacted` | none |
 | `llm_validation_failed` | `attempt`, `message` |
-| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference` |
+| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference`, `tokens` |
 | `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire` |

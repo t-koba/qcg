@@ -11,6 +11,7 @@ struct TransportProvider {
     policy: RetryPolicy,
     capabilities: Capabilities,
     emit: bool,
+    stream_usage: Vec<Option<TokenUsage>>,
     backoff: Duration,
     failed: Notify,
 }
@@ -22,6 +23,7 @@ impl TransportProvider {
             failures,
             calls: AtomicUsize::new(0),
             emit: false,
+            stream_usage: Vec::new(),
             capabilities: Capabilities {
                 seed: true,
                 streaming: true,
@@ -100,7 +102,17 @@ impl LlmProvider for TransportProvider {
             .await
             .unwrap();
         }
-        self.fail()
+        let attempt = self.calls.load(Ordering::SeqCst);
+        self.fail().map_err(|mut error| {
+            if let Some(usage) = self.stream_usage.get(attempt) {
+                error.facts = TransportFacts {
+                    phase: TransportPhase::Response,
+                    dispatch: RequestDispatch::Sent,
+                };
+                error.stream_usage = usage.clone().map(Box::new);
+            }
+            error
+        })
     }
     async fn decide(&self, req: llm::DecisionRequest) -> Result<llm::DecisionResponse, LlmError> {
         self.fail()?;
@@ -250,9 +262,75 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 }
 
 #[tokio::test]
+async fn failed_stream_route_aggregates_known_usage_without_settling_budget() {
+    for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
+        let mut primary = TransportProvider::new("primary", 3, "retry");
+        primary.policy = serde_json::from_value(json!({"rules": [{
+            "kind": "network", "phase": "response", "dispatch": "sent",
+            "action": "retry", "on_exhausted": "next_route"
+        }]}))
+        .unwrap();
+        primary.stream_usage = vec![
+            Some(TokenUsage {
+                input,
+                cached_input: 2,
+                ..Default::default()
+            }),
+            Some(TokenUsage {
+                input: 7,
+                cached_input: 3,
+                ..Default::default()
+            }),
+            None,
+        ];
+        let primary = Arc::new(primary);
+        let fallback = Arc::new(TransportProvider::new("fallback", 1, "fail_fast"));
+        let dir = test_dir("failed-stream-usage");
+        let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+        let secrets = SecretStore::default();
+        let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
+        let mut request = test_request();
+        request.provider = "primary".into();
+        request.stream = true;
+        assert!(
+            gateway
+                .complete(
+                    &test_node(),
+                    request,
+                    &test_routes(&[("primary", "test"), ("fallback", "safe")]),
+                    |_| json!({}),
+                )
+                .await
+                .is_err()
+        );
+
+        let failures = route_failure_events(&dir);
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0]["retry_decisions"].as_array().unwrap().len(), 3);
+        let event = api::RunEvent::from_flat(&failures[0]).unwrap();
+        let api::RunEventData::LlmRouteFailed(data) = event.data else {
+            panic!("route failure expected")
+        };
+        assert!(data.inference.is_some());
+        assert_eq!(
+            data.tokens.map(|t| (t.input, t.output, t.cached_input)),
+            expected.map(|n| (n, 0, 5))
+        );
+        assert!(failures[1].get("tokens").is_none());
+        assert_eq!(journal.state().budget.tokens_input, 0);
+        assert_eq!(journal.state().budget.tokens_output, 0);
+    }
+}
+
+#[tokio::test]
 async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
     let mut first = TransportProvider::new("primary", 10, "next_route");
     first.emit = true;
+    first.stream_usage = vec![Some(TokenUsage {
+        input: 17,
+        ..Default::default()
+    })];
     let primary = Arc::new(first);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
     let dir = test_dir("stream-policy-guard");
@@ -282,6 +360,7 @@ async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
     let failures = route_failure_events(&dir);
     assert_eq!(failures[0]["fallback_taken"], false);
     assert_eq!(failures[0]["retry_decisions"][0]["guard"], "stream_emitted");
+    assert_eq!(failures[0]["tokens"]["input"], 17);
 }
 
 #[tokio::test]

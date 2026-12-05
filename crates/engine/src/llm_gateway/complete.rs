@@ -686,17 +686,20 @@ impl<'a> LlmGateway<'a> {
                     ));
                     break;
                 }
-                Err(error) => {
+                Err(mut error) => {
                     let canceled = error.kind == LlmErrorKind::Canceled;
+                    let usage = error
+                        .stream_usage
+                        .take()
+                        .filter(|usage| request.stream && usage.ordinary_input().is_ok());
                     let unknown_search = error.unresolved_hosted_search
                         || (acc.rejection.is_some() && request.provider_web_search.is_some());
-                    let inference = inference
-                        .filter(|_| acc.provider_event_seen || trace.proves_dispatch(&error));
-                    let error = trace.finish_error(
-                        self.provider.as_ref(),
-                        acc.rejection.unwrap_or(error),
-                        request.stream,
-                    );
+                    let inference = inference.filter(|_| {
+                        acc.provider_event_seen || usage.is_some() || trace.proves_dispatch(&error)
+                    });
+                    let mut error = acc.rejection.unwrap_or(error);
+                    error.stream_usage = usage;
+                    let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
                     self.record_route_failure(
                         node,
                         routes,
@@ -907,6 +910,9 @@ impl<'a> LlmGateway<'a> {
         if let Some(inference) = inference {
             event["inference"] = json!(inference);
         }
+        if let Some(tokens) = &error.stream_usage {
+            event["tokens"] = json!(tokens);
+        }
         if unknown_search {
             event["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
@@ -991,6 +997,7 @@ impl<'a> LlmGateway<'a> {
                                 ),
                                 kind: LlmErrorKind::PartialStream,
                                 facts: error.facts,
+                                stream_usage: error.stream_usage,
                                 unresolved_hosted_search: error.unresolved_hosted_search,
                                 ..Default::default()
                             });

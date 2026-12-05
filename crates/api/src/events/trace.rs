@@ -42,11 +42,7 @@ impl<'a> LlmRouteSpan<'a> {
             "llm_route_failed" => Some(LlmErrorKind::deserialize(event.get("kind")?).ok()?),
             _ => return None,
         };
-        let tokens = if failure.is_none() {
-            &event["tokens"]
-        } else {
-            &Value::Null
-        };
+        let tokens = &event["tokens"];
         let inference = event.get("inference")?;
         Some(Self {
             provider: event.get("provider")?.as_str()?,
@@ -76,7 +72,7 @@ impl<'a> LlmRouteSpan<'a> {
                 &failure.provider,
                 &failure.model,
                 failure.inference.as_ref()?,
-                None,
+                failure.tokens.as_ref(),
                 Some(failure.kind),
             ),
             _ => return None,

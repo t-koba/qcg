@@ -43,9 +43,9 @@ fn counts(metrics: &Metrics) -> (u64, i64) {
 fn maps_timed_durations_and_known_usage_to_genai_instruments() {
     let mut metrics = Metrics::new(time(FIRST), 32);
     let mut events = genai_trace::records();
-    events[0]["tokens"]["input"] = json!(999); // Failure must not supply usage.
     let mut timeout = events[0].clone();
     timeout["kind"] = json!("timed_out");
+    timeout.as_object_mut().unwrap().remove("tokens");
     events.push(timeout);
     events[1]["tokens"]["output"] = json!(7);
     let invalid_timestamps = [
@@ -118,7 +118,14 @@ fn maps_timed_durations_and_known_usage_to_genai_instruments() {
         assert_eq!(metric["sum"]["aggregationTemporality"], 2);
         assert_eq!(metric["sum"]["isMonotonic"], true);
         let points = metric["sum"]["dataPoints"].as_array().unwrap();
-        assert_eq!(points.len(), if name == "input_tokens" { 2 } else { 1 });
+        let primary = points
+            .iter()
+            .find(|p| attr(p, "gen_ai.provider.name") == Some("primary-alias"));
+        assert_eq!(
+            primary.map(|p| &p["asInt"]),
+            (name == "input_tokens").then_some(&json!("11"))
+        );
+        assert_eq!(points.len(), if name == "input_tokens" { 3 } else { 1 });
         let fallback = points
             .iter()
             .find(|point| attr(point, "gen_ai.provider.name") == Some("fallback-alias"))
@@ -137,6 +144,7 @@ fn maps_timed_durations_and_known_usage_to_genai_instruments() {
 #[test]
 fn histogram_uses_exact_inclusive_seconds_bounds() {
     let mut event = genai_trace::records().remove(0);
+    event.as_object_mut().unwrap().remove("tokens");
     let mut metrics = Metrics::new(time(FIRST), 1);
     for ms in [
         10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000, 61_000_u64,
@@ -542,7 +550,7 @@ async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_reco
     writer.event("llm_call", route(2)).unwrap(); // Durable stream.
     assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "3 4\n");
     metrics.read_store(&service, &lease).await.unwrap();
-    assert_eq!(counts(&metrics), (2, 1));
+    assert_eq!(counts(&metrics), (2, 12));
     assert!(!store.marker(id).exists());
     assert!(metrics.cursors.contains_key(id));
 
@@ -571,7 +579,7 @@ async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_reco
         .unwrap();
     assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "6 7\n");
     metrics.read_store(&service, &lease).await.unwrap();
-    assert_eq!(counts(&metrics), (3, 2));
+    assert_eq!(counts(&metrics), (3, 13));
     assert!(metrics.cursors.is_empty());
 }
 

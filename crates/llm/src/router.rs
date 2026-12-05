@@ -583,6 +583,9 @@ struct RetryState<'a> {
     max_attempts: usize,
     stream: bool,
     decisions: Vec<model::RetryDecision>,
+    // Constant space, independent of the retry allowance. Overflow leaves
+    // the aggregate unknown; later attempts cannot make it representable.
+    stream_usage: Result<Option<Box<crate::TokenUsage>>, ()>,
 }
 
 impl<'a> RetryState<'a> {
@@ -598,6 +601,7 @@ impl<'a> RetryState<'a> {
             max_attempts,
             stream,
             decisions: Vec::new(),
+            stream_usage: Ok(None),
         }
     }
 
@@ -626,8 +630,28 @@ impl<'a> RetryState<'a> {
             .filter(|decision| decision.retry_after_applied)
             .and_then(|decision| decision.retry_after_secs);
         self.decisions.append(&mut error.decisions);
+        if self.stream
+            && let Some(usage) = error
+                .stream_usage
+                .take()
+                .filter(|usage| usage.ordinary_input().is_ok())
+            && let Ok(total) = &mut self.stream_usage
+        {
+            match total {
+                None => *total = Some(usage),
+                Some(total) => match total.checked_add(&usage) {
+                    Ok(sum) => **total = sum,
+                    Err(_) => self.stream_usage = Err(()),
+                },
+            }
+        }
         if action != RetryAction::Retry {
             error.decisions = std::mem::take(&mut self.decisions);
+            if self.stream {
+                error.stream_usage = std::mem::replace(&mut self.stream_usage, Ok(None))
+                    .ok()
+                    .flatten();
+            }
             return Err(error);
         }
         let delay = retry_delay(

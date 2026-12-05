@@ -2399,6 +2399,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "tokens": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsageEventData"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Known provider token usage from failed streaming attempts on this route."
+          },
           "web_search": {
             "anyOf": [
               {

@@ -302,6 +302,9 @@ pub struct LlmError {
     pub kind: LlmErrorKind,
     pub facts: model::TransportFacts,
     pub decisions: Vec<model::RetryDecision>,
+    /// Validated usage from a failed stream, summed on a terminal route error.
+    /// Observational only: missing usage is not evidence of zero usage.
+    pub stream_usage: Option<Box<TokenUsage>>,
     /// Sanitized provider `error.code` for this failure, when a bounded
     /// inspection of the error response observed one. Credential-free and
     /// inert unless a provider retry rule explicitly matches it.

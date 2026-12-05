@@ -795,6 +795,10 @@ type QcgModel77 = {
      */
     routes_total: number;
     /**
+     * Known provider token usage from failed streaming attempts on this route.
+     */
+    tokens?: QcgModel140 | null;
+    /**
      * Unresolved hosted-search liability after publication rejection without completion.
      * Numeric fields are null; no response text, search events, or citations are recorded.
      */
