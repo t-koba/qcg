@@ -90,7 +90,38 @@ async fn token_written_after_empty_preload_is_not_accepted_without_current_issue
 }
 
 #[tokio::test]
-async fn changed_issuer_clears_credentials_and_matching_issuer_keeps_them() {
+async fn credential_snapshot_changes_are_checked_against_current_issuer() {
+    let backing = InMemoryCredentialStore::new();
+    let store = AuthorizationSessionCredentialStore::with_initial_credentials(
+        ProfileCredentialStore::Memory(backing.clone()),
+        Some("https://auth.example.com".into()),
+        None,
+    );
+
+    // The preliminary read saw no token; a concurrent runtime now stores a
+    // token bound to another issuer before the next load can supply it.
+    assert!(store.load().await.unwrap().is_none());
+    backing
+        .save(stored_credentials(Some("https://old-auth.example.com")))
+        .await
+        .unwrap();
+    assert!(store.load().await.unwrap().is_none());
+    assert_eq!(
+        backing.load().await.unwrap().unwrap().issuer.as_deref(),
+        Some("https://old-auth.example.com")
+    );
+
+    // A matching token saved after the same empty snapshot remains usable.
+    let current = stored_credentials(Some("https://auth.example.com"));
+    backing.save(current).await.unwrap();
+    assert_eq!(
+        store.load().await.unwrap().unwrap().issuer.as_deref(),
+        Some("https://auth.example.com")
+    );
+}
+
+#[tokio::test]
+async fn changed_issuer_credentials_are_not_loaded_and_matching_issuer_keeps_them() {
     let changed = InMemoryCredentialStore::new();
     changed
         .save(stored_credentials(Some("https://old-auth.example.com")))
@@ -105,7 +136,10 @@ async fn changed_issuer_clears_credentials_and_matching_issuer_keeps_them() {
     )
     .await;
     assert!(!manager.initialize_from_store().await.unwrap());
-    assert!(changed.load().await.unwrap().is_none());
+    assert_eq!(
+        changed.load().await.unwrap().unwrap().issuer.as_deref(),
+        Some("https://old-auth.example.com")
+    );
 
     let matching = InMemoryCredentialStore::new();
     matching
@@ -154,6 +188,13 @@ async fn profile_store_refuses_to_store_unbound_credentials_without_erasing_boun
 
 #[tokio::test]
 async fn missing_current_issuer_never_accepts_a_persisted_bound_token() {
+    let issuerless = AuthorizationSessionCredentialStore::with_initial_credentials(
+        ProfileCredentialStore::Memory(InMemoryCredentialStore::new()),
+        None,
+        Some(stored_credentials(None)),
+    );
+    assert!(issuerless.load().await.unwrap().is_none());
+
     let backing = InMemoryCredentialStore::new();
     backing
         .save(stored_credentials(Some("https://old-auth.example.com")))

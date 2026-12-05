@@ -287,12 +287,15 @@ impl CredentialStore for AuthorizationSessionCredentialStore {
             Some(credentials) => credentials,
             None => self.persistent.load().await?,
         };
-        if self.issuer.is_none()
-            && credentials
-                .as_ref()
-                .is_some_and(|credentials| credentials.token_response.is_some())
-        {
-            // An unknown current issuer cannot validate a previously persisted token.
+        if credentials.as_ref().is_some_and(|credentials| {
+            credentials.token_response.is_some()
+                && !matches!(
+                    (self.issuer.as_deref(), credentials.issuer.as_deref()),
+                    (Some(current), Some(saved)) if current == saved
+                )
+        }) {
+            // Do not let the SDK clear a mismatched snapshot; the store may already
+            // contain a newer token saved by another runtime.
             return Ok(None);
         }
         Ok(credentials)
