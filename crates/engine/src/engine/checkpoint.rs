@@ -150,6 +150,24 @@ impl CheckpointAccounting {
         Ok(active)
     }
 
+    /// Preflight one projected path and return its remaining aggregate allowance.
+    pub(crate) fn remaining_total_bytes(
+        &self,
+        path: &camino::Utf8Path,
+        limits: OutputLimits,
+    ) -> Result<Option<u64>, EngineError> {
+        let previous = self.checked_path_count(path, limits)?;
+        limits
+            .total_bytes
+            .map(|limit| {
+                let used = self.total_without_previous(previous, Some(limit))?;
+                limit
+                    .checked_sub(used)
+                    .ok_or_else(|| total_limit_error(limit))
+            })
+            .transpose()
+    }
+
     pub(crate) fn record(
         &mut self,
         path: &camino::Utf8Path,
@@ -578,13 +596,6 @@ pub(crate) fn is_symlink_no_follow(path: &camino::Utf8Path) -> Result<bool, std:
     }
 }
 
-pub(crate) fn hash_file(
-    path: &camino::Utf8Path,
-    file_limit: Option<u64>,
-) -> io::Result<FileDigest> {
-    hash_file_bounded(path, file_limit)?.ok_or_else(|| file_limit_error(file_limit))
-}
-
 fn file_limit_error(limit: Option<u64>) -> io::Error {
     match limit {
         Some(limit) => io::Error::other(format!("output file exceeds {limit} bytes")),
@@ -592,7 +603,7 @@ fn file_limit_error(limit: Option<u64>) -> io::Error {
     }
 }
 
-fn hash_file_bounded(
+pub(crate) fn hash_file_bounded(
     path: &camino::Utf8Path,
     limit: Option<u64>,
 ) -> io::Result<Option<FileDigest>> {
@@ -1561,7 +1572,7 @@ mod tests {
         std::fs::create_dir_all(&blobs).unwrap();
         let source = workspace.join("output.txt");
         std::fs::write(&source, b"data").unwrap();
-        let expected = hash_file(&source, None).unwrap();
+        let expected = hash_file_bounded(&source, None).unwrap().unwrap();
         let blob = blobs.join(&expected.sha256);
         let oversized = b"data with extra bytes";
         std::fs::write(&blob, oversized).unwrap();

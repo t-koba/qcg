@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::checkpoint::{CheckpointAccounting, hash_file, is_symlink_no_follow};
+use super::checkpoint::{CheckpointAccounting, hash_file_bounded, is_symlink_no_follow};
 use super::types::{EngineError, RunContext};
 
 #[derive(Debug)]
@@ -132,10 +132,11 @@ impl JournalReplay {
         // Per-digest in-memory cache for this resume: the same immutable
         // blob is hashed once even when many paths or revisions name it
         // (E06). The cache holds digests verified during this call only.
+        let blob_limit = per_blob_verification_limit(limits);
         let mut verified_digests: HashSet<String> = HashSet::new();
         for (path, digest) in &blobs {
             if !verified_digests.contains(digest) {
-                verify_pinned_blob(metadata, path, digest, limits.file_bytes)?;
+                verify_pinned_blob(metadata, path, digest, blob_limit)?;
                 verified_digests.insert(digest.clone());
             }
         }
@@ -162,7 +163,7 @@ impl JournalReplay {
                 // quarantined aside and resume is refused.
                 // Single-handle: no separate existence probe before the
                 // hash. The parent walk is the pre-check, the `O_NOFOLLOW`
-                // open inside `hash_file` is authoritative, and `NotFound`
+                // open inside `hash_file_bounded` is authoritative, and `NotFound`
                 // from that single open reads as absent-ok (E06).
                 let candidate = workspace.join(path);
                 reject_symlinked_workspace_path(workspace, &candidate).map_err(|error| {
@@ -170,8 +171,19 @@ impl JournalReplay {
                         "cannot safely resume: output `{path}` is not a directly rooted regular file: {error}"
                     ))
                 })?;
-                let digest = match hash_file(&candidate, limits.file_bytes) {
-                    Ok(digest) => digest,
+                let digest = match hash_file_bounded(&candidate, blob_limit) {
+                    Ok(Some(digest)) => digest,
+                    Ok(None) => {
+                        let bound = match blob_limit {
+                            Some(limit) => format!(
+                                "exceeds its historical per-blob verification bound of {limit} bytes"
+                            ),
+                            None => "has an unrepresentable byte count".to_owned(),
+                        };
+                        return Err(EngineError::Failed(format!(
+                            "cannot safely resume: output `{path}` {bound}"
+                        )));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => {
                         return Err(EngineError::Failed(format!(
@@ -223,21 +235,47 @@ impl JournalReplay {
                     }
                 }
             }
-            let digest = hash_file(&candidate, limits.file_bytes).map_err(|error| {
-                // Mirror the blob-side distinction (E06): a missing
-                // workspace projection and an unreadable one direct the
-                // operator differently, so they must not collapse into
-                // one "unavailable" message.
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    EngineError::Failed(format!(
-                        "cannot safely resume: output `{path}` is missing: {error}"
-                    ))
-                } else {
-                    EngineError::Failed(format!(
-                        "cannot safely resume: output `{path}` is unreadable: {error}"
-                    ))
-                }
+            let mut accounting_guard = accounting.lock().map_err(|error| {
+                EngineError::Failed(format!(
+                    "cannot safely resume: checkpoint accounting lock for `{path}` was poisoned: {error}"
+                ))
             })?;
+            let remaining = accounting_guard.remaining_total_bytes(path, limits)?;
+            let aggregate_bound = match (limits.file_bytes, remaining) {
+                (None, Some(remaining)) => Some(remaining),
+                (Some(file_limit), Some(remaining)) if remaining < file_limit => Some(remaining),
+                _ => None,
+            };
+            let hash_limit = aggregate_bound.or(limits.file_bytes);
+            let digest = match hash_file_bounded(&candidate, hash_limit) {
+                Ok(Some(digest)) => digest,
+                Ok(None) => {
+                    let bound = match aggregate_bound {
+                        Some(remaining) => format!(
+                            "exceeds the remaining aggregate output allowance of {remaining} bytes"
+                        ),
+                        None => match limits.file_bytes {
+                            Some(limit) => {
+                                format!("exceeds the per-file output limit of {limit} bytes")
+                            }
+                            None => "has an unrepresentable byte count".to_owned(),
+                        },
+                    };
+                    return Err(EngineError::Failed(format!(
+                        "cannot safely resume: output `{path}` {bound}"
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(EngineError::Failed(format!(
+                        "cannot safely resume: output `{path}` is missing: {error}"
+                    )));
+                }
+                Err(error) => {
+                    return Err(EngineError::Failed(format!(
+                        "cannot safely resume: output `{path}` is unreadable: {error}"
+                    )));
+                }
+            };
             match self.state.latest_file_pins.get(path.as_str()) {
                 // The workspace must project the latest pinned revision;
                 // matching an older revision is a rollback (rewind), not
@@ -245,6 +283,7 @@ impl JournalReplay {
                 // Rewound variant so operators can tell it apart (E06).
                 Some(expected) => {
                     if &digest.sha256 != expected {
+                        drop(accounting_guard);
                         quarantine_workspace_file(workspace, metadata, path, &candidate);
                         return Err(EngineError::Rewound(format!(
                             "cannot safely resume: output `{path}` does not match its latest pinned revision {expected} (got {}); quarantined",
@@ -260,12 +299,8 @@ impl JournalReplay {
                     )));
                 }
             }
-            let mut accounting = accounting.lock().map_err(|error| {
-                EngineError::Failed(format!(
-                    "cannot safely resume: checkpoint accounting lock for `{path}` was poisoned: {error}"
-                ))
-            })?;
-            accounting.record(path, digest.bytes, limits)?;
+            accounting_guard.record(path, digest.bytes, limits)?;
+            drop(accounting_guard);
             // Thread the verified digest to the caller so file-input
             // materialization reuses THOSE bytes without a second open.
             preverified.insert(path.to_string(), digest.sha256.clone());
@@ -382,6 +417,17 @@ fn reject_symlinked_workspace_path(
     Ok(())
 }
 
+// Historical revisions are bounded one blob at a time; only latest paths
+// consume the live aggregate allowance below.
+fn per_blob_verification_limit(limits: OutputLimits) -> Option<u64> {
+    match (limits.file_bytes, limits.total_bytes) {
+        (Some(file), Some(total)) => Some(file.min(total)),
+        (Some(file), None) => Some(file),
+        (None, Some(total)) => Some(total),
+        (None, None) => None,
+    }
+}
+
 /// Verifies a historical revision against its immutable checkpoint blob.
 /// Every current writer stores the blob with the pin, so a missing blob is
 /// corruption rather than a resumable state (E06).
@@ -410,20 +456,29 @@ fn verify_pinned_blob(
             "cannot safely resume: historical blob for `{path}` is not a directly rooted regular file: {error}"
         ))
     })?;
-    let digest = hash_file(&blob, file_limit).map_err(|error| {
-        // A permission (or other non-NotFound) failure is unreadable, not
-        // missing: conflating them would misdirect the operator toward
-        // restoring a blob that is present but inaccessible (E06).
-        if error.kind() == std::io::ErrorKind::NotFound {
-            EngineError::Failed(format!(
-                "cannot safely resume: historical blob for `{path}` is missing: {error}"
-            ))
-        } else {
-            EngineError::Failed(format!(
-                "cannot safely resume: historical blob for `{path}` is unreadable: {error}"
-            ))
-        }
-    })?;
+    let digest = hash_file_bounded(&blob, file_limit)
+        .map_err(|error| {
+            // A permission (or other non-NotFound) failure is unreadable, not
+            // missing: conflating them would misdirect the operator toward
+            // restoring a blob that is present but inaccessible (E06).
+            if error.kind() == std::io::ErrorKind::NotFound {
+                EngineError::Failed(format!(
+                    "cannot safely resume: historical blob for `{path}` is missing: {error}"
+                ))
+            } else {
+                EngineError::Failed(format!(
+                    "cannot safely resume: historical blob for `{path}` is unreadable: {error}"
+                ))
+            }
+        })?
+        .ok_or_else(|| match file_limit {
+            Some(limit) => EngineError::Failed(format!(
+                "cannot safely resume: historical blob for `{path}` exceeds its per-blob verification bound of {limit} bytes"
+            )),
+            None => EngineError::Failed(format!(
+                "cannot safely resume: historical blob for `{path}` has an unrepresentable byte count"
+            )),
+        })?;
     if digest.sha256 != sha256 {
         return Err(EngineError::Failed(format!(
             "cannot safely resume: historical blob for `{path}` was tampered (expected {sha256}, got {})",
@@ -548,21 +603,156 @@ mod tests {
         }
     }
 
-    /// One `verify_files` pass for `replay` over `dirs` under the default
-    /// runtime limits, charging `accounting`. The `Result` is returned
-    /// untouched, because a refusal is exactly what most of these tests
-    /// are looking for.
+    /// One `verify_files` pass over `dirs` under `runtime`, charging
+    /// `accounting`. The `Result` is returned untouched so callers can
+    /// assert on refusals as well as successful projections.
+    fn verify_projection_with_runtime(
+        replay: &JournalReplay,
+        dirs: &ReplayDirs,
+        accounting: &Arc<Mutex<CheckpointAccounting>>,
+        runtime: &RuntimeLimits,
+    ) -> Result<BTreeMap<String, String>, EngineError> {
+        replay.verify_files(&dirs.workspace, &dirs.metadata, runtime, accounting)
+    }
+
+    /// One pass under default runtime limits, charging `accounting`.
     fn verify_projection(
         replay: &JournalReplay,
         dirs: &ReplayDirs,
         accounting: &Arc<Mutex<CheckpointAccounting>>,
     ) -> Result<BTreeMap<String, String>, EngineError> {
-        replay.verify_files(
-            &dirs.workspace,
-            &dirs.metadata,
-            &RuntimeLimits::default(),
-            accounting,
-        )
+        verify_projection_with_runtime(replay, dirs, accounting, &RuntimeLimits::default())
+    }
+
+    fn pin_successful_output(state: &mut RunState, node: &str, path: &str, sha256: &str) {
+        state.nodes.insert(
+            NodePath::root(node),
+            NodeOutcome::Success {
+                output: None,
+                files: vec![FilePin {
+                    path: path.into(),
+                    sha256: sha256.into(),
+                }],
+            },
+        );
+        state.latest_file_pins.insert(path.into(), sha256.into());
+        state
+            .historical_file_pins
+            .entry(path.into())
+            .or_default()
+            .insert(sha256.into());
+    }
+
+    #[test]
+    fn latest_projection_hash_uses_remaining_aggregate_allowance() {
+        let dirs = ReplayDirs::new("replay-aggregate-bound");
+        let first = b"abc";
+        let second = b"wxyz";
+        let first_sha = digest(first);
+        let second_sha = digest(second);
+        dirs.write_blob(&first_sha, first);
+        dirs.write_blob(&second_sha, second);
+        dirs.write_workspace("a.txt", first);
+        dirs.write_workspace("b.txt", second);
+        let mut state = RunState::default();
+        pin_successful_output(&mut state, "first", "a.txt", &first_sha);
+        pin_successful_output(&mut state, "second", "b.txt", &second_sha);
+        let replay = JournalReplay::from_state(state);
+        let runtime = RuntimeLimits {
+            output_total_limit_bytes: Some(5),
+            ..RuntimeLimits::default()
+        };
+        let accounting = ReplayDirs::new_accounting();
+
+        let error =
+            verify_projection_with_runtime(&replay, &dirs, &accounting, &runtime).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("remaining aggregate output allowance of 2 bytes"),
+            "{error}"
+        );
+        let accounting = accounting.lock().unwrap();
+        let limits = OutputLimits::from_runtime(&runtime).unwrap();
+        assert_eq!(
+            accounting
+                .remaining_total_bytes(&Utf8PathBuf::from("b.txt"), limits)
+                .unwrap(),
+            Some(2)
+        );
+        let _ = std::fs::remove_dir_all(&dirs.root);
+    }
+
+    #[test]
+    fn historical_blob_has_its_own_total_byte_verification_bound() {
+        let dirs = ReplayDirs::new("replay-historical-blob-bound");
+        let old = b"oversized";
+        let old_sha = digest(old);
+        dirs.write_blob(&old_sha, old);
+        let mut state = RunState::default();
+        state
+            .historical_file_pins
+            .entry("out.txt".into())
+            .or_default()
+            .insert(old_sha);
+        let replay = JournalReplay::from_state(state);
+        let runtime = RuntimeLimits {
+            output_total_limit_bytes: Some(4),
+            ..RuntimeLimits::default()
+        };
+
+        let error =
+            verify_projection_with_runtime(&replay, &dirs, &ReplayDirs::new_accounting(), &runtime)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("per-blob verification bound of 4 bytes"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dirs.root);
+    }
+
+    #[test]
+    fn historical_revisions_are_bounded_individually_not_as_live_total() {
+        let dirs = ReplayDirs::new("replay-multi-revision-bound");
+        let old = b"old";
+        let latest = b"new!";
+        let old_sha = digest(old);
+        let latest_sha = digest(latest);
+        assert!(old.len() + latest.len() > 5);
+        dirs.write_blob(&old_sha, old);
+        dirs.write_blob(&latest_sha, latest);
+        dirs.write_workspace("out.txt", latest);
+        let mut state = RunState::default();
+        pin_successful_output(&mut state, "producer", "out.txt", &latest_sha);
+        state
+            .historical_file_pins
+            .entry("out.txt".into())
+            .or_default()
+            .insert(old_sha);
+        let replay = JournalReplay::from_state(state);
+        let runtime = RuntimeLimits {
+            output_total_limit_bytes: Some(5),
+            ..RuntimeLimits::default()
+        };
+        let accounting = ReplayDirs::new_accounting();
+
+        let verified = verify_projection_with_runtime(&replay, &dirs, &accounting, &runtime)
+            .expect("multiple revisions of one path are not a live aggregate");
+        assert_eq!(verified.get("out.txt"), Some(&latest_sha));
+        assert_eq!(
+            accounting
+                .lock()
+                .unwrap()
+                .remaining_total_bytes(
+                    &Utf8PathBuf::from("other.txt"),
+                    OutputLimits::from_runtime(&runtime).unwrap(),
+                )
+                .unwrap(),
+            Some(1)
+        );
+        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
