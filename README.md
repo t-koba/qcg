@@ -20,7 +20,7 @@ qcg is a contract-driven harness for bounded, purpose-specialized generation.
 - **Step output and artifact:** When a step declares an `output` alias, qcg
   exposes its value as `steps.<alias>.output` for later steps. An artifact is
   a file qcg collects from the run workspace under a step's
-  `artifact` declaration or `[outputs.extras]`, then records with its path and
+  `artifact` declaration or the `outputs.extras` list, then records with its path and
   SHA-256 in `outputs.json`. Artifacts can be source code, documents, media,
   archives, deployment inputs, or any other declared file.
 
