@@ -23,7 +23,18 @@ pub(crate) fn default_metadata_dir(workspace: &camino::Utf8Path, run_id: &str) -
 pub(crate) struct CheckpointAccounting {
     bytes_by_path: BTreeMap<String, u64>,
     total_bytes: u64,
+    // Pending aggregate transactions reserve only growth over the old committed
+    // size. Shrinks keep their old bytes charged until persistence commits.
+    pending_growth_bytes: u64,
+    pending_new_paths: usize,
     path_locks: Arc<PathLockTable>,
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointReservation {
+    previous: Option<u64>,
+    growth_bytes: u64,
+    new_path: bool,
 }
 
 #[derive(Default)]
@@ -93,21 +104,50 @@ impl Drop for SamePathGuard {
 }
 
 impl CheckpointAccounting {
+    fn checked_path_count(
+        &self,
+        path: &camino::Utf8Path,
+        limits: OutputLimits,
+    ) -> Result<Option<u64>, EngineError> {
+        let previous = self.bytes_by_path.get(path.as_str()).copied();
+        let next_count = self
+            .bytes_by_path
+            .len()
+            .checked_add(self.pending_new_paths)
+            .and_then(|count| count.checked_add(usize::from(previous.is_none())))
+            .ok_or_else(|| EngineError::Failed("output artifact count overflowed".into()))?;
+        if let Some(limit) = limits.artifact_count
+            && next_count > limit
+        {
+            return Err(EngineError::Failed(format!(
+                "output artifact count exceeds {limit}"
+            )));
+        }
+        Ok(previous)
+    }
+
+    /// Returns committed bytes on other paths plus growth reserved by in-flight
+    /// pins. The old committed size of `path` is excluded so its replacement
+    /// can use its own allowance, but no other path can spend that space until
+    /// persistence resolves.
     fn total_without_previous(
         &self,
         previous: Option<u64>,
         total_limit: Option<u64>,
     ) -> Result<u64, EngineError> {
-        let total = self
+        let committed = self
             .total_bytes
             .checked_sub(previous.unwrap_or(0))
             .ok_or_else(|| EngineError::Failed("output byte accounting underflowed".into()))?;
+        let active = committed
+            .checked_add(self.pending_growth_bytes)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
         if let Some(limit) = total_limit
-            && total > limit
+            && active > limit
         {
             return Err(total_limit_error(limit));
         }
-        Ok(total)
+        Ok(active)
     }
 
     pub(crate) fn record(
@@ -123,32 +163,125 @@ impl CheckpointAccounting {
                 "output file `{path}` exceeds {limit} bytes"
             )));
         }
-        let key = path.as_str();
-        let previous = self.bytes_by_path.get(key).copied();
-        let next_count = self
-            .bytes_by_path
-            .len()
-            .checked_add(if previous.is_some() { 0 } else { 1 })
-            .ok_or_else(|| EngineError::Failed("output artifact count overflowed".into()))?;
-        if let Some(limit) = limits.artifact_count
-            && next_count > limit
-        {
-            return Err(EngineError::Failed(format!(
-                "output artifact count exceeds {limit}"
-            )));
-        }
-        let next_total = self
-            .total_without_previous(previous, limits.total_bytes)?
+        let previous = self.checked_path_count(path, limits)?;
+        let committed_without_previous = self
+            .total_bytes
+            .checked_sub(previous.unwrap_or(0))
+            .ok_or_else(|| EngineError::Failed("output byte accounting underflowed".into()))?;
+        let active_without_previous = committed_without_previous
+            .checked_add(self.pending_growth_bytes)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
+        let active_total = active_without_previous
             .checked_add(bytes)
             .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
         if let Some(limit) = limits.total_bytes
-            && next_total > limit
+            && active_total > limit
         {
             return Err(total_limit_error(limit));
         }
+        let next_total = committed_without_previous
+            .checked_add(bytes)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
         self.total_bytes = next_total;
-        self.bytes_by_path.insert(key.to_owned(), bytes);
+        self.bytes_by_path.insert(path.as_str().to_owned(), bytes);
         Ok(previous)
+    }
+
+    fn reserve(
+        &mut self,
+        path: &camino::Utf8Path,
+        bytes: u64,
+        limits: OutputLimits,
+    ) -> Result<CheckpointReservation, EngineError> {
+        if let Some(limit) = limits.file_bytes
+            && bytes > limit
+        {
+            return Err(EngineError::Failed(format!(
+                "output file `{path}` exceeds {limit} bytes"
+            )));
+        }
+        let previous = self.checked_path_count(path, limits)?;
+        let other_active = self.total_without_previous(previous, limits.total_bytes)?;
+        let committed_total = other_active
+            .checked_add(bytes)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
+        if let Some(limit) = limits.total_bytes
+            && committed_total > limit
+        {
+            return Err(total_limit_error(limit));
+        }
+        // A repair shrink may start from an already over-limit accounting
+        // state. Keep the old bytes charged through persistence (so other paths
+        // cannot spend them), but allow the transaction if its committed result
+        // fits. Failed persistence leaves the original over-limit state intact.
+        let retained = previous.unwrap_or(0).max(bytes);
+        let active_total = other_active
+            .checked_add(retained)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
+        if let Some(limit) = limits.total_bytes
+            && active_total > limit
+            && bytes >= previous.unwrap_or(0)
+        {
+            return Err(total_limit_error(limit));
+        }
+        let growth_bytes = bytes.saturating_sub(previous.unwrap_or(0));
+        let pending_growth_bytes = self
+            .pending_growth_bytes
+            .checked_add(growth_bytes)
+            .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
+        let pending_new_paths = self
+            .pending_new_paths
+            .checked_add(usize::from(previous.is_none()))
+            .ok_or_else(|| EngineError::Failed("output artifact count overflowed".into()))?;
+        self.pending_growth_bytes = pending_growth_bytes;
+        self.pending_new_paths = pending_new_paths;
+        Ok(CheckpointReservation {
+            previous,
+            growth_bytes,
+            new_path: previous.is_none(),
+        })
+    }
+
+    fn settle_reservation(
+        &mut self,
+        path: &camino::Utf8Path,
+        reservation: CheckpointReservation,
+        committed_bytes: Option<u64>,
+    ) -> Result<(), EngineError> {
+        if self.bytes_by_path.get(path.as_str()).copied() != reservation.previous {
+            return Err(EngineError::Failed(format!(
+                "checkpoint accounting for `{path}` changed while persistence was pending"
+            )));
+        }
+        let pending_growth_bytes = self
+            .pending_growth_bytes
+            .checked_sub(reservation.growth_bytes)
+            .ok_or_else(|| EngineError::Failed("checkpoint reservation byte underflowed".into()))?;
+        let pending_new_paths = if reservation.new_path {
+            self.pending_new_paths.checked_sub(1).ok_or_else(|| {
+                EngineError::Failed("checkpoint reservation count underflowed".into())
+            })?
+        } else {
+            self.pending_new_paths
+        };
+        let next_total = match committed_bytes {
+            Some(bytes) => Some(
+                self.total_bytes
+                    .checked_sub(reservation.previous.unwrap_or(0))
+                    .and_then(|total| total.checked_add(bytes))
+                    .ok_or_else(|| {
+                        EngineError::Failed("output byte accounting overflowed".into())
+                    })?,
+            ),
+            None => None,
+        };
+        self.pending_growth_bytes = pending_growth_bytes;
+        self.pending_new_paths = pending_new_paths;
+        if let (Some(bytes), Some(total)) = (committed_bytes, next_total) {
+            self.total_bytes = total;
+            self.bytes_by_path.insert(path.as_str().to_owned(), bytes);
+        }
+        Ok(())
     }
 
     fn rollback(&mut self, path: &camino::Utf8Path, bytes: u64, previous: Option<u64>) {
@@ -185,18 +318,23 @@ fn hash_and_persist(
         })
     };
     // Serialize only operations on this path. The accounting mutex is held
-    // through aggregate-bounded hashing and recording, then released for blob
-    // persistence so distinct paths remain concurrent.
+    // through aggregate-bounded hashing and reservation, then released for blob
+    // persistence so distinct paths still progress concurrently.
     let table = {
         let guard = lock_accounting()?;
         guard.path_locks.clone()
     };
     let _same_path = table.acquire(path.as_str())?;
-    let (digest, previous) = if let Some(limit) = limits.total_bytes {
-        // Keep the aggregate allowance stable while hashing; otherwise parallel
-        // paths could each consume the same remaining allowance before record.
+    enum AccountingUpdate {
+        Immediate { previous: Option<u64> },
+        Reserved(CheckpointReservation),
+    }
+    let (digest, update) = if let Some(limit) = limits.total_bytes {
+        // Keep committed bytes charged while persistence is pending. In
+        // particular, a shrinking replacement must not lend its old space to
+        // another path until the replacement is durable.
         let mut guard = lock_accounting()?;
-        let previous = guard.bytes_by_path.get(path.as_str()).copied();
+        let previous = guard.checked_path_count(path, limits)?;
         let remaining = limit - guard.total_without_previous(previous, Some(limit))?;
         let aggregate_bound = limits
             .file_bytes
@@ -207,8 +345,8 @@ fn hash_and_persist(
             Some(_) => total_limit_error(limit),
             None => file_limit_error(limits.file_bytes).into(),
         })?;
-        let previous = guard.record(path, digest.bytes, limits)?;
-        (digest, previous)
+        let reservation = guard.reserve(path, digest.bytes, limits)?;
+        (digest, AccountingUpdate::Reserved(reservation))
     } else {
         // Without an aggregate cap, hash outside the global mutex so unrelated
         // paths can be processed in parallel.
@@ -217,19 +355,39 @@ fn hash_and_persist(
             let mut guard = lock_accounting()?;
             guard.record(path, digest.bytes, limits)?
         };
-        (digest, previous)
+        (digest, AccountingUpdate::Immediate { previous })
     };
     if let Err(error) = persist(&digest) {
-        let mut guard = accounting.lock().map_err(|rollback_error| {
-            EngineError::Failed(format!(
-                "checkpoint accounting mutex was poisoned while rolling back `{path}`: {rollback_error}; \
-                 original persist error: {error}"
-            ))
-        })?;
-        // The same-path guard prevents another replacement from changing this
-        // entry before rollback; other paths may account concurrently.
-        guard.rollback(path, digest.bytes, previous);
+        match update {
+            AccountingUpdate::Immediate { previous } => {
+                let mut guard = accounting.lock().map_err(|rollback_error| {
+                    EngineError::Failed(format!(
+                        "checkpoint accounting mutex was poisoned while rolling back `{path}`: {rollback_error}; \
+                         original persist error: {error}"
+                    ))
+                })?;
+                guard.rollback(path, digest.bytes, previous);
+            }
+            AccountingUpdate::Reserved(reservation) => {
+                let mut guard = accounting.lock().map_err(|rollback_error| {
+                    EngineError::Failed(format!(
+                        "checkpoint accounting mutex was poisoned while releasing `{path}`: {rollback_error}; \
+                         original persist error: {error}"
+                    ))
+                })?;
+                guard.settle_reservation(path, reservation, None).map_err(|rollback_error| {
+                    EngineError::Failed(format!(
+                        "checkpoint accounting reservation for `{path}` could not be released: {rollback_error}; \
+                         original persist error: {error}"
+                    ))
+                })?;
+            }
+        }
         return Err(error);
+    }
+    if let AccountingUpdate::Reserved(reservation) = update {
+        let mut guard = lock_accounting()?;
+        guard.settle_reservation(path, reservation, Some(digest.bytes))?;
     }
     Ok(digest)
 }
@@ -777,6 +935,251 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_shrink_releases_aggregate_capacity_only_after_persist_commits() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(100),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let shrink = [b'a'; 20];
+        let candidate = [b'b'; 70];
+
+        for shrink_persist_succeeds in [false, true] {
+            let accounting = Mutex::new(CheckpointAccounting {
+                bytes_by_path: BTreeMap::from([("a.txt".into(), 80)]),
+                total_bytes: 80,
+                ..Default::default()
+            });
+            let mut during_persist = CountingReader {
+                input: &candidate[..],
+                consumed: 0,
+            };
+            let shrink_result = hash_and_persist(
+                &accounting,
+                camino::Utf8Path::new("a.txt"),
+                limits,
+                |limit| hash_reader(&shrink[..], limit),
+                |_| {
+                    let other_path = hash_and_persist(
+                        &accounting,
+                        camino::Utf8Path::new("b.txt"),
+                        limits,
+                        |limit| hash_reader(&mut during_persist, limit),
+                        |_| Ok(()),
+                    );
+                    assert!(
+                        other_path.as_ref().is_err_and(|error| error
+                            .to_string()
+                            .contains("output bytes exceed 100")),
+                        "another path must not spend bytes temporarily freed by an uncommitted shrink"
+                    );
+                    assert_eq!(
+                        during_persist.consumed, 21,
+                        "read only the remaining allowance plus probe"
+                    );
+                    let guard = accounting.lock().unwrap();
+                    assert_eq!(guard.total_bytes, 80);
+                    assert_eq!(guard.bytes_by_path["a.txt"], 80);
+                    assert!(!guard.bytes_by_path.contains_key("b.txt"));
+                    drop(guard);
+
+                    if shrink_persist_succeeds {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("persist failed").into())
+                    }
+                },
+            );
+
+            let guard = accounting.lock().unwrap();
+            if shrink_persist_succeeds {
+                assert_eq!(shrink_result.unwrap().bytes, 20);
+                assert_eq!(guard.total_bytes, 20);
+                assert_eq!(guard.bytes_by_path["a.txt"], 20);
+                drop(guard);
+
+                let mut after_commit = CountingReader {
+                    input: &candidate[..],
+                    consumed: 0,
+                };
+                let digest = hash_and_persist(
+                    &accounting,
+                    camino::Utf8Path::new("b.txt"),
+                    limits,
+                    |limit| hash_reader(&mut after_commit, limit),
+                    |_| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(digest.bytes, 70);
+                assert_eq!(after_commit.consumed, 70);
+                let guard = accounting.lock().unwrap();
+                assert_eq!(guard.total_bytes, 90);
+                assert_eq!(guard.bytes_by_path["a.txt"], 20);
+                assert_eq!(guard.bytes_by_path["b.txt"], 70);
+            } else {
+                assert!(
+                    matches!(shrink_result, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+                );
+                assert_eq!(guard.total_bytes, 80);
+                assert_eq!(guard.bytes_by_path["a.txt"], 80);
+                assert!(!guard.bytes_by_path.contains_key("b.txt"));
+                drop(guard);
+
+                let mut after_failure = CountingReader {
+                    input: &candidate[..],
+                    consumed: 0,
+                };
+                let result = hash_and_persist(
+                    &accounting,
+                    camino::Utf8Path::new("b.txt"),
+                    limits,
+                    |limit| hash_reader(&mut after_failure, limit),
+                    |_| panic!("over-budget distinct path must not be persisted"),
+                );
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("output bytes exceed 100")
+                );
+                assert_eq!(after_failure.consumed, 21);
+                assert_eq!(accounting.lock().unwrap().total_bytes, 80);
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_growth_reservation_blocks_other_paths_until_failure_resolves() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(100),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let growth = [b'a'; 95];
+        let candidate = [b'b'; 10];
+        let accounting = Mutex::new(CheckpointAccounting {
+            bytes_by_path: BTreeMap::from([("a.txt".into(), 80)]),
+            total_bytes: 80,
+            ..Default::default()
+        });
+        let mut during_persist = CountingReader {
+            input: &candidate[..],
+            consumed: 0,
+        };
+        let result = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("a.txt"),
+            limits,
+            |limit| hash_reader(&growth[..], limit),
+            |_| {
+                let other_path = hash_and_persist(
+                    &accounting,
+                    camino::Utf8Path::new("b.txt"),
+                    limits,
+                    |limit| hash_reader(&mut during_persist, limit),
+                    |_| panic!("growth reservation must leave no room for this pin"),
+                );
+                assert!(
+                    other_path
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("output bytes exceed 100")
+                );
+                assert_eq!(during_persist.consumed, 6);
+                let guard = accounting.lock().unwrap();
+                assert_eq!(guard.total_bytes, 80);
+                assert_eq!(guard.bytes_by_path["a.txt"], 80);
+                Err(io::Error::other("persist failed").into())
+            },
+        );
+        assert!(
+            matches!(result, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+        );
+        assert_eq!(accounting.lock().unwrap().total_bytes, 80);
+
+        let mut after_failure = CountingReader {
+            input: &candidate[..],
+            consumed: 0,
+        };
+        hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("b.txt"),
+            limits,
+            |limit| hash_reader(&mut after_failure, limit),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(after_failure.consumed, 10);
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 90);
+        assert_eq!(guard.bytes_by_path["a.txt"], 80);
+        assert_eq!(guard.bytes_by_path["b.txt"], 10);
+    }
+
+    #[test]
+    fn checkpoint_pending_new_path_holds_artifact_count_until_persist_resolves() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(100),
+            output_artifact_limit: Some(1),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let first = [b'a'; 10];
+        let second = [b'b'; 1];
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        let mut during_persist = CountingReader {
+            input: &second[..],
+            consumed: 0,
+        };
+        let result = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("a.txt"),
+            limits,
+            |limit| hash_reader(&first[..], limit),
+            |_| {
+                let other_path = hash_and_persist(
+                    &accounting,
+                    camino::Utf8Path::new("b.txt"),
+                    limits,
+                    |limit| hash_reader(&mut during_persist, limit),
+                    |_| panic!("over-count path must not be persisted"),
+                );
+                assert!(
+                    other_path
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("output artifact count exceeds 1")
+                );
+                assert_eq!(during_persist.consumed, 0);
+                let guard = accounting.lock().unwrap();
+                assert_eq!(guard.total_bytes, 0);
+                assert!(guard.bytes_by_path.is_empty());
+                Err(io::Error::other("persist failed").into())
+            },
+        );
+        assert!(
+            matches!(result, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+        );
+
+        let digest = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("b.txt"),
+            limits,
+            |limit| hash_reader(&second[..], limit),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(digest.bytes, 1);
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 1);
+        assert_eq!(guard.bytes_by_path.len(), 1);
+        assert_eq!(guard.bytes_by_path["b.txt"], 1);
     }
 
     #[test]
