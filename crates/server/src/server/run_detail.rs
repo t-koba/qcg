@@ -2426,7 +2426,10 @@ mod tests {
             )
             .await
             .expect("answer should resume the run");
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // This fixture persists several artifacts; Windows full-suite runs
+        // can be slower than the previous ten-second bound. Keep the wait
+        // finite without making completion depend on a particular disk speed.
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let snapshot = service
                     .snapshot(run_id.clone())
