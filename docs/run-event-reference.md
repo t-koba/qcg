@@ -148,6 +148,13 @@ operation result and `mcp_input_pending` continuation remain durable under
 every disposition. Independent execution errors and optional degradation retain
 their existing handling. See [`mcp.call`](contract-reference.md).
 
+`tool_call` is QCG's observation of a call outcome, with bounded argument/result
+data and any source links extracted from the result; it does not attest to a
+downstream MCP server's internal data lineage or whether the server read, shared,
+or cached its response. Its `id` is caller-specific: agent calls use the
+model-issued tool-call ID, while direct `mcp.call` events use a stable
+node/server/tool hash, not a unique execution ID.
+
 <!-- run-events:start -->
 ## RunEvent Reference
 
