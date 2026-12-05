@@ -45,6 +45,8 @@ impl McpProfile {
         let credentials = match credential {
             CredentialGuard::None => &[][..],
             CredentialGuard::Static(values) => values.as_slice(),
+            #[cfg(test)]
+            CredentialGuard::DelayForTest { .. } => return None,
             #[cfg(feature = "mcp-oauth")]
             CredentialGuard::OAuth(_) => return None,
         };
@@ -164,6 +166,11 @@ impl AuthorizationSessionCredentialStore {
 pub(crate) enum CredentialGuard {
     None,
     Static(Vec<String>),
+    #[cfg(test)]
+    DelayForTest {
+        delay: std::time::Duration,
+        lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    },
     #[cfg(feature = "mcp-oauth")]
     OAuth(AuthClient<BoundedHttpClient>),
 }
@@ -173,6 +180,8 @@ impl std::fmt::Debug for CredentialGuard {
         formatter.write_str(match self {
             Self::None => "CredentialGuard::None",
             Self::Static(_) => "CredentialGuard::Static(<redacted>)",
+            #[cfg(test)]
+            Self::DelayForTest { .. } => "CredentialGuard::DelayForTest(<redacted>)",
             #[cfg(feature = "mcp-oauth")]
             Self::OAuth(_) => "CredentialGuard::OAuth(<redacted>)",
         })
@@ -184,6 +193,12 @@ impl CredentialGuard {
         match self {
             Self::None => Ok(Vec::new()),
             Self::Static(values) => Ok(values.clone()),
+            #[cfg(test)]
+            Self::DelayForTest { delay, lookups } => {
+                lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(*delay).await;
+                Ok(Vec::new())
+            }
             #[cfg(feature = "mcp-oauth")]
             Self::OAuth(client) => client
                 .get_access_token()

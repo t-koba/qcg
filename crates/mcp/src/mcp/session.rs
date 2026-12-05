@@ -122,8 +122,9 @@ impl McpSession {
         E: std::error::Error + Send + Sync + 'static,
     {
         let seconds = profile.spec.timeout_seconds;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
         let sensitive_values =
-            bounded_credential_values(&credential_guard, &cancellation, seconds).await?;
+            bounded_credential_values(&credential_guard, &cancellation, seconds, deadline).await?;
         let client = tokio::select! {
             _ = cancellation.cancelled() => return Err(McpError::Canceled),
             result = tokio::time::timeout(
@@ -159,10 +160,20 @@ impl McpSession {
     }
 
     async fn sensitive_values(&self) -> Result<Vec<String>, McpError> {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.profile.spec.timeout_seconds);
+        self.sensitive_values_until(deadline).await
+    }
+
+    async fn sensitive_values_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<String>, McpError> {
         bounded_credential_values(
             &self.credential_guard,
             &self.cancellation,
             self.profile.spec.timeout_seconds,
+            deadline,
         )
         .await
     }
@@ -217,8 +228,8 @@ impl McpSession {
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let seconds = self.profile.spec.timeout_seconds;
-        let mut sensitive_values = self.sensitive_values().await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let mut sensitive_values = self.sensitive_values_until(deadline).await?;
         let page_limit = self.profile.spec.tools_list_page_limit;
         let mut cursor = None;
         let mut seen_cursors = BTreeSet::new();
@@ -226,27 +237,21 @@ impl McpSession {
         let mut tools = Vec::new();
         for _ in 0..page_limit {
             let result = tokio::select! {
+                biased;
                 _ = self.cancellation.cancelled() => {
                     self.cancel_transport();
                     return Err(McpError::Canceled);
                 },
-                result = tokio::time::timeout_at(
-                    deadline,
-                    self.client.as_ref().expect("active MCP client").list_tools(Some(
-                        PaginatedRequestParams::default().with_cursor(cursor.clone()),
-                    )),
-                ) => {
-                    match result {
-                        Ok(result) => result
-                            .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values))?,
-                        Err(_) => {
-                            self.cancel_transport();
-                            return Err(McpError::TimedOut { seconds });
-                        }
-                    }
-                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.cancel_transport();
+                    return Err(McpError::TimedOut { seconds });
+                },
+                result = self.client.as_ref().expect("active MCP client").list_tools(Some(
+                    PaginatedRequestParams::default().with_cursor(cursor.clone()),
+                )) => result
+                    .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values))?,
             };
-            sensitive_values = self.sensitive_values().await?;
+            sensitive_values = self.sensitive_values_until(deadline).await?;
             tools.extend(result.tools.into_iter().map(McpTool::from));
             let encoded_size = serde_json::to_vec(&tools)
                 .map_err(|error| McpError::Transport(error.to_string()))?
@@ -934,12 +939,13 @@ async fn bounded_credential_values(
     guard: &CredentialGuard,
     cancellation: &CancellationToken,
     seconds: u64,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<String>, McpError> {
     tokio::select! {
+        biased;
         _ = cancellation.cancelled() => Err(McpError::Canceled),
-        result = tokio::time::timeout(Duration::from_secs(seconds), guard.values()) => {
-            result.map_err(|_| McpError::TimedOut { seconds })?
-        }
+        _ = tokio::time::sleep_until(deadline) => Err(McpError::TimedOut { seconds }),
+        result = guard.values() => result,
     }
 }
 
@@ -990,6 +996,69 @@ mod tests {
     use super::*;
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
+        use crate::{McpAccess, McpRuntime};
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(request): Json<Value>| async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "server/discover" => json!({
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": {"tools": {}},
+                        "ttlMs": 0,
+                        "cacheScope": "private"
+                    }),
+                    "tools/list" => json!({"tools": []}),
+                    method => panic!("unexpected request method: {method}"),
+                };
+                Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let spec = serde_json::from_value(json!({
+            "id": "list-deadline",
+            "transport": "streamable_http",
+            "lifecycle": "discover",
+            "url": url,
+            "allowed_hosts": ["127.0.0.1"],
+            "timeout_seconds": 3,
+        }))
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let access = McpAccess {
+            network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+            commands: vec![],
+            workspace: std::env::current_dir().unwrap(),
+            host_cgroup: None,
+            effects: None,
+        };
+        let mut session = runtime
+            .connect("list-deadline", &access, CancellationToken::new())
+            .await
+            .unwrap();
+        // Each lookup fits by itself, but together they exceed the listing budget.
+        let lookups = Arc::new(AtomicUsize::new(0));
+        session.credential_guard = CredentialGuard::DelayForTest {
+            delay: Duration::from_secs(2),
+            lookups: lookups.clone(),
+        };
+        let result = session.list_tools().await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 2, "must receive the page");
+        assert!(
+            matches!(result, Err(McpError::TimedOut { seconds: 3 })),
+            "{result:?}"
+        );
+        session.credential_guard = CredentialGuard::None;
+        session.close().await.unwrap();
+        server.abort();
+    }
 
     fn stdio_task_profile() -> McpProfile {
         stdio_task_profile_with_trace_context(false, McpLifecycle::Initialize)
