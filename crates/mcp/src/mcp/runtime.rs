@@ -532,22 +532,73 @@ impl McpRuntime {
         server_id: &str,
         profile: &McpProfile,
     ) -> Result<(), McpError> {
+        let seconds = profile.spec.timeout_seconds;
+        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle =
-            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
+        let lifecycle = tokio::select! {
+            biased;
+            _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
+            guard = lifecycle_gate.lock_owned() => guard,
+        };
         if self.active_sessions(server_id)?.load(Ordering::Acquire) != 0 {
             return Err(McpError::Configuration(format!(
                 "MCP server `{server_id}` authorization cannot be cleared while sessions are active"
             )));
         }
-        self.store(profile)?.clear().await.map_err(auth_error)?;
-        self.inner.authorized_clients.lock().await.remove(server_id);
-        self.inner
-            .pending
-            .lock()
-            .await
-            .retain(|_, pending| pending.server_id != server_id);
-        Ok(())
+        let store = self.store(profile)?;
+        if deadline
+            .as_ref()
+            .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
+        {
+            return Err(McpError::TimedOut { seconds });
+        }
+        let runtime = self.clone();
+        let server_id = server_id.to_string();
+        let task_deadline = deadline;
+        let (completion, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // A keyring delete may outlive this request. Keep the lifecycle gate
+            // until it and the corresponding in-memory cleanup have completed.
+            let _lifecycle = lifecycle;
+            if task_deadline
+                .as_ref()
+                .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
+            {
+                let _ = completion.send(Err(McpError::TimedOut { seconds }));
+                return;
+            }
+            let clear_result = store.clear().await.map_err(auth_error);
+            if clear_result.is_ok() {
+                runtime
+                    .inner
+                    .authorized_clients
+                    .lock()
+                    .await
+                    .remove(&server_id);
+                runtime
+                    .inner
+                    .pending
+                    .lock()
+                    .await
+                    .retain(|_, pending| pending.server_id != server_id);
+            }
+            if let Err(Err(error)) = completion.send(clear_result) {
+                tracing::warn!(
+                    server_id = %server_id,
+                    error = %error,
+                    "MCP OAuth credential clear failed after the caller stopped waiting"
+                );
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
+            result = result => result.unwrap_or_else(|_| {
+                Err(McpError::Authorization(
+                    "MCP OAuth credential clear task stopped unexpectedly".into(),
+                ))
+            }),
+        }
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
@@ -1352,6 +1403,65 @@ mod tests {
                 .lifecycle_gate("pending-start-store")
                 .unwrap()
                 .try_lock()
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_clear_timeout_keeps_lifecycle_gate_until_store_finishes() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "delayed-clear-store"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
+            "delayed-clear-store".into(),
+            ProfileCredentialStore::DelayedClearForTest {
+                started: started.clone(),
+                release: release.clone(),
+                completed: completed.clone(),
+            },
+        );
+
+        let clear_runtime = runtime.clone();
+        let clear = tokio::spawn(async move {
+            clear_runtime
+                .clear_authorization("delayed-clear-store")
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("background clear must start");
+        let result = tokio::time::timeout(Duration::from_secs(3), clear)
+            .await
+            .expect("clear caller must respect its profile deadline")
+            .expect("clear task must return");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+
+        let concurrent = runtime
+            .cancel_pending_authorization("delayed-clear-store")
+            .await;
+        assert!(matches!(concurrent, Err(McpError::TimedOut { seconds: 1 })));
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), completed.notified())
+            .await
+            .expect("background clear must finish after release");
+        assert!(
+            runtime
+                .cancel_pending_authorization("delayed-clear-store")
+                .await
                 .is_ok()
         );
     }

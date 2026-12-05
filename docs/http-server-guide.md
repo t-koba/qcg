@@ -449,8 +449,15 @@ browser, then the provider redirects to `GET /api/mcp/oauth/callback`. qcg
 validates the single-use state, exchanges the code, and stores the resulting
 credentials in the OS keyring by default. `DELETE` on the authorization path
 clears the profile's stored OAuth credentials and any pending authorization.
-`DELETE` on its `/pending` subpath cancels only an in-progress browser flow, so
-it cannot erase credentials from a callback that won the completion race.
+OAuth authorization start and clear operations are bounded by the profile's
+`timeout_seconds`. If a clear times out or its client disconnects after the OS
+keyring delete has started, the delete continues in the background while
+retaining the profile's lifecycle lock; in-memory authorization and pending
+state are cleared only after the credential deletion succeeds. Other
+authorization mutations serialize behind that clear, so retrying the delete is
+safe. `DELETE` on its `/pending` subpath cancels only an in-progress browser
+flow, so it cannot erase credentials from a callback that won the completion
+race.
 
 The authorization endpoints are available only when qcg listens on a loopback
 address and reject a different request `Origin`. The callback is intentionally
