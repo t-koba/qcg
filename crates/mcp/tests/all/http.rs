@@ -20,8 +20,8 @@ use rmcp::transport::streamable_http_server::{
 use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -261,6 +261,128 @@ fn spec_with_lifecycle(id: &str, url: &str, lifecycle: McpLifecycle) -> McpServe
         oauth_state_ttl_seconds: 600,
         task_poll_interval_ms: 250,
     }
+}
+
+#[derive(Clone)]
+struct PaginatedToolsServer {
+    cursor_bytes: usize,
+    page_count: usize,
+    page: Arc<AtomicU64>,
+    received_cursors: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl ServerHandler for PaginatedToolsServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let page = self.page.fetch_add(1, Ordering::SeqCst) as usize;
+        self.received_cursors
+            .lock()
+            .expect("cursor observations should be available")
+            .push(request.and_then(|params| params.cursor));
+        let next_cursor = (page + 1 < self.page_count)
+            .then(|| format!("{page:08x}{}", "x".repeat(self.cursor_bytes - 8)));
+        Ok(ListToolsResult {
+            next_cursor,
+            ..Default::default()
+        })
+    }
+}
+
+async fn pagination_fixture(
+    cursor_bytes: usize,
+    page_count: usize,
+    max_response_bytes: usize,
+) -> (
+    McpSession,
+    Arc<Mutex<Vec<Option<String>>>>,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let cancellation = CancellationToken::new();
+    let received_cursors = Arc::new(Mutex::new(Vec::new()));
+    let service: StreamableHttpService<PaginatedToolsServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            {
+                let received_cursors = received_cursors.clone();
+                let page = Arc::new(AtomicU64::new(0));
+                move || {
+                    Ok(PaginatedToolsServer {
+                        cursor_bytes,
+                        page_count,
+                        page: page.clone(),
+                        received_cursors: received_cursors.clone(),
+                    })
+                }
+            },
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+    let app = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_cancellation = cancellation.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(server_cancellation.cancelled_owned())
+            .await
+            .unwrap();
+    });
+    let mut server_spec = spec("pagination", &format!("http://{address}/mcp"));
+    server_spec.max_response_bytes = max_response_bytes;
+    let runtime = McpRuntime::from_specs(vec![server_spec]).unwrap();
+    let access = McpAccess {
+        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        commands: vec![],
+        workspace: std::env::current_dir().unwrap(),
+        host_cgroup: None,
+        effects: None,
+    };
+    let session = runtime
+        .connect("pagination", &access, CancellationToken::new())
+        .await
+        .unwrap();
+    (session, received_cursors, cancellation, server)
+}
+
+#[tokio::test]
+async fn tools_list_bounds_cumulative_cursor_storage() {
+    let (session, received_cursors, cancellation, server) = pagination_fixture(600, 6, 2048).await;
+    let error = session
+        .list_tools()
+        .await
+        .expect_err("cumulative cursor history must stay within the response budget");
+    assert!(matches!(
+        error,
+        McpError::Transport(message) if message.contains("tools/list cursors exceeded 2048 bytes")
+    ));
+    assert_eq!(received_cursors.lock().unwrap().len(), 4);
+    session.close().await.unwrap();
+    cancellation.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn tools_list_preserves_small_opaque_cursors() {
+    let (session, received_cursors, cancellation, server) = pagination_fixture(16, 3, 2048).await;
+    assert!(session.list_tools().await.unwrap().is_empty());
+    assert_eq!(
+        *received_cursors.lock().unwrap(),
+        vec![
+            None,
+            Some(format!("{:08x}{}", 0, "x".repeat(8))),
+            Some(format!("{:08x}{}", 1, "x".repeat(8))),
+        ]
+    );
+    session.close().await.unwrap();
+    cancellation.cancel();
+    server.await.unwrap();
 }
 
 #[tokio::test]

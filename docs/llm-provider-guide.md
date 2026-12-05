@@ -783,8 +783,10 @@ authorization from the loopback Connections panel.
 
 `timeout_seconds` defaults to `120` and applies to connection and MCP
 operations. `max_response_bytes` defaults to `4194304` and bounds MCP response
-and OAuth metadata bodies. `tools_list_page_limit` defaults to `100` and caps
-the `tools/list` pages fetched per connection (1 to 1000).
+and OAuth metadata bodies; it also caps the cumulative UTF-8 size of cursor
+history retained for cycle detection during a paginated `tools/list` call.
+`tools_list_page_limit` defaults to `100` and caps the `tools/list` pages
+fetched per connection (1 to 1000).
 `oauth_state_ttl_seconds` defaults to `600` and bounds the lifetime of a
 pending OAuth authorization state (60 to 3600). `task_poll_interval_ms`
 defaults to `250` and is the poll cadence for asynchronous MCP tasks when the

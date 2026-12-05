@@ -222,6 +222,7 @@ impl McpSession {
         let page_limit = self.profile.spec.tools_list_page_limit;
         let mut cursor = None;
         let mut seen_cursors = BTreeSet::new();
+        let mut seen_cursor_bytes = 0usize;
         let mut tools = Vec::new();
         for _ in 0..page_limit {
             let result = tokio::select! {
@@ -261,12 +262,22 @@ impl McpSession {
             let Some(next) = result.next_cursor else {
                 return Ok(tools);
             };
-            if !seen_cursors.insert(next.clone()) {
+            if seen_cursors.contains(&next) {
                 return Err(McpError::Transport(format!(
                     "MCP server `{}` repeated a tools/list cursor",
                     self.profile.id()
                 )));
             }
+            let cursor_bytes = seen_cursor_bytes.saturating_add(next.len());
+            if cursor_bytes > self.profile.spec.max_response_bytes {
+                return Err(McpError::Transport(format!(
+                    "MCP server `{}` tools/list cursors exceeded {} bytes",
+                    self.profile.id(),
+                    self.profile.spec.max_response_bytes
+                )));
+            }
+            seen_cursor_bytes = cursor_bytes;
+            seen_cursors.insert(next.clone());
             cursor = Some(next);
         }
         Err(McpError::Transport(format!(

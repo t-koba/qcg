@@ -4875,7 +4875,9 @@ or from the filesystem.
 MCP result text remains untrusted data and is scanned for declared secret
 values before it is returned to the model. Discovery is limited to 100 pages,
 each input and output schema is limited to 256 KiB, and the profile's
-`max_response_bytes` limits protocol and metadata bodies.
+`max_response_bytes` limits protocol and metadata bodies, as well as the
+cumulative UTF-8 size of cursor history retained for cycle detection during
+tool discovery.
 
 MCP calls use the profile's timeout (120 seconds by default), honor the run
 cancellation token, and close the protocol session when the run ends. A run
