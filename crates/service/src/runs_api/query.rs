@@ -429,20 +429,14 @@ impl LocalService {
                 Some(artifacts)
             }
             None => {
-                let manifest = self
-                    .blocking_read(move || read_optional_output_manifest(&directory))
-                    .await?;
-                // A disk read that still has a cached contract tightens its
-                // deployment check to the effective per-run runtime. Without a
-                // record the deployment-validated read above stands alone.
-                if let (Some(manifest), Some(record)) = (&manifest, memory.as_ref()) {
-                    engine::validate_output_manifest_with_runtime(
-                        manifest,
-                        &record.contract.manifest.runtime,
-                    )
-                    .map_err(api_internal)?;
-                }
-                manifest
+                let runtime = memory
+                    .as_ref()
+                    .map(|record| record.contract.manifest.runtime.clone())
+                    .unwrap_or_default();
+                self.blocking_read(move || {
+                    read_optional_output_manifest_with_runtime(&directory, &runtime)
+                })
+                .await?
             }
         };
         #[cfg(test)]

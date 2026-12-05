@@ -906,6 +906,66 @@ async fn snapshot_json_bounds_disk_manifest_and_preserves_absent() {
 }
 
 #[tokio::test]
+async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
+    use api::StartRun;
+    use camino::Utf8PathBuf;
+    use std::collections::BTreeMap;
+
+    let root = temp_run_dir("snapshot-disk-per-run-bound");
+    let _ = std::fs::remove_dir_all(&root);
+    let generators =
+        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let service = test_service(vec![generators], root.join("runs"));
+    let id = service
+        .start_run(StartRun {
+            generator_id: "hello-template".into(),
+            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let terminal = wait_for_terminal_snapshot(&service, &id).await;
+    let largest_artifact = terminal
+        .artifacts
+        .as_ref()
+        .expect("terminal run should have a manifest")
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.bytes)
+        .max()
+        .expect("manifest should have an artifact");
+    let run_dir = service.run_dir_for(&id).await.expect("run dir");
+    let manifest_path = run_meta_dir(&run_dir).join("outputs.json");
+    let mut raw = std::fs::read(&manifest_path).expect("manifest should exist");
+    let limit = raw.len().checked_add(1).expect("manifest size should fit");
+    assert!(
+        largest_artifact <= limit as u64,
+        "test bound must permit existing output artifacts"
+    );
+    raw.extend(std::iter::repeat_n(b' ', 1024 * 1024));
+    std::fs::write(&manifest_path, raw).expect("oversized manifest with trailing whitespace");
+
+    {
+        let mut map = service.inner.runs.write().await;
+        let record = map.get_mut(&id).expect("record should stay cached");
+        record.contract.manifest.runtime.output_file_limit_bytes = Some(limit);
+        record.artifacts = None;
+    }
+
+    let error = service
+        .snapshot(id.clone())
+        .await
+        .expect_err("per-run raw manifest limit must apply before parsing");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("outputs.json exceeds {limit} bytes")),
+        "unexpected snapshot error: {error}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn in_memory_manifest_above_per_run_bound_fails_both_snapshots() {
     use api::StartRun;
     use camino::Utf8PathBuf;

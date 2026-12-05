@@ -3,7 +3,8 @@ use super::super::types::{RunRecord, ServiceError};
 use crate::effects::{EffectCandidates, EffectProvenance};
 use api::{RunEvent, RunStatus};
 use camino::{Utf8Path, Utf8PathBuf};
-use engine::{Interaction, RunState, read_output_manifest};
+use contract::RuntimeLimits;
+use engine::{Interaction, RunState};
 use model::OutputManifest;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -86,7 +87,14 @@ pub(crate) fn audit_raise_from_values(events: &[serde_json::Value]) -> Option<po
 pub(crate) fn read_optional_output_manifest(
     run_dir: &Utf8Path,
 ) -> Result<Option<OutputManifest>, ServiceError> {
-    match read_output_manifest(&run_meta_dir(run_dir)) {
+    read_optional_output_manifest_with_runtime(run_dir, &RuntimeLimits::default())
+}
+
+pub(crate) fn read_optional_output_manifest_with_runtime(
+    run_dir: &Utf8Path,
+    runtime: &RuntimeLimits,
+) -> Result<Option<OutputManifest>, ServiceError> {
+    match engine::read_output_manifest_with_limits(&run_meta_dir(run_dir), runtime) {
         Ok(manifest) => Ok(Some(manifest)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ServiceError::Io(error)),
