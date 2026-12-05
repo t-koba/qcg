@@ -351,7 +351,8 @@ impl McpRuntime {
         redirect_uri: &str,
     ) -> Result<String, McpError> {
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
         if self
             .inner
             .authorized_clients
@@ -453,8 +454,10 @@ impl McpRuntime {
             .get(&csrf)
             .map(|authorization| authorization.server_id.clone())
             .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+        let profile = self.resolve(&server_id)?;
         let lifecycle_gate = self.lifecycle_gate(&server_id)?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
         let mut authorization = self
             .inner
             .pending
@@ -475,7 +478,6 @@ impl McpRuntime {
                 "OAuth callback did not complete authorization".into(),
             ));
         };
-        let profile = self.resolve(&authorization.server_id)?;
         self.inner.authorized_clients.lock().await.insert(
             authorization.server_id.clone(),
             AuthClient::new(mcp_http_client(profile)?, manager),
@@ -507,7 +509,8 @@ impl McpRuntime {
         profile: &McpProfile,
     ) -> Result<(), McpError> {
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
         if self.active_sessions(server_id)?.load(Ordering::Acquire) != 0 {
             return Err(McpError::Configuration(format!(
                 "MCP server `{server_id}` authorization cannot be cleared while sessions are active"
@@ -546,10 +549,11 @@ impl McpRuntime {
     async fn cancel_oauth_authorization(
         &self,
         server_id: &str,
-        _profile: &McpProfile,
+        profile: &McpProfile,
     ) -> Result<(), McpError> {
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
         self.inner
             .pending
             .lock()
@@ -691,7 +695,8 @@ impl McpRuntime {
         access.validate(&profile)?;
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
         let seconds = profile.spec.timeout_seconds;
-        let _lifecycle = acquire_lifecycle_gate(&lifecycle_gate, &cancellation, seconds).await?;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, Some(&cancellation), seconds).await?;
         let active_sessions = self.active_sessions(server_id)?;
         let reservation = ActiveSessionReservation::acquire(active_sessions);
         drop(_lifecycle);
@@ -891,9 +896,12 @@ impl McpRuntime {
             return Ok(client.clone());
         }
         let lifecycle_gate = self.lifecycle_gate(profile.id())?;
-        let _lifecycle =
-            acquire_lifecycle_gate(&lifecycle_gate, cancellation, profile.spec.timeout_seconds)
-                .await?;
+        let _lifecycle = acquire_lifecycle_gate(
+            &lifecycle_gate,
+            Some(cancellation),
+            profile.spec.timeout_seconds,
+        )
+        .await?;
         if let Some(client) = self
             .inner
             .authorized_clients
@@ -1118,12 +1126,19 @@ impl McpRuntime {
 
 async fn acquire_lifecycle_gate<'a>(
     gate: &'a Mutex<()>,
-    cancellation: &CancellationToken,
+    cancellation: Option<&CancellationToken>,
     seconds: u64,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>, McpError> {
+    let canceled = async {
+        if let Some(cancellation) = cancellation {
+            cancellation.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err(McpError::Canceled),
+        _ = canceled => Err(McpError::Canceled),
         result = tokio::time::timeout(Duration::from_secs(seconds), gate.lock()) => {
             result.map_err(|_| McpError::TimedOut { seconds })
         }
@@ -1232,6 +1247,67 @@ mod tests {
         .await
         .expect("OAuth connection gate wait must finish before the watchdog");
         assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn oauth_management_gate_waits_obey_profile_timeout() {
+        use std::time::Duration;
+
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "oauth-management-gate-timeout"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let profile = runtime
+            .resolve("oauth-management-gate-timeout")
+            .unwrap()
+            .clone();
+        let state = match runtime
+            .authorization_manager(&profile, false)
+            .await
+            .unwrap()
+        {
+            OAuthState::Unauthorized(manager) => OAuthState::Unauthorized(manager),
+            _ => panic!("fresh OAuth profile must be unauthorized"),
+        };
+        runtime.inner.pending.lock().await.insert(
+            "test-state".into(),
+            PendingAuthorization {
+                server_id: "oauth-management-gate-timeout".into(),
+                state,
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let gate = runtime
+            .lifecycle_gate("oauth-management-gate-timeout")
+            .unwrap();
+        let _held = gate.lock().await;
+
+        let results = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                runtime.start_authorization(
+                    "oauth-management-gate-timeout",
+                    "http://127.0.0.1/callback",
+                ),
+                runtime.complete_authorization("http://127.0.0.1/callback?state=test-state",),
+                runtime.clear_authorization("oauth-management-gate-timeout"),
+                runtime.cancel_pending_authorization("oauth-management-gate-timeout"),
+            )
+        })
+        .await
+        .expect("OAuth management waits must finish before the watchdog");
+        assert!(matches!(results.0, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(results.1, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(results.2, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(results.3, Err(McpError::TimedOut { seconds: 1 })));
     }
 
     #[cfg(feature = "mcp-oauth")]
