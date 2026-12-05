@@ -356,9 +356,27 @@ impl McpRuntime {
         profile: &McpProfile,
         redirect_uri: &str,
     ) -> Result<String, McpError> {
+        let seconds = profile.spec.timeout_seconds;
+        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
+        // Share one budget across the gate, credential loading, and OAuth setup.
+        let operation = self.start_oauth_authorization_inner(server_id, profile, redirect_uri);
+        tokio::pin!(operation);
+        tokio::select! {
+            biased;
+            _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
+            result = &mut operation => result,
+        }
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    async fn start_oauth_authorization_inner(
+        &self,
+        server_id: &str,
+        profile: &McpProfile,
+        redirect_uri: &str,
+    ) -> Result<String, McpError> {
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle =
-            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
+        let _lifecycle = lifecycle_gate.lock().await;
         if self
             .inner
             .authorized_clients
@@ -1299,6 +1317,43 @@ mod tests {
 
         assert!(matches!(result, Err(McpError::Canceled)));
         assert!(session_cancellation.is_cancelled());
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_start_timeout_bounds_pending_oauth_store_without_leaking_state() {
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "pending-start-store"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
+            "pending-start-store".into(),
+            ProfileCredentialStore::PendingForTest,
+        );
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.start_authorization("pending-start-store", "http://127.0.0.1/callback"),
+        )
+        .await
+        .expect("authorization startup must not outlive its profile timeout");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(runtime.inner.pending.lock().await.is_empty());
+        assert!(
+            runtime
+                .lifecycle_gate("pending-start-store")
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
     }
 
     #[cfg(feature = "mcp-oauth")]
