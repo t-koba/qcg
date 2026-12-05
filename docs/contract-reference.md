@@ -4625,8 +4625,11 @@ against the current file contents.
   `providers.toml` registry. Its model-visible input is always the closed
   `{query, limit?}` schema and cannot be replaced.
 - `mcp`: a fixed tool binding into one generic `[[mcp_server]]` profile, plus an
-  optional `destinations` narrowing list. Its
-  model-visible input schema is discovered from the MCP server at run time.
+  optional `destinations` narrowing list. Its optional contract `description`
+  is the model-facing tool description; when omitted, qcg supplies a generic
+  description naming the server and remote tool. Remote `tools/list` titles
+  and descriptions are not forwarded. The model-visible input schema is
+  discovered from the MCP server at run time.
 - `agent`: a bounded specialist with `instructions`, an allowlist of sibling
   `tools`, invocation bound `max_calls`, `max_iterations`, `max_tokens_total`, required
   `max_tool_calls_total`, optional `input_schema` and package-relative
