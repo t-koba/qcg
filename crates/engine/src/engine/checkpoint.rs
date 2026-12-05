@@ -3,7 +3,7 @@ use camino::Utf8PathBuf;
 use contract::RuntimeLimits;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -202,35 +202,40 @@ pub(crate) fn pin_files(
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
     policy::path::validate_path_tree_set(relative_paths.iter().map(|p| (p.as_str(), false)))?;
-    let pins = relative_paths
+    relative_paths
         .iter()
         .map(|relative| {
             let source = workspace.join(relative);
             let (digest, previous) = hash_and_record(accounting, relative, limits, |limit| {
                 hash_file_bounded(&source, limit)
             })?;
-            if let Err(error) = persist_checkpoint_blob(
-                metadata,
-                &digest.sha256,
-                &source,
-                limits.file_bytes,
-            ) {
-                let mut accounting = accounting.lock().map_err(|poison| {
-                    EngineError::Failed(format!(
-                        "checkpoint accounting mutex was poisoned while rolling back `{relative}`: {poison}; \
-                         original persist error: {error}"
-                    ))
-                })?;
-                accounting.rollback(relative, digest.bytes, previous);
-                return Err(error);
-            }
-            Ok(FilePin {
-                path: relative.to_path_buf(),
-                sha256: digest.sha256,
-            })
+            persist_pin(metadata, &source, relative, accounting, digest, previous)
         })
-        .collect::<Result<Vec<_>, EngineError>>()?;
-    Ok(pins)
+        .collect()
+}
+
+fn persist_pin(
+    metadata: &camino::Utf8Path,
+    source: &camino::Utf8Path,
+    relative: &camino::Utf8Path,
+    accounting: &Mutex<CheckpointAccounting>,
+    digest: FileDigest,
+    previous: Option<u64>,
+) -> Result<FilePin, EngineError> {
+    if let Err(error) = persist_checkpoint_blob(metadata, source, &digest) {
+        let mut accounting = accounting.lock().map_err(|poison| {
+            EngineError::Failed(format!(
+                "checkpoint accounting mutex was poisoned while rolling back `{relative}`: {poison}; \
+                 original persist error: {error}"
+            ))
+        })?;
+        accounting.rollback(relative, digest.bytes, previous);
+        return Err(error);
+    }
+    Ok(FilePin {
+        path: relative.to_path_buf(),
+        sha256: digest.sha256,
+    })
 }
 
 /// Pins the files one attempt produced. Every site that journals an
@@ -272,25 +277,15 @@ pub(crate) fn existing_regular_files(
 
 fn persist_checkpoint_blob(
     metadata: &camino::Utf8Path,
-    sha256: &str,
     source: &camino::Utf8Path,
-    file_limit: Option<u64>,
+    expected: &FileDigest,
 ) -> Result<(), EngineError> {
     let blobs = metadata.join("checkpoint-blobs");
     std::fs::create_dir_all(&blobs)?;
+    let sha256 = &expected.sha256;
     let destination = blobs.join(sha256);
-    // Never follow a pre-planted symlink: a symlink at the blob path
-    // pointing at matching content would pass an existence check. A symlink
-    // here is always planted damage, never a valid blob (E06). Inspection
-    // failures propagate instead of reading as absent (E06).
-    if is_symlink_no_follow(&destination).map_err(EngineError::Io)? {
-        return Err(EngineError::Failed(format!(
-            "checkpoint blob `{sha256}` collides with a symbolic link"
-        )));
-    }
-    // Never use `exists()` here: it follows a symlink planted between the
-    // probe above and this check. `symlink_metadata` observes the leaf
-    // itself (E06).
+    // Inspect the leaf itself: a symlink is planted damage, never a valid blob.
+    // The open below also refuses terminal symlinks (E06).
     match std::fs::symlink_metadata(&destination) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(EngineError::Failed(format!(
@@ -298,52 +293,44 @@ fn persist_checkpoint_blob(
             )));
         }
         Ok(_) => {
-            if hash_file(&destination, file_limit)?.sha256 != sha256 {
-                return Err(EngineError::Failed(format!(
-                    "checkpoint blob `{sha256}` does not match its content digest"
-                )));
-            }
+            verify_blob_content(
+                files::open_read_nofollow(&destination)?,
+                io::sink(),
+                expected,
+                &destination,
+            )?;
             return Ok(());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(EngineError::Io(error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    // Shared atomic sidecar staging: owner-only, no symlink destination,
-    // rename + parent sync. Concurrent identical digests are safe to replace;
-    // divergent content is rejected by the digest check above.
+    // Verify the staged bytes before publish. Concurrent writers of the same
+    // digest can replace one another only with verified content.
     files::write_file_atomic(&destination, |file| {
-        // Open without following a terminal symlink, matching the hash
-        // above: a link swapped in after verification is refused instead
-        // of copied (E06). Non-Unix falls back to a pre-open probe.
-        #[cfg(unix)]
-        let mut input = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(source)?
-        };
-        #[cfg(not(unix))]
-        let mut input = {
-            if is_symlink_no_follow(source)? {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("checkpoint source `{source}` is a symbolic link"),
-                ));
-            }
-            std::fs::File::open(source)?
-        };
-        let mut writer = LimitedFileWriter {
-            file,
-            bytes: 0,
-            limit: file_limit,
-        };
-        std::io::copy(&mut input, &mut writer)?;
-        Ok(())
+        verify_blob_content(files::open_read_nofollow(source)?, file, expected, source)
     })?;
     Ok(())
 }
 
+fn verify_blob_content(
+    input: impl Read,
+    output: impl Write,
+    expected: &FileDigest,
+    path: &camino::Utf8Path,
+) -> io::Result<()> {
+    if hash_and_copy(input, output, Some(expected.bytes))?.as_ref() != Some(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint content `{path}` does not match admitted size ({} bytes) and digest ({})",
+                expected.bytes, expected.sha256
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
 pub(crate) struct FileDigest {
     pub(crate) sha256: String,
     pub(crate) bytes: u64,
@@ -378,53 +365,19 @@ fn hash_file_bounded(
     path: &camino::Utf8Path,
     limit: Option<u64>,
 ) -> io::Result<Option<FileDigest>> {
-    // Open with O_NOFOLLOW on Unix so a terminal symlink is refused instead
-    // of followed: verification must hash the pinned file itself, never a
-    // link target planted after the pin (E06). The opened handle is then
-    // validated as a regular file via fstat, closing the swap window between
-    // a pathname check and the open.
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let file_type = file.metadata()?.file_type();
-        if !file_type.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("`{path}` is not a regular file"),
-            ));
-        }
-        file
-    };
-    // No handle exists that can express O_NOFOLLOW on this platform; the
-    // pathname check below is the only available validation and is
-    // documented as best-effort here (E13). Non-Unix resume verification
-    // additionally refuses symlinked parents at the call site.
-    #[cfg(not(unix))]
-    let file = {
-        if is_symlink_no_follow(path)? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("`{path}` is a symbolic link"),
-            ));
-        }
-        let file = std::fs::File::open(path)?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("`{path}` is not a regular file"),
-            ));
-        }
-        file
-    };
-    hash_reader(file, limit)
+    hash_reader(files::open_read_nofollow(path)?, limit)
+}
+
+fn hash_reader(reader: impl Read, limit: Option<u64>) -> io::Result<Option<FileDigest>> {
+    hash_and_copy(reader, io::sink(), limit)
 }
 
 /// Returns `None` if the reader has more bytes than the limit or count can represent.
-fn hash_reader(mut reader: impl Read, limit: Option<u64>) -> io::Result<Option<FileDigest>> {
+fn hash_and_copy(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    limit: Option<u64>,
+) -> io::Result<Option<FileDigest>> {
     let mut digest = Sha256::new();
     let max = limit.unwrap_or(u64::MAX);
     let mut remaining = max;
@@ -442,44 +395,13 @@ fn hash_reader(mut reader: impl Read, limit: Option<u64>) -> io::Result<Option<F
             return Ok(None);
         }
         remaining -= bytes as u64;
+        writer.write_all(&buffer[..bytes])?;
         digest.update(&buffer[..bytes]);
     }
     Ok(Some(FileDigest {
         sha256: hex::encode(digest.finalize()),
         bytes: max - remaining,
     }))
-}
-
-struct LimitedFileWriter<'a> {
-    file: &'a mut std::fs::File,
-    bytes: u64,
-    limit: Option<u64>,
-}
-
-impl std::io::Write for LimitedFileWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let next = self
-            .bytes
-            .checked_add(
-                u64::try_from(bytes.len())
-                    .map_err(|_| std::io::Error::other("output byte count does not fit in u64"))?,
-            )
-            .ok_or_else(|| std::io::Error::other("output byte count overflowed"))?;
-        if let Some(limit) = self.limit
-            && next > limit
-        {
-            return Err(std::io::Error::other(format!(
-                "output file exceeds {limit} bytes"
-            )));
-        }
-        self.file.write_all(bytes)?;
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
 }
 
 pub(crate) fn verify_resource_pins(
@@ -512,12 +434,12 @@ pub(crate) fn verify_resource_pins(
 mod tests {
     use super::*;
 
-    struct CountingReader<'a> {
-        input: &'a [u8],
+    struct CountingReader<R> {
+        input: R,
         consumed: usize,
     }
 
-    impl Read for CountingReader<'_> {
+    impl<R: Read> Read for CountingReader<R> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             let bytes = self.input.read(buffer)?;
             self.consumed += bytes;
@@ -553,7 +475,7 @@ mod tests {
             let mut limits = limits;
             limits.file_bytes = Some(file_limit);
             let mut reader = CountingReader {
-                input: &[b'x'; 32],
+                input: &[b'x'; 32][..],
                 consumed: 0,
             };
             let result = hash_and_record(&accounting, path, limits, |limit| {
@@ -574,7 +496,10 @@ mod tests {
         }
 
         let input = b"new pin";
-        let mut reader = CountingReader { input, consumed: 0 };
+        let mut reader = CountingReader {
+            input: &input[..],
+            consumed: 0,
+        };
         let (digest, previous) = hash_and_record(&accounting, replace, limits, |limit| {
             hash_reader(&mut reader, limit)
         })
@@ -584,7 +509,10 @@ mod tests {
         assert_eq!(digest.sha256, hex::encode(Sha256::digest(input)));
         assert_eq!(previous, Some(4));
 
-        let mut reader = CountingReader { input, consumed: 0 };
+        let mut reader = CountingReader {
+            input: &input[..],
+            consumed: 0,
+        };
         let result = hash_and_record(&accounting, new, limits, |limit| {
             hash_reader(&mut reader, limit)
         });
@@ -650,7 +578,10 @@ mod tests {
         });
         let path = camino::Utf8Path::new("replace.txt");
         let input = b"new";
-        let mut reader = CountingReader { input, consumed: 0 };
+        let mut reader = CountingReader {
+            input: &input[..],
+            consumed: 0,
+        };
         let (digest, previous) = hash_and_record(&accounting, path, limits, |limit| {
             hash_reader(&mut reader, limit)
         })
@@ -690,6 +621,17 @@ mod tests {
 
     struct TempGuard(Utf8PathBuf);
 
+    impl TempGuard {
+        fn new(name: &str) -> Self {
+            let root = Utf8PathBuf::from_path_buf(
+                std::env::temp_dir().join(format!("engine-{name}-{}", uuid::Uuid::now_v7())),
+            )
+            .unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+
     impl Drop for TempGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -697,14 +639,100 @@ mod tests {
     }
 
     #[test]
-    fn pin_files_reject_collisions_before_checkpoint_writes() {
-        let root = Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("engine-pin-collision-{}", uuid::Uuid::now_v7())),
-        )
+    fn checkpoint_copy_rejects_source_changes_after_admission_and_rolls_back() {
+        let root = TempGuard::new("checkpoint-mutation");
+        let source = root.0.join("output.txt");
+        let relative = camino::Utf8Path::new("output.txt");
+        let metadata = root.0.join("meta");
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(12),
+            ..RuntimeLimits::default()
+        })
         .unwrap();
-        let _guard = TempGuard(root.clone());
-        let workspace = root.join("workspace");
-        let metadata = root.join("meta");
+        assert_eq!(limits.file_bytes, None);
+
+        for (changed, previous) in [
+            (&b"edit"[..], Some(3)),
+            (&b"data with extra bytes"[..], None),
+            (&b"dat"[..], Some(5)),
+        ] {
+            let mut before = CheckpointAccounting::default();
+            if let Some(bytes) = previous {
+                before.record(relative, bytes, limits).unwrap();
+            }
+            before
+                .record(camino::Utf8Path::new("other.txt"), 2, limits)
+                .unwrap();
+            let old_paths = before.bytes_by_path.clone();
+            let old_total = before.total_bytes;
+            let accounting = Mutex::new(before);
+
+            std::fs::write(&source, b"data").unwrap();
+            let (digest, replaced) = hash_and_record(&accounting, relative, limits, |limit| {
+                hash_file_bounded(&source, limit)
+            })
+            .unwrap();
+            assert_eq!(replaced, previous);
+            std::fs::write(&source, changed).unwrap();
+
+            let result = persist_pin(&metadata, &source, relative, &accounting, digest, replaced);
+            assert!(
+                matches!(result, Err(EngineError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
+            );
+            assert!(
+                std::fs::read_dir(metadata.join("checkpoint-blobs"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            let after = accounting.lock().unwrap();
+            assert_eq!(after.total_bytes, old_total);
+            assert_eq!(after.bytes_by_path, old_paths);
+        }
+    }
+
+    #[test]
+    fn checkpoint_verifies_existing_blob_with_only_admitted_bytes_and_probe() {
+        let root = TempGuard::new("checkpoint-existing");
+        let workspace = root.0.join("workspace");
+        let metadata = root.0.join("meta");
+        let blobs = metadata.join("checkpoint-blobs");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&blobs).unwrap();
+        let source = workspace.join("output.txt");
+        std::fs::write(&source, b"data").unwrap();
+        let expected = hash_file(&source, None).unwrap();
+        let blob = blobs.join(&expected.sha256);
+        let oversized = b"data with extra bytes";
+        std::fs::write(&blob, oversized).unwrap();
+
+        let accounting = Arc::new(Mutex::new(CheckpointAccounting::default()));
+        let result = pin_files(
+            &workspace,
+            &metadata,
+            std::slice::from_ref(&source),
+            &RuntimeLimits::default(),
+            &accounting,
+        );
+        assert!(
+            matches!(result, Err(EngineError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(std::fs::read(&blob).unwrap(), oversized);
+        assert_eq!(accounting.lock().unwrap().total_bytes, 0);
+
+        let mut reader = CountingReader {
+            input: files::open_read_nofollow(&blob).unwrap(),
+            consumed: 0,
+        };
+        assert!(verify_blob_content(&mut reader, io::sink(), &expected, &blob).is_err());
+        assert_eq!(reader.consumed, 5, "four admitted bytes and one probe");
+    }
+
+    #[test]
+    fn pin_files_reject_collisions_before_checkpoint_writes() {
+        let root = TempGuard::new("pin-collision");
+        let workspace = root.0.join("workspace");
+        let metadata = root.0.join("meta");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&metadata).unwrap();
         let file = workspace.join("same.txt");
