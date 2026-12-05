@@ -679,7 +679,7 @@ impl<'a> LlmGateway<'a> {
                         provider.clone(),
                         model.clone(),
                         completed,
-                        trace.decisions(),
+                        trace,
                         inference,
                         acc.rejection,
                         acc.canceled,
@@ -717,7 +717,7 @@ impl<'a> LlmGateway<'a> {
                 }
             }
         }
-        let (provider_id, model_id, response, retry_decisions, inference, rejection, canceled) =
+        let (provider_id, model_id, response, trace, inference, rejection, canceled) =
             response.ok_or_else(|| StepError::failed(&node.id, "no LLM route was available"))?;
         let usage = response.usage.clone();
         // A requested search remains visible even if the provider omitted usage.
@@ -789,7 +789,12 @@ impl<'a> LlmGateway<'a> {
             }
         }
         merge_event_extra(&mut event, event_extra(&response));
-        event["retry_decisions"] = json!(retry_decisions);
+        event["retry_decisions"] = json!(trace.decisions());
+        if let Some(usage) = trace.failed_retry_tokens() {
+            event["failed_retry_tokens"] = json!(usage);
+        } else if let Some(fields) = event.as_object_mut() {
+            fields.remove("failed_retry_tokens");
+        }
         event["inference"] = json!(inference);
         self.journal.event("llm_call", event).step_err(&node.id)?;
         if canceled {

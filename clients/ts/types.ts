@@ -566,6 +566,10 @@ type QcgModel64 = {
      */
     cost_microusd: number;
     /**
+     * Known usage from failed streaming retries on this route; telemetry only.
+     */
+    failed_retry_tokens?: QcgModel140 | null;
+    /**
      * Absent on historical records and when dispatch was not established.
      */
     inference?: QcgModel73 | null;

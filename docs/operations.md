@@ -1332,12 +1332,13 @@ counters use `gen_ai.token.modality=unknown` because qcg has no reliable
 modality breakdown; the reasoning counter has no modality dimension in the
 current convention.
 Metrics use the same operation, configured provider ID and request model as
-the inference spans, with `error.type` on failed-route durations. When a route
-fails, its event and span can report validated token usage from failed
-streaming attempts, summed across that route's retries. Unknown usage is
-omitted, never estimated from text or read from HTTP error bodies. This usage
-is observational and does not change run budgets or costs. Metrics omit
-prompts, completions, credentials, citations and provider payloads.
+the inference spans, with `error.type` on failed-route durations. Both use
+known, validated token counts from failed streaming attempts. For a failed
+route these are in `tokens`; for a successful route the exporters add
+`failed_retry_tokens` to the successful attempt's `tokens` and omit route token
+usage if that sum overflows. Unknown usage is not estimated from text or read
+from HTTP error bodies. This usage does not change run budgets or costs.
+Metrics omit prompts, completions, credentials, citations and provider payloads.
 
 Metrics are **not sampled** or dependent on trace delivery. They count each
 eligible durable route observation once, including timed fallback routes;

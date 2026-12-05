@@ -5,7 +5,8 @@ pub use model::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub type RetryObserver = Arc<dyn Fn(&RetryDecision) + Send + Sync>;
+/// One policy decision per failure, with validated usage when reported by a failed stream.
+pub type RetryObserver = Arc<dyn Fn(&RetryDecision, Option<&crate::TokenUsage>) + Send + Sync>;
 
 /// Longest provider `error.code` retained for policy matching. Raw bodies
 /// are never stored; longer or malformed codes are dropped.
@@ -194,22 +195,6 @@ impl RetryPolicy {
             && matched.is_some_and(|(_, rule)| rule.use_retry_after)
             && decision.retry_after_secs.is_some();
         decision
-    }
-
-    pub(crate) fn observe_failure(
-        &self,
-        error: &mut LlmError,
-        attempt: usize,
-        max_attempts: usize,
-        stream: bool,
-        emitted: bool,
-        observer: &RetryObserver,
-    ) -> RetryAction {
-        let decision = self.decide(error, attempt, max_attempts, stream, emitted);
-        let action = decision.action;
-        observer(&decision);
-        error.decisions.push(decision);
-        action
     }
 }
 

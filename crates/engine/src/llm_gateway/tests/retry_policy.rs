@@ -54,6 +54,19 @@ impl TransportProvider {
             Ok(())
         }
     }
+    fn response() -> ChatResponse {
+        ChatResponse {
+            content: vec![ChatContent::Text("safe".into())],
+            usage: TokenUsage {
+                input: 3,
+                output: 2,
+                ..Default::default()
+            },
+            stop: StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -78,17 +91,7 @@ impl LlmProvider for TransportProvider {
     }
     async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
         self.fail()?;
-        Ok(ChatResponse {
-            content: vec![ChatContent::Text("safe".into())],
-            usage: TokenUsage {
-                input: 3,
-                output: 2,
-                ..Default::default()
-            },
-            stop: StopReason::EndTurn,
-            provider_state: None,
-            web_search: None,
-        })
+        Ok(Self::response())
     }
     async fn stream(
         &self,
@@ -112,7 +115,13 @@ impl LlmProvider for TransportProvider {
                 error.stream_usage = usage.clone().map(Box::new);
             }
             error
+        })?;
+        tx.send(llm::ChatStreamEvent::Completed {
+            response: Self::response(),
         })
+        .await
+        .unwrap();
+        Ok(())
     }
     async fn decide(&self, req: llm::DecisionRequest) -> Result<llm::DecisionResponse, LlmError> {
         self.fail()?;
@@ -125,6 +134,14 @@ impl LlmProvider for TransportProvider {
             },
         })
     }
+}
+
+fn retry_sent_response() -> RetryPolicy {
+    serde_json::from_value(json!({"rules": [{
+        "kind": "network", "phase": "response", "dispatch": "sent",
+        "action": "retry", "on_exhausted": "next_route"
+    }]}))
+    .unwrap()
 }
 
 fn router(
@@ -262,14 +279,128 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 }
 
 #[tokio::test]
+async fn successful_stream_retry_usage_is_telemetry_only() {
+    let usage = |input| {
+        Some(TokenUsage {
+            input,
+            ..Default::default()
+        })
+    };
+    let valid = Some(TokenUsage {
+        input: 13,
+        output: 4,
+        reasoning: 2,
+        cached_input: 3,
+        cache_creation_input: 5,
+    });
+    let invalid = Some(TokenUsage {
+        cached_input: 1,
+        ..Default::default()
+    });
+    let success = &[("input_tokens", 3), ("output_tokens", 2)][..];
+    for (attempts, expected, projected) in [
+        (
+            vec![valid, usage(7)],
+            Some((20, 4, 2, 3, 5)),
+            &[
+                ("input_tokens", 23),
+                ("output_tokens", 6),
+                ("reasoning.output_tokens", 2),
+                ("cache_read.input_tokens", 3),
+                ("cache_write.input_tokens", 5),
+            ][..],
+        ),
+        (vec![None, invalid.clone()], None, success),
+        (vec![invalid, usage(0)], Some((0, 0, 0, 0, 0)), success),
+        (vec![usage(u64::MAX), usage(1)], None, success),
+        (vec![usage(u64::MAX)], Some((u64::MAX, 0, 0, 0, 0)), &[]),
+    ] {
+        let attempts_count = attempts.len();
+        let mut primary = TransportProvider::new("primary", attempts_count, "retry");
+        primary.policy = retry_sent_response();
+        primary.stream_usage = attempts;
+        let primary = Arc::new(primary);
+        let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+        let dir = test_dir("successful-stream-retry-usage");
+        let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+        let secrets = SecretStore::default();
+        let mut routes = test_routes(&[("primary", "test")]);
+        routes[0].input_cost_per_million_usd = Some(1.0);
+        routes[0].output_cost_per_million_usd = Some(2.0);
+        let gateway = LlmGateway::new(
+            router(primary.clone(), fallback),
+            &secrets,
+            &journal,
+            CancellationToken::new(),
+            LlmCostBudget {
+                max_tokens: Some(256),
+                max_cost_microusd: Some(256),
+                require_pricing: true,
+            },
+            routes.clone(),
+        );
+        let mut request = test_request();
+        request.provider = "primary".into();
+        request.stream = true;
+        let response = gateway
+            .complete(&test_node(), request, &routes, |_| json!({}))
+            .await
+            .unwrap();
+        assert_eq!((response.usage.input, response.usage.output), (3, 2));
+        assert_eq!(primary.calls.load(Ordering::SeqCst), attempts_count + 1);
+        assert!(route_failure_events(&dir).is_empty());
+
+        let recorded = events(&dir);
+        let call = recorded
+            .iter()
+            .find(|event| event["t"] == "llm_call")
+            .unwrap();
+        let event = api::RunEvent::from_flat(call).unwrap();
+        let api::RunEventData::LlmCall(data) = &event.data else {
+            panic!("expected llm_call")
+        };
+        assert_eq!(data.retry_decisions.len(), attempts_count);
+        assert_eq!(
+            (data.tokens.input, data.tokens.output, data.cost_microusd),
+            (3, 2, 7)
+        );
+        assert_eq!(
+            call.get("failed_retry_tokens").is_some(),
+            expected.is_some()
+        );
+        assert_eq!(
+            data.failed_retry_tokens.as_ref().map(|t| (
+                t.input,
+                t.output,
+                t.reasoning,
+                t.cached_input,
+                t.cache_creation_input
+            )),
+            expected
+        );
+        for route in [
+            api::LlmRouteSpan::from_flat("llm_call", call),
+            api::LlmRouteSpan::from_typed(&event.data),
+        ] {
+            assert_eq!(route.unwrap().token_usage().collect::<Vec<_>>(), projected);
+        }
+        let budget = journal.state().budget;
+        assert_eq!(
+            (
+                budget.tokens_input,
+                budget.tokens_output,
+                budget.cost_microusd
+            ),
+            (3, 2, 7)
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_stream_route_aggregates_known_usage_without_settling_budget() {
     for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
         let mut primary = TransportProvider::new("primary", 3, "retry");
-        primary.policy = serde_json::from_value(json!({"rules": [{
-            "kind": "network", "phase": "response", "dispatch": "sent",
-            "action": "retry", "on_exhausted": "next_route"
-        }]}))
-        .unwrap();
+        primary.policy = retry_sent_response();
         primary.stream_usage = vec![
             Some(TokenUsage {
                 input,

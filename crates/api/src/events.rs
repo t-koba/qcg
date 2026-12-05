@@ -288,6 +288,7 @@ mod tests {
         match event.data {
             RunEventData::LlmCall(data) => {
                 assert_eq!(data.agent.as_deref(), Some("parallel_researcher"));
+                assert!(data.failed_retry_tokens.is_none());
                 assert!(data.cache_write_policy.is_none());
                 assert!(data.cache_retention.is_none());
             }
@@ -352,6 +353,7 @@ mod tests {
                 cached_input: 0,
                 cache_creation_input: 0,
             },
+            failed_retry_tokens: None,
             cost_microusd: 0,
             retry_decisions: Vec::new(),
             attempt: 0,
@@ -364,6 +366,7 @@ mod tests {
             web_search: None,
         }))
         .expect("typed llm_call should serialize");
+        assert!(roundtrip.get("failed_retry_tokens").is_none());
         assert!(roundtrip.get("cache_write_policy").is_none());
         assert!(roundtrip.get("cache_retention").is_none());
     }

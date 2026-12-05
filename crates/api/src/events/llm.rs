@@ -60,6 +60,9 @@ pub struct LlmCallEventData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     pub tokens: TokenUsageEventData,
+    /// Known usage from failed streaming retries on this route; telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_retry_tokens: Option<TokenUsageEventData>,
     /// Estimated priced portion of the call; excludes explicitly unmetered components.
     pub cost_microusd: u64,
     /// Failed provider attempts, including retries preceding a successful call.

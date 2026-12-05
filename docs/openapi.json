@@ -1696,6 +1696,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "failed_retry_tokens": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenUsageEventData"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Known usage from failed streaming retries on this route; telemetry only."
+          },
           "inference": {
             "anyOf": [
               {

@@ -179,7 +179,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `repair_attempt_finished` | `attempt`, `status` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
 | `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
@@ -278,6 +278,12 @@ from an active next attempt, and must not invent a dispatch count. A gateway
 partial-stream wrapper retains the router's attempt rather than adding one.
 The evidence never contains an error message, endpoint, request body, raw body,
 or secret.
+
+On a successful streaming route, `llm_call.failed_retry_tokens` reports the sum
+of known, validated usage from failed attempts retried on that route. Missing
+or invalid usage is skipped; explicit zeros are retained. The field is absent
+if no usage is known or the sum overflows. `tokens` still describes only the
+successful attempt; retry usage does not change costs or budgets.
 
 `llm_route_failed.attempt` remains the one-based route position, not an internal
 transport-attempt count. `fallback_index` is its zero-based equivalent;

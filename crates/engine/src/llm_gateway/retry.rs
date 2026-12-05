@@ -1,19 +1,44 @@
-use llm::{LlmError, LlmProvider, RetryDecision, RetryObserver};
+use llm::{LlmError, LlmProvider, RetryAction, RetryDecision, RetryObserver, TokenUsage};
 use std::sync::{Arc, Mutex};
 
 /// Per-call, bounded by the provider attempt limits; never stores messages,
 /// request data, or credentials. Shared only with the synchronous observer.
 #[derive(Default)]
-pub(super) struct RetryTrace(Arc<Mutex<Vec<RetryDecision>>>);
+pub(super) struct RetryTrace(Arc<Mutex<Observations>>);
+
+struct Observations {
+    decisions: Vec<RetryDecision>,
+    failed_retry_tokens: Result<Option<TokenUsage>, ()>,
+}
+
+impl Default for Observations {
+    fn default() -> Self {
+        Self {
+            decisions: Vec::new(),
+            failed_retry_tokens: Ok(None),
+        }
+    }
+}
 
 impl RetryTrace {
     pub fn observer(&self) -> RetryObserver {
         let trace = Arc::clone(&self.0);
-        Arc::new(move |decision| {
-            trace
+        Arc::new(move |decision, usage| {
+            let mut trace = trace
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(decision.clone())
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            trace.decisions.push(decision.clone());
+            // A terminal failure can leave a buffered completion for the gateway
+            // to settle. Only attempts that the router retried precede that completion.
+            if decision.action == RetryAction::Retry
+                && let Some(usage) = usage
+                && let Ok(total) = &mut trace.failed_retry_tokens
+            {
+                trace.failed_retry_tokens = match total {
+                    None => Ok(Some(usage.clone())),
+                    Some(total) => total.checked_add(usage).map(Some).map_err(|_| ()),
+                };
+            }
         })
     }
 
@@ -21,6 +46,17 @@ impl RetryTrace {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .decisions
+            .clone()
+    }
+
+    pub fn failed_retry_tokens(&self) -> Option<TokenUsage> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .failed_retry_tokens
+            .as_ref()
+            .ok()?
             .clone()
     }
 
@@ -36,6 +72,7 @@ impl RetryTrace {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .decisions
                 .iter()
                 .any(|d| d.facts.dispatch == llm::RequestDispatch::Sent)
     }

@@ -383,7 +383,7 @@ fn setup(
     let decisions = Arc::new(Mutex::new(Vec::new()));
     let capture = Arc::clone(&decisions);
     let observer: RetryObserver =
-        Arc::new(move |decision| capture.lock().unwrap().push(decision.clone()));
+        Arc::new(move |decision, _| capture.lock().unwrap().push(decision.clone()));
     (router, provider, decisions, observer)
 }
 

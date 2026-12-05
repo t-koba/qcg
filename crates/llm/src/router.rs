@@ -351,7 +351,7 @@ impl LlmProvider for LlmRouter {
         &self,
         req: crate::DecisionRequest,
     ) -> Result<crate::DecisionResponse, LlmError> {
-        self.decide_observed(req, Arc::new(|_| {})).await
+        self.decide_observed(req, Arc::new(|_, _| {})).await
     }
 
     async fn decide_observed(
@@ -383,7 +383,7 @@ impl LlmProvider for LlmRouter {
     }
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        self.complete_observed(req, Arc::new(|_| {})).await
+        self.complete_observed(req, Arc::new(|_, _| {})).await
     }
 
     async fn complete_observed(
@@ -402,7 +402,7 @@ impl LlmProvider for LlmRouter {
         req: ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<(), LlmError> {
-        self.stream_observed(req, events, Arc::new(|_| {})).await
+        self.stream_observed(req, events, Arc::new(|_, _| {})).await
     }
 
     async fn stream_observed(
@@ -612,8 +612,8 @@ impl<'a> RetryState<'a> {
         emitted: bool,
         use_rate_limit_floor: bool,
     ) -> Result<(), LlmError> {
-        let action = self.provider.retry_policy().observe_failure(
-            &mut error,
+        let decision = self.provider.retry_policy().decide(
+            &error,
             attempt,
             if self.stream {
                 self.max_attempts + 1
@@ -622,19 +622,23 @@ impl<'a> RetryState<'a> {
             },
             self.stream,
             emitted,
-            &self.observer,
         );
-        let applied_after = error
-            .decisions
-            .last()
-            .filter(|decision| decision.retry_after_applied)
-            .and_then(|decision| decision.retry_after_secs);
-        self.decisions.append(&mut error.decisions);
-        if self.stream
-            && let Some(usage) = error
+        let action = decision.action;
+        let applied_after = decision
+            .retry_after_secs
+            .filter(|_| decision.retry_after_applied);
+        let usage = if self.stream {
+            error
                 .stream_usage
                 .take()
                 .filter(|usage| usage.ordinary_input().is_ok())
+        } else {
+            None
+        };
+        (self.observer)(&decision, usage.as_deref());
+        self.decisions.append(&mut error.decisions);
+        self.decisions.push(decision);
+        if let Some(usage) = usage
             && let Ok(total) = &mut self.stream_usage
         {
             match total {

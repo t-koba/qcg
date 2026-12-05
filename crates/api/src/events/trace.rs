@@ -3,7 +3,7 @@ use model::LlmErrorKind;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{LlmInferenceOperation, RunEventData};
+use super::{LlmInferenceOperation, RunEventData, TokenUsageEventData};
 
 /// OTLP timestamps are unsigned fixed-width Unix nanoseconds.
 pub fn otlp_unix_nano(timestamp: &str) -> Option<u64> {
@@ -26,11 +26,7 @@ pub struct LlmRouteSpan<'a> {
     operation: LlmInferenceOperation,
     started_at: Option<&'a str>,
     duration_ns: Option<u64>,
-    input: Option<u64>,
-    output: Option<u64>,
-    reasoning: Option<u64>,
-    cached_input: Option<u64>,
-    cache_creation_input: Option<u64>,
+    tokens: TokenCounts,
     failure: Option<LlmErrorKind>,
 }
 
@@ -42,7 +38,12 @@ impl<'a> LlmRouteSpan<'a> {
             "llm_route_failed" => Some(LlmErrorKind::deserialize(event.get("kind")?).ok()?),
             _ => return None,
         };
-        let tokens = &event["tokens"];
+        let counts = |field| TOKEN_FIELDS.map(|(name, _)| event[field][name].as_u64());
+        let retries = if failure.is_none() {
+            counts("failed_retry_tokens")
+        } else {
+            TokenCounts::default()
+        };
         let inference = event.get("inference")?;
         Some(Self {
             provider: event.get("provider")?.as_str()?,
@@ -50,22 +51,19 @@ impl<'a> LlmRouteSpan<'a> {
             operation: LlmInferenceOperation::deserialize(inference.get("operation")?).ok()?,
             started_at: inference["started_at"].as_str(),
             duration_ns: inference["duration_ns"].as_u64(),
-            input: tokens["input"].as_u64(),
-            output: tokens["output"].as_u64(),
-            reasoning: tokens["reasoning"].as_u64(),
-            cached_input: tokens["cached_input"].as_u64(),
-            cache_creation_input: tokens["cache_creation_input"].as_u64(),
+            tokens: combine_usage(counts("tokens"), retries).unwrap_or_default(),
             failure,
         })
     }
 
     pub fn from_typed(data: &'a RunEventData) -> Option<Self> {
-        let (provider, model, inference, tokens, failure) = match data {
+        let (provider, model, inference, tokens, retries, failure) = match data {
             RunEventData::LlmCall(call) => (
                 &call.provider,
                 &call.model,
                 call.inference.as_ref()?,
                 Some(&call.tokens),
+                call.failed_retry_tokens.as_ref(),
                 None,
             ),
             RunEventData::LlmRouteFailed(failure) => (
@@ -73,6 +71,7 @@ impl<'a> LlmRouteSpan<'a> {
                 &failure.model,
                 failure.inference.as_ref()?,
                 failure.tokens.as_ref(),
+                None,
                 Some(failure.kind),
             ),
             _ => return None,
@@ -83,11 +82,7 @@ impl<'a> LlmRouteSpan<'a> {
             operation: inference.operation,
             started_at: Some(&inference.started_at),
             duration_ns: inference.duration_ns,
-            input: tokens.map(|t| t.input),
-            output: tokens.map(|t| t.output),
-            reasoning: tokens.map(|t| t.reasoning),
-            cached_input: tokens.map(|t| t.cached_input),
-            cache_creation_input: tokens.map(|t| t.cache_creation_input),
+            tokens: combine_usage(typed_counts(tokens), typed_counts(retries)).unwrap_or_default(),
             failure,
         })
     }
@@ -139,27 +134,54 @@ impl<'a> LlmRouteSpan<'a> {
 
     /// Instrument suffixes and observed usage; only totals can be explicitly zero.
     pub fn token_usage(&self) -> impl Iterator<Item = (&'static str, u64)> + use<> {
-        [
-            ("input_tokens", self.input),
-            ("output_tokens", self.output),
-            ("reasoning.output_tokens", self.reasoning.filter(|n| *n > 0)),
-            (
-                "cache_read.input_tokens",
-                self.cached_input.filter(|n| *n > 0),
-            ),
-            (
-                "cache_write.input_tokens",
-                self.cache_creation_input.filter(|n| *n > 0),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(name, count)| Some((name, count?)))
+        TOKEN_FIELDS
+            .into_iter()
+            .zip(self.tokens)
+            .filter_map(|((field, name), count)| {
+                let count = count?;
+                (count > 0 || matches!(field, "input" | "output")).then_some((name, count))
+            })
     }
 
     pub fn time_range(&self) -> Option<(u64, u64)> {
         let start = otlp_unix_nano(self.started_at?)?;
         Some((start, start.checked_add(self.duration_ns?)?))
     }
+}
+
+const TOKEN_FIELDS: [(&str, &str); 5] = [
+    ("input", "input_tokens"),
+    ("output", "output_tokens"),
+    ("reasoning", "reasoning.output_tokens"),
+    ("cached_input", "cache_read.input_tokens"),
+    ("cache_creation_input", "cache_write.input_tokens"),
+];
+type TokenCounts = [Option<u64>; TOKEN_FIELDS.len()];
+
+fn typed_counts(tokens: Option<&TokenUsageEventData>) -> TokenCounts {
+    tokens
+        .map(|t| {
+            [
+                t.input,
+                t.output,
+                t.reasoning,
+                t.cached_input,
+                t.cache_creation_input,
+            ]
+            .map(Some)
+        })
+        .unwrap_or_default()
+}
+
+/// Merge only known contributions. Any unrepresentable sum suppresses route usage.
+fn combine_usage(mut tokens: TokenCounts, retries: TokenCounts) -> Option<TokenCounts> {
+    for (total, retry) in tokens.iter_mut().zip(retries) {
+        *total = match (*total, retry) {
+            (Some(a), Some(b)) => Some(a.checked_add(b)?),
+            (a, b) => a.or(b),
+        };
+    }
+    Some(tokens)
 }
 
 fn string_attribute(key: &str, value: &str) -> Value {

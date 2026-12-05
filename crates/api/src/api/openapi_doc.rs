@@ -271,7 +271,7 @@ pub fn run_event_reference_markdown() -> String {
             markdown.push_str("; optional: `tool_call_id` (delegated calls only), `resource_exhaustion` (`{resource, used, allowed}`)");
         } else if event == "llm_call" {
             markdown.push_str(
-                "; optional: `inference`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
+                "; optional: `inference`, `failed_retry_tokens`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
             );
         } else if event == "llm_route_failed" {
             markdown.push_str("; optional: `inference`, `tokens`");
