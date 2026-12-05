@@ -3,6 +3,7 @@ use camino::Utf8PathBuf;
 use contract::RuntimeLimits;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -24,6 +25,23 @@ pub(crate) struct CheckpointAccounting {
 }
 
 impl CheckpointAccounting {
+    fn total_without_previous(
+        &self,
+        previous: Option<u64>,
+        total_limit: Option<u64>,
+    ) -> Result<u64, EngineError> {
+        let total = self
+            .total_bytes
+            .checked_sub(previous.unwrap_or(0))
+            .ok_or_else(|| EngineError::Failed("output byte accounting underflowed".into()))?;
+        if let Some(limit) = total_limit
+            && total > limit
+        {
+            return Err(total_limit_error(limit));
+        }
+        Ok(total)
+    }
+
     pub(crate) fn record(
         &mut self,
         path: &camino::Utf8Path,
@@ -37,8 +55,8 @@ impl CheckpointAccounting {
                 "output file `{path}` exceeds {limit} bytes"
             )));
         }
-        let key = path.as_str().to_owned();
-        let previous = self.bytes_by_path.get(&key).copied();
+        let key = path.as_str();
+        let previous = self.bytes_by_path.get(key).copied();
         let next_count = self
             .bytes_by_path
             .len()
@@ -51,20 +69,17 @@ impl CheckpointAccounting {
                 "output artifact count exceeds {limit}"
             )));
         }
-        let total_without_previous = self
-            .total_bytes
-            .checked_sub(previous.unwrap_or(0))
-            .ok_or_else(|| EngineError::Failed("output byte accounting underflowed".into()))?;
-        let next_total = total_without_previous
+        let next_total = self
+            .total_without_previous(previous, limits.total_bytes)?
             .checked_add(bytes)
             .ok_or_else(|| EngineError::Failed("output byte accounting overflowed".into()))?;
         if let Some(limit) = limits.total_bytes
             && next_total > limit
         {
-            return Err(EngineError::Failed(format!("output bytes exceed {limit}")));
+            return Err(total_limit_error(limit));
         }
         self.total_bytes = next_total;
-        self.bytes_by_path.insert(key, bytes);
+        self.bytes_by_path.insert(key.to_owned(), bytes);
         Ok(previous)
     }
 
@@ -83,6 +98,50 @@ impl CheckpointAccounting {
             }
         }
     }
+}
+
+fn total_limit_error(limit: u64) -> EngineError {
+    EngineError::Failed(format!("output bytes exceed {limit}"))
+}
+
+fn hash_and_record(
+    accounting: &Mutex<CheckpointAccounting>,
+    path: &camino::Utf8Path,
+    limits: OutputLimits,
+    hash: impl FnOnce(Option<u64>) -> io::Result<Option<FileDigest>>,
+) -> Result<(FileDigest, Option<u64>), EngineError> {
+    let lock = || {
+        accounting.lock().map_err(|error| {
+            EngineError::Failed(format!("checkpoint accounting mutex was poisoned: {error}"))
+        })
+    };
+    // Hold the aggregate allowance stable through hashing and recording. Without
+    // an aggregate cap, parallel hashes don't need to take the lock until record.
+    let (guard, aggregate_bound) = if let Some(limit) = limits.total_bytes {
+        let guard = lock()?;
+        let previous = guard.bytes_by_path.get(path.as_str()).copied();
+        let remaining = limit - guard.total_without_previous(previous, Some(limit))?;
+        let bound = limits
+            .file_bytes
+            .is_none_or(|file_limit| remaining < file_limit)
+            .then_some((remaining, limit));
+        (Some(guard), bound)
+    } else {
+        (None, None)
+    };
+    let hash_limit = aggregate_bound
+        .map(|(remaining, _)| remaining)
+        .or(limits.file_bytes);
+    let digest = hash(hash_limit)?.ok_or_else(|| match aggregate_bound {
+        Some((_, limit)) => total_limit_error(limit),
+        None => file_limit_error(limits.file_bytes).into(),
+    })?;
+    let mut guard = match guard {
+        Some(guard) => guard,
+        None => lock()?,
+    };
+    let previous = guard.record(path, digest.bytes, limits)?;
+    Ok((digest, previous))
 }
 
 pub(crate) fn pin_files(
@@ -147,15 +206,9 @@ pub(crate) fn pin_files(
         .iter()
         .map(|relative| {
             let source = workspace.join(relative);
-            let digest = hash_file(&source, limits.file_bytes)?;
-            let previous = {
-                let mut accounting = accounting.lock().map_err(|error| {
-                    EngineError::Failed(format!(
-                        "checkpoint accounting mutex was poisoned: {error}"
-                    ))
-                })?;
-                accounting.record(relative, digest.bytes, limits)?
-            };
+            let (digest, previous) = hash_and_record(accounting, relative, limits, |limit| {
+                hash_file_bounded(&source, limit)
+            })?;
             if let Err(error) = persist_checkpoint_blob(
                 metadata,
                 &digest.sha256,
@@ -310,7 +363,21 @@ pub(crate) fn is_symlink_no_follow(path: &camino::Utf8Path) -> Result<bool, std:
 pub(crate) fn hash_file(
     path: &camino::Utf8Path,
     file_limit: Option<u64>,
-) -> Result<FileDigest, std::io::Error> {
+) -> io::Result<FileDigest> {
+    hash_file_bounded(path, file_limit)?.ok_or_else(|| file_limit_error(file_limit))
+}
+
+fn file_limit_error(limit: Option<u64>) -> io::Error {
+    match limit {
+        Some(limit) => io::Error::other(format!("output file exceeds {limit} bytes")),
+        None => io::Error::other("output byte count overflowed"),
+    }
+}
+
+fn hash_file_bounded(
+    path: &camino::Utf8Path,
+    limit: Option<u64>,
+) -> io::Result<Option<FileDigest>> {
     // Open with O_NOFOLLOW on Unix so a terminal symlink is refused instead
     // of followed: verification must hash the pinned file itself, never a
     // link target planted after the pin (E06). The opened handle is then
@@ -353,53 +420,34 @@ pub(crate) fn hash_file(
         }
         file
     };
-    let mut file = file;
+    hash_reader(file, limit)
+}
+
+/// Returns `None` if the reader has more bytes than the limit or count can represent.
+fn hash_reader(mut reader: impl Read, limit: Option<u64>) -> io::Result<Option<FileDigest>> {
     let mut digest = Sha256::new();
-    let bytes = {
-        let mut writer = Sha256Writer {
-            digest: &mut digest,
-            bytes: 0,
-            limit: file_limit,
+    let max = limit.unwrap_or(u64::MAX);
+    let mut remaining = max;
+    let mut buffer = [0; 8192];
+    loop {
+        // At the bound, probe for EOF without computing `max + 1`.
+        let chunk = remaining.clamp(1, buffer.len() as u64) as usize;
+        let bytes = match reader.read(&mut buffer[..chunk]) {
+            Ok(0) => break,
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         };
-        std::io::copy(&mut file, &mut writer)?;
-        writer.bytes
-    };
-    Ok(FileDigest {
-        sha256: hex::encode(digest.finalize()),
-        bytes,
-    })
-}
-
-struct Sha256Writer<'a> {
-    digest: &'a mut Sha256,
-    bytes: u64,
-    limit: Option<u64>,
-}
-
-impl std::io::Write for Sha256Writer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let next = self
-            .bytes
-            .checked_add(
-                u64::try_from(bytes.len())
-                    .map_err(|_| std::io::Error::other("output byte count does not fit in u64"))?,
-            )
-            .ok_or_else(|| std::io::Error::other("output byte count overflowed"))?;
-        if let Some(limit) = self.limit
-            && next > limit
-        {
-            return Err(std::io::Error::other(format!(
-                "output file exceeds {limit} bytes"
-            )));
+        if remaining == 0 {
+            return Ok(None);
         }
-        self.digest.update(bytes);
-        self.bytes = next;
-        Ok(bytes.len())
+        remaining -= bytes as u64;
+        digest.update(&buffer[..bytes]);
     }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    Ok(Some(FileDigest {
+        sha256: hex::encode(digest.finalize()),
+        bytes: max - remaining,
+    }))
 }
 
 struct LimitedFileWriter<'a> {
@@ -463,6 +511,182 @@ pub(crate) fn verify_resource_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CountingReader<'a> {
+        input: &'a [u8],
+        consumed: usize,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let bytes = self.input.read(buffer)?;
+            self.consumed += bytes;
+            Ok(bytes)
+        }
+    }
+
+    #[test]
+    fn checkpoint_hash_reads_only_the_path_allowance_and_probe() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_file_limit_bytes: Some(9),
+            output_total_limit_bytes: Some(10),
+            output_artifact_limit: Some(3),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let replace = camino::Utf8Path::new("replace.txt");
+        let new = camino::Utf8Path::new("new.txt");
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        {
+            let mut guard = accounting.lock().unwrap();
+            guard.record(replace, 4, limits).unwrap();
+            guard
+                .record(camino::Utf8Path::new("other.txt"), 3, limits)
+                .unwrap();
+        }
+
+        for (path, file_limit, expected_read, error) in [
+            (new, 9, 4, "output bytes exceed 10"),
+            (replace, 9, 8, "output bytes exceed 10"),
+            (replace, 5, 6, "output file exceeds 5 bytes"),
+        ] {
+            let mut limits = limits;
+            limits.file_bytes = Some(file_limit);
+            let mut reader = CountingReader {
+                input: &[b'x'; 32],
+                consumed: 0,
+            };
+            let result = hash_and_record(&accounting, path, limits, |limit| {
+                assert!(matches!(
+                    accounting.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                hash_reader(&mut reader, limit)
+            });
+            assert!(result.err().unwrap().to_string().contains(error));
+            assert_eq!(reader.consumed, expected_read);
+            let guard = accounting.lock().unwrap();
+            assert_eq!(guard.total_bytes, 7);
+            assert_eq!(
+                guard.bytes_by_path,
+                BTreeMap::from([("other.txt".into(), 3), ("replace.txt".into(), 4)])
+            );
+        }
+
+        let input = b"new pin";
+        let mut reader = CountingReader { input, consumed: 0 };
+        let (digest, previous) = hash_and_record(&accounting, replace, limits, |limit| {
+            hash_reader(&mut reader, limit)
+        })
+        .unwrap();
+        assert_eq!(reader.consumed, 7);
+        assert_eq!(digest.bytes, 7);
+        assert_eq!(digest.sha256, hex::encode(Sha256::digest(input)));
+        assert_eq!(previous, Some(4));
+
+        let mut reader = CountingReader { input, consumed: 0 };
+        let result = hash_and_record(&accounting, new, limits, |limit| {
+            hash_reader(&mut reader, limit)
+        });
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("output bytes exceed 10")
+        );
+        assert_eq!(
+            reader.consumed, 1,
+            "a full budget allows only the EOF probe"
+        );
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 10);
+        assert_eq!(
+            guard.bytes_by_path,
+            BTreeMap::from([("other.txt".into(), 3), ("replace.txt".into(), 7)])
+        );
+    }
+
+    #[test]
+    fn checkpoint_hash_refuses_invalid_accounting_before_reading() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(10),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        for (total_bytes, error) in [
+            (3, "accounting underflowed"),
+            (15, "output bytes exceed 10"),
+        ] {
+            let mut bytes_by_path = BTreeMap::from([("replace.txt".into(), 4)]);
+            if total_bytes > 4 {
+                bytes_by_path.insert("other.txt".into(), total_bytes - 4);
+            }
+            let accounting = Mutex::new(CheckpointAccounting {
+                bytes_by_path,
+                total_bytes,
+            });
+            let result = hash_and_record(
+                &accounting,
+                camino::Utf8Path::new("replace.txt"),
+                limits,
+                |_| panic!("invalid accounting must fail before hashing"),
+            );
+            assert!(result.err().unwrap().to_string().contains(error));
+            assert_eq!(accounting.lock().unwrap().total_bytes, total_bytes);
+        }
+    }
+
+    #[test]
+    fn checkpoint_hash_replacement_uses_space_freed_by_the_same_path() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits {
+            output_total_limit_bytes: Some(10),
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let accounting = Mutex::new(CheckpointAccounting {
+            bytes_by_path: BTreeMap::from([("replace.txt".into(), 4), ("other.txt".into(), 7)]),
+            total_bytes: 11,
+        });
+        let path = camino::Utf8Path::new("replace.txt");
+        let input = b"new";
+        let mut reader = CountingReader { input, consumed: 0 };
+        let (digest, previous) = hash_and_record(&accounting, path, limits, |limit| {
+            hash_reader(&mut reader, limit)
+        })
+        .unwrap();
+        assert_eq!(reader.consumed, input.len());
+        assert_eq!(digest.bytes, input.len() as u64);
+        assert_eq!(previous, Some(4));
+        let guard = accounting.lock().unwrap();
+        assert_eq!(guard.total_bytes, 10);
+        assert_eq!(guard.bytes_by_path["replace.txt"], 3);
+        assert_eq!(guard.bytes_by_path["other.txt"], 7);
+    }
+
+    #[test]
+    fn checkpoint_hash_without_aggregate_cap_does_not_hold_accounting_lock() {
+        let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
+        let accounting = Mutex::new(CheckpointAccounting::default());
+        let (digest, _) = hash_and_record(
+            &accounting,
+            camino::Utf8Path::new("new.txt"),
+            limits,
+            |limit| {
+                assert!(accounting.try_lock().is_ok());
+                assert_eq!(limit, None);
+                hash_reader(&b"unbounded"[..], limit)
+            },
+        )
+        .unwrap();
+        assert_eq!(accounting.lock().unwrap().total_bytes, digest.bytes);
+    }
+
+    #[test]
+    fn checkpoint_hash_accepts_u64_max_limit_without_wrapping_the_probe_bound() {
+        let digest = hash_reader(&b"data"[..], Some(u64::MAX)).unwrap().unwrap();
+        assert_eq!(digest.bytes, 4);
+    }
 
     struct TempGuard(Utf8PathBuf);
 
