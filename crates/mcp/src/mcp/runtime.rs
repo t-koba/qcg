@@ -18,8 +18,9 @@ use std::sync::Arc;
 #[cfg(feature = "test-probe")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 #[cfg(feature = "mcp-oauth")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "mcp-oauth")]
@@ -689,10 +690,8 @@ impl McpRuntime {
         }
         access.validate(&profile)?;
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle = tokio::select! {
-            _ = cancellation.cancelled() => return Err(McpError::Canceled),
-            lifecycle = lifecycle_gate.lock() => lifecycle,
-        };
+        let seconds = profile.spec.timeout_seconds;
+        let _lifecycle = acquire_lifecycle_gate(&lifecycle_gate, &cancellation, seconds).await?;
         let active_sessions = self.active_sessions(server_id)?;
         let reservation = ActiveSessionReservation::acquire(active_sessions);
         drop(_lifecycle);
@@ -822,7 +821,7 @@ impl McpRuntime {
             McpAuth::Oauth => {
                 #[cfg(feature = "mcp-oauth")]
                 {
-                    let auth_client = self.authorized_client(&profile).await?;
+                    let auth_client = self.authorized_client(&profile, &cancellation).await?;
                     config = config.custom_headers(headers);
                     let credential_guard = CredentialGuard::OAuth(auth_client.clone());
                     let origin = TaskSessionOrigin::default();
@@ -879,6 +878,7 @@ impl McpRuntime {
     async fn authorized_client(
         &self,
         profile: &McpProfile,
+        cancellation: &CancellationToken,
     ) -> Result<AuthClient<BoundedHttpClient>, McpError> {
         if let Some(client) = self
             .inner
@@ -891,7 +891,9 @@ impl McpRuntime {
             return Ok(client.clone());
         }
         let lifecycle_gate = self.lifecycle_gate(profile.id())?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let _lifecycle =
+            acquire_lifecycle_gate(&lifecycle_gate, cancellation, profile.spec.timeout_seconds)
+                .await?;
         if let Some(client) = self
             .inner
             .authorized_clients
@@ -1114,6 +1116,20 @@ impl McpRuntime {
     }
 }
 
+async fn acquire_lifecycle_gate<'a>(
+    gate: &'a Mutex<()>,
+    cancellation: &CancellationToken,
+    seconds: u64,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, McpError> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(McpError::Canceled),
+        result = tokio::time::timeout(Duration::from_secs(seconds), gate.lock()) => {
+            result.map_err(|_| McpError::TimedOut { seconds })
+        }
+    }
+}
+
 fn host_stdio_scope(
     scope: Option<&policy::HostCgroupScope>,
     container_client: bool,
@@ -1146,6 +1162,76 @@ mod tests {
         // Session Drop returns the count instead.
         owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_bounds_lifecycle_gate_wait_and_keeps_cancellation_first() {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "gate-timeout"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let gate = runtime.lifecycle_gate("gate-timeout").unwrap();
+        let _held = gate.lock().await;
+        let access = McpAccess {
+            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
+            commands: Vec::new(),
+            workspace: PathBuf::new(),
+            host_cgroup: None,
+            effects: None,
+        };
+
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        assert!(matches!(
+            runtime.connect("gate-timeout", &access, canceled).await,
+            Err(McpError::Canceled)
+        ));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.connect("gate-timeout", &access, CancellationToken::new()),
+        )
+        .await
+        .expect("connect must enforce its configured timeout before the watchdog");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn oauth_client_gate_wait_obeys_profile_timeout() {
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "oauth-gate-timeout"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let profile = runtime.resolve("oauth-gate-timeout").unwrap().clone();
+        let gate = runtime.lifecycle_gate("oauth-gate-timeout").unwrap();
+        let _held = gate.lock().await;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.authorized_client(&profile, &CancellationToken::new()),
+        )
+        .await
+        .expect("OAuth connection gate wait must finish before the watchdog");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
     }
 
     #[cfg(feature = "mcp-oauth")]
