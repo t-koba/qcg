@@ -122,7 +122,7 @@ impl McpSession {
         E: std::error::Error + Send + Sync + 'static,
     {
         let seconds = profile.spec.timeout_seconds;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         let sensitive_values =
             bounded_credential_values(&credential_guard, &cancellation, seconds, deadline).await?;
         let client = tokio::select! {
@@ -160,14 +160,16 @@ impl McpSession {
     }
 
     async fn sensitive_values(&self) -> Result<Vec<String>, McpError> {
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(self.profile.spec.timeout_seconds);
+        let deadline = deadline_after(
+            tokio::time::Instant::now(),
+            self.profile.spec.timeout_seconds,
+        );
         self.sensitive_values_until(deadline).await
     }
 
     async fn sensitive_values_until(
         &self,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<String>, McpError> {
         bounded_credential_values(
             &self.credential_guard,
@@ -228,7 +230,7 @@ impl McpSession {
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let seconds = self.profile.spec.timeout_seconds;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         let mut sensitive_values = self.sensitive_values_until(deadline).await?;
         let page_limit = self.profile.spec.tools_list_page_limit;
         let mut cursor = None;
@@ -243,7 +245,7 @@ impl McpSession {
                     self.cancel_transport();
                     return Err(McpError::Canceled);
                 },
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = wait_for_deadline(deadline) => {
                     self.cancel_transport();
                     return Err(McpError::TimedOut { seconds });
                 },
@@ -948,16 +950,32 @@ pub(crate) fn client_lifecycle_mode(lifecycle: McpLifecycle) -> ClientLifecycleM
     }
 }
 
+// Preserve unusually large configured timeouts without overflowing Instant.
+pub(crate) fn deadline_after(
+    start: tokio::time::Instant,
+    seconds: u64,
+) -> Option<tokio::time::Instant> {
+    start.checked_add(Duration::from_secs(seconds))
+}
+
+pub(crate) async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        // The configured timeout exceeds this platform's monotonic range.
+        None => std::future::pending().await,
+    }
+}
+
 async fn bounded_credential_values(
     guard: &CredentialGuard,
     cancellation: &CancellationToken,
     seconds: u64,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Vec<String>, McpError> {
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(McpError::Canceled),
-        _ = tokio::time::sleep_until(deadline) => Err(McpError::TimedOut { seconds }),
+        _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
         result = guard.values() => result,
     }
 }

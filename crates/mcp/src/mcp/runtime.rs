@@ -35,7 +35,9 @@ use super::profile::{
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::public::{is_reserved_public_id, shipped_public_profiles, validate_public_spec};
-use super::session::{McpSession, TASK_CANCEL_TIMEOUT, mcp_http_client};
+use super::session::{
+    McpSession, TASK_CANCEL_TIMEOUT, deadline_after, mcp_http_client, wait_for_deadline,
+};
 use super::spec::McpServerSpec;
 #[cfg(feature = "mcp-oauth")]
 use super::transport::OAuthCredentialStore;
@@ -704,7 +706,7 @@ impl McpRuntime {
         }
         access.validate(&profile)?;
         let seconds = profile.spec.timeout_seconds;
-        let deadline = started + Duration::from_secs(seconds);
+        let deadline = deadline_after(started, seconds);
         let session_cancellation = cancellation.child_token();
         let connection = async {
             let lifecycle_gate = self.lifecycle_gate(server_id)?;
@@ -1141,7 +1143,7 @@ impl McpRuntime {
 // Wraps the whole connection future in one deadline. Keep cancellation
 // ahead of timeout and cancel the child token before dropping in-flight setup.
 async fn run_connection_setup<T, F>(
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
     seconds: u64,
     cancellation: &CancellationToken,
     session_cancellation: &CancellationToken,
@@ -1157,7 +1159,7 @@ where
             session_cancellation.cancel();
             Err(McpError::Canceled)
         }
-        _ = tokio::time::sleep_until(deadline) => {
+        _ = wait_for_deadline(deadline) => {
             session_cancellation.cancel();
             Err(McpError::TimedOut { seconds })
         }
@@ -1225,7 +1227,7 @@ mod tests {
         // Each phase fits within the budget alone; the combined setup does not.
         let cancellation = CancellationToken::new();
         let session_cancellation = cancellation.child_token();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = deadline_after(tokio::time::Instant::now(), 1);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             run_connection_setup(deadline, 1, &cancellation, &session_cancellation, async {
@@ -1242,11 +1244,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrepresentable_connection_timeout_does_not_panic_or_expire_early() {
+        let seconds = u64::MAX;
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "huge-timeout"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                timeout_seconds = 18446744073709551615
+            "#,
+        )
+        .unwrap();
+        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let profile = runtime.resolve("huge-timeout").unwrap();
+        mcp_http_client(profile).expect("the configured timeout remains accepted");
+
+        let cancellation = CancellationToken::new();
+        let session_cancellation = cancellation.child_token();
+        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
+        assert!(deadline.is_none());
+
+        let result = run_connection_setup(
+            deadline,
+            seconds,
+            &cancellation,
+            &session_cancellation,
+            async { Ok(()) },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert!(!session_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn connection_cancellation_precedes_an_expired_deadline() {
         let cancellation = CancellationToken::new();
         let session_cancellation = cancellation.child_token();
         cancellation.cancel();
-        let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+        let deadline = Some(tokio::time::Instant::now() - Duration::from_millis(1));
 
         let result = run_connection_setup(
             deadline,
