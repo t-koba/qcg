@@ -693,6 +693,8 @@ impl McpRuntime {
         cancellation: CancellationToken,
         paused_task: Option<&McpTaskHandle>,
     ) -> Result<McpSession, McpError> {
+        // One budget starts at entry and covers every async setup phase below.
+        let started = tokio::time::Instant::now();
         let profile = self.resolve(server_id)?.clone();
         if paused_task.is_some()
             && (profile.transport() != McpTransport::StreamableHttp
@@ -701,45 +703,49 @@ impl McpRuntime {
             return Err(McpError::TaskUnrecoverable);
         }
         access.validate(&profile)?;
-        let lifecycle_gate = self.lifecycle_gate(server_id)?;
         let seconds = profile.spec.timeout_seconds;
-        let _lifecycle =
-            acquire_lifecycle_gate(&lifecycle_gate, Some(&cancellation), seconds).await?;
-        let active_sessions = self.active_sessions(server_id)?;
-        let reservation = ActiveSessionReservation::acquire(active_sessions);
-        drop(_lifecycle);
+        let deadline = started + Duration::from_secs(seconds);
         let session_cancellation = cancellation.child_token();
-        let cancellation_wait = session_cancellation.clone();
         let connection = async {
-            match profile.spec.transport {
+            let lifecycle_gate = self.lifecycle_gate(server_id)?;
+            let _lifecycle =
+                acquire_lifecycle_gate(&lifecycle_gate, Some(&cancellation), seconds).await?;
+            let active_sessions = self.active_sessions(server_id)?;
+            let reservation = ActiveSessionReservation::acquire(active_sessions);
+            drop(_lifecycle);
+            let mut session = match profile.spec.transport {
                 McpTransport::StreamableHttp => {
-                    self.connect_http(profile, session_cancellation, paused_task)
-                        .await
+                    self.connect_http(profile, session_cancellation.clone(), paused_task)
+                        .await?
                 }
                 McpTransport::Stdio => {
-                    self.connect_stdio(profile, access, session_cancellation)
-                        .await
+                    self.connect_stdio(profile, access, session_cancellation.clone())
+                        .await?
                 }
-            }
+            };
+            session.active_sessions = Some(reservation.disarm());
+            Ok(session)
         };
-        let session_result = tokio::select! {
-            _ = cancellation_wait.cancelled() => Err(McpError::Canceled),
-            result = connection => result,
-        };
-        let mut session = match session_result {
-            Ok(session) => session,
-            // Reservation Drop returns the count on failure or future drop.
-            Err(error) => return Err(error),
-        };
-        session.active_sessions = Some(reservation.disarm());
+        let session = run_connection_setup(
+            deadline,
+            seconds,
+            &cancellation,
+            &session_cancellation,
+            connection,
+        )
+        .await?;
         #[cfg(feature = "test-probe")]
-        if self
-            .inner
-            .force_session_bound_task_handles_for_test
-            .load(Ordering::Acquire)
-        {
-            session.force_session_bound_task_handles_for_test();
-        }
+        let session = {
+            let mut session = session;
+            if self
+                .inner
+                .force_session_bound_task_handles_for_test
+                .load(Ordering::Acquire)
+            {
+                session.force_session_bound_task_handles_for_test();
+            }
+            session
+        };
         Ok(session)
     }
 
@@ -1132,6 +1138,33 @@ impl McpRuntime {
     }
 }
 
+// Wraps the whole connection future in one deadline. Keep cancellation
+// ahead of timeout and cancel the child token before dropping in-flight setup.
+async fn run_connection_setup<T, F>(
+    deadline: tokio::time::Instant,
+    seconds: u64,
+    cancellation: &CancellationToken,
+    session_cancellation: &CancellationToken,
+    connection: F,
+) -> Result<T, McpError>
+where
+    F: std::future::Future<Output = Result<T, McpError>>,
+{
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            session_cancellation.cancel();
+            Err(McpError::Canceled)
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            session_cancellation.cancel();
+            Err(McpError::TimedOut { seconds })
+        }
+        result = &mut connection => result,
+    }
+}
+
 async fn acquire_lifecycle_gate<'a>(
     gate: &'a Mutex<()>,
     cancellation: Option<&CancellationToken>,
@@ -1185,6 +1218,93 @@ mod tests {
         // Session Drop returns the count instead.
         owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn connection_deadline_is_shared_across_setup_phases() {
+        // Each phase fits within the budget alone; the combined setup does not.
+        let cancellation = CancellationToken::new();
+        let session_cancellation = cancellation.child_token();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_connection_setup(deadline, 1, &cancellation, &session_cancellation, async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(())
+            }),
+        )
+        .await
+        .expect("connection setup must finish before the test watchdog");
+
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(session_cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn connection_cancellation_precedes_an_expired_deadline() {
+        let cancellation = CancellationToken::new();
+        let session_cancellation = cancellation.child_token();
+        cancellation.cancel();
+        let deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+
+        let result = run_connection_setup(
+            deadline,
+            1,
+            &cancellation,
+            &session_cancellation,
+            std::future::pending::<Result<(), McpError>>(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(McpError::Canceled)));
+        assert!(session_cancellation.is_cancelled());
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn connection_deadline_bounds_pending_oauth_store_and_releases_reservation() {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "pending-oauth-store"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
+            "pending-oauth-store".into(),
+            ProfileCredentialStore::PendingForTest,
+        );
+        let access = McpAccess {
+            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
+            commands: Vec::new(),
+            workspace: PathBuf::new(),
+            host_cgroup: None,
+            effects: None,
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.connect("pending-oauth-store", &access, CancellationToken::new()),
+        )
+        .await
+        .expect("pending credential load must not outlive connection setup timeout");
+        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+        assert_eq!(
+            runtime
+                .active_sessions("pending-oauth-store")
+                .unwrap()
+                .load(Ordering::Acquire),
+            0
+        );
     }
 
     #[tokio::test]

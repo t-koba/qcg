@@ -141,6 +141,8 @@ impl McpProfile {
 pub(crate) enum ProfileCredentialStore {
     Keyring(KeyringCredentialStore),
     Memory(InMemoryCredentialStore),
+    #[cfg(test)]
+    PendingForTest,
 }
 
 #[cfg(feature = "mcp-oauth")]
@@ -232,6 +234,8 @@ impl CredentialStore for ProfileCredentialStore {
         let credentials = match self {
             Self::Keyring(store) => store.load().await?,
             Self::Memory(store) => store.load().await?,
+            #[cfg(test)]
+            Self::PendingForTest => std::future::pending::<Option<StoredCredentials>>().await,
         };
         if credentials
             .as_ref()
@@ -254,6 +258,10 @@ impl CredentialStore for ProfileCredentialStore {
         match self {
             Self::Keyring(store) => store.save(credentials).await,
             Self::Memory(store) => store.save(credentials).await,
+            #[cfg(test)]
+            Self::PendingForTest => Err(AuthError::CredentialStoreError(
+                "pending test store cannot save credentials".into(),
+            )),
         }
     }
 
@@ -261,6 +269,8 @@ impl CredentialStore for ProfileCredentialStore {
         match self {
             Self::Keyring(store) => store.clear().await,
             Self::Memory(store) => store.clear().await,
+            #[cfg(test)]
+            Self::PendingForTest => Ok(()),
         }
     }
 }
