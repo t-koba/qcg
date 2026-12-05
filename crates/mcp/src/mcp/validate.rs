@@ -118,8 +118,8 @@ pub(crate) fn guarded_transport_error(
     }
 }
 
-pub(crate) fn reject_credential_reflection(
-    value: &impl Serialize,
+pub(crate) fn reject_credential_reflection<T: Serialize + ?Sized>(
+    value: &T,
     sensitive_values: &[String],
 ) -> Result<(), McpError> {
     if sensitive_values.is_empty() {

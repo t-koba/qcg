@@ -235,6 +235,7 @@ impl McpSession {
         let mut seen_cursors = BTreeSet::new();
         let mut seen_cursor_bytes = 0usize;
         let mut tools = Vec::new();
+        let mut encoded_size = 2usize; // JSON array brackets, including the empty-list case.
         for _ in 0..page_limit {
             let result = tokio::select! {
                 biased;
@@ -251,19 +252,31 @@ impl McpSession {
                 )) => result
                     .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values))?,
             };
-            sensitive_values = self.sensitive_values_until(deadline).await?;
-            tools.extend(result.tools.into_iter().map(McpTool::from));
-            let encoded_size = serde_json::to_vec(&tools)
-                .map_err(|error| McpError::Transport(error.to_string()))?
-                .len();
-            reject_credential_reflection(&tools, &sensitive_values)?;
-            if encoded_size > self.profile.spec.max_response_bytes {
-                return Err(McpError::Transport(format!(
-                    "MCP server `{}` tool list exceeded {} bytes",
+            let previous_sensitive_values = std::mem::replace(
+                &mut sensitive_values,
+                self.sensitive_values_until(deadline).await?,
+            );
+            let page_tools: Vec<McpTool> = result.tools.into_iter().map(McpTool::from).collect();
+            reject_tool_page_reflection(
+                &tools,
+                &page_tools,
+                &previous_sensitive_values,
+                &sensitive_values,
+            )?;
+            for tool in page_tools {
+                append_tool_within_response_limit(
+                    &mut tools,
+                    &mut encoded_size,
+                    tool,
+                    self.profile.spec.max_response_bytes,
                     self.profile.id(),
-                    self.profile.spec.max_response_bytes
-                )));
+                )?;
             }
+            ensure_tool_list_within_response_limit(
+                encoded_size,
+                self.profile.spec.max_response_bytes,
+                self.profile.id(),
+            )?;
             let Some(next) = result.next_cursor else {
                 return Ok(tools);
             };
@@ -968,6 +981,56 @@ pub struct McpTool {
     pub output_schema: Option<Value>,
 }
 
+fn reject_tool_page_reflection(
+    previous_tools: &[McpTool],
+    page_tools: &[McpTool],
+    previous_sensitive_values: &[String],
+    sensitive_values: &[String],
+) -> Result<(), McpError> {
+    if previous_sensitive_values != sensitive_values {
+        reject_credential_reflection(previous_tools, sensitive_values)?;
+    }
+    reject_credential_reflection(page_tools, sensitive_values)
+}
+
+fn append_tool_within_response_limit(
+    tools: &mut Vec<McpTool>,
+    encoded_size: &mut usize,
+    tool: McpTool,
+    max_response_bytes: usize,
+    server_id: &str,
+) -> Result<(), McpError> {
+    let tool_size = serde_json::to_vec(&tool)
+        .map_err(|error| McpError::Transport(error.to_string()))?
+        .len();
+    let next_size = encoded_size
+        .checked_add(usize::from(!tools.is_empty()))
+        .and_then(|size| size.checked_add(tool_size))
+        .ok_or_else(|| tool_list_exceeded_error(server_id, max_response_bytes))?;
+    ensure_tool_list_within_response_limit(next_size, max_response_bytes, server_id)?;
+    *encoded_size = next_size;
+    tools.push(tool);
+    Ok(())
+}
+
+fn ensure_tool_list_within_response_limit(
+    encoded_size: usize,
+    max_response_bytes: usize,
+    server_id: &str,
+) -> Result<(), McpError> {
+    if encoded_size > max_response_bytes {
+        Err(tool_list_exceeded_error(server_id, max_response_bytes))
+    } else {
+        Ok(())
+    }
+}
+
+fn tool_list_exceeded_error(server_id: &str, max_response_bytes: usize) -> McpError {
+    McpError::Transport(format!(
+        "MCP server `{server_id}` tool list exceeded {max_response_bytes} bytes"
+    ))
+}
+
 impl From<Tool> for McpTool {
     fn from(tool: Tool) -> Self {
         Self {
@@ -996,6 +1059,87 @@ mod tests {
     use super::*;
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
+
+    #[test]
+    fn tool_page_reflection_rechecks_prior_pages_when_credentials_change() {
+        let tool = |description: &str| McpTool {
+            name: "tool".into(),
+            title: None,
+            description: Some(description.into()),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+        };
+        let prior = vec![tool("rotated-secret")];
+        let old_values = vec!["old-secret".to_string()];
+        let new_values = vec!["rotated-secret".to_string()];
+        assert!(reject_tool_page_reflection(&prior, &[], &old_values, &new_values).is_err());
+
+        let current_page = vec![tool("current-secret")];
+        let current_values = vec!["current-secret".to_string()];
+        assert!(
+            reject_tool_page_reflection(&[], &current_page, &current_values, &current_values)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn incremental_tool_list_size_matches_json_and_rejects_before_append() {
+        let make_tool = |name: &str, description: &str| McpTool {
+            name: name.into(),
+            title: None,
+            description: Some(description.into()),
+            input_schema: json!({"type": "object", "properties": {"value": {"type": "string"}}}),
+            output_schema: None,
+        };
+        let first = make_tool("first", "x".repeat(31).as_str());
+        let second = make_tool("second", "y".repeat(47).as_str());
+        let exact_limit = serde_json::to_vec(&[first.clone(), second.clone()])
+            .unwrap()
+            .len();
+        let mut tools = Vec::new();
+        let mut encoded_size = 2;
+
+        append_tool_within_response_limit(
+            &mut tools,
+            &mut encoded_size,
+            first.clone(),
+            exact_limit,
+            "size-test",
+        )
+        .unwrap();
+        assert_eq!(encoded_size, serde_json::to_vec(&tools).unwrap().len());
+        append_tool_within_response_limit(
+            &mut tools,
+            &mut encoded_size,
+            second.clone(),
+            exact_limit,
+            "size-test",
+        )
+        .unwrap();
+        assert_eq!(encoded_size, exact_limit);
+        assert_eq!(encoded_size, serde_json::to_vec(&tools).unwrap().len());
+
+        let mut bounded_tools = vec![first];
+        let mut bounded_size = serde_json::to_vec(&bounded_tools).unwrap().len();
+        let error = append_tool_within_response_limit(
+            &mut bounded_tools,
+            &mut bounded_size,
+            second,
+            exact_limit - 1,
+            "size-test",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, McpError::Transport(message) if message.contains("tool list exceeded"))
+        );
+        assert_eq!(bounded_tools.len(), 1, "reject before retaining the tool");
+        assert_eq!(
+            bounded_size,
+            serde_json::to_vec(&bounded_tools).unwrap().len()
+        );
+        assert!(ensure_tool_list_within_response_limit(2, 2, "size-test").is_ok());
+        assert!(ensure_tool_list_within_response_limit(2, 1, "size-test").is_err());
+    }
 
     #[tokio::test]
     async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
