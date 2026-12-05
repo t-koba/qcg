@@ -248,6 +248,7 @@ fn spec_with_lifecycle(id: &str, url: &str, lifecycle: McpLifecycle) -> McpServe
         oauth_scopes: vec![],
         oauth_client_id_env: None,
         oauth_client_secret_env: None,
+        oauth_client_metadata_url: None,
         oauth_store: OAuthCredentialStore::Memory,
         allowed_hosts: vec!["127.0.0.1".into()],
         allowed_destinations: Vec::new(),

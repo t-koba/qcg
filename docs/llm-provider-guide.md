@@ -749,10 +749,14 @@ can leave the group, and qcg SIGKILL bypasses this cleanup; see
 - `header` reads `credential_env` and sends it in `auth_header`, optionally
   prefixed by `auth_prefix`.
 - `oauth` performs MCP OAuth discovery and authorization. Optional
-  `oauth_scopes` requests explicit scopes; `oauth_client_id_env` and
-  `oauth_client_secret_env` select a pre-registered client when the server
-  requires one. Omitting them lets the MCP authorization flow use discovery and
-  dynamic registration where supported.
+  `oauth_scopes` requests explicit scopes. `oauth_client_id_env` and
+  `oauth_client_secret_env` select a pre-registered client. Alternatively,
+  `oauth_client_metadata_url` supplies the HTTPS URL of an operator-hosted
+  Client ID Metadata Document: the document must use that exact URL as its
+  `client_id` and list the actual callback redirect URI. QCG passes the URL to
+  the authorization server; it does not host or fetch the document. The MCP
+  SDK prefers a pre-registered client, then CIMD when the server advertises
+  support, and falls back to Dynamic Client Registration for older servers.
 
 `oauth_store` defaults to `keyring`. `keyring` stores OAuth credentials in the
 operating-system credential store under a profile-specific account, in the session's unlocked login collection (not a backable file; headless Linux without an unlocked Secret Service provider fails closed, and WSL has no default collection). `memory`

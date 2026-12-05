@@ -31,6 +31,7 @@ mod tests {
             oauth_scopes: vec![],
             oauth_client_id_env: None,
             oauth_client_secret_env: None,
+            oauth_client_metadata_url: None,
             oauth_store: OAuthCredentialStore::Memory,
             allowed_hosts: vec!["agent.tinyfish.ai".into()],
             allowed_destinations: vec![],
@@ -606,6 +607,45 @@ mod tests {
     }
 
     #[test]
+    fn oauth_client_metadata_url_requires_an_https_document_url() {
+        let row = r#"
+            id = "oauth"
+            url = "https://agent.example.com/mcp"
+            allowed_hosts = ["agent.example.com"]
+            auth = "oauth"
+        "#;
+        let valid: McpServerSpec = toml::from_str(&format!(
+            "{row}oauth_client_metadata_url = \"https://client.example.com/oauth/client.json\""
+        ))
+        .unwrap();
+        valid.validate().unwrap();
+
+        let mut non_oauth = remote_spec();
+        non_oauth.auth = McpAuth::None;
+        non_oauth.oauth_client_metadata_url =
+            Some("https://client.example.com/oauth/client.json".into());
+        assert!(
+            non_oauth
+                .validate()
+                .unwrap_err()
+                .contains("auth = \"none\" must not declare authentication fields")
+        );
+
+        for url in [
+            "http://client.example.com/oauth/client.json",
+            "https://client.example.com/",
+            "https://user:secret@client.example.com/oauth/client.json",
+            "https://client.example.com/oauth/client.json#fragment",
+        ] {
+            let spec: McpServerSpec =
+                toml::from_str(&format!("{row}oauth_client_metadata_url = \"{url}\"")).unwrap();
+            let error = spec.validate().unwrap_err();
+            assert!(error.contains("oauth_client_metadata_url"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
     fn opted_in_plaintext_http_rejects_authentication_headers_and_oauth_settings() {
         let row = format!(
             "{}allow_plaintext_private_http = true\n",
@@ -623,6 +663,7 @@ mod tests {
             "oauth_client_id_env = 'MCP_TEST_CLIENT_ID'",
             "oauth_client_secret_env = 'MCP_TEST_CLIENT_SECRET'",
             "oauth_scopes = ['read']",
+            "oauth_client_metadata_url = 'https://client.example.com/oauth/client.json'",
             "oauth_store = 'memory'",
             "oauth_state_ttl_seconds = 0",
         ] {
@@ -1047,6 +1088,7 @@ mod tests {
             oauth_scopes: vec![],
             oauth_client_id_env: None,
             oauth_client_secret_env: None,
+            oauth_client_metadata_url: None,
             oauth_store: OAuthCredentialStore::Memory,
             allowed_hosts: vec![],
             allowed_destinations: vec![],

@@ -364,16 +364,7 @@ impl McpRuntime {
             )));
         }
         validate_redirect_uri(redirect_uri)?;
-        let mut request = AuthorizationRequest::new(redirect_uri)
-            .with_client_name(policy::default_service_name())
-            .with_scopes(profile.spec.oauth_scopes.clone());
-        if let Some(name) = profile.spec.oauth_client_id_env.as_deref() {
-            let client_id = required_env(name)?;
-            request = request.with_preregistered_client(client_id);
-            if let Some(secret_name) = profile.spec.oauth_client_secret_env.as_deref() {
-                request = request.with_client_secret(required_env(secret_name)?);
-            }
-        }
+        let request = Self::authorization_request(profile, redirect_uri)?;
         state
             .start_authorization(request)
             .await
@@ -561,6 +552,26 @@ impl McpRuntime {
         _profile: &McpProfile,
     ) -> Result<(), McpError> {
         Err(oauth_feature_error(server_id))
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    fn authorization_request(
+        profile: &McpProfile,
+        redirect_uri: &str,
+    ) -> Result<AuthorizationRequest, McpError> {
+        let mut request = AuthorizationRequest::new(redirect_uri)
+            .with_client_name(policy::default_service_name())
+            .with_scopes(profile.spec.oauth_scopes.clone());
+        if let Some(url) = profile.spec.oauth_client_metadata_url.as_deref() {
+            request = request.with_client_metadata_url(url);
+        }
+        if let Some(name) = profile.spec.oauth_client_id_env.as_deref() {
+            request = request.with_preregistered_client(required_env(name)?);
+            if let Some(secret_name) = profile.spec.oauth_client_secret_env.as_deref() {
+                request = request.with_client_secret(required_env(secret_name)?);
+            }
+        }
+        Ok(request)
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -1103,6 +1114,35 @@ mod tests {
         // Session Drop returns the count instead.
         owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[test]
+    fn oauth_request_uses_configured_client_metadata_url() {
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "oauth"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                oauth_client_metadata_url = "https://client.example.com/oauth/client.json"
+            "#,
+        )
+        .unwrap();
+        spec.validate().unwrap();
+        let profile = McpProfile {
+            spec: Arc::new(spec),
+            url: Some(Url::parse("https://agent.example.com/mcp").unwrap()),
+        };
+
+        let request =
+            McpRuntime::authorization_request(&profile, "http://127.0.0.1:8765/callback").unwrap();
+        assert_eq!(
+            request.client_metadata_url.as_deref(),
+            Some("https://client.example.com/oauth/client.json")
+        );
+        assert!(request.client_id.is_none());
     }
 
     #[test]

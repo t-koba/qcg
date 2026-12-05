@@ -42,6 +42,7 @@ fn spec(id: &str, command: Vec<String>) -> McpServerSpec {
         oauth_scopes: Vec::new(),
         oauth_client_id_env: None,
         oauth_client_secret_env: None,
+        oauth_client_metadata_url: None,
         oauth_store: OAuthCredentialStore::Memory,
         allowed_hosts: Vec::new(),
         allowed_destinations: Vec::new(),

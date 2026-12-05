@@ -87,6 +87,9 @@ pub struct McpServerSpec {
     pub oauth_client_id_env: Option<String>,
     #[serde(default)]
     pub oauth_client_secret_env: Option<String>,
+    /// HTTPS URL of an operator-hosted OAuth Client ID Metadata Document.
+    #[serde(default)]
+    pub oauth_client_metadata_url: Option<String>,
     #[serde(default = "default_oauth_store")]
     pub oauth_store: OAuthCredentialStore,
     #[serde(default)]
@@ -159,6 +162,7 @@ impl std::fmt::Debug for McpServerSpec {
             .field("oauth_scopes", &self.oauth_scopes)
             .field("oauth_client_id_env", &self.oauth_client_id_env)
             .field("oauth_client_secret_env", &self.oauth_client_secret_env)
+            .field("oauth_client_metadata_url", &self.oauth_client_metadata_url)
             .field("oauth_store", &self.oauth_store)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_destinations", &self.allowed_destinations)
@@ -462,6 +466,26 @@ impl McpServerSpec {
                         self.id
                     ));
                 }
+                if let Some(raw) = self.oauth_client_metadata_url.as_deref() {
+                    let url = Url::parse(raw).map_err(|_| {
+                        format!(
+                            "MCP server `{}` oauth_client_metadata_url must be an HTTPS URL with a host and non-root path",
+                            self.id
+                        )
+                    })?;
+                    if url.scheme() != "https"
+                        || url.host_str().is_none()
+                        || url.path() == "/"
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                        || url.fragment().is_some()
+                    {
+                        return Err(format!(
+                            "MCP server `{}` oauth_client_metadata_url must be an HTTPS URL with a host and non-root path",
+                            self.id
+                        ));
+                    }
+                }
                 if self
                     .oauth_scopes
                     .iter()
@@ -579,6 +603,7 @@ impl McpServerSpec {
     fn has_oauth_fields(&self) -> bool {
         self.oauth_client_id_env.is_some()
             || self.oauth_client_secret_env.is_some()
+            || self.oauth_client_metadata_url.is_some()
             || !self.oauth_scopes.is_empty()
     }
 
