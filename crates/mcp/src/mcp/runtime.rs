@@ -9,7 +9,7 @@ use rmcp::model::{
 use rmcp::transport::StreamableHttpClientTransport;
 #[cfg(feature = "mcp-oauth")]
 use rmcp::transport::auth::{
-    AuthClient, AuthorizationManager, AuthorizationRequest, CredentialStore,
+    AuthClient, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore,
     InMemoryCredentialStore, OAuthState,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -29,7 +29,8 @@ use super::access::{McpAccess, McpCommandIsolation, mcp_container_backend};
 use super::error::{McpError, McpTaskHandle, TaskSessionOrigin};
 #[cfg(feature = "mcp-oauth")]
 use super::profile::{
-    AllowedOAuthHttpClient, KeyringCredentialStore, PendingAuthorization, ProfileCredentialStore,
+    AllowedOAuthHttpClient, AuthorizationSessionCredentialStore, KeyringCredentialStore,
+    PendingAuthorization, ProfileCredentialStore,
 };
 use super::profile::{CredentialGuard, McpProfile};
 use super::public::{is_reserved_public_id, shipped_public_profiles, validate_public_spec};
@@ -361,18 +362,25 @@ impl McpRuntime {
                 "MCP server `{server_id}` is already authorized"
             )));
         }
-        let mut state = self.authorization_manager(profile).await?;
-        if matches!(state, OAuthState::Authorized(_)) {
-            return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` is already authorized"
-            )));
-        }
+        let manager = match self.authorization_manager(profile, true).await? {
+            OAuthState::Unauthorized(manager) => manager,
+            OAuthState::Authorized(_) => {
+                return Err(McpError::Configuration(format!(
+                    "MCP server `{server_id}` is already authorized"
+                )));
+            }
+            _ => {
+                return Err(McpError::Authorization(
+                    "unexpected OAuth state before authorization".into(),
+                ));
+            }
+        };
         validate_redirect_uri(redirect_uri)?;
         let request = Self::authorization_request(profile, redirect_uri)?;
-        state
-            .start_authorization(request)
+        let session = AuthorizationSession::new(manager, request)
             .await
-            .map_err(auth_error)?;
+            .map_err(|(_, error)| auth_error(error))?;
+        let state = OAuthState::Session(session);
         let authorization_url = state.get_authorization_url().await.map_err(auth_error)?;
         let authorization_url_parsed = Url::parse(&authorization_url)
             .map_err(|error| McpError::Authorization(error.to_string()))?;
@@ -579,7 +587,11 @@ impl McpRuntime {
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn authorization_manager(&self, profile: &McpProfile) -> Result<OAuthState, McpError> {
+    async fn authorization_manager(
+        &self,
+        profile: &McpProfile,
+        prepare_for_authorization: bool,
+    ) -> Result<OAuthState, McpError> {
         let oauth_client = Arc::new(AllowedOAuthHttpClient::new(profile)?);
         let oauth_url = profile.url.as_ref().ok_or_else(|| {
             McpError::Configuration(format!(
@@ -591,7 +603,23 @@ impl McpRuntime {
             AuthorizationManager::new_with_oauth_http_client(oauth_url.clone(), oauth_client)
                 .await
                 .map_err(auth_error)?;
-        manager.set_credential_store(self.store(profile)?);
+        let persistent_store = self.store(profile)?;
+        let has_stored_token = persistent_store
+            .load()
+            .await
+            .map_err(auth_error)?
+            .is_some_and(|credentials| credentials.token_response.is_some());
+        if prepare_for_authorization || has_stored_token {
+            let resolution = manager.resolve_metadata().await.map_err(auth_error)?;
+            let issuer = resolution.metadata.issuer.clone();
+            manager.set_metadata(resolution.metadata);
+            manager.set_credential_store(AuthorizationSessionCredentialStore::new(
+                persistent_store,
+                issuer,
+            ));
+        } else {
+            manager.set_credential_store(persistent_store);
+        }
         if manager.initialize_from_store().await.map_err(auth_error)? {
             Ok(OAuthState::Authorized(manager))
         } else {
@@ -874,7 +902,7 @@ impl McpRuntime {
         {
             return Ok(client);
         }
-        let state = self.authorization_manager(profile).await?;
+        let state = self.authorization_manager(profile, false).await?;
         let OAuthState::Authorized(manager) = state else {
             return Err(McpError::AuthorizationRequired {
                 server: profile.id().to_string(),

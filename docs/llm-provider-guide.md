@@ -762,8 +762,13 @@ can leave the group, and qcg SIGKILL bypasses this cleanup; see
 operating-system credential store under a profile-specific account, in the session's unlocked login collection (not a backable file; headless Linux without an unlocked Secret Service provider fails closed, and WSL has no default collection). `memory`
 is an explicit process-local option for isolated ephemeral use and is lost on
 restart. Neither mode writes access tokens or refresh tokens to the registry,
-generator packages, prompts, journals, or artifacts. Values for `credential_env`
-and `env_from` are read only when a declared MCP server is used.
+generator packages, prompts, journals, or artifacts. Persisted tokens are reused
+only when current discovery supplies the same authorization-server issuer; if
+discovery has no issuer, existing tokens are ignored. A new authorization that
+uses legacy endpoint fallback without an issuer can work for that authorization
+manager's lifetime, but its token stays in volatile memory and is lost if that
+manager is recreated (including after restart). Values for `credential_env` and `env_from` are
+read only when a declared MCP server is used.
 
 For OAuth profiles, authorize from the bundled SPA's Connections panel while
 qcg is bound to loopback. qcg exposes `GET /api/mcp/servers`,

@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 #[cfg(feature = "mcp-oauth")]
 use std::time::{Duration, Instant};
+#[cfg(feature = "mcp-oauth")]
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 use super::error::McpError;
@@ -139,6 +141,25 @@ pub(crate) enum ProfileCredentialStore {
     Memory(InMemoryCredentialStore),
 }
 
+#[cfg(feature = "mcp-oauth")]
+#[derive(Clone)]
+pub(crate) struct AuthorizationSessionCredentialStore {
+    persistent: ProfileCredentialStore,
+    issuer: Option<String>,
+    volatile: Arc<AsyncMutex<Option<StoredCredentials>>>,
+}
+
+#[cfg(feature = "mcp-oauth")]
+impl AuthorizationSessionCredentialStore {
+    pub(crate) fn new(persistent: ProfileCredentialStore, issuer: Option<String>) -> Self {
+        Self {
+            persistent,
+            issuer,
+            volatile: Arc::new(AsyncMutex::new(None)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum CredentialGuard {
     None,
@@ -209,6 +230,58 @@ impl CredentialStore for ProfileCredentialStore {
             Self::Keyring(store) => store.clear().await,
             Self::Memory(store) => store.clear().await,
         }
+    }
+}
+
+#[cfg(feature = "mcp-oauth")]
+#[async_trait]
+impl CredentialStore for AuthorizationSessionCredentialStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        if let Some(credentials) = self.volatile.lock().await.clone() {
+            return Ok(Some(credentials));
+        }
+        let credentials = self.persistent.load().await?;
+        if self.issuer.is_none()
+            && credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.token_response.is_some())
+        {
+            // An unknown current issuer cannot validate a previously persisted token.
+            return Ok(None);
+        }
+        Ok(credentials)
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        if credentials.token_response.is_some() {
+            match (self.issuer.as_deref(), credentials.issuer.as_deref()) {
+                (Some(current), Some(saved)) if current == saved => {
+                    return self.persistent.save(credentials).await;
+                }
+                (Some(_), Some(_)) => {
+                    return Err(AuthError::CredentialStoreError(
+                        "refusing to store MCP OAuth credentials for a mismatched authorization-server issuer".into(),
+                    ));
+                }
+                (None, None) => {
+                    // Legacy endpoint fallback has no issuer to bind. Keep its token
+                    // usable only by this manager; never write it to persistent storage.
+                    *self.volatile.lock().await = Some(credentials);
+                    return Ok(());
+                }
+                _ => {
+                    return Err(AuthError::CredentialStoreError(
+                        "refusing to store MCP OAuth credentials when the authorization-server issuer is missing or unknown".into(),
+                    ));
+                }
+            }
+        }
+        self.persistent.save(credentials).await
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        *self.volatile.lock().await = None;
+        self.persistent.clear().await
     }
 }
 
