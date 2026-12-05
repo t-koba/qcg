@@ -148,15 +148,32 @@ pub(crate) enum ProfileCredentialStore {
 pub(crate) struct AuthorizationSessionCredentialStore {
     persistent: ProfileCredentialStore,
     issuer: Option<String>,
+    // Outer `Option` marks the pending preloaded read; inner `Option` is its value.
+    initial_credentials: Arc<AsyncMutex<Option<Option<StoredCredentials>>>>,
     volatile: Arc<AsyncMutex<Option<StoredCredentials>>>,
 }
 
 #[cfg(feature = "mcp-oauth")]
 impl AuthorizationSessionCredentialStore {
+    #[cfg(test)]
     pub(crate) fn new(persistent: ProfileCredentialStore, issuer: Option<String>) -> Self {
         Self {
             persistent,
             issuer,
+            initial_credentials: Arc::new(AsyncMutex::new(None)),
+            volatile: Arc::new(AsyncMutex::new(None)),
+        }
+    }
+
+    pub(crate) fn with_initial_credentials(
+        persistent: ProfileCredentialStore,
+        issuer: Option<String>,
+        initial_credentials: Option<StoredCredentials>,
+    ) -> Self {
+        Self {
+            persistent,
+            issuer,
+            initial_credentials: Arc::new(AsyncMutex::new(Some(initial_credentials))),
             volatile: Arc::new(AsyncMutex::new(None)),
         }
     }
@@ -255,7 +272,11 @@ impl CredentialStore for AuthorizationSessionCredentialStore {
         if let Some(credentials) = self.volatile.lock().await.clone() {
             return Ok(Some(credentials));
         }
-        let credentials = self.persistent.load().await?;
+        let initial_credentials = self.initial_credentials.lock().await.take();
+        let credentials = match initial_credentials {
+            Some(credentials) => credentials,
+            None => self.persistent.load().await?,
+        };
         if self.issuer.is_none()
             && credentials
                 .as_ref()

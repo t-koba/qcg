@@ -71,6 +71,25 @@ async fn issuerless_credentials_are_ignored_before_authorization() {
 }
 
 #[tokio::test]
+async fn token_written_after_empty_preload_is_not_accepted_without_current_issuer() {
+    let backing = InMemoryCredentialStore::new();
+    let session_store = AuthorizationSessionCredentialStore::with_initial_credentials(
+        ProfileCredentialStore::Memory(backing.clone()),
+        None,
+        None,
+    );
+    // Simulate another runtime saving a token after this manager's empty read.
+    backing
+        .save(stored_credentials(Some("https://auth.example.com")))
+        .await
+        .unwrap();
+    let mut manager = manager_with_store(session_store, None).await;
+
+    assert!(!manager.initialize_from_store().await.unwrap());
+    assert!(backing.load().await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn changed_issuer_clears_credentials_and_matching_issuer_keeps_them() {
     let changed = InMemoryCredentialStore::new();
     changed

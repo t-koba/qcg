@@ -609,22 +609,27 @@ impl McpRuntime {
                 .await
                 .map_err(auth_error)?;
         let persistent_store = self.store(profile)?;
-        let has_stored_token = persistent_store
-            .load()
-            .await
-            .map_err(auth_error)?
+        // Reuse this snapshot during initialization: a second load could expose a
+        // token after the no-token decision without triggering issuer discovery.
+        let initial_credentials = persistent_store.load().await.map_err(auth_error)?;
+        let has_stored_token = initial_credentials
+            .as_ref()
             .is_some_and(|credentials| credentials.token_response.is_some());
-        if prepare_for_authorization || has_stored_token {
+        let issuer = if prepare_for_authorization || has_stored_token {
             let resolution = manager.resolve_metadata().await.map_err(auth_error)?;
             let issuer = resolution.metadata.issuer.clone();
             manager.set_metadata(resolution.metadata);
-            manager.set_credential_store(AuthorizationSessionCredentialStore::new(
+            issuer
+        } else {
+            None
+        };
+        manager.set_credential_store(
+            AuthorizationSessionCredentialStore::with_initial_credentials(
                 persistent_store,
                 issuer,
-            ));
-        } else {
-            manager.set_credential_store(persistent_store);
-        }
+                initial_credentials,
+            ),
+        );
         if manager.initialize_from_store().await.map_err(auth_error)? {
             Ok(OAuthState::Authorized(manager))
         } else {
