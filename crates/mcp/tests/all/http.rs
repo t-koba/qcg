@@ -654,6 +654,11 @@ impl ServerHandler for TaskStallServer {
                 "Stalled task.",
                 object(json!({
                     "type": "object",
+                    "properties": {
+                        "x-mcp-header": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "dependentRequired": { "x-mcp-header": ["value"] },
                     "additionalProperties": false
                 }))?,
             )],
@@ -763,7 +768,14 @@ async fn discover_http_tasks_carry_client_context_through_cancellation() {
         .list_tools()
         .await
         .expect("list tools with client context");
-    assert_eq!(tools[0].name, "task-slow");
+    let [tool] = tools.as_slice() else {
+        panic!("tools/list must retain the tool with a dependency named x-mcp-header");
+    };
+    assert_eq!(tool.name, "task-slow");
+    assert_eq!(
+        tool.input_schema["dependentRequired"],
+        json!({ "x-mcp-header": ["value"] })
+    );
     // Pinned, not spawned: the session must outlive the call or its drop
     // tears down the transport the detached cleanup travels on.
     let call = session.call_tool("task-slow", json!({}));
