@@ -176,13 +176,28 @@ impl CredentialGuard {
 #[async_trait]
 impl CredentialStore for ProfileCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        match self {
-            Self::Keyring(store) => store.load().await,
-            Self::Memory(store) => store.load().await,
+        let credentials = match self {
+            Self::Keyring(store) => store.load().await?,
+            Self::Memory(store) => store.load().await?,
+        };
+        if credentials
+            .as_ref()
+            .is_some_and(|credentials| credentials.issuer.is_none())
+        {
+            // Never hand legacy, issuerless credentials to the SDK. Returning
+            // them as absent avoids a read-then-delete race with a newer save.
+            return Ok(None);
         }
+        Ok(credentials)
     }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        if credentials.issuer.is_none() {
+            return Err(AuthError::CredentialStoreError(
+                "refusing to store MCP OAuth credentials without an authorization-server issuer"
+                    .into(),
+            ));
+        }
         match self {
             Self::Keyring(store) => store.save(credentials).await,
             Self::Memory(store) => store.save(credentials).await,
@@ -435,5 +450,7 @@ async fn bounded_oauth_response(
     Ok(builder.body(body)?)
 }
 
+#[cfg(all(test, feature = "mcp-oauth"))]
+mod credential_tests;
 #[cfg(all(test, feature = "mcp-oauth"))]
 mod egress_tests;
