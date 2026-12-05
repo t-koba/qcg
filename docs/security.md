@@ -551,12 +551,15 @@ contain URL-mode values. A pending URL interaction without its exact URL set
 cannot be resumed.
 
 MCP OAuth uses authorization-server discovery, PKCE, state validation, and
-single-use callback state. The default `oauth_store = "keyring"` keeps access
-and refresh credentials in the OS credential store; `memory` is an explicit
-ephemeral alternative. Tokens are never serialized into registry files,
-generator packages, prompts, journals, artifacts, or logs. OAuth discovery,
-authorization, token, and registration requests are restricted to the profile's
-`allowed_hosts`, with bounded response bodies and no cross-host redirects.
+single-use callback state. Stored credentials are bound to the discovered
+authorization-server issuer; records without an issuer are treated as absent,
+and credentials from a changed issuer are not reused. The default
+`oauth_store = "keyring"` keeps access and refresh credentials in the OS
+credential store; `memory` is an explicit ephemeral alternative. Tokens are
+never serialized into registry files, generator packages, prompts, journals,
+artifacts, or logs. OAuth discovery, authorization, token, and registration
+requests are restricted to the profile's `allowed_hosts`, with bounded
+response bodies and no cross-host redirects.
 The bundled TinyFish MCP profile therefore does not use `TINYFISH_API_KEY`, but
 it requires interactive OAuth authorization from the browser Connections panel
 on a loopback qcg server.
