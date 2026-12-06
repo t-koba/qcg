@@ -2127,6 +2127,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attempt_cancellation_while_resuming_cancels_only_terminal_tasks() {
+        for terminal in [true, false] {
+            let get_started = Arc::new(tokio::sync::Notify::new());
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (session, peer) = connect_task_stdio(
+                stdio_task_profile(),
+                StdioTaskBehavior::GatedCancel {
+                    get_started: get_started.clone(),
+                    started: started.clone(),
+                    release: release.clone(),
+                    acknowledged: acknowledged.clone(),
+                },
+            )
+            .await;
+            let McpCallOutcome::TaskStarted(handle) = session
+                .call_tool_with_input("task", json!({}), McpCallInput::default())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a task handle");
+            };
+            let attempt = CancellationToken::new();
+            let mut call = Box::pin(session.call_tool_in_attempt(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+                &attempt,
+                move || terminal,
+            ));
+            let result = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        tokio::time::timeout(Duration::from_secs(1), get_started.notified())
+                            .await
+                            .expect("task polling must reach the remote peer");
+                        attempt.cancel();
+                    } => Err(McpError::Canceled),
+                    result = &mut call => result,
+                }
+            })
+            .await
+            .expect("attempt cancellation must win promptly");
+            assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
+            // The scheduler's cancellation branch drops the attempt future.
+            drop(call);
+
+            if terminal {
+                let close = tokio::spawn(session.close());
+                let cancel_reached_peer =
+                    tokio::time::timeout(Duration::from_secs(1), started.notified())
+                        .await
+                        .is_ok();
+                tokio::task::yield_now().await;
+                let close_waited_for_cancel = !close.is_finished();
+                release.notify_one();
+                let close_result = tokio::time::timeout(Duration::from_secs(2), close).await;
+                assert!(
+                    cancel_reached_peer,
+                    "terminal attempt cancellation must send tasks/cancel"
+                );
+                assert!(
+                    close_waited_for_cancel,
+                    "close must drain terminal attempt cleanup"
+                );
+                assert!(
+                    matches!(close_result, Ok(Ok(Ok(())))),
+                    "close must succeed after cancellation settles: {close_result:?}"
+                );
+                assert!(
+                    acknowledged.load(Ordering::Acquire),
+                    "the remote cancellation must be acknowledged before close"
+                );
+            } else {
+                let mut retry = Box::pin(session.call_tool_with_input(
+                    "task",
+                    json!({}),
+                    McpCallInput {
+                        task: Some(&handle),
+                        ..Default::default()
+                    },
+                ));
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::timeout(Duration::from_secs(1), get_started.notified()) => {}
+                    result = &mut retry => {
+                        panic!("retrying the task should remain pending: {result:?}");
+                    }
+                }
+                drop(retry);
+                session.close().await.unwrap();
+            }
+            let (methods, _) = tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .expect("test peer must terminate")
+                .expect("test peer must not panic");
+            let get_count = methods
+                .iter()
+                .filter(|method| *method == "tasks/get")
+                .count();
+            assert!(
+                get_count >= if terminal { 1 } else { 2 },
+                "the task poll and retry must reach the remote peer: {methods:?}"
+            );
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|method| *method == "tasks/cancel")
+                    .count(),
+                usize::from(terminal),
+                "retryable cancellation must retain the remote task"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn task_poll_profile_timeout_cancels_on_the_live_session() {
         let (session, peer) = connect_task_stdio(
             stdio_task_profile(),
