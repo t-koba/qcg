@@ -31,10 +31,20 @@ use super::validate::{auth_error, is_secure_remote_url, validate_oauth_operation
 #[cfg(feature = "mcp-oauth")]
 const KEYRING_SERVICE: &str = "mcp.oauth";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpProfile {
     pub(crate) spec: Arc<McpServerSpec>,
     pub(crate) url: Option<Url>,
+}
+
+impl std::fmt::Debug for McpProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpProfile")
+            .field("spec", &self.spec)
+            .field("url", &self.url.as_ref().map(|_| "<configured>"))
+            .finish()
+    }
 }
 
 impl McpProfile {

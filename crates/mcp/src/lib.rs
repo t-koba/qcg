@@ -47,10 +47,12 @@ mod tests {
     }
 
     #[test]
-    fn mcp_server_and_profile_debug_redact_oauth_client_metadata_url() {
+    fn mcp_server_and_profile_debug_redact_configured_urls() {
         let client_metadata_url =
             "https://client.example.com/oauth/client.json?token=cimd-private-canary";
+        let server_url = "https://agent.tinyfish.ai/mcp/private-route-canary";
         let mut spec = remote_spec();
+        spec.url = Some(server_url.into());
         spec.oauth_client_metadata_url = Some(client_metadata_url.into());
         spec.validate()
             .expect("query-bearing client metadata URLs remain valid");
@@ -60,6 +62,7 @@ mod tests {
         );
 
         let spec_debug = format!("{spec:?}");
+        assert!(!spec_debug.contains("private-route-canary"), "{spec_debug}");
         assert!(!spec_debug.contains("cimd-private-canary"), "{spec_debug}");
         assert!(
             spec_debug.contains("oauth_client_metadata_url: Some(\"<configured>\")"),
@@ -68,13 +71,18 @@ mod tests {
 
         let profile = McpProfile {
             spec: std::sync::Arc::new(spec),
-            url: Some(url::Url::parse("https://agent.tinyfish.ai/mcp").unwrap()),
+            url: Some(url::Url::parse(server_url).unwrap()),
         };
         let profile_debug = format!("{profile:?}");
+        assert!(
+            !profile_debug.contains("private-route-canary"),
+            "{profile_debug}"
+        );
         assert!(
             !profile_debug.contains("cimd-private-canary"),
             "{profile_debug}"
         );
+        assert_eq!(profile.url.as_ref().map(url::Url::as_str), Some(server_url));
     }
 
     #[test]
