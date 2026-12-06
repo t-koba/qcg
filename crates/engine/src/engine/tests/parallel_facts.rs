@@ -432,10 +432,35 @@ async fn parallel_queued_interaction_preserves_pending_task() {
 }
 
 #[tokio::test]
-async fn foreach_queued_interaction_preserves_pending_task() {
-    // Failure-first (index 1) with an already-ready interaction (index 0):
-    // index order selects the interaction, and the pending iteration at index 2
-    // must stay resumable. Deterministic via semaphores, no sleeps.
+async fn foreach_queued_interaction_preserves_pending_task_when_it_wins() {
+    foreach_queued_terminal_case(
+        ["interaction", "failure", "pending"],
+        true,
+        false,
+        "interaction-wins",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn foreach_queued_higher_index_interaction_does_not_preserve_task_when_failure_wins() {
+    foreach_queued_terminal_case(
+        ["failure", "interaction", "pending"],
+        false,
+        true,
+        "failure-wins",
+    )
+    .await;
+}
+
+async fn foreach_queued_terminal_case(
+    items: [&str; 3],
+    expect_interaction: bool,
+    expect_terminal_stop: bool,
+    case: &str,
+) {
+    // A ready continuation preserves the pending task only if index order will
+    // actually return that continuation. Semaphores fix report order; no sleeps.
     let entered = Arc::new(Semaphore::new(0));
     let failure_signal = Arc::new(Semaphore::new(0));
     let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
@@ -506,28 +531,29 @@ async fn foreach_queued_interaction_preserves_pending_task() {
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(child);
-    let dir = temp_run_dir("foreach-queued-interaction");
+    let dir = temp_run_dir(&format!("foreach-queued-{case}"));
     let _guard = TempGuard(dir.clone());
     let result = tokio::time::timeout(
         crate::test_support::TEST_LIVENESS_GUARD,
         run_engine_with(
             manifest,
             registry,
-            BTreeMap::from([("items".into(), json!(["interaction", "failure", "pending"]))]),
+            BTreeMap::from([("items".into(), json!(items))]),
             dir.clone(),
             100,
         ),
     )
     .await
     .unwrap();
-    assert!(
+    assert_eq!(
         matches!(result, Err(EngineError::NeedsUser { .. })),
-        "index-ordered interaction must win: {result:?}"
+        expect_interaction,
+        "index-ordered result was unexpected: {result:?}"
     );
     assert_eq!(
         *stops.lock().unwrap(),
-        [false],
-        "pending iteration must stay resumable when a durable continuation was already ready"
+        [expect_terminal_stop],
+        "pending task stop did not match the selected terminal result"
     );
     let events = journal_events(&dir);
     let reports: Vec<_> = events
@@ -536,10 +562,18 @@ async fn foreach_queued_interaction_preserves_pending_task() {
             event["t"] == "foreach_iteration_settled" || event["t"] == "foreach_sibling_drained"
         })
         .collect();
+    let failure_index = items.iter().position(|item| *item == "failure").unwrap();
+    let interaction_index = items
+        .iter()
+        .position(|item| *item == "interaction")
+        .unwrap();
     assert_eq!(reports[0]["t"], "foreach_iteration_settled");
-    assert_eq!(reports[0]["index"], 1, "failure must be joined first");
+    assert_eq!(
+        reports[0]["index"], failure_index,
+        "failure must be joined first"
+    );
     assert_eq!(reports[1]["t"], "foreach_sibling_drained");
-    assert_eq!(reports[1]["index"], 0, "the queued interaction follows it");
+    assert_eq!(reports[1]["index"], interaction_index);
 }
 
 async fn run_wave(

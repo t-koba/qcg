@@ -201,14 +201,9 @@ impl Engine {
                 _ => false,
             };
             if terminal {
-                let mut preserving = match &result {
-                    Ok((_, (_, _, _, outcome))) => preserves_continuation(
-                        outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
-                    ),
-                    Err(_) => false,
-                };
-                // Account for already-ready durable continuations queued behind this
-                // failure before marking terminal stops.
+                // Include ready joins and replayed reports when determining which
+                // terminal result index order will return. A later interaction must
+                // not preserve siblings when an earlier failure actually wins.
                 let mut queued = Vec::new();
                 while let Some(ready) = tasks.try_join_next_with_id() {
                     queued.push(ready);
@@ -223,13 +218,16 @@ impl Engine {
                         .remove(&queued_id)
                         .expect("registered foreach task");
                     task_stops.remove(&queued_id);
-                    if let Ok((_, (_, _, _, outcome))) = ready {
-                        preserving |= preserves_continuation(
-                            outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
-                        );
-                    }
                     queued_indices.push(queued_index);
                 }
+                let preserving = selected_foreach_terminal_preserves_continuation(
+                    &terminals,
+                    index,
+                    &result,
+                    unreported,
+                    &queued,
+                    &queued_indices,
+                );
                 abort_siblings(context, &mut tasks, task_stops.values(), preserving);
                 let first = reporter.record(
                     result.map(|(_, report)| report),
@@ -509,6 +507,50 @@ impl Engine {
 type IterationResult = Result<(Vec<Utf8PathBuf>, Option<StepOutcome>), EngineError>;
 type ForeachTaskOutcome = (usize, String, ValueBag, IterationResult);
 type JoinedIteration = Result<ForeachTaskOutcome, tokio::task::JoinError>;
+type JoinedForeachTask = Result<(Id, ForeachTaskOutcome), tokio::task::JoinError>;
+fn iteration_preserves_continuation(result: &IterationResult) -> bool {
+    match result {
+        Ok((_, outcome)) => preserves_continuation(Ok(outcome.as_ref())),
+        Err(error) => preserves_continuation(Err(error)),
+    }
+}
+fn joined_terminal_candidate(index: usize, result: &JoinedForeachTask) -> Option<(usize, bool)> {
+    match result {
+        Ok((_, (_, _, _, Ok((_, None))))) => None,
+        Ok((_, (_, _, _, outcome))) => Some((index, iteration_preserves_continuation(outcome))),
+        Err(_) => Some((index, false)),
+    }
+}
+fn consider_terminal_candidate(
+    selected: &mut Option<(usize, bool)>,
+    candidate: Option<(usize, bool)>,
+) {
+    if let Some(candidate) = candidate
+        && selected.is_none_or(|(index, _)| candidate.0 < index)
+    {
+        *selected = Some(candidate);
+    }
+}
+fn selected_foreach_terminal_preserves_continuation(
+    terminals: &BTreeMap<usize, IterationResult>,
+    current_index: usize,
+    current: &JoinedForeachTask,
+    unreported: bool,
+    queued: &[JoinedForeachTask],
+    queued_indices: &[usize],
+) -> bool {
+    let mut selected = terminals
+        .first_key_value()
+        .map(|(&index, result)| (index, iteration_preserves_continuation(result)));
+    for (ready, &index) in queued.iter().zip(queued_indices) {
+        consider_terminal_candidate(&mut selected, joined_terminal_candidate(index, ready));
+    }
+    let current_candidate = joined_terminal_candidate(current_index, current);
+    if !unreported || selected.is_none() {
+        consider_terminal_candidate(&mut selected, current_candidate);
+    }
+    selected.is_some_and(|(_, preserves)| preserves)
+}
 fn select_foreach_terminal(
     terminals: BTreeMap<usize, IterationResult>,
     mut files: Vec<Utf8PathBuf>,

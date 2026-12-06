@@ -6,7 +6,11 @@ use crate::engine::tests::{
 use crate::{StepContext, StepExecutor, StepRegistry};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::sync::Semaphore;
 
 struct TempCleanup(Utf8PathBuf);
 impl Drop for TempCleanup {
@@ -20,6 +24,15 @@ struct MixedChild {
     interactions: Arc<AtomicUsize>,
     confirmation: bool,
     repeat_interaction: bool,
+    pending_task: bool,
+    pending_entered: Arc<Semaphore>,
+    stops: Arc<Mutex<Vec<bool>>>,
+}
+struct ObservePendingStop<'a>(&'a RunContext, &'a Mutex<Vec<bool>>);
+impl Drop for ObservePendingStop<'_> {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().push(self.0.is_terminal_stop());
+    }
 }
 #[async_trait]
 impl StepExecutor for MixedChild {
@@ -32,6 +45,11 @@ impl StepExecutor for MixedChild {
         ctx: &mut StepContext<'_>,
         _node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
+        if ctx.vars.item().and_then(Value::as_str) == Some("pending") {
+            let _guard = ObservePendingStop(ctx.run, &self.stops);
+            self.pending_entered.add_permits(1);
+            std::future::pending().await
+        }
         if ctx.vars.item() == Some(&json!("check")) {
             self.checks.fetch_add(1, Ordering::SeqCst);
             // A visible effect must not happen again after answering the sibling.
@@ -47,6 +65,9 @@ impl StepExecutor for MixedChild {
             || ctx.run.confirmations.contains_key("shared-id")
         {
             if self.repeat_interaction && !ctx.run.answers.contains_key("shared-id-2") {
+                if self.pending_task {
+                    self.pending_entered.acquire().await.unwrap().forget();
+                }
                 return Ok(StepOutcome::NeedsUser {
                     question: api::FormSpec {
                         id: "shared-id-2".into(),
@@ -95,8 +116,8 @@ impl StepExecutor for MixedChild {
 async fn mixed_completed_foreach_reports_are_order_independent_and_replay_once() {
     for confirmation in [false, true] {
         for check_index in [0, 1] {
-            let first = mixed_case(confirmation, check_index, 0, false, false).await;
-            let reversed = mixed_case(confirmation, check_index, 1, false, false).await;
+            let first = mixed_case(confirmation, check_index, 0, false, false, false).await;
+            let reversed = mixed_case(confirmation, check_index, 1, false, false, false).await;
             assert_eq!(
                 first, reversed,
                 "canonical outcome facts changed with report order"
@@ -111,9 +132,10 @@ async fn mixed_case(
     first_index: usize,
     nested: bool,
     repeat_interaction: bool,
+    pending_task: bool,
 ) -> BTreeMap<String, Value> {
     let dir = temp_run_dir(&format!(
-        "settlement-{confirmation}-{check_index}-{first_index}-{nested}-{repeat_interaction}"
+        "settlement-{confirmation}-{check_index}-{first_index}-{nested}-{repeat_interaction}-{pending_task}"
     ));
     let _cleanup = TempCleanup(dir.clone());
     let workspace = dir.join("workspace");
@@ -136,6 +158,8 @@ async fn mixed_case(
     let contract = test_contract(&dir, manifest);
     let checks = Arc::new(AtomicUsize::new(0));
     let interactions = Arc::new(AtomicUsize::new(0));
+    let pending_entered = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(MixedChild {
@@ -143,6 +167,9 @@ async fn mixed_case(
         interactions: interactions.clone(),
         confirmation,
         repeat_interaction,
+        pending_task,
+        pending_entered,
+        stops: stops.clone(),
     });
     let engine = Engine::new(registry);
     let context = RunContext::for_tests(
@@ -156,11 +183,14 @@ async fn mixed_case(
     .unwrap();
     let journal =
         JournalWriter::create(&metadata.join("journal.jsonl"), "mixed", false, None).unwrap();
-    let items = if check_index == 0 {
+    let mut items = if check_index == 0 {
         vec!["check", "ask"]
     } else {
         vec!["ask", "check"]
     };
+    if pending_task {
+        items.push("pending");
+    }
     let inputs = BTreeMap::from([("items".into(), json!(items))]);
     journal.event("run_started", json!({ "generator": "scheduler-test@0.1.0", "generator_path": contract.root, "contract_sha256": contract.sha256, "inputs": inputs, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock", "retention_days": contract.manifest.retention.days })).unwrap();
     journal
@@ -315,6 +345,13 @@ async fn mixed_case(
             "the new higher-index interaction must not replace the restored lower-index check: {result:?}"
         );
     }
+    if pending_task {
+        assert_eq!(
+            *stops.lock().unwrap(),
+            [true],
+            "a restored lower-index check failure must terminally stop the pending sibling"
+        );
+    }
     assert_eq!(
         checks.load(Ordering::SeqCst),
         1,
@@ -361,12 +398,17 @@ async fn mixed_case(
 
 #[tokio::test]
 async fn answered_nested_owner_reenters_without_repeating_the_completed_check() {
-    mixed_case(false, 0, 1, true, false).await;
+    mixed_case(false, 0, 1, true, false, false).await;
 }
 
 #[tokio::test]
 async fn resumed_foreach_keeps_lower_index_failure_over_new_interaction() {
-    mixed_case(false, 0, 1, false, true).await;
+    mixed_case(false, 0, 1, false, true, false).await;
+}
+
+#[tokio::test]
+async fn resumed_check_failure_terminally_stops_pending_sibling() {
+    mixed_case(false, 0, 1, false, true, true).await;
 }
 
 struct LegacyCountingChild {
