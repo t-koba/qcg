@@ -22,11 +22,12 @@ fn resync_durable_state(
     limits: JournalLimits,
     durable_seq: u64,
 ) -> Result<crate::RunState, JournalError> {
-    let cache = match std::fs::read(state_path) {
+    let cache = match read_state_file(state_path, limits.max_state_bytes) {
         Ok(bytes) => {
             ensure_supported_state_schema(&bytes)?;
             serde_json::from_slice::<crate::RunState>(&bytes).ok()
         }
+        Err(error @ JournalError::LimitExceeded { .. }) => return Err(error),
         Err(_) => None,
     };
     let events = read_journal_values(journal_path, limits)?.events;
@@ -243,10 +244,8 @@ pub fn read_last_seq_from_tail(
     journal_path: &Utf8Path,
     limits: JournalLimits,
 ) -> Result<u64, JournalError> {
-    Ok(
-        read_last_seq_from_file_tail(journal_path, limits)?
-            .max(state_json_seq_floor(journal_path)?),
-    )
+    Ok(read_last_seq_from_file_tail(journal_path, limits)?
+        .max(state_json_seq_floor(journal_path, limits.max_state_bytes)?))
 }
 
 /// Tail seq of one JSONL file without the state.json floor. Used for the
@@ -454,9 +453,12 @@ fn read_single_line_seq(
 /// absorbs. Conversion failures propagate (Q2): an unreadable or corrupt
 /// state file fails closed instead of silently equating with a zero bound.
 /// Absence (no state file yet) is the only case that resolves to 0.
-fn state_json_seq_floor(journal_path: &Utf8Path) -> Result<u64, JournalError> {
+fn state_json_seq_floor(
+    journal_path: &Utf8Path,
+    max_state_bytes: Option<usize>,
+) -> Result<u64, JournalError> {
     let state_path = journal_path.with_file_name("state.json");
-    match std::fs::read(&state_path) {
+    match read_state_file(&state_path, max_state_bytes) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
                 JournalError::InvalidEvent(format!(
@@ -472,9 +474,45 @@ fn state_json_seq_floor(journal_path: &Utf8Path) -> Result<u64, JournalError> {
                     )
                 })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(JournalError::Io(error)),
+        Err(JournalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
     }
+}
+
+/// Reads the state cache without allocating beyond its configured size limit.
+/// `None` retains the caller's explicit unbounded policy; production runtime
+/// limits resolve to the documented state-size default before reaching here.
+fn read_state_file(
+    path: &Utf8Path,
+    max_state_bytes: Option<usize>,
+) -> Result<Vec<u8>, JournalError> {
+    use std::io::Read as _;
+
+    let Some(limit) = max_state_bytes else {
+        return std::fs::read(path).map_err(JournalError::Io);
+    };
+    let read_limit = limit.checked_add(1).ok_or(JournalError::LimitExceeded {
+        resource: "state",
+        actual: usize::MAX,
+        limit,
+    })?;
+    let read_limit_u64 = u64::try_from(read_limit).map_err(|_| JournalError::LimitExceeded {
+        resource: "state",
+        actual: usize::MAX,
+        limit,
+    })?;
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(read_limit_u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(JournalError::LimitExceeded {
+            resource: "state",
+            actual: read_limit,
+            limit,
+        });
+    }
+    Ok(bytes)
 }
 
 /// Stamps the identity fields every journal record carries.
@@ -554,10 +592,10 @@ impl JournalWriter {
         // live writer can never race with torn-tail truncation.
         let _journal_guard = acquire_journal_lock(path)?;
         let state_path = path.with_file_name("state.json");
-        match std::fs::read(&state_path) {
+        match read_state_file(&state_path, limits.max_state_bytes) {
             Ok(bytes) => ensure_supported_state_schema(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(JournalError::Io(error)),
+            Err(JournalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         repair_truncated_tail_locked(path, limits)?;
         repair_truncated_tail_locked(&audit_path, limits)?;
@@ -1760,6 +1798,68 @@ mod tests {
                 if message.contains("unsupported state schema_version")),
             "the refusal must name the version: {error}"
         );
+        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
+    #[test]
+    fn oversized_state_cache_reads_fail_closed_without_replacing_cache() {
+        let (dir, path) = marker_fail_dir("oversized-state-cache");
+        drop(
+            JournalWriter::create(&path, "state-cache-run", false, None)
+                .expect("journal should open"),
+        );
+        let state_path = path.with_file_name("state.json");
+        let mut original = br#"{"schema_version":1,"last_seq":0}"#.to_vec();
+        original.resize(96, b' ');
+        std::fs::write(&state_path, &original).expect("oversized state should be written");
+        let limits = JournalLimits {
+            max_state_bytes: Some(64),
+            ..JournalLimits::default()
+        };
+
+        let error = match JournalWriter::create_with_limits(
+            &path,
+            "state-cache-run",
+            false,
+            None,
+            limits,
+        ) {
+            Ok(_) => panic!("writer open must reject an oversized state cache"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            crate::JournalError::LimitExceeded {
+                resource: "state",
+                actual: 65,
+                limit: 64,
+            }
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), original);
+
+        let error = super::resync_durable_state(&path, &state_path, limits, 0)
+            .expect_err("state resync must reject an oversized cache");
+        assert!(matches!(
+            error,
+            crate::JournalError::LimitExceeded {
+                resource: "state",
+                actual: 65,
+                limit: 64,
+            }
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), original);
+
+        let error = super::read_last_seq_from_tail(&path, limits)
+            .expect_err("tail sequence lookup must reject an oversized cache");
+        assert!(matches!(
+            error,
+            crate::JournalError::LimitExceeded {
+                resource: "state",
+                actual: 65,
+                limit: 64,
+            }
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), original);
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
