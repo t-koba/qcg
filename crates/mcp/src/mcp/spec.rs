@@ -148,7 +148,7 @@ impl std::fmt::Debug for McpServerSpec {
                 &self.allow_plaintext_private_http,
             )
             .field("deny_private_ips", &self.deny_private_ips)
-            .field("command_bin", &self.command.first())
+            .field("command_bin", &self.command.first().map(|_| "<configured>"))
             .field("command_arg_count", &self.command.len().saturating_sub(1))
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("env_from", &self.env_from)
@@ -174,7 +174,10 @@ impl std::fmt::Debug for McpServerSpec {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_destinations", &self.allowed_destinations)
             .field("non_network_tools", &self.non_network_tools)
-            .field("destination_decider_bin", &self.destination_decider.first())
+            .field(
+                "destination_decider_bin",
+                &self.destination_decider.first().map(|_| "<configured>"),
+            )
             .field(
                 "destination_decider_arg_count",
                 &self.destination_decider.len().saturating_sub(1),

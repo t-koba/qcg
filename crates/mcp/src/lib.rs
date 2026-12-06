@@ -760,6 +760,46 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_and_profile_debug_redact_stdio_executable_paths() {
+        let command_path = "/home/user-canary/private-project/bin/mcp-server-canary";
+        let decider_path = "/home/user-canary/private-project/bin/decider-canary";
+        let mut spec = stdio_spec();
+        spec.command = vec![command_path.into(), "--stdio".into()];
+        spec.destination_decider = vec![decider_path.into(), "--allow-safe".into()];
+        spec.validate()
+            .expect("the stdio profile should remain valid");
+
+        let spec_debug = format!("{spec:?}");
+        for path in [command_path, decider_path] {
+            assert!(!spec_debug.contains(path), "{spec_debug}");
+        }
+        assert!(
+            spec_debug.contains(r#"command_bin: Some("<configured>")"#),
+            "{spec_debug}"
+        );
+        assert!(
+            spec_debug.contains(r#"destination_decider_bin: Some("<configured>")"#),
+            "{spec_debug}"
+        );
+        assert!(spec_debug.contains("command_arg_count: 1"), "{spec_debug}");
+        assert!(
+            spec_debug.contains("destination_decider_arg_count: 1"),
+            "{spec_debug}"
+        );
+        assert_eq!(spec.command[0], command_path);
+        assert_eq!(spec.destination_decider[0], decider_path);
+
+        let profile = McpProfile {
+            spec: std::sync::Arc::new(spec),
+            url: None,
+        };
+        let profile_debug = format!("{profile:?}");
+        for path in [command_path, decider_path] {
+            assert!(!profile_debug.contains(path), "{profile_debug}");
+        }
+    }
+
+    #[test]
     fn profile_debug_and_static_fields_do_not_expose_credentials() {
         let mut spec = remote_spec();
         spec.auth = McpAuth::Header;
