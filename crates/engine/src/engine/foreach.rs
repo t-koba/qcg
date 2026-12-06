@@ -261,7 +261,7 @@ impl Engine {
                     let drained = reporter
                         .drain(&mut tasks, &mut task_indices, parent_cancelled)
                         .await;
-                    let mut terminals = drained?;
+                    terminals.extend(drained?);
                     terminals.extend(queued_terminals);
                     if let Some(result) = first?
                         && (!unreported || terminals.is_empty())
@@ -274,7 +274,7 @@ impl Engine {
                 let drained = reporter
                     .drain(&mut tasks, &mut task_indices, parent_cancelled)
                     .await;
-                let mut terminals = drained?;
+                terminals.extend(drained?);
                 terminals.extend(queued_terminals);
                 if let Some(result) = first?
                     && (!unreported || terminals.is_empty())

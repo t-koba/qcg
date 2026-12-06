@@ -19,6 +19,7 @@ struct MixedChild {
     checks: Arc<AtomicUsize>,
     interactions: Arc<AtomicUsize>,
     confirmation: bool,
+    repeat_interaction: bool,
 }
 #[async_trait]
 impl StepExecutor for MixedChild {
@@ -45,6 +46,18 @@ impl StepExecutor for MixedChild {
         if ctx.run.answers.contains_key("shared-id")
             || ctx.run.confirmations.contains_key("shared-id")
         {
+            if self.repeat_interaction && !ctx.run.answers.contains_key("shared-id-2") {
+                return Ok(StepOutcome::NeedsUser {
+                    question: api::FormSpec {
+                        id: "shared-id-2".into(),
+                        title: "follow-up prompt".into(),
+                        mcp_urls: None,
+                        title_i18n: Default::default(),
+                        fields: vec![],
+                    },
+                    files: vec![],
+                });
+            }
             return Ok(StepOutcome::success(None));
         }
         if self.confirmation {
@@ -82,8 +95,8 @@ impl StepExecutor for MixedChild {
 async fn mixed_completed_foreach_reports_are_order_independent_and_replay_once() {
     for confirmation in [false, true] {
         for check_index in [0, 1] {
-            let first = mixed_case(confirmation, check_index, 0, false).await;
-            let reversed = mixed_case(confirmation, check_index, 1, false).await;
+            let first = mixed_case(confirmation, check_index, 0, false, false).await;
+            let reversed = mixed_case(confirmation, check_index, 1, false, false).await;
             assert_eq!(
                 first, reversed,
                 "canonical outcome facts changed with report order"
@@ -97,9 +110,10 @@ async fn mixed_case(
     check_index: usize,
     first_index: usize,
     nested: bool,
+    repeat_interaction: bool,
 ) -> BTreeMap<String, Value> {
     let dir = temp_run_dir(&format!(
-        "settlement-{confirmation}-{check_index}-{first_index}-{nested}"
+        "settlement-{confirmation}-{check_index}-{first_index}-{nested}-{repeat_interaction}"
     ));
     let _cleanup = TempCleanup(dir.clone());
     let workspace = dir.join("workspace");
@@ -128,6 +142,7 @@ async fn mixed_case(
         checks: checks.clone(),
         interactions: interactions.clone(),
         confirmation,
+        repeat_interaction,
     });
     let engine = Engine::new(registry);
     let context = RunContext::for_tests(
@@ -294,6 +309,12 @@ async fn mixed_case(
         result.is_err(),
         "the settled check must still fail the parent"
     );
+    if repeat_interaction {
+        assert!(
+            !matches!(result, Err(EngineError::NeedsUser { .. })),
+            "the new higher-index interaction must not replace the restored lower-index check: {result:?}"
+        );
+    }
     assert_eq!(
         checks.load(Ordering::SeqCst),
         1,
@@ -313,7 +334,13 @@ async fn mixed_case(
         after.budget.steps_failed,
         state.budget.steps_failed + if nested { 2 } else { 1 }
     );
-    assert!(after.pending_interactions.is_empty());
+    if repeat_interaction {
+        assert!(after.pending_interactions.values().any(|interaction| {
+            matches!(interaction, crate::Interaction::Question { question } if question.id == "shared-id-2")
+        }));
+    } else {
+        assert!(after.pending_interactions.is_empty());
+    }
     let events = read_journal_values(&metadata.join("journal.jsonl"), JournalLimits::default())
         .unwrap()
         .events;
@@ -334,7 +361,12 @@ async fn mixed_case(
 
 #[tokio::test]
 async fn answered_nested_owner_reenters_without_repeating_the_completed_check() {
-    mixed_case(false, 0, 1, true).await;
+    mixed_case(false, 0, 1, true, false).await;
+}
+
+#[tokio::test]
+async fn resumed_foreach_keeps_lower_index_failure_over_new_interaction() {
+    mixed_case(false, 0, 1, false, true).await;
 }
 
 struct LegacyCountingChild {
