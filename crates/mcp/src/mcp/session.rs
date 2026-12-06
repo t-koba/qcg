@@ -360,7 +360,9 @@ impl McpSession {
                     return Err(McpError::Canceled);
                 },
                 _ = wait_for_deadline(deadline) => {
-                    self.cancel_transport();
+                    // rmcp sends best-effort request cancellation when the
+                    // list future is dropped. Keep the service alive so a
+                    // later catalog refresh can retry on this session.
                     return Err(McpError::TimedOut { seconds });
                 },
                 result = self.client.as_ref().expect("active MCP client").list_tools(Some(
@@ -1468,26 +1470,44 @@ mod tests {
     async fn connect_http_test_session(
         id: &str,
         timeout_seconds: u64,
-    ) -> (McpSession, tokio::task::JoinHandle<()>) {
+        first_list_delay: Option<Duration>,
+    ) -> (McpSession, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
         use crate::{McpAccess, McpRuntime};
-        use axum::{Json, Router, routing::post};
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let observed_list_calls = list_calls.clone();
         let app = Router::new().route(
             "/mcp",
-            post(|Json(request): Json<Value>| async move {
-                let result = match request["method"].as_str().unwrap() {
-                    "server/discover" => json!({
-                        "resultType": "complete",
-                        "supportedVersions": ["2026-07-28"],
-                        "capabilities": {"tools": {}},
-                        "ttlMs": 0,
-                        "cacheScope": "private"
-                    }),
-                    "tools/list" => json!({"tools": []}),
-                    "tools/call" => json!({"content": []}),
-                    method => panic!("unexpected request method: {method}"),
-                };
-                Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            post(move |Json(request): Json<Value>| {
+                let list_calls = list_calls.clone();
+                async move {
+                    let method = request["method"].as_str().unwrap();
+                    if method == "notifications/cancelled" {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    let result = match method {
+                        "server/discover" => json!({
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {"tools": {}},
+                            "ttlMs": 0,
+                            "cacheScope": "private"
+                        }),
+                        "tools/list" => {
+                            if list_calls.fetch_add(1, Ordering::Relaxed) == 0
+                                && let Some(delay) = first_list_delay
+                            {
+                                tokio::time::sleep(delay).await;
+                            }
+                            json!({"tools": []})
+                        }
+                        "tools/call" => json!({"content": []}),
+                        method => panic!("unexpected request method: {method}"),
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                        .into_response()
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1514,12 +1534,13 @@ mod tests {
             .connect(id, &access, CancellationToken::new())
             .await
             .unwrap();
-        (session, server)
+        (session, server, observed_list_calls)
     }
 
     #[tokio::test]
     async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
-        let (mut session, server) = connect_http_test_session("list-deadline", 3).await;
+        let (mut session, server, list_calls) =
+            connect_http_test_session("list-deadline", 3, None).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
             delay: Duration::from_secs(2),
@@ -1532,13 +1553,35 @@ mod tests {
             "{result:?}"
         );
         session.credential_guard = CredentialGuard::None;
+        assert!(session.list_tools().await.unwrap().is_empty());
+        assert_eq!(list_calls.load(Ordering::Relaxed), 2);
+        session.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn timed_out_tools_list_can_retry_on_the_same_session() {
+        let (session, server, list_calls) =
+            connect_http_test_session("list-timeout-retry", 1, Some(Duration::from_secs(2))).await;
+
+        assert!(matches!(
+            session.list_tools().await,
+            Err(McpError::TimedOut { seconds: 1 })
+        ));
+        assert!(session.list_tools().await.unwrap().is_empty());
+        assert_eq!(
+            list_calls.load(Ordering::Relaxed),
+            2,
+            "the retry should reach the server on the same session"
+        );
+
         session.close().await.unwrap();
         server.abort();
     }
 
     #[tokio::test]
     async fn call_tool_credential_snapshots_share_the_profile_deadline() {
-        let (mut session, server) = connect_http_test_session("call-deadline", 2).await;
+        let (mut session, server, _) = connect_http_test_session("call-deadline", 2, None).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
             // Each lookup fits on its own, but together they exceed the deadline.
