@@ -36,6 +36,7 @@ pub(crate) fn auth_error(error: AuthError) -> McpError {
 pub(crate) fn guarded_initialize_error(
     error: rmcp::service::ClientInitializeError,
     sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
 ) -> McpError {
     use rmcp::service::ClientInitializeError;
 
@@ -54,7 +55,7 @@ pub(crate) fn guarded_initialize_error(
             }
         }
         ClientInitializeError::Cancelled => McpError::Canceled,
-        error => guarded_transport_error(error, sensitive_values),
+        error => guarded_transport_error(error, sensitive_values, configured_endpoint),
     }
 }
 
@@ -62,12 +63,13 @@ pub(crate) fn guarded_service_error(
     error: rmcp::service::ServiceError,
     method: &'static str,
     sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
 ) -> McpError {
     match error {
         rmcp::service::ServiceError::McpError(error) => {
             guarded_remote_error(error, method, sensitive_values)
         }
-        error => guarded_transport_error(error, sensitive_values),
+        error => guarded_transport_error(error, sensitive_values, configured_endpoint),
     }
 }
 
@@ -109,8 +111,14 @@ fn guarded_remote_error(
 pub(crate) fn guarded_transport_error(
     error: impl std::fmt::Display,
     sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
 ) -> McpError {
-    let message = error.to_string();
+    // reqwest error Display includes the request URL, whose path may contain
+    // private tenant or routing identifiers.
+    let mut message = error.to_string();
+    if let Some(endpoint) = configured_endpoint {
+        message = message.replace(endpoint.as_str(), "<configured endpoint>");
+    }
     if contains_sensitive_value(&message, sensitive_values) {
         McpError::Transport("MCP server reflected credential material in an error".into())
     } else {
@@ -423,7 +431,7 @@ mod tests {
             secret.clone(),
             None,
         ));
-        let typed = guarded_service_error(error, "tools/list", &[]);
+        let typed = guarded_service_error(error, "tools/list", &[], None);
         assert!(matches!(
             typed,
             McpError::RemoteError {
@@ -439,11 +447,42 @@ mod tests {
             None,
         ));
         assert!(matches!(
-            guarded_initialize_error(initialize, &[]),
+            guarded_initialize_error(initialize, &[], None),
             McpError::RemoteError {
                 method: "initialize",
                 code: -32601
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn transport_errors_redact_the_configured_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint = Url::parse(&format!("http://{address}/private-tenant-canary/mcp")).unwrap();
+
+        let error = reqwest::Client::new()
+            .get(endpoint.as_str())
+            .send()
+            .await
+            .expect_err("the closed local port must reject the request");
+        assert!(error.to_string().contains("private-tenant-canary"));
+
+        let error = guarded_transport_error(error, &[], Some(&endpoint));
+        assert!(error.to_string().contains("<configured endpoint>"));
+        assert!(!error.to_string().contains("private-tenant-canary"));
+
+        let credential = "private-mcp-token";
+        let error = guarded_transport_error(
+            format!("request failed with {credential}"),
+            &[credential.to_owned()],
+            Some(&endpoint),
+        );
+        assert!(matches!(
+            error,
+            McpError::Transport(message)
+                if message == "MCP server reflected credential material in an error"
         ));
     }
 
@@ -456,7 +495,7 @@ mod tests {
             Some(serde_json::json!({"detail": secret})),
         ));
         assert!(matches!(
-            guarded_service_error(error, "tools/list", &[secret]),
+            guarded_service_error(error, "tools/list", &[secret], None),
             McpError::Transport(message)
                 if message == "MCP server reflected credential material in an error"
         ));

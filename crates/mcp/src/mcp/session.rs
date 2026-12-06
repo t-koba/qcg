@@ -190,7 +190,7 @@ impl McpSession {
             ) => {
                 result
                     .map_err(|_| McpError::TimedOut { seconds })?
-                    .map_err(|error| guarded_initialize_error(error, &sensitive_values))?
+                    .map_err(|error| guarded_initialize_error(error, &sensitive_values, profile.url.as_ref()))?
             }
         };
         Ok(Self {
@@ -368,7 +368,7 @@ impl McpSession {
                 result = self.client.as_ref().expect("active MCP client").list_tools(Some(
                     PaginatedRequestParams::default().with_cursor(cursor.clone()),
                 )) => result
-                    .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values))?,
+                    .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values, self.profile.url.as_ref()))?,
             };
             let previous_sensitive_values = std::mem::replace(
                 &mut sensitive_values,
@@ -730,7 +730,7 @@ impl McpSession {
             }
             result = async {
                 let peer = client.peer();
-                let map_error = |error| guarded_service_error(error, "tools/call", sensitive_values);
+                let map_error = |error| guarded_service_error(error, "tools/call", sensitive_values, self.profile.url.as_ref());
                 let mut queue = std::pin::pin!(queue_private_request(peer, request.into(), None, traceparent));
                 let handle = poll_fn(|cx| {
                     // Check the offered revision until the SDK accepts
@@ -829,7 +829,12 @@ impl McpSession {
                 .await
                 .map_err(|error| {
                     sanitize_task_error(
-                        guarded_service_error(error, "tasks/get", &current_sensitive_values),
+                        guarded_service_error(
+                            error,
+                            "tasks/get",
+                            &current_sensitive_values,
+                            self.profile.url.as_ref(),
+                        ),
                         task_id,
                     )
                 })?;
@@ -928,6 +933,7 @@ impl McpSession {
                                             error,
                                             "tasks/update",
                                             &current_sensitive_values,
+                                            self.profile.url.as_ref(),
                                         ),
                                         task_id,
                                     )
@@ -1058,7 +1064,9 @@ impl McpSession {
             .expect("active MCP client")
             .close_with_timeout(Duration::from_secs(5))
             .await
-            .map_err(|error| guarded_transport_error(error, &sensitive_values))?;
+            .map_err(|error| {
+                guarded_transport_error(error, &sensitive_values, self.profile.url.as_ref())
+            })?;
         if result.is_none() {
             return Err(McpError::TimedOut { seconds: 5 });
         }
