@@ -501,7 +501,7 @@ pub enum WebSearchBilling {
     AnthropicWebSearchRequests,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSpec {
     pub id: String,
@@ -579,6 +579,64 @@ pub struct ProviderSpec {
     pub requests_per_minute: Option<usize>,
     pub circuit_breaker_failures: Option<usize>,
     pub circuit_breaker_cooldown_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for ProviderSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderSpec")
+            .field("id", &self.id)
+            .field("api", &self.api)
+            .field("web_search_billing", &self.web_search_billing)
+            .field("base_url", &self.base_url.as_ref().map(|_| "<configured>"))
+            .field("base_url_env", &self.base_url_env)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key_file_env", &self.api_key_file_env)
+            .field("auth_header", &self.auth_header)
+            .field("capabilities", &self.capabilities)
+            .field("models", &self.models)
+            .field("models_discovery", &self.models_discovery)
+            .field("catalog_id", &self.catalog_id)
+            .field(
+                "path_template",
+                &self.path_template.as_ref().map(|_| "<configured>"),
+            )
+            .field("query_names", &self.query.keys().collect::<Vec<_>>())
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("retry_attempts", &self.retry_attempts)
+            .field("retry_policy", &self.retry_policy)
+            .field("retry_base_backoff_ms", &self.retry_base_backoff_ms)
+            .field("stream_retry_attempts", &self.stream_retry_attempts)
+            .field("retry_rate_limit_floor_ms", &self.retry_rate_limit_floor_ms)
+            .field(
+                "retry_backoff_exponent_cap",
+                &self.retry_backoff_exponent_cap,
+            )
+            .field("chat_token_limit_field", &self.chat_token_limit_field)
+            .field("api_version", &self.api_version)
+            .field(
+                "sampling_removed_api_version",
+                &self.sampling_removed_api_version,
+            )
+            .field("prompt_cache_field", &self.prompt_cache_field)
+            .field("prompt_cache_retention", &self.prompt_cache_retention)
+            .field(
+                "prompt_cache_explicit_mode",
+                &self.prompt_cache_explicit_mode,
+            )
+            .field("decision_input_wrapper", &self.decision_input_wrapper)
+            .field("decision_model_in_body", &self.decision_model_in_body)
+            .field("decision_response_wrapper", &self.decision_response_wrapper)
+            .field("response_body_limit_bytes", &self.response_body_limit_bytes)
+            .field("max_concurrency", &self.max_concurrency)
+            .field("requests_per_minute", &self.requests_per_minute)
+            .field("circuit_breaker_failures", &self.circuit_breaker_failures)
+            .field(
+                "circuit_breaker_cooldown_seconds",
+                &self.circuit_breaker_cooldown_seconds,
+            )
+            .finish()
+    }
 }
 
 const MAX_STREAM_RETRY_ATTEMPTS: u32 = 3;

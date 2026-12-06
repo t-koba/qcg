@@ -1599,6 +1599,39 @@ fn endpoint_expands_model_as_path_segments() {
 }
 
 #[test]
+fn provider_spec_debug_hides_configured_endpoint_and_query_values() {
+    let mut spec = spec_with_base_url("debug", "https://api.example.test/private-base-path");
+    spec.path_template = Some("private-path/{model}/chat".into());
+    spec.query
+        .insert("tenant".into(), "private-tenant-canary".into());
+    spec.validate()
+        .expect("generic static query values are valid provider settings");
+
+    let debug = format!("{spec:?}");
+    for private_value in [
+        "api.example.test",
+        "private-base-path",
+        "private-path",
+        "private-tenant-canary",
+    ] {
+        assert!(!debug.contains(private_value), "{debug}");
+    }
+    assert!(
+        debug.contains("tenant"),
+        "query names remain useful: {debug}"
+    );
+    assert_eq!(
+        spec.base_url.as_deref(),
+        Some("https://api.example.test/private-base-path")
+    );
+    assert_eq!(
+        spec.path_template.as_deref(),
+        Some("private-path/{model}/chat")
+    );
+    assert_eq!(spec.query["tenant"], "private-tenant-canary");
+}
+
+#[test]
 fn query_rejects_credential_environment_placeholders() {
     for value in [
         "{PROVIDER_API_KEY_XYZ}",
