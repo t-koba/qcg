@@ -254,6 +254,9 @@ pub struct CatalogModelView {
 pub struct CatalogService {
     specs: BTreeMap<String, ProviderSpec>,
     config: CatalogConfig,
+    /// Owns the complete fetch/cache/publish transaction so completion order
+    /// cannot let an older source response replace a newer catalog.
+    refresh_lock: tokio::sync::Mutex<()>,
     snapshot: RwLock<Snapshot>,
     client: reqwest::Client,
 }
@@ -305,6 +308,7 @@ impl CatalogService {
                 .map(|spec| (spec.id.clone(), spec))
                 .collect(),
             config,
+            refresh_lock: tokio::sync::Mutex::new(()),
             snapshot: RwLock::new(Snapshot {
                 models: BTreeMap::new(),
                 sources,
@@ -407,13 +411,15 @@ impl CatalogService {
     }
 
     /// Refreshes every configured external source and persists the cache.
-    /// Returned errors are also recorded per source in the catalog view.
-    /// Cache persistence failures are reported (F09-03), never silently
-    /// ignored.
+    /// Calls are serialized across fetch, cache write, and publication so a
+    /// slower earlier response cannot replace newer metadata. Returned errors
+    /// are also recorded per source in the catalog view. Cache persistence
+    /// failures are reported (F09-03), never silently ignored.
     pub async fn refresh(&self) -> Result<(), String> {
         if self.config.source.is_empty() {
             return Ok(());
         }
+        let _refresh_guard = self.refresh_lock.lock().await;
         let mut merged = ExternalCatalog::default();
         let mut statuses = Vec::new();
         let mut first_error: Option<String> = None;
@@ -1288,6 +1294,10 @@ mod tests {
     use crate::provider::ProvidersFile;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as AsyncTcpListener;
+    use tokio::sync::oneshot;
 
     const MODELS_DEV_FIXTURE: &str = r#"
 {
@@ -2768,9 +2778,84 @@ base_url = "https://example.test/v1"
     }
 
     #[tokio::test]
+    async fn refresh_guard_covers_remote_fetch() {
+        let dir = temp_catalog_dir("refresh-lock");
+        let listener = AsyncTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let (request_seen_tx, request_seen_rx) = oneshot::channel();
+        let (release_response_tx, release_response_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request should connect");
+            let mut headers = Vec::new();
+            let mut chunk = [0_u8; 512];
+            while !headers.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.expect("request should read");
+                assert_ne!(read, 0, "request closed before its headers completed");
+                headers.extend_from_slice(&chunk[..read]);
+            }
+            request_seen_tx
+                .send(())
+                .expect("test observes in-flight request");
+            release_response_rx.await.expect("test releases response");
+            let body = r#"{"openai":{"models":{"held":{"tool_call":true}}}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("response writes");
+        });
+        let config = CatalogConfig {
+            cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
+            refresh_seconds: 3600,
+            source: vec![CatalogSourceSpec {
+                kind: CatalogSourceKind::ModelsDev,
+                url: Some(format!("http://{address}/models.json")),
+                file: None,
+                sha256: None,
+            }],
+        };
+        let service = Arc::new(
+            CatalogService::new(Vec::new(), Some(config)).expect("catalog service should build"),
+        );
+        let refresh_service = Arc::clone(&service);
+        let refresh = tokio::spawn(async move { refresh_service.refresh().await });
+        request_seen_rx
+            .await
+            .expect("refresh request reaches the local source");
+        let guard_held_during_fetch = service.refresh_lock.try_lock().is_err();
+        release_response_tx
+            .send(())
+            .expect("refresh response releases");
+        refresh
+            .await
+            .expect("refresh does not panic")
+            .expect("refresh succeeds");
+        server.await.expect("local source does not panic");
+        assert!(
+            guard_held_during_fetch,
+            "refresh serialization must cover remote fetch, not just publication"
+        );
+        assert!(
+            service
+                .read_snapshot()
+                .external
+                .providers
+                .get("openai")
+                .is_some_and(|models| models.contains_key("held"))
+        );
+        std::fs::remove_dir_all(&dir).expect("test directory cleans");
+    }
+
+    #[tokio::test]
     async fn concurrent_refreshes_converge_on_a_complete_snapshot() {
-        // F09-03: concurrent refreshes publish complete snapshots (no
-        // fixed-temp clobbering) and both report success.
+        // F09-03: concurrent callers serialize across publication, publish
+        // complete snapshots, and both report success.
         let dir = temp_catalog_dir("concurrent");
         let source = dir.join("api.json");
         write_models_dev(&source, "gpt-race");
