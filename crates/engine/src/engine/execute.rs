@@ -6,6 +6,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// Cooperative timeout grace; matches service shutdown/cancel bounds (A09).
 const NODE_TIMEOUT_GRACE_SECS: u64 = 5;
@@ -57,6 +58,50 @@ pub(super) fn parallel_terminal_decision(
     match policy {
         policy::scheduling::ParallelCompatibility::FailFast => {
             ParallelTerminalDecision::AbortAndDrain
+        }
+    }
+}
+
+pub(super) fn child_terminal_context(context: &RunContext) -> (RunContext, CancellationToken) {
+    let stop = context
+        .terminal_cancellation
+        .as_ref()
+        .unwrap_or(&context.cancellation)
+        .child_token();
+    let mut child = context.clone();
+    child.terminal_cancellation = Some(stop.clone());
+    (child, stop)
+}
+
+pub(super) fn preserves_continuation(outcome: Result<Option<&StepOutcome>, &EngineError>) -> bool {
+    match outcome {
+        Ok(Some(StepOutcome::NeedsUser { .. } | StepOutcome::NeedsConfirm { .. })) => true,
+        Err(error) => {
+            error.is_resumable_agent()
+                || matches!(
+                    error,
+                    EngineError::NeedsUser { .. } | EngineError::NeedsConfirm { .. }
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn abort_siblings<'a, T: 'static>(
+    context: &RunContext,
+    tasks: &mut JoinSet<T>,
+    stops: impl IntoIterator<Item = &'a CancellationToken>,
+    preserving_continuation: bool,
+) {
+    match parallel_terminal_decision(context.parallel_compatibility) {
+        ParallelTerminalDecision::AbortAndDrain => {
+            // Mark terminal stops before dropping task futures so their guards can clean up.
+            if !context.enclosing_can_retry && !preserving_continuation {
+                for stop in stops {
+                    stop.cancel();
+                }
+            }
+            tasks.abort_all();
         }
     }
 }
@@ -138,7 +183,7 @@ type WaveJoin =
 
 fn record_wave_join(
     journal: &JournalWriter,
-    task_nodes: &mut BTreeMap<tokio::task::Id, String>,
+    task_nodes: &mut BTreeMap<tokio::task::Id, (String, CancellationToken)>,
     result: &WaveJoin,
     drain_cause: &str,
     abort_cause: &str,
@@ -147,7 +192,7 @@ fn record_wave_join(
         Ok((id, _)) => *id,
         Err(error) => error.id(),
     };
-    let node = task_nodes
+    let (node, _) = task_nodes
         .remove(&id)
         .expect("registered parallel wave task");
     let mut record = json!({ "node": node, "drain_cause": drain_cause });
@@ -221,7 +266,6 @@ impl Engine {
         budget: &mut BudgetTracker,
         nodes: Vec<NodeDef>,
     ) -> Result<(), EngineError> {
-        let context = Arc::new(context.clone());
         let journal = Arc::new(journal.clone_for_parallel()?);
         let mut nodes = nodes;
         let mut tasks = JoinSet::new();
@@ -253,9 +297,12 @@ impl Engine {
                     "wave_start_failure"
                 };
                 states.insert(node.id.clone(), NodeState::Pending);
-                match parallel_terminal_decision(context.parallel_compatibility) {
-                    ParallelTerminalDecision::AbortAndDrain => tasks.abort_all(),
-                }
+                abort_siblings(
+                    context,
+                    &mut tasks,
+                    task_nodes.values().map(|(_, stop)| stop),
+                    false,
+                );
                 while let Some(result) = tasks.join_next_with_id().await {
                     let fact = record_wave_join(&journal, &mut task_nodes, &result, cause, cause);
                     fact_result = fact_result.and(fact);
@@ -267,7 +314,7 @@ impl Engine {
                 break;
             }
             let engine = self.clone();
-            let context = Arc::clone(&context);
+            let (context, stop) = child_terminal_context(context);
             let journal = Arc::clone(&journal);
             let node = node.clone();
             let mut vars_snapshot = vars.clone();
@@ -286,7 +333,7 @@ impl Engine {
                     .await;
                 (node, outcome)
             });
-            task_nodes.insert(task.id(), node_id);
+            task_nodes.insert(task.id(), (node_id, stop));
             started_count += 1;
         }
         if start_error.is_some() {
@@ -322,11 +369,12 @@ impl Engine {
                         if abort_on_settle { "fail_fast" } else { "none" },
                         if abort_on_settle { "fail_fast" } else { "none" });
                     fact_result = fact_result.and(fact);
-                    let terminal = match result {
+                    let (terminal, preserving_continuation) = match result {
                         Ok((_, (node, outcome))) => {
                             let terminal = !matches!(&outcome, Ok(StepOutcome::Success { .. }));
+                            let preserving_continuation = preserves_continuation(outcome.as_ref().map(Some));
                             outcomes.insert(node.id.clone(), (node, outcome));
-                            terminal
+                            (terminal, preserving_continuation)
                         }
                         Err(error) if error.is_cancelled() => {
                             // Unrequested cancellation starts fail-fast; a sibling abort does not.
@@ -335,18 +383,16 @@ impl Engine {
                                 node: "scheduler".into(),
                                 message: "parallel task cancellation had no parent or fail-fast cause".into(),
                             }));
-                            true
+                            (true, false)
                         }
                         Err(error) => {
                             join_errors.push(join_task_error(error));
-                            true
+                            (true, false)
                         }
                     };
                     if terminal && !abort_on_settle {
                         abort_on_settle = true;
-                        match parallel_terminal_decision(context.parallel_compatibility) {
-                            ParallelTerminalDecision::AbortAndDrain => tasks.abort_all(),
-                        }
+                        abort_siblings(context, &mut tasks, task_nodes.values().map(|(_, stop)| stop), preserving_continuation);
                     }
                 }
                 else => break,
@@ -414,7 +460,7 @@ impl Engine {
             };
             match outcome {
                 StepOutcome::Success { output, files } => {
-                    let file_pins = pin_attempt_files(context.as_ref(), &files)?;
+                    let file_pins = pin_attempt_files(context, &files)?;
                     let output_name = super::types::output_name_for(&node);
                     vars.publish_step_output(&node.id, node.output.as_deref(), &output, None);
                     states.insert(node.id.clone(), NodeState::Success);
@@ -429,7 +475,7 @@ impl Engine {
                     files,
                 } => {
                     let reason = failure_from_findings(&findings, FailureCode::CheckFailed);
-                    let file_pins = pin_attempt_files(context.as_ref(), &files)?;
+                    let file_pins = pin_attempt_files(context, &files)?;
                     states.insert(node.id.clone(), NodeState::Failed(reason.clone()));
                     // Use the same failed_output/failed_files notation as sequential settlement (E06).
                     journal.event(
@@ -440,7 +486,7 @@ impl Engine {
                 StepOutcome::NeedsUser { question, files } => {
                     // Suspensions carry null/empty failed evidence; produced files are pinned (E06).
                     const NO_OUTPUT: Option<serde_json::Value> = None;
-                    let file_pins = pin_attempt_files(context.as_ref(), &files)?;
+                    let file_pins = pin_attempt_files(context, &files)?;
                     journal.event(
                         "step_finished",
                         with_failed_evidence(json!({ "node": node.id, "status": "needs_user", "question": crate::journal_question(&question), "files": file_pins, "parallel": true }), &NO_OUTPUT, &[])?,
@@ -452,7 +498,7 @@ impl Engine {
                 }
                 StepOutcome::NeedsConfirm { confirm, files } => {
                     // The strict confirm_request schema excludes failed evidence. Pin produced files.
-                    let file_pins = pin_attempt_files(context.as_ref(), &files)?;
+                    let file_pins = pin_attempt_files(context, &files)?;
                     journal.event(
                         "confirm_request",
                         json!({ "node": node.id, "confirm": confirm, "files": file_pins, "parallel": true }),
@@ -612,13 +658,7 @@ impl Engine {
         // enclosing attempt can still replay it and resume its persisted MCP
         // task, so only the outermost exhaustion cancels the terminal task.
         let enclosing_can_retry = context.enclosing_can_retry;
-        let terminal_stop = context
-            .terminal_cancellation
-            .as_ref()
-            .unwrap_or(&context.cancellation)
-            .child_token();
-        let mut node_context = context.clone();
-        node_context.terminal_cancellation = Some(terminal_stop.clone());
+        let (mut node_context, terminal_stop) = child_terminal_context(context);
         node_context.enclosing_can_retry =
             enclosing_for_children(enclosing_can_retry, bounds.can_retry);
         node_context.cancellation = node_stop.clone();

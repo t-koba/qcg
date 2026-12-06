@@ -61,7 +61,7 @@ async fn parallel_fact_payloads_reference_only_typed_interactions_and_agent_owne
         let node: NodeDef =
             serde_json::from_value(json!({"id": id, "type": "llm.agent", "params": {}})).unwrap();
         let task = tasks.spawn(async move { (node, outcome) });
-        nodes.insert(task.id(), id.into());
+        nodes.insert(task.id(), (id.into(), CancellationToken::new()));
     }
     tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
         while let Some(joined) = tasks.join_next_with_id().await {
@@ -74,7 +74,7 @@ async fn parallel_fact_payloads_reference_only_typed_interactions_and_agent_owne
         NodeDef,
         Result<StepOutcome, EngineError>,
     )>());
-    nodes.insert(task.id(), "startup_cancelled".into());
+    nodes.insert(task.id(), ("startup_cancelled".into(), CancellationToken::new()));
     tasks.abort_all();
     let joined = tasks.join_next_with_id().await.unwrap();
     record_wave_join(&journal, &mut nodes, &joined, "wave_start_failure", "wave_start_failure")

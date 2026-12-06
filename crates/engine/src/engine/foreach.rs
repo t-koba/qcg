@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::task::{Id, JoinSet};
 
 use super::checkpoint::{existing_regular_files, pin_attempt_files};
+use super::execute::{abort_siblings, child_terminal_context, preserves_continuation};
 use super::repair_support::failure_from_findings;
 use super::replay::BudgetTracker;
 use super::types::{
@@ -136,11 +137,11 @@ impl Engine {
             workspace: &context.workspace,
             traces: HashMap::new(),
         };
-        let context = Arc::new(context.clone());
         let journal = Arc::new(journal.clone_for_parallel()?);
         let block = Arc::new(block.to_vec());
         let mut tasks = JoinSet::new();
         let mut task_indices = HashMap::new();
+        let mut task_stops = HashMap::new();
         let mut pending = items.into_iter().enumerate();
         loop {
             while tasks.len() < params.parallel {
@@ -151,7 +152,7 @@ impl Engine {
                     continue;
                 }
                 let engine = self.clone();
-                let context = Arc::clone(&context);
+                let (context, stop) = child_terminal_context(context);
                 let journal = Arc::clone(&journal);
                 let block = Arc::clone(&block);
                 let mut iteration_vars = reporter.vars.clone();
@@ -181,6 +182,7 @@ impl Engine {
                     (index, owner, iteration_vars, outcome)
                 });
                 task_indices.insert(task.id(), index);
+                task_stops.insert(task.id(), stop);
             }
             let Some(result) = tasks.join_next_with_id().await else {
                 break;
@@ -190,6 +192,7 @@ impl Engine {
                 Err(error) => error.id(),
             };
             let index = task_indices.remove(&id).expect("registered foreach task");
+            task_stops.remove(&id);
             let terminal = !matches!(&result, Ok((_, (_, _, _, Ok((_, None))))));
             let unreported = result.is_err();
             let parent_cancelled = match &result {
@@ -198,9 +201,18 @@ impl Engine {
                 _ => false,
             };
             if terminal {
-                match super::execute::parallel_terminal_decision(context.parallel_compatibility) {
-                    super::execute::ParallelTerminalDecision::AbortAndDrain => tasks.abort_all(),
-                }
+                let preserving_continuation = match &result {
+                    Ok((_, (_, _, _, outcome))) => preserves_continuation(
+                        outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
+                    ),
+                    Err(_) => false,
+                };
+                abort_siblings(
+                    context,
+                    &mut tasks,
+                    task_stops.values(),
+                    preserving_continuation,
+                );
             }
             let first = reporter.record(
                 result.map(|(_, report)| report),
@@ -208,8 +220,11 @@ impl Engine {
                 parent_cancelled,
                 false,
             );
-            if !terminal && first.is_ok() {
-                continue;
+            if !terminal {
+                if first.is_ok() {
+                    continue;
+                }
+                abort_siblings(context, &mut tasks, task_stops.values(), false);
             }
             // Join even if persisting the first report failed.
             let drained = reporter
@@ -553,14 +568,13 @@ impl ForeachReporter<'_> {
         Ok(result)
     }
 
-    /// Abort immediately, then join every owner even when persistence fails.
+    /// Join every owner after the scheduler abort, even when persistence fails.
     async fn drain(
         &mut self,
         tasks: &mut JoinSet<ForeachTaskOutcome>,
         task_indices: &mut HashMap<Id, usize>,
         parent_cancelled: bool,
     ) -> Result<BTreeMap<usize, IterationResult>, EngineError> {
-        tasks.abort_all();
         let mut terminals = BTreeMap::new();
         let mut write_error = None;
         while let Some(result) = tasks.join_next_with_id().await {
@@ -603,6 +617,7 @@ mod tests {
         node: &str,
         canceled: bool,
     ) -> Result<BTreeMap<usize, IterationResult>, EngineError> {
+        tasks.abort_all();
         ForeachReporter {
             vars,
             files,

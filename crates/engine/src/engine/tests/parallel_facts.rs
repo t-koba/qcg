@@ -1,9 +1,23 @@
 use super::*;
+use std::sync::Mutex;
 use tokio::sync::Semaphore;
 
 // A pending sibling announces entry before the terminal/panicking task settles.
 // No sleep or scheduler-speed assumption determines which task is aborted.
-struct WaveFactStep(Arc<Semaphore>);
+#[derive(Clone)]
+struct WaveFactStep {
+    ready: Arc<Semaphore>,
+    stops: Arc<Mutex<Vec<bool>>>,
+}
+
+// Observe the run context at future drop, as the MCP polling guard does.
+struct ObserveStop<'a>(&'a RunContext, &'a Mutex<Vec<bool>>);
+
+impl Drop for ObserveStop<'_> {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().push(self.0.is_terminal_stop());
+    }
+}
 
 #[async_trait]
 impl StepExecutor for WaveFactStep {
@@ -18,12 +32,16 @@ impl StepExecutor for WaveFactStep {
     }
     async fn execute(
         &self,
-        _ctx: &mut StepContext<'_>,
+        ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        match node.id.as_str() {
+        match ctx.vars.item().and_then(Value::as_str).unwrap_or(&node.id) {
+            "failure" => {
+                self.ready.acquire().await.unwrap().forget();
+                Err(StepError::failed(&node.id, "fail-fast trigger"))
+            }
             "terminal" | "panic" => {
-                self.0.acquire().await.unwrap().forget();
+                self.ready.acquire().await.unwrap().forget();
                 if node.id == "panic" {
                     panic!("private panic detail");
                 }
@@ -43,20 +61,29 @@ impl StepExecutor for WaveFactStep {
                 files: vec![],
             }),
             _ => {
-                self.0.add_permits(1);
+                let _guard = ObserveStop(ctx.run, &self.stops);
+                self.ready.add_permits(1);
                 std::future::pending().await
             }
         }
     }
 }
 
-fn setup(ids: &[&str]) -> (Manifest, StepRegistry, Arc<Semaphore>) {
+fn probe_registry() -> (StepRegistry, WaveFactStep) {
+    let probe = WaveFactStep {
+        ready: Arc::new(Semaphore::new(0)),
+        stops: Arc::default(),
+    };
+    let mut registry = StepRegistry::new();
+    registry.register(probe.clone());
+    (registry, probe)
+}
+
+fn setup(ids: &[&str]) -> (Manifest, StepRegistry, WaveFactStep) {
     let mut manifest = manifest(ids.iter().map(|id| node(id, "test.wave_fact")).collect());
     manifest.parallel = ids.iter().map(|id| (*id).into()).collect();
-    let ready = Arc::new(Semaphore::new(0));
-    let mut registry = StepRegistry::new();
-    registry.register(WaveFactStep(ready.clone()));
-    (manifest, registry, ready)
+    let (registry, probe) = probe_registry();
+    (manifest, registry, probe)
 }
 
 fn facts(events: &[Value]) -> Vec<&Value> {
@@ -104,7 +131,7 @@ fn assert_join_before_settlement(events: &[Value]) {
 
 #[tokio::test]
 async fn parallel_facts_attribute_fail_fast_abort_beside_interaction() {
-    let (manifest, registry, _) = setup(&["terminal", "pending"]);
+    let (manifest, registry, probe) = setup(&["terminal", "pending"]);
     let dir = temp_run_dir("wave-facts-terminal");
     let result = tokio::time::timeout(
         crate::test_support::TEST_LIVENESS_GUARD,
@@ -113,6 +140,7 @@ async fn parallel_facts_attribute_fail_fast_abort_beside_interaction() {
     .await
     .unwrap();
     assert!(matches!(result, Err(EngineError::NeedsUser { .. })));
+    assert_eq!(*probe.stops.lock().unwrap(), [false]);
     let events = journal_events(&dir);
     assert_eq!(facts(&events).len(), 2);
     let terminal = fact(&events, "terminal");
@@ -124,6 +152,57 @@ async fn parallel_facts_attribute_fail_fast_abort_beside_interaction() {
     assert_eq!(pending["cancellation_cause"], "fail_fast");
     assert_join_before_settlement(&events);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parallel_fail_fast_abort_marks_sibling_terminal() {
+    let (manifest, registry, probe) = setup(&["failure", "pending"]);
+    let dir = temp_run_dir("wave-terminal-stop");
+    let _guard = TempGuard(dir.clone());
+    let error = tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        run_wave(manifest, registry, dir),
+    )
+    .await
+    .unwrap()
+    .expect_err("the trigger must fail the wave");
+    assert!(error.to_string().contains("fail-fast trigger"));
+    assert_eq!(*probe.stops.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
+async fn foreach_fail_fast_abort_preserves_sibling_until_retry_exhaustion() {
+    let mut each = foreach_node("each", "body", "inputs.items", 2, 10);
+    each.retry = Some(RetryPolicy {
+        max_attempts: 2,
+        backoff_ms: 0,
+        timeout_secs: None,
+        on_indeterminate: contract::RetryOnIndeterminate::Fail,
+    });
+    let mut manifest = manifest(vec![each]);
+    manifest.inputs = foreach_items_input();
+    manifest
+        .blocks
+        .insert("body".into(), vec![node("child", "test.wave_fact")]);
+    let (mut registry, probe) = probe_registry();
+    registry.register(TestForeachStep);
+    let dir = temp_run_dir("foreach-sibling-stop");
+    let _guard = TempGuard(dir.clone());
+    let error = tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        run_engine_with(
+            manifest,
+            registry,
+            BTreeMap::from([("items".into(), json!(["failure", "pending"]))]),
+            dir,
+            100,
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("the trigger must exhaust the foreach retry");
+    assert!(error.to_string().contains("fail-fast trigger"));
+    assert_eq!(*probe.stops.lock().unwrap(), [false, true]);
 }
 
 #[tokio::test]
@@ -150,7 +229,7 @@ async fn parallel_facts_attribute_panic_without_payload() {
 
 #[tokio::test]
 async fn parallel_facts_attribute_parent_cancellation() {
-    let (manifest, registry, ready) = setup(&["pending", "other_pending"]);
+    let (manifest, registry, probe) = setup(&["pending", "other_pending"]);
     let dir = temp_run_dir("wave-facts-parent");
     let contract = test_contract(&dir, manifest);
     let cancellation = CancellationToken::new();
@@ -166,7 +245,7 @@ async fn parallel_facts_attribute_parent_cancellation() {
         options,
     );
     let cancel = async {
-        ready.acquire_many(2).await.unwrap().forget();
+        probe.ready.acquire_many(2).await.unwrap().forget();
         cancellation.cancel();
     };
     let (result, ()) = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
@@ -175,6 +254,7 @@ async fn parallel_facts_attribute_parent_cancellation() {
     .await
     .unwrap();
     assert!(matches!(result, Err(EngineError::Canceled)));
+    assert_eq!(*probe.stops.lock().unwrap(), [true, true]);
     let events = journal_events(&dir);
     assert_eq!(facts(&events).len(), 2);
     for id in ["pending", "other_pending"] {
