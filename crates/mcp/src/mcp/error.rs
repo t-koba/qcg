@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum McpError {
     #[error("{0}")]
     Configuration(String),
@@ -33,6 +33,42 @@ pub enum McpError {
     TimedOut { seconds: u64 },
     #[error("MCP operation was canceled")]
     Canceled,
+}
+
+impl std::fmt::Debug for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Configuration(_) => f.debug_tuple("Configuration").field(&"<redacted>").finish(),
+            Self::AuthorizationRequired { server } => f
+                .debug_struct("AuthorizationRequired")
+                .field("server", server)
+                .finish(),
+            Self::Authorization(_) => f.debug_tuple("Authorization").field(&"<redacted>").finish(),
+            Self::Transport(_) => f.debug_tuple("Transport").field(&"<redacted>").finish(),
+            Self::RemoteError { method, code } => f
+                .debug_struct("RemoteError")
+                .field("method", method)
+                .field("code", code)
+                .finish(),
+            Self::ProtocolIncompatible { stage } => f
+                .debug_struct("ProtocolIncompatible")
+                .field("stage", stage)
+                .finish(),
+            Self::ToolFailed { tool, .. } => f
+                .debug_struct("ToolFailed")
+                .field("tool", tool)
+                .field("result", &"<redacted>")
+                .finish(),
+            Self::ToolListChanged => f.write_str("ToolListChanged"),
+            Self::TaskFailed => f.write_str("TaskFailed"),
+            Self::TaskUnrecoverable => f.write_str("TaskUnrecoverable"),
+            Self::TimedOut { seconds } => f
+                .debug_struct("TimedOut")
+                .field("seconds", seconds)
+                .finish(),
+            Self::Canceled => f.write_str("Canceled"),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,16 +219,26 @@ fn deserialize_task_poll_interval<'de, D: serde::Deserializer<'de>>(
     u64::deserialize(deserializer).map(bound_task_poll_interval)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum McpCallOutcome {
     Complete(Value),
     InputRequired(McpInputRequired),
     TaskStarted(McpTaskHandle),
 }
 
+impl std::fmt::Debug for McpCallOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Complete(_) => f.debug_tuple("Complete").field(&"<redacted>").finish(),
+            Self::InputRequired(input) => f.debug_tuple("InputRequired").field(input).finish(),
+            Self::TaskStarted(handle) => f.debug_tuple("TaskStarted").field(handle).finish(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod task_handle_tests {
-    use super::{McpInputRequired, McpTaskHandle};
+    use super::{McpCallOutcome, McpError, McpInputRequired, McpTaskHandle};
     use std::collections::BTreeMap;
 
     #[test]
@@ -217,5 +263,45 @@ mod task_handle_tests {
         let debug = format!("{handle:?}");
         assert!(!debug.contains("private-task-id"));
         assert!(debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn completed_tool_result_debug_redacts_private_payload() {
+        let outcome = McpCallOutcome::Complete(serde_json::json!({
+            "data": "private-result-canary"
+        }));
+        let debug = format!("{outcome:?}");
+        assert!(debug.contains("Complete"));
+        assert!(!debug.contains("private-result-canary"), "{debug}");
+        match outcome {
+            McpCallOutcome::Complete(value) => {
+                assert_eq!(value["data"], "private-result-canary");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn tool_failure_debug_redacts_remote_result() {
+        let error = McpError::ToolFailed {
+            tool: "lookup".into(),
+            result: serde_json::json!({"message":"private-tool-error-canary"}),
+        };
+        let debug = format!("{error:?}");
+        assert!(debug.contains("lookup"));
+        assert!(!debug.contains("private-tool-error-canary"), "{debug}");
+        assert_eq!(format!("{error}"), "MCP tool `lookup` returned an error");
+    }
+
+    #[test]
+    fn free_form_error_debug_redacts_message_without_changing_display() {
+        let error = McpError::Transport("private-transport-error-canary".into());
+        let debug = format!("{error:?}");
+        assert!(debug.contains("Transport"));
+        assert!(!debug.contains("private-transport-error-canary"), "{debug}");
+        assert_eq!(
+            format!("{error}"),
+            "MCP transport failed: private-transport-error-canary"
+        );
     }
 }
