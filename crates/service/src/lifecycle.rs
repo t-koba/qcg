@@ -407,13 +407,17 @@ impl LocalService {
                 tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),
                     _ = ticker.tick() => {
-                        if catalog.is_stale()
-                            && let Err(error) = catalog.refresh().await
-                        {
-                            tracing::warn!(
-                                %error,
-                                "model catalog refresh failed; keeping cached metadata"
-                            );
+                        if catalog.is_stale() {
+                            let refreshed = tokio::select! {
+                                _ = shutdown.cancelled() => return Ok(()),
+                                result = catalog.refresh() => result,
+                            };
+                            if let Err(error) = refreshed {
+                                tracing::warn!(
+                                    %error,
+                                    "model catalog refresh failed; keeping cached metadata"
+                                );
+                            }
                         }
                     }
                 }
