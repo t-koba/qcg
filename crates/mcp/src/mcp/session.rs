@@ -349,6 +349,7 @@ impl McpSession {
         let page_limit = self.profile.spec.tools_list_page_limit;
         let mut cursor = None;
         let mut seen_cursors = BTreeSet::new();
+        let mut seen_tool_names = BTreeSet::new();
         let mut seen_cursor_bytes = 0usize;
         let mut tools = Vec::new();
         let mut encoded_size = 2usize; // JSON array brackets, including the empty-list case.
@@ -382,6 +383,12 @@ impl McpSession {
                 &sensitive_values,
             )?;
             for tool in page_tools {
+                if !seen_tool_names.insert(tool.name.clone()) {
+                    return Err(McpError::Transport(format!(
+                        "MCP server `{}` returned a duplicate tools/list name",
+                        self.profile.id()
+                    )));
+                }
                 append_tool_within_response_limit(
                     &mut tools,
                     &mut encoded_size,
@@ -1475,20 +1482,31 @@ mod tests {
         assert!(ensure_tool_list_within_response_limit(2, 1, "size-test").is_err());
     }
 
+    fn list_tool_value(name: &str, description: &str) -> Value {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object"}
+        })
+    }
+
     async fn connect_http_test_session(
         id: &str,
         timeout_seconds: u64,
         first_list_delay: Option<Duration>,
+        list_pages: Vec<Value>,
     ) -> (McpSession, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
         use crate::{McpAccess, McpRuntime};
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 
         let list_calls = Arc::new(AtomicUsize::new(0));
         let observed_list_calls = list_calls.clone();
+        let list_pages = Arc::new(list_pages);
         let app = Router::new().route(
             "/mcp",
             post(move |Json(request): Json<Value>| {
                 let list_calls = list_calls.clone();
+                let list_pages = list_pages.clone();
                 async move {
                     let method = request["method"].as_str().unwrap();
                     if method == "notifications/cancelled" {
@@ -1503,12 +1521,16 @@ mod tests {
                             "cacheScope": "private"
                         }),
                         "tools/list" => {
-                            if list_calls.fetch_add(1, Ordering::Relaxed) == 0
+                            let page = list_calls.fetch_add(1, Ordering::Relaxed);
+                            if page == 0
                                 && let Some(delay) = first_list_delay
                             {
                                 tokio::time::sleep(delay).await;
                             }
-                            json!({"tools": []})
+                            list_pages
+                                .get(page)
+                                .cloned()
+                                .unwrap_or_else(|| json!({"tools": []}))
                         }
                         "tools/call" => json!({"content": []}),
                         method => panic!("unexpected request method: {method}"),
@@ -1546,9 +1568,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_tools_rejects_duplicate_names_on_one_page() {
+        let duplicate = list_tool_value("private-tool-canary", "first schema");
+        let (session, server, list_calls) = connect_http_test_session(
+            "list-duplicate-same-page",
+            3,
+            None,
+            vec![json!({"tools": [duplicate.clone(), duplicate]})],
+        )
+        .await;
+
+        let error = session.list_tools().await.unwrap_err();
+        assert!(matches!(
+            error,
+            McpError::Transport(message)
+                if message.contains("duplicate tools/list name")
+                    && !message.contains("private-tool-canary")
+        ));
+        assert_eq!(list_calls.load(Ordering::Relaxed), 1);
+        session.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_tools_rejects_duplicate_names_across_pages() {
+        let first = list_tool_value("private-tool-canary", "first schema");
+        let second = list_tool_value("private-tool-canary", "conflicting schema");
+        let (session, server, list_calls) = connect_http_test_session(
+            "list-duplicate-cross-page",
+            3,
+            None,
+            vec![
+                json!({"tools": [first], "nextCursor": "next-page"}),
+                json!({"tools": [second]}),
+            ],
+        )
+        .await;
+
+        let error = session.list_tools().await.unwrap_err();
+        assert!(matches!(
+            error,
+            McpError::Transport(message)
+                if message.contains("duplicate tools/list name")
+                    && !message.contains("private-tool-canary")
+        ));
+        assert_eq!(list_calls.load(Ordering::Relaxed), 2);
+        session.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_tools_preserves_unique_tools_across_pages() {
+        let first = list_tool_value("first", "first schema");
+        let second = list_tool_value("second", "second schema");
+        let (session, server, list_calls) = connect_http_test_session(
+            "list-unique-pages",
+            3,
+            None,
+            vec![
+                json!({"tools": [first], "nextCursor": "next-page"}),
+                json!({"tools": [second]}),
+            ],
+        )
+        .await;
+
+        let tools = session.list_tools().await.unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(list_calls.load(Ordering::Relaxed), 2);
+        session.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
         let (mut session, server, list_calls) =
-            connect_http_test_session("list-deadline", 3, None).await;
+            connect_http_test_session("list-deadline", 3, None, vec![json!({"tools": []})]).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
             delay: Duration::from_secs(2),
@@ -1569,8 +1669,13 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_tools_list_can_retry_on_the_same_session() {
-        let (session, server, list_calls) =
-            connect_http_test_session("list-timeout-retry", 1, Some(Duration::from_secs(2))).await;
+        let (session, server, list_calls) = connect_http_test_session(
+            "list-timeout-retry",
+            1,
+            Some(Duration::from_secs(2)),
+            vec![json!({"tools": []})],
+        )
+        .await;
 
         assert!(matches!(
             session.list_tools().await,
@@ -1589,7 +1694,8 @@ mod tests {
 
     #[tokio::test]
     async fn call_tool_credential_snapshots_share_the_profile_deadline() {
-        let (mut session, server, _) = connect_http_test_session("call-deadline", 2, None).await;
+        let (mut session, server, _) =
+            connect_http_test_session("call-deadline", 2, None, vec![json!({"tools": []})]).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
             // Each lookup fits on its own, but together they exceed the deadline.
