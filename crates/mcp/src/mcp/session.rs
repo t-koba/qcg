@@ -996,7 +996,7 @@ impl McpSession {
             biased;
             _ = self.cancellation.cancelled() => {
                 if cancel_on_session_stop {
-                    self.best_effort_cancel_task(handle);
+                    self.queue_poll_cancel(handle);
                     on_settled();
                 }
                 Err(McpError::Canceled)
@@ -1018,10 +1018,6 @@ impl McpSession {
         if handle.matches_recipient(self.task_recipient_scope(), &self.task_origin) {
             self.queue_poll_cancel(handle);
         }
-    }
-
-    fn best_effort_cancel_task(&self, handle: &McpTaskHandle) {
-        self.start_task_cancel(handle);
     }
 
     fn queue_poll_cancel(&self, handle: &McpTaskHandle) {
@@ -1843,7 +1839,15 @@ mod tests {
     enum StdioTaskBehavior {
         AskApproval,
         RepeatApproval,
-        StaysWorking { acknowledge_cancel: bool },
+        StaysWorking {
+            acknowledge_cancel: bool,
+        },
+        GatedCancel {
+            get_started: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            acknowledged: Arc<std::sync::atomic::AtomicBool>,
+        },
     }
 
     async fn connect_task_stdio(
@@ -1904,8 +1908,14 @@ mod tests {
                     "tools/call" => json!(CreateTaskResult::new(task.clone())),
                     "tasks/get" => {
                         assert_eq!(request["params"]["taskId"], task.task_id);
-                        let payload = if matches!(behavior, StdioTaskBehavior::StaysWorking { .. })
-                        {
+                        if let StdioTaskBehavior::GatedCancel { get_started, .. } = &behavior {
+                            get_started.notify_one();
+                        }
+                        let payload = if matches!(
+                            behavior,
+                            StdioTaskBehavior::StaysWorking { .. }
+                                | StdioTaskBehavior::GatedCancel { .. }
+                        ) {
                             TaskPayload::Working
                         } else if !updated {
                             TaskPayload::InputRequired {
@@ -1941,18 +1951,23 @@ mod tests {
                     }
                     "tasks/cancel" => {
                         assert_eq!(request["params"]["taskId"], task.task_id);
-                        match behavior {
+                        match &behavior {
                             StdioTaskBehavior::StaysWorking {
                                 acknowledge_cancel: true,
-                            } => {
-                                json!({"resultType": "complete"})
-                            }
+                            } => json!({"resultType": "complete"}),
                             StdioTaskBehavior::StaysWorking {
                                 acknowledge_cancel: false,
                             } => {
                                 requests.push(method.to_owned());
                                 // Close must finish after the cleanup timeout.
                                 continue;
+                            }
+                            StdioTaskBehavior::GatedCancel {
+                                started, release, ..
+                            } => {
+                                started.notify_one();
+                                release.notified().await;
+                                json!({"resultType": "complete"})
                             }
                             _ => panic!("unexpected request method: {method}"),
                         }
@@ -1968,10 +1983,15 @@ mod tests {
                         .unwrap_or(Value::Null),
                 );
                 let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
-                writer
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .unwrap();
+                let sent = writer.write_all(format!("{reply}\n").as_bytes()).await;
+                if method == "tasks/cancel"
+                    && let StdioTaskBehavior::GatedCancel { acknowledged, .. } = &behavior
+                {
+                    acknowledged.store(sent.is_ok(), Ordering::Release);
+                }
+                if sent.is_err() {
+                    break;
+                }
             }
             (requests, metadata)
         });
@@ -2162,6 +2182,86 @@ mod tests {
                 .filter(|method| *method == "tasks/cancel")
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn session_cancellation_keeps_task_cancel_alive_through_close() {
+        let get_started = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (session, peer) = connect_task_stdio(
+            stdio_task_profile(),
+            StdioTaskBehavior::GatedCancel {
+                get_started: get_started.clone(),
+                started: started.clone(),
+                release: release.clone(),
+                acknowledged: acknowledged.clone(),
+            },
+        )
+        .await;
+        let McpCallOutcome::TaskStarted(handle) = session
+            .call_tool_with_input("task", json!({}), McpCallInput::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a task handle");
+        };
+
+        let mut poll = Box::pin(session.call_tool_with_input(
+            "task",
+            json!({}),
+            McpCallInput {
+                task: Some(&handle),
+                ..Default::default()
+            },
+        ));
+        let result_before_cancel = tokio::select! {
+            result = &mut poll => Some(result),
+            received = tokio::time::timeout(Duration::from_secs(1), get_started.notified()) => {
+                assert!(received.is_ok(), "task polling must reach the remote peer");
+                None
+            }
+        };
+        assert!(
+            result_before_cancel.is_none(),
+            "a working task poll must remain pending"
+        );
+        session.cancellation.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), &mut poll)
+            .await
+            .expect("session cancellation must stop polling promptly")
+            .unwrap_err();
+        assert!(matches!(error, McpError::Canceled), "{error:?}");
+        drop(poll);
+
+        let close = tokio::spawn(session.close());
+        let cancel_reached_peer = tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .is_ok();
+        let close_waited_for_cancel = !close.is_finished();
+        release.notify_one();
+        let close_result = tokio::time::timeout(Duration::from_secs(2), close).await;
+        let close_succeeded = matches!(close_result, Ok(Ok(Ok(()))));
+        let (methods, _) = tokio::time::timeout(Duration::from_secs(2), peer)
+            .await
+            .expect("test peer must terminate")
+            .expect("test peer must not panic");
+
+        assert!(cancel_reached_peer, "session stop must send tasks/cancel");
+        assert!(
+            close_waited_for_cancel,
+            "close must retain the live transport until cleanup settles"
+        );
+        assert!(
+            close_succeeded,
+            "close must succeed after cancellation settles"
+        );
+        assert!(methods.iter().any(|method| method == "tasks/cancel"));
+        assert!(
+            acknowledged.load(Ordering::Acquire),
+            "the remote cancellation must be acknowledged before close"
         );
     }
 
