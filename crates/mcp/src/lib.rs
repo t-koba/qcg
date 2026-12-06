@@ -47,6 +47,37 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_and_profile_debug_redact_oauth_client_metadata_url() {
+        let client_metadata_url =
+            "https://client.example.com/oauth/client.json?token=cimd-private-canary";
+        let mut spec = remote_spec();
+        spec.oauth_client_metadata_url = Some(client_metadata_url.into());
+        spec.validate()
+            .expect("query-bearing client metadata URLs remain valid");
+        assert_eq!(
+            spec.oauth_client_metadata_url.as_deref(),
+            Some(client_metadata_url)
+        );
+
+        let spec_debug = format!("{spec:?}");
+        assert!(!spec_debug.contains("cimd-private-canary"), "{spec_debug}");
+        assert!(
+            spec_debug.contains("oauth_client_metadata_url: Some(\"<configured>\")"),
+            "{spec_debug}"
+        );
+
+        let profile = McpProfile {
+            spec: std::sync::Arc::new(spec),
+            url: Some(url::Url::parse("https://agent.tinyfish.ai/mcp").unwrap()),
+        };
+        let profile_debug = format!("{profile:?}");
+        assert!(
+            !profile_debug.contains("cimd-private-canary"),
+            "{profile_debug}"
+        );
+    }
+
+    #[test]
     fn mcp_egress_is_operator_profile_policy() {
         let spec = r#"
             id = "test"

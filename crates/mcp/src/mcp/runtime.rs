@@ -2021,7 +2021,7 @@ mod tests {
                 allowed_hosts = ["agent.example.com"]
                 auth = "oauth"
                 oauth_store = "memory"
-                oauth_client_metadata_url = "https://client.example.com/oauth/client.json"
+                oauth_client_metadata_url = "https://client.example.com/oauth/client.json?token=cimd-private-canary"
             "#,
         )
         .unwrap();
@@ -2035,7 +2035,7 @@ mod tests {
             McpRuntime::authorization_request(&profile, "http://127.0.0.1:8765/callback").unwrap();
         assert_eq!(
             request.client_metadata_url.as_deref(),
-            Some("https://client.example.com/oauth/client.json")
+            Some("https://client.example.com/oauth/client.json?token=cimd-private-canary")
         );
         assert!(request.client_id.is_none());
     }

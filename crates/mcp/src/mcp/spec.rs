@@ -88,6 +88,7 @@ pub struct McpServerSpec {
     #[serde(default)]
     pub oauth_client_secret_env: Option<String>,
     /// HTTPS URL of an operator-hosted OAuth Client ID Metadata Document.
+    /// Query parameters are preserved for requests and hidden in diagnostics.
     #[serde(default)]
     pub oauth_client_metadata_url: Option<String>,
     #[serde(default = "default_oauth_store")]
@@ -162,7 +163,13 @@ impl std::fmt::Debug for McpServerSpec {
             .field("oauth_scopes", &self.oauth_scopes)
             .field("oauth_client_id_env", &self.oauth_client_id_env)
             .field("oauth_client_secret_env", &self.oauth_client_secret_env)
-            .field("oauth_client_metadata_url", &self.oauth_client_metadata_url)
+            .field(
+                "oauth_client_metadata_url",
+                &self
+                    .oauth_client_metadata_url
+                    .as_ref()
+                    .map(|_| "<configured>"),
+            )
             .field("oauth_store", &self.oauth_store)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_destinations", &self.allowed_destinations)
