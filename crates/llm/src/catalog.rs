@@ -1119,32 +1119,72 @@ fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), 
         ));
     }
     // Unique temp name (F09-03): concurrent refreshes must not share one
-    // fixed `.tmp` path and clobber each other's publish.
-    let tmp = parent.join(format!(
-        ".llm-catalog-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    std::fs::write(&tmp, &bytes)
-        .map_err(|error| format!("catalog cache could not be written: {error}"))?;
-    #[cfg(unix)]
-    {
-        if let Ok(file) = std::fs::File::open(&tmp) {
-            let _ = file.sync_all();
+    // fixed `.tmp` path and clobber each other's publish. The temp is
+    // created exclusively (`create_new`) so a colliding path or symlink is
+    // never followed or overwritten; an owned-temp guard removes it when
+    // the write or publish below fails.
+    struct OwnedTemp {
+        path: std::path::PathBuf,
+        published: bool,
+    }
+    impl Drop for OwnedTemp {
+        fn drop(&mut self) {
+            if !self.published {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
     }
-    std::fs::rename(&tmp, &path)
-        .map_err(|error| format!("catalog cache could not be published: {error}"))?;
-    #[cfg(unix)]
-    {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    // A colliding unique name is retried with a per-attempt suffix instead
+    // of overwriting; no dependencies, no symlink following.
+    let mut attempt: u32 = 0;
+    loop {
+        let tmp = parent.join(format!(".llm-catalog-{pid}-{nanos}-{attempt}.tmp"));
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
+                attempt += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(format!("catalog cache could not be written: {error}"));
+            }
+        };
+        let mut guard = OwnedTemp {
+            path: tmp.clone(),
+            published: false,
+        };
+        {
+            use std::io::Write as _;
+            let mut file = file;
+            if let Err(error) = file.write_all(&bytes) {
+                return Err(format!("catalog cache could not be written: {error}"));
+            }
+            #[cfg(unix)]
+            {
+                let _ = file.sync_all();
+            }
         }
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            return Err(format!("catalog cache could not be published: {error}"));
+        }
+        guard.published = true;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3085,6 +3125,88 @@ base_url = "https://example.test/v1"
                 .any(|status| status.kind == "cache" && status.error.is_some()),
             "the cache failure must stay visible per source"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_publish_writes_file_and_leaves_no_temp() {
+        // F09-03: a successful publish writes the cache file atomically and
+        // leaves no owned temp behind.
+        let dir = temp_catalog_dir("publish-ok");
+        let cache = dir.join("cache.json");
+        let config = CatalogConfig {
+            cache: Some(cache.to_string_lossy().into_owned()),
+            refresh_seconds: 60,
+            source: Vec::new(),
+        };
+        let catalog = ExternalCatalog {
+            fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..ExternalCatalog::default()
+        };
+        write_cache(&config, &catalog).expect("publish should succeed");
+        assert!(cache.is_file(), "the cache file must exist after publish");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("parent must list")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".llm-catalog-")
+                    && entry.path().extension().is_some_and(|ext| ext == "tmp")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no temp must remain: {leftovers:?}");
+        let (loaded, error) = load_cached_external(&config);
+        assert!(error.is_none(), "published cache must reload");
+        assert_eq!(
+            loaded.fetched_at, catalog.fetched_at,
+            "published data must round-trip"
+        );
+        assert_eq!(
+            loaded.fingerprint.as_deref(),
+            Some(config_fingerprint(&config).as_str()),
+            "publish must stamp the current fingerprint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_publish_removes_owned_temp() {
+        // F09-03: when the atomic rename fails after the temp is written,
+        // the owned temp is removed so no `.llm-catalog-*.tmp` leaks.
+        let dir = temp_catalog_dir("publish-fail-cleanup");
+        // The cache target is a directory, so the temp writes fine and the
+        // rename of a file onto a directory fails deterministically.
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).expect("cache target directory");
+        let config = CatalogConfig {
+            cache: Some(target.to_string_lossy().into_owned()),
+            refresh_seconds: 60,
+            source: Vec::new(),
+        };
+        let catalog = ExternalCatalog {
+            fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..ExternalCatalog::default()
+        };
+        let error = write_cache(&config, &catalog).expect_err("rename must fail");
+        assert!(error.contains("cache"), "{error}");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("parent must list")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".llm-catalog-")
+                    && entry.path().extension().is_some_and(|ext| ext == "tmp")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the owned temp must be removed after publish failure: {leftovers:?}"
+        );
+        assert!(target.is_dir(), "the cache target directory must remain");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
