@@ -1558,10 +1558,12 @@ binding disappears. A call from an outdated offer receives a generic tool
 error without invoking the server. This protects against changes qcg has
 received, not unannounced changes or calls already dispatched. If another
 change races with discovery, or a refresh fails, the affected aliases are
-withheld until a subsequent notification-driven refresh succeeds. If an
-accepted subscription ends, qcg withholds that session's aliases for the rest
-of the session; it does not poll or reopen the stream. Subscription setup is
-bounded by the profile timeout; an acknowledged stream lives with the session.
+withheld and the re-list is retried at each later model turn until it
+succeeds; no further notification is required. A session that is not dirty is
+never polled. If an accepted subscription ends, qcg withholds that session's
+aliases for the rest of the session; it does not reopen the stream.
+Subscription setup is bounded by the profile timeout; an acknowledged stream
+lives with the session.
 
 The contract's `max_calls` defaults to 3 and the agent's total tool calls
 default to 32 (`max_tool_calls_total`). MCP `isError` responses are returned as
