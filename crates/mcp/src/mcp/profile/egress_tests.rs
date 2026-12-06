@@ -3,11 +3,17 @@ use crate::http_egress::GlobalDns;
 use crate::mcp::McpRuntime;
 use crate::mcp::session::mcp_http_client;
 use axum::Router;
+use axum::body::Body;
 use axum::response::Redirect;
 use axum::routing::{any, get};
+use bytes::Bytes;
+use futures_util::stream;
 use reqwest::{Method, StatusCode};
 use rmcp::transport::streamable_http_client::{StreamableHttpClient, StreamableHttpError};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 fn runtime(url: &str, opt_in: &str) -> McpRuntime {
     let spec = toml::from_str(&format!(
@@ -31,6 +37,50 @@ fn request(url: &str, method: Method) -> oauth2::HttpRequest {
         .uri(url)
         .body(Vec::new())
         .unwrap()
+}
+
+fn streamed_body(chunks: &'static [&'static [u8]]) -> Body {
+    Body::from_stream(stream::iter(
+        chunks
+            .iter()
+            .map(|chunk| Ok::<_, Infallible>(Bytes::from_static(chunk))),
+    ))
+}
+
+#[tokio::test]
+async fn oauth_response_body_limit_accepts_exact_size_and_rejects_chunked_overflow() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Router::new()
+        .route("/exact", get(|| async { streamed_body(&[b"abc", b"def"]) }))
+        .route(
+            "/oversized",
+            get(|| async { streamed_body(&[b"abcd", b"efg"]) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let exact = client
+        .get(format!("http://{addr}/exact"))
+        .send()
+        .await
+        .unwrap();
+    let exact = bounded_oauth_response(exact, 6).await.unwrap();
+    assert_eq!(exact.body(), b"abcdef");
+
+    let oversized = client
+        .get(format!("http://{addr}/oversized"))
+        .send()
+        .await
+        .unwrap();
+    let error = bounded_oauth_response(oversized, 6).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("OAuth response exceeded 6 bytes")
+    );
+
+    server.abort();
 }
 
 async fn loopback_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
