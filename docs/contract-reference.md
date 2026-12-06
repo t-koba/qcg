@@ -678,17 +678,21 @@ with its own `max_attempts`, per-attempt `timeout_secs`, and the run-wide
 elapsed deadline, for `parallel=1`, parallel, and nested iterations alike
 (E10). Foreach budget follows the single-charge rule: the outer foreach
 node is charged once total and children share that budget without
-per-child consume. A fired node timeout or elapsed deadline cancels the node scope and
-allows a 5 s cooperative grace: a parent cancel during the grace keeps the
-cancel classification, a cooperative cancel normalizes to the fired deadline
-(`TimedOut` retryable, `ElapsedExceeded` never retried), and any other
-settlement inside the grace is adopted for node timeout but never for the
-hard elapsed deadline, which always reports `ElapsedExceeded` once fired
-(E11). Repair/regenerate cycles keep their own admission semantics.
-The failure code stays `ElapsedExceeded` in every case; the reason states
-which scope fired, so a limit that expired before the next step could
-start is reported as such and never as a step that ran out of time while
-running (E11).
+per-child consume. A fired node timeout or elapsed deadline cancels the node
+scope and allows a 5 s cooperative grace. A parent cancellation already set
+when grace starts returns cancellation for either deadline. During node-timeout
+grace, a settled child result is retained even if parent cancellation arrives;
+if no result settles, cancellation is returned. Otherwise cooperative child
+cancellation or grace expiry normalizes to the fired deadline (`TimedOut`,
+retryable, for node timeout; `ElapsedExceeded`, never retried, for elapsed
+deadline). A `NeedsUser` or `NeedsConfirm` settlement during elapsed-deadline
+grace is delivered with an `elapsed_exceeded` journal marker; other settlements
+do not extend the elapsed budget and report `ElapsedExceeded` (E11).
+Repair/regenerate cycles keep their own admission semantics.
+When elapsed-budget exhaustion is reported as a failure, its code remains
+`ElapsedExceeded`; the reason states which scope fired, so a limit that expired
+before the next step could start is reported as such and never as a step that
+ran out of time while running (E11).
 
 Step-specific fields such as `prompt`, `output_file`, `command`, or `expect`
 must appear under `[flow.params]`. Unknown fields and invalid types are rejected
