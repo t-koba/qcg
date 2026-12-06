@@ -4,8 +4,9 @@ use crate::bounded_stdio::BoundedChildTransport;
 use rmcp::ClientHandler;
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ElicitationCapability, FormElicitationCapability,
-    Implementation, TASKS_EXTENSION_ID, UrlElicitationCapability,
+    Implementation, ProtocolVersion, TASKS_EXTENSION_ID, UrlElicitationCapability,
 };
+use rmcp::service::{NotificationContext, RoleClient};
 use rmcp::transport::StreamableHttpClientTransport;
 #[cfg(feature = "mcp-oauth")]
 use rmcp::transport::auth::{
@@ -14,14 +15,14 @@ use rmcp::transport::auth::{
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
 #[cfg(feature = "test-probe")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 #[cfg(feature = "mcp-oauth")]
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "mcp-oauth")]
 use url::Url;
@@ -48,11 +49,15 @@ use super::validate::{forbidden_process_env_name, required_env};
 
 pub(crate) struct McpClient {
     lifecycle: McpLifecycle,
+    pub(super) tool_list_changes: OnceLock<watch::Sender<Option<u64>>>,
 }
 
 impl McpClient {
     pub(crate) fn new(lifecycle: McpLifecycle) -> Self {
-        Self { lifecycle }
+        Self {
+            lifecycle,
+            tool_list_changes: OnceLock::new(),
+        }
     }
 }
 
@@ -63,7 +68,22 @@ fn oauth_feature_error(server_id: &str) -> McpError {
     ))
 }
 
+pub(super) fn signal_tool_list_changed(changes: &watch::Sender<Option<u64>>) {
+    changes.send_modify(|revision| *revision = revision.map(|value| value.wrapping_add(1)));
+}
+
 impl ClientHandler for McpClient {
+    async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
+        if let Some(changes) = self.tool_list_changes.get()
+            && context
+                .peer
+                .peer_info()
+                .is_some_and(|info| info.protocol_version < ProtocolVersion::V_2026_07_28)
+        {
+            signal_tool_list_changed(changes);
+        }
+    }
+
     fn get_info(&self) -> ClientConfig {
         let mut capabilities = ClientCapabilities::default();
         capabilities.extensions = Some(BTreeMap::from([(

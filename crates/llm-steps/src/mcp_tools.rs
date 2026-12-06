@@ -4,7 +4,7 @@ use engine::{McpResumeInput, StepContext, StepError};
 use llm::{LlmRuntime, ToolSpec};
 use mcp::{
     McpAccess, McpCallInput, McpCallOutcome, McpCommandAccess, McpCommandIsolation,
-    McpContainerRuntime, McpError, McpSession, McpTaskHandle,
+    McpContainerRuntime, McpError, McpSession, McpTaskHandle, McpTool,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +22,7 @@ pub(crate) enum AgentToolOutcome {
         operation_id: String,
     },
     Error(Value),
+    McpToolUnavailable,
     Handoff(Value),
     NeedsUser(FormSpec),
     NeedsConfirm(ConfirmSpec),
@@ -34,11 +35,17 @@ pub(crate) struct McpResolvedTool {
     model_input_schema: Value,
     input_validator: jsonschema::Validator,
     output_validator: Option<jsonschema::Validator>,
+    /// Raw output schema for durable task continuations. Compiled validators
+    /// cannot cross a restart, so the exact schema started under is stored in
+    /// the task sidecar and reused to validate that same task even after the
+    /// catalog removed or changed the tool.
+    output_schema: Option<Value>,
 }
 
 #[derive(Default)]
 pub(crate) struct McpAgentTools {
     sessions: BTreeMap<String, AgentSession>,
+    catalog_salt: String,
     tools: BTreeMap<String, McpResolvedTool>,
     /// Operator `allowed_destinations` ceiling per resolved server id.
     /// Missing entries fail closed (deny everything extracted).
@@ -63,7 +70,123 @@ pub(crate) struct McpAgentTools {
 struct AgentSession {
     session: McpSession,
     launch: Option<String>,
+    bindings: Vec<ToolBinding>,
+    revision: Option<u64>,
+    catalog_digest: Option<String>,
+    /// Distinguishes this live connection from a prior one. A fresh
+    /// `McpSession` resets its list revision to zero, so the revision alone
+    /// cannot tell a same-session change from a reconnect.
+    session_epoch: u64,
 }
+
+/// The session counter catches invalidations between offer and dispatch. The
+/// digest also binds approvals across reconnects, when that counter resets.
+/// `session_epoch` distinguishes the live session that issued the offer:
+/// same-epoch offers require exact revision equality so a list-change
+/// notification with identical content still invalidates; prior-epoch offers
+/// (for example deserialized after a reconnect) are accepted on an exact
+/// salted catalog fingerprint match alone, with dispatch pinning the current
+/// session revision for the final enqueue guard. Epoch zero is reserved for
+/// legacy offers without an epoch and never matches.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct McpToolOffer {
+    revision: u64,
+    catalog_digest: String,
+    #[serde(default)]
+    session_epoch: u64,
+}
+
+/// Fresh per-connection epoch. `RandomState` is seeded per process from OS
+/// randomness, so epochs differ across reconnects even after a process
+/// restart (a bare counter would collide). The per-session sequence keeps
+/// epochs distinct within a process. Zero is reserved for legacy offers and
+/// is never issued.
+fn next_session_epoch() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static EPOCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = EPOCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u64(std::process::id() as u64);
+    let epoch = hasher.finish();
+    if epoch == 0 { 1 } else { epoch }
+}
+
+/// Pure offer check shared by `matches_offer` and dispatch pinning.
+/// Returns the revision the caller must pin for the session enqueue guard:
+/// the saved revision for same-epoch offers, the current session revision
+/// for prior-epoch offers. `None` means the offer is stale or foreign.
+fn pinned_offer_revision(
+    current_epoch: u64,
+    current_revision: Option<u64>,
+    current_digest: Option<&str>,
+    offer: &McpToolOffer,
+) -> Option<u64> {
+    if offer.session_epoch == 0 {
+        return None;
+    }
+    if current_digest != Some(offer.catalog_digest.as_str()) {
+        return None;
+    }
+    if current_epoch == offer.session_epoch {
+        let current = current_revision?;
+        if current == offer.revision {
+            Some(current)
+        } else {
+            None
+        }
+    } else {
+        // Prior connection: the revision counter reset, so only the exact
+        // salted fingerprint binds. Require the new session to be clean
+        // (no unseen notification) so a same-session change with identical
+        // content still invalidates via the strict branch above.
+        current_revision
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum McpDispatch<'a> {
+    Offered(&'a McpToolOffer),
+    Continuation,
+}
+
+impl AgentSession {
+    fn current_revision(&self) -> Option<u64> {
+        self.revision
+            .filter(|revision| self.session.tool_list_revision() == Some(*revision))
+    }
+
+    fn current_offer(&self) -> Option<McpToolOffer> {
+        Some(McpToolOffer {
+            revision: self.current_revision()?,
+            catalog_digest: self.catalog_digest.clone()?,
+            session_epoch: self.session_epoch,
+        })
+    }
+
+    /// Pinned revision for the session enqueue guard, or `None` when the
+    /// offer is stale, foreign, or legacy. Same-epoch offers pin the saved
+    /// revision; prior-epoch offers pin the current session revision.
+    fn dispatch_revision(&self, offer: &McpToolOffer) -> Option<u64> {
+        pinned_offer_revision(
+            self.session_epoch,
+            self.current_revision(),
+            self.catalog_digest.as_deref(),
+            offer,
+        )
+    }
+
+    fn record_catalog(&mut self, server: &str, salt: &str, listed: &[McpTool]) {
+        // Bind content and declared aliases, not the order of the list pages.
+        let mut tools: Vec<_> = listed.iter().collect();
+        tools.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        self.catalog_digest = serde_json::to_vec(&(server, &self.bindings, tools))
+            .ok()
+            .map(|bytes| engine::salted_binding_digest("mcp-agent-catalog-v1", salt, &bytes));
+    }
+}
+
+type ToolBinding = (String, String, Option<String>);
 
 struct DiscoveryFailure {
     server: String,
@@ -151,33 +274,70 @@ async fn close_and_settle_sessions(
 }
 
 impl McpAgentTools {
+    /// Declared binding for an alias, independent of the current catalog.
+    /// Survives `refresh` removals so a durable task started under the old
+    /// schema can still bind its receiver-issued handle to the same server
+    /// and remote tool without replaying `tools/call`.
+    pub(crate) fn binding_for(&self, alias: &str) -> Option<(&str, &str)> {
+        for (server, entry) in &self.sessions {
+            for (name, remote, _) in &entry.bindings {
+                if name == alias {
+                    return Some((server.as_str(), remote.as_str()));
+                }
+            }
+        }
+        None
+    }
+
+    fn session_for_alias(&self, alias: &str) -> Option<&AgentSession> {
+        let server = self
+            .tools
+            .get(alias)
+            .map(|tool| tool.server.as_str())
+            .or_else(|| self.binding_for(alias).map(|(server, _)| server))?;
+        self.sessions.get(server)
+    }
+
     pub(crate) fn server_for(&self, alias: &str) -> Option<&str> {
-        self.tools.get(alias).map(|tool| tool.server.as_str())
+        if let Some(tool) = self.tools.get(alias) {
+            return Some(tool.server.as_str());
+        }
+        self.binding_for(alias).map(|(server, _)| server)
     }
 
     pub(crate) fn remote_name_for(&self, alias: &str) -> Option<&str> {
-        self.tools.get(alias).map(|tool| tool.remote_name.as_str())
+        if let Some(tool) = self.tools.get(alias) {
+            return Some(tool.remote_name.as_str());
+        }
+        self.binding_for(alias).map(|(_, remote)| remote)
+    }
+
+    pub(crate) fn output_schema_for(&self, alias: &str) -> Option<Value> {
+        self.tools
+            .get(alias)
+            .and_then(|tool| tool.output_schema.clone())
     }
 
     pub(crate) fn cancel_task(&self, alias: &str, handle: &McpTaskHandle) {
-        if let Some(tool) = self.tools.get(alias)
-            && let Some(entry) = self.sessions.get(&tool.server)
+        let server = self
+            .tools
+            .get(alias)
+            .map(|tool| tool.server.as_str())
+            .or_else(|| self.binding_for(alias).map(|(server, _)| server));
+        if let Some(server) = server
+            && let Some(entry) = self.sessions.get(server)
         {
             entry.session.cancel_task(handle);
         }
     }
 
     pub(crate) fn supports_tasks_for(&self, alias: &str) -> Option<bool> {
-        let tool = self.tools.get(alias)?;
-        self.sessions
-            .get(&tool.server)
+        self.session_for_alias(alias)
             .and_then(|entry| entry.session.supports_tasks())
     }
 
     pub(crate) fn supports_task_resume_after_session_close(&self, alias: &str) -> bool {
-        self.tools
-            .get(alias)
-            .and_then(|tool| self.sessions.get(&tool.server))
+        self.session_for_alias(alias)
             .is_some_and(|entry| entry.session.supports_task_resume_after_session_close())
     }
 
@@ -206,22 +366,27 @@ impl McpAgentTools {
         alias: &str,
         args: &Value,
     ) -> Result<Vec<String>, StepError> {
-        let tool = self.tools.get(alias).ok_or_else(|| {
-            StepError::failed(
-                &node.id,
-                format!("MCP tool alias `{alias}` was not resolved"),
-            )
-        })?;
+        let (server, remote) = self
+            .tools
+            .get(alias)
+            .map(|tool| (tool.server.as_str(), tool.remote_name.as_str()))
+            .or_else(|| self.binding_for(alias))
+            .ok_or_else(|| {
+                StepError::failed(
+                    &node.id,
+                    format!("MCP tool alias `{alias}` was not resolved"),
+                )
+            })?;
         if self
             .non_network_tools
-            .get(&tool.server)
-            .is_some_and(|names| names.contains(&tool.remote_name))
+            .get(server)
+            .is_some_and(|names| names.contains(remote))
         {
             return Ok(Vec::new());
         }
         let allowed = self
             .destinations
-            .get(&tool.server)
+            .get(server)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let extracted: Vec<String> = policy::extract_mcp_destinations(args)
@@ -242,7 +407,7 @@ impl McpAgentTools {
                     .any(|host| !narrow.iter().any(|allowed| allowed == host)),
                 _ => false,
             };
-            if !narrow_blocks && self.deciders.contains_key(&tool.server) {
+            if !narrow_blocks && self.deciders.contains_key(server) {
                 // Deferred: the execution gate re-checks narrowing and the
                 // ceiling, then delegates this miss to the decider.
                 return Ok(extracted);
@@ -255,8 +420,7 @@ impl McpAgentTools {
             return Err(StepError::Refused {
                 node: node.id.clone(),
                 message: format!(
-                    "MCP tool `{alias}` destination `{denied}` is not in server `{}` allowed_destinations; ask the operator to allow it in providers.toml",
-                    tool.server
+                    "MCP tool `{alias}` destination `{denied}` is not in server `{server}` allowed_destinations; ask the operator to allow it in providers.toml"
                 ),
             });
         }
@@ -300,7 +464,7 @@ impl McpAgentTools {
         runtime: &LlmRuntime,
         declarations: &[ToolDecl],
     ) -> Result<Self, StepError> {
-        let mut requested = BTreeMap::<String, Vec<(String, String, Option<String>)>>::new();
+        let mut requested = BTreeMap::<String, Vec<ToolBinding>>::new();
         let mut declared: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
         for declaration in declarations {
             if let ToolDecl::Mcp {
@@ -448,13 +612,13 @@ impl McpAgentTools {
         };
 
         let mut joins = tokio::task::JoinSet::new();
-        for server in requested.keys().cloned() {
+        for (server, bindings) in requested {
             let mcp = runtime.mcp.clone();
             let access = access.clone();
             let cancellation = ctx.run.cancellation.clone();
             let launch = stdio_launches.get(&server).cloned();
             joins.spawn(async move {
-                let session =
+                let mut session =
                     mcp.connect(&server, &access, cancellation)
                         .await
                         .map_err(|error| DiscoveryFailure {
@@ -463,25 +627,40 @@ impl McpAgentTools {
                             launch: launch.clone(),
                             session: None,
                         })?;
-                let tools = match session.list_tools().await {
-                    Ok(tools) => tools,
-                    Err(error) => {
-                        // The connect succeeded: hand the live session to the
-                        // owner so it can be closed and its launch settled.
-                        return Err(DiscoveryFailure {
-                            server: server.clone(),
-                            error,
-                            launch: launch.clone(),
-                            session: Some(session),
-                        });
-                    }
-                };
-                Ok::<_, DiscoveryFailure>((server, session, tools, launch))
+                let discovery = async {
+                    let watched = session.watch_tool_list().await?;
+                    let revision = session.tool_list_revision();
+                    let tools = session.list_tools().await?;
+                    Ok::<_, McpError>((watched, revision, tools))
+                }
+                .await;
+                match discovery {
+                    Ok((watched, revision, tools)) => Ok((
+                        server,
+                        AgentSession {
+                            session,
+                            launch,
+                            bindings,
+                            revision,
+                            catalog_digest: None,
+                            session_epoch: next_session_epoch(),
+                        },
+                        watched,
+                        tools,
+                    )),
+                    // The owner closes the live session and settles its launch.
+                    Err(error) => Err(DiscoveryFailure {
+                        server,
+                        error,
+                        launch,
+                        session: Some(session),
+                    }),
+                }
             });
         }
 
         let mut sessions = BTreeMap::new();
-        let mut discovered = BTreeMap::new();
+        let mut tools = BTreeMap::new();
         let mut authorization_required = Vec::new();
         let mut discovery_error = None;
         // Drain every task before cleanup: a sibling that has already
@@ -498,9 +677,23 @@ impl McpAgentTools {
                 }
             };
             match result {
-                Ok((server, session, tools, launch)) => {
-                    discovered.insert(server.clone(), tools);
-                    sessions.insert(server, AgentSession { session, launch });
+                Ok((server, mut entry, watched, listed)) => {
+                    // A notification that raced with initial discovery will
+                    // be handled at the same boundary as later changes.
+                    if entry.revision.is_some()
+                        && entry.session.tool_list_revision() == entry.revision
+                    {
+                        match resolve_tools(node, &server, &entry.bindings, &listed, !watched) {
+                            Ok(resolved) => {
+                                entry.record_catalog(&server, &ctx.run.run_id, &listed);
+                                tools.extend(resolved);
+                            }
+                            Err(error) => {
+                                discovery_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                    sessions.insert(server, entry);
                 }
                 Err(failure) => {
                     if matches!(failure.error, McpError::AuthorizationRequired { .. }) {
@@ -553,87 +746,9 @@ impl McpAgentTools {
         }
         authorization_required.sort();
 
-        let resolved = (|| -> Result<BTreeMap<String, McpResolvedTool>, StepError> {
-            let mut resolved = BTreeMap::new();
-            for (server, bindings) in &requested {
-                let Some(tools) = discovered.get(server) else {
-                    if authorization_required.contains(server) {
-                        continue;
-                    }
-                    return Err(StepError::failed(
-                        &node.id,
-                        format!("MCP server `{server}` discovery result is missing"),
-                    ));
-                };
-                for (alias, remote_name, override_description) in bindings {
-                    let tool = tools
-                        .iter()
-                        .find(|tool| tool.name == *remote_name)
-                        .ok_or_else(|| {
-                            StepError::failed(
-                                &node.id,
-                                format!(
-                                    "MCP server `{server}` does not expose tool `{remote_name}`"
-                                ),
-                            )
-                        })?;
-                    if !tool.input_schema.is_object() {
-                        return Err(StepError::failed(
-                            &node.id,
-                            format!(
-                                "MCP server `{server}` tool `{remote_name}` returned a non-object input schema"
-                            ),
-                        ));
-                    }
-                    let input_validator =
-                        policy::compile_bounded_validator(&tool.input_schema).map_err(|message| {
-                            StepError::failed(
-                                &node.id,
-                                format!(
-                                    "MCP server `{server}` tool `{remote_name}` input schema is invalid or unsafe: {message}"
-                                ),
-                            )
-                        })?;
-                    let output_validator = tool
-                        .output_schema
-                        .as_ref()
-                        .map(|schema| {
-                            policy::compile_bounded_validator(schema).map_err(|message| {
-                                StepError::failed(
-                                    &node.id,
-                                    format!(
-                                        "MCP server `{server}` tool `{remote_name}` output schema is invalid or unsafe: {message}"
-                                    ),
-                                )
-                            })
-                        })
-                        .transpose()?;
-                    resolved.insert(
-                        alias.clone(),
-                        McpResolvedTool {
-                            server: server.clone(),
-                            remote_name: remote_name.clone(),
-                            description: override_description
-                                .clone()
-                                .unwrap_or_else(|| format!("MCP tool `{server}/{}`", tool.name)),
-                            model_input_schema: sanitize_untrusted_schema(&tool.input_schema),
-                            input_validator,
-                            output_validator,
-                        },
-                    );
-                }
-            }
-            Ok(resolved)
-        })();
-        let tools = match resolved {
-            Ok(tools) => tools,
-            Err(error) => {
-                let _ = close_and_settle_sessions(ctx, node, &mut sessions).await;
-                return Err(error);
-            }
-        };
         Ok(Self {
             sessions,
+            catalog_salt: ctx.run.run_id.clone(),
             tools,
             destinations,
             non_network_tools,
@@ -643,15 +758,87 @@ impl McpAgentTools {
         })
     }
 
-    pub(crate) fn tool_spec(&self, alias: &str) -> Result<ToolSpec, StepError> {
-        let tool = self.tools.get(alias).ok_or_else(|| {
-            StepError::failed(alias, format!("MCP tool alias `{alias}` was not resolved"))
-        })?;
-        Ok(ToolSpec {
-            name: alias.to_string(),
-            description: tool.description.clone(),
-            input_schema: tool.model_input_schema.clone(),
-        })
+    /// Refresh each dirty server at most once at this provider boundary. Failed
+    /// or superseded results never expose old validators or partially built specs.
+    /// Removed entries disappear from the offered catalog; a durable task
+    /// continuation still binds via `AgentSession::bindings` and validates
+    /// against its sidecar schema, so no stale validators are kept.
+    pub(crate) async fn refresh(&mut self, node: &NodeDef) -> Result<(), StepError> {
+        for (server, entry) in &mut self.sessions {
+            let revision = entry.session.tool_list_revision();
+            if revision == entry.revision {
+                continue;
+            }
+            entry.catalog_digest = None;
+            let replacement = if revision.is_some() {
+                match entry.session.list_tools().await {
+                    Ok(listed) if entry.session.tool_list_revision() == revision => {
+                        let resolved = resolve_tools(node, server, &entry.bindings, &listed, false);
+                        if resolved.is_ok() {
+                            entry.record_catalog(server, &self.catalog_salt, &listed);
+                        }
+                        resolved.ok()
+                    }
+                    Err(McpError::Canceled) => return Err(StepError::Cancelled),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            for (alias, _, _) in &entry.bindings {
+                self.tools.remove(alias);
+            }
+            if let Some(replacement) = replacement {
+                for (alias, tool) in replacement {
+                    self.tools.insert(alias, tool);
+                }
+            }
+            // Record the attempted revision, not the current one. If a change
+            // raced with discovery, the snapshot remains hidden and dirty.
+            entry.revision = revision;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_offer(&self, alias: &str) -> Option<McpToolOffer> {
+        let tool = self.tools.get(alias)?;
+        self.sessions.get(&tool.server)?.current_offer()
+    }
+
+    fn offer_dispatch_revision(&self, alias: &str, offer: &McpToolOffer) -> Option<u64> {
+        let tool = self.tools.get(alias)?;
+        let entry = self.sessions.get(&tool.server)?;
+        entry.dispatch_revision(offer)
+    }
+
+    pub(crate) fn matches_offer(&self, alias: &str, offered: Option<&McpToolOffer>) -> bool {
+        let Some(offer) = offered else {
+            return false;
+        };
+        self.offer_dispatch_revision(alias, offer).is_some()
+    }
+
+    pub(crate) fn tool_spec<'a>(
+        &'a self,
+        alias: &str,
+        server_revisions: &mut BTreeMap<&'a str, Option<McpToolOffer>>,
+    ) -> Option<(ToolSpec, McpToolOffer)> {
+        let tool = self.tools.get(alias)?;
+        // Capture each server once: all aliases in a provider request come
+        // from the same catalog even if a notification arrives while cloning.
+        let revision = server_revisions
+            .entry(&tool.server)
+            .or_insert_with(|| self.sessions.get(&tool.server)?.current_offer())
+            .clone()?;
+        Some((
+            ToolSpec {
+                name: alias.to_string(),
+                description: tool.description.clone(),
+                input_schema: tool.model_input_schema.clone(),
+            },
+            revision,
+        ))
     }
 
     pub(crate) fn validate_args(
@@ -686,13 +873,17 @@ impl McpAgentTools {
         alias: &str,
         args: &Value,
     ) -> Result<(), StepError> {
-        let tool = self.tools.get(alias).ok_or_else(|| {
-            StepError::failed(
-                &node.id,
-                format!("MCP tool alias `{alias}` was not resolved"),
-            )
-        })?;
-        let server = tool.server.as_str();
+        let server = self
+            .tools
+            .get(alias)
+            .map(|tool| tool.server.as_str())
+            .or_else(|| self.binding_for(alias).map(|(server, _)| server))
+            .ok_or_else(|| {
+                StepError::failed(
+                    &node.id,
+                    format!("MCP tool alias `{alias}` was not resolved"),
+                )
+            })?;
         // Keep one policy owner for validation and execution: a deferred
         // static miss is the only non-static success returned by this gate.
         // In particular, ambiguity and narrowing denials cannot reach a
@@ -757,6 +948,7 @@ impl McpAgentTools {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call(
         &self,
         node: &NodeDef,
@@ -765,19 +957,91 @@ impl McpAgentTools {
         resume: &mut McpResumeInput,
         traceparent: String,
         run: &engine::RunContext,
-    ) -> Result<McpCallOutcome, StepError> {
-        let tool = self.tools.get(alias).ok_or_else(|| {
+        preserved_output_schema: Option<&Value>,
+        dispatch: McpDispatch<'_>,
+    ) -> Result<Option<McpCallOutcome>, StepError> {
+        let tool = self.tools.get(alias);
+        let (server, remote_name, revision) = match dispatch {
+            McpDispatch::Offered(offer) => {
+                let Some(pinned) = self.offer_dispatch_revision(alias, offer) else {
+                    return Ok(None);
+                };
+                let Some(tool) = tool else {
+                    return Ok(None);
+                };
+                (
+                    tool.server.as_str(),
+                    tool.remote_name.as_str(),
+                    Some(pinned),
+                )
+            }
+            // Only a dispatched call may use the declared binding instead of
+            // the offer, even if the current catalog no longer includes it.
+            McpDispatch::Continuation => {
+                let (server, remote) = self.binding_for(alias).ok_or_else(|| {
+                    StepError::failed(
+                        &node.id,
+                        format!("MCP tool alias `{alias}` was not resolved"),
+                    )
+                })?;
+                (server, remote, None)
+            }
+        };
+        let entry = self.sessions.get(server).ok_or_else(|| {
             StepError::failed(
                 &node.id,
-                format!("MCP tool alias `{alias}` was not resolved"),
+                format!("MCP server `{server}` has no active session"),
             )
         })?;
-        let entry = self.sessions.get(&tool.server).ok_or_else(|| {
-            StepError::failed(
-                &node.id,
-                format!("MCP server `{}` has no active session", tool.server),
-            )
-        })?;
+        // A durable task always uses its sidecar schema, including explicit None.
+        let preserved_validator = preserved_output_schema
+            .filter(|_| resume.task.is_some())
+            .map(|schema| {
+                policy::compile_bounded_validator(schema).map_err(|message| {
+                    StepError::failed(
+                        &node.id,
+                        format!("MCP tool `{alias}` preserved output schema is invalid or unsafe: {message}"),
+                    )
+                })
+            })
+            .transpose()?;
+        let output_validator = if resume.task.is_some() {
+            preserved_validator.as_ref()
+        } else {
+            tool.and_then(|tool| tool.output_validator.as_ref())
+        };
+        let input = McpCallInput {
+            input_responses: resume.input_responses.take(),
+            request_state: resume.request_state.take(),
+            task: resume.task.as_ref(),
+            task_input_requests: resume.task_input_requests.as_ref(),
+            poll_empty_task_input: !resume.url_consent,
+            traceparent: Some(traceparent),
+        };
+        let call = async {
+            let terminal = || run.is_terminal_stop();
+            match revision {
+                Some(revision) => {
+                    entry
+                        .session
+                        .call_agent_tool_in_attempt(
+                            remote_name,
+                            args,
+                            input,
+                            &run.cancellation,
+                            terminal,
+                            revision,
+                        )
+                        .await
+                }
+                None => {
+                    entry
+                        .session
+                        .call_tool_in_attempt(remote_name, args, input, &run.cancellation, terminal)
+                        .await
+                }
+            }
+        };
         // Observe the caller's scope while the remote call is in flight:
         // the session carries its connect-time token, but the current
         // node scope (timeout or parent cancel) must stop the wait even
@@ -787,25 +1051,15 @@ impl McpAgentTools {
             _ = run.cancellation.cancelled() => {
                 return Err(StepError::Cancelled);
             }
-            result = entry.session.call_tool_in_attempt(
-                &tool.remote_name,
-                args,
-                McpCallInput {
-                    input_responses: resume.input_responses.take(),
-                    request_state: resume.request_state.take(),
-                    task: resume.task.as_ref(),
-                    task_input_requests: resume.task_input_requests.as_ref(),
-                    poll_empty_task_input: !resume.url_consent,
-                    traceparent: Some(traceparent.clone()),
-                },
-                &run.cancellation,
-                || run.is_terminal_stop(),
-            ) => result,
+            result = call => result,
         };
         entry
             .session
             .check_attempt_handoff(&run.cancellation, outcome.as_ref().ok())
             .map_err(|_| StepError::Cancelled)?;
+        if matches!(&outcome, Err(McpError::ToolListChanged)) {
+            return Ok(None);
+        }
         let private = !resume.private_urls.is_empty();
         let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
         if matches!(
@@ -840,21 +1094,93 @@ impl McpAgentTools {
             McpCallOutcome::Complete(value) => value,
             McpCallOutcome::InputRequired(input) => {
                 resume.check_task_privacy(&node.id, &input)?;
-                return Ok(McpCallOutcome::InputRequired(input));
+                return Ok(Some(McpCallOutcome::InputRequired(input)));
             }
-            McpCallOutcome::TaskStarted(handle) => return Ok(McpCallOutcome::TaskStarted(handle)),
+            McpCallOutcome::TaskStarted(handle) => {
+                return Ok(Some(McpCallOutcome::TaskStarted(handle)));
+            }
         };
         resume.check_task_result_privacy(&node.id, &value)?;
         if private && value.get("isError").and_then(Value::as_bool) == Some(true) {
             return Err(private_failure());
         }
         // Validate the original result without exposing response-derived diagnostics.
-        validate_mcp_complete_result(&node.id, alias, tool.output_validator.as_ref(), &value)
+        // Continuations validate against the sidecar schema started under
+        // (explicit `None` means no validation); fresh calls use the
+        // current catalog entry.
+        validate_mcp_complete_result(&node.id, alias, output_validator, &value)
             .map_err(|error| if private { private_failure() } else { error })?;
         let value = engine::redact_mcp_urls(value, &resume.private_urls)
             .map_err(|message| StepError::failed(&node.id, message))?;
-        Ok(McpCallOutcome::Complete(value))
+        Ok(Some(McpCallOutcome::Complete(value)))
     }
+}
+
+fn resolve_tools(
+    node: &NodeDef,
+    server: &str,
+    bindings: &[ToolBinding],
+    listed: &[McpTool],
+    require_all: bool,
+) -> Result<BTreeMap<String, McpResolvedTool>, StepError> {
+    let mut resolved = BTreeMap::new();
+    for (alias, remote_name, override_description) in bindings {
+        let Some(tool) = listed.iter().find(|tool| tool.name == *remote_name) else {
+            if require_all {
+                return Err(StepError::failed(
+                    &node.id,
+                    format!("MCP server `{server}` does not expose tool `{remote_name}`"),
+                ));
+            }
+            continue;
+        };
+        if !tool.input_schema.is_object() {
+            return Err(StepError::failed(
+                &node.id,
+                format!(
+                    "MCP server `{server}` tool `{remote_name}` returned a non-object input schema"
+                ),
+            ));
+        }
+        let input_validator =
+                        policy::compile_bounded_validator(&tool.input_schema).map_err(|message| {
+                            StepError::failed(
+                                &node.id,
+                                format!(
+                                    "MCP server `{server}` tool `{remote_name}` input schema is invalid or unsafe: {message}"
+                                ),
+                            )
+                        })?;
+        let output_validator = tool
+                        .output_schema
+                        .as_ref()
+                        .map(|schema| {
+                            policy::compile_bounded_validator(schema).map_err(|message| {
+                                StepError::failed(
+                                    &node.id,
+                                    format!(
+                                        "MCP server `{server}` tool `{remote_name}` output schema is invalid or unsafe: {message}"
+                                    ),
+                                )
+                            })
+                        })
+                        .transpose()?;
+        resolved.insert(
+            alias.clone(),
+            McpResolvedTool {
+                server: server.to_owned(),
+                remote_name: remote_name.clone(),
+                description: override_description
+                    .clone()
+                    .unwrap_or_else(|| format!("MCP tool `{server}/{}`", tool.name)),
+                model_input_schema: sanitize_untrusted_schema(&tool.input_schema),
+                input_validator,
+                output_validator,
+                output_schema: tool.output_schema.clone(),
+            },
+        );
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn validate_mcp_complete_result(
@@ -1009,6 +1335,7 @@ mod tests {
             policy::compile_bounded_validator(&schema).expect("test schema must compile");
         McpAgentTools {
             sessions: BTreeMap::new(),
+            catalog_salt: String::new(),
             tools: BTreeMap::from([(
                 "fetch".to_string(),
                 McpResolvedTool {
@@ -1018,6 +1345,7 @@ mod tests {
                     model_input_schema: schema,
                     input_validator,
                     output_validator: None,
+                    output_schema: None,
                 },
             )]),
             destinations: BTreeMap::from([("exa-public".to_string(), allowed)]),
@@ -1026,6 +1354,134 @@ mod tests {
             deciders: BTreeMap::new(),
             authorization_required: Vec::new(),
         }
+    }
+
+    #[test]
+    fn saved_nonzero_revision_offer_after_reconnect_with_identical_catalog_is_accepted() {
+        // Offer captured at revision 5 in the prior connection; the new
+        // session reset its counter to 0 but lists the identical catalog.
+        // Epochs differ, so only the exact salted fingerprint binds, and
+        // dispatch must pin the *current* revision for the enqueue guard.
+        let digest = "fingerprint-identical".to_string();
+        let offer = McpToolOffer {
+            revision: 5,
+            catalog_digest: digest.clone(),
+            session_epoch: 111,
+        };
+        let pinned = pinned_offer_revision(222, Some(0), Some(&digest), &offer);
+        assert_eq!(
+            pinned,
+            Some(0),
+            "reconnect with identical catalog must accept and pin the current revision, not the saved one"
+        );
+    }
+
+    #[test]
+    fn changed_catalog_after_reconnect_is_rejected() {
+        // Same reconnect shape, but the new session lists a different
+        // catalog: the salted fingerprint differs, so the saved approval
+        // must not transfer.
+        let offer = McpToolOffer {
+            revision: 5,
+            catalog_digest: "fingerprint-before".to_string(),
+            session_epoch: 111,
+        };
+        assert_eq!(
+            pinned_offer_revision(222, Some(0), Some("fingerprint-after"), &offer),
+            None,
+            "changed catalog must reject the prior offer"
+        );
+        // A removed tool also changes the digest, so the same rejection
+        // applies even when the revision counter happens to match.
+        assert_eq!(
+            pinned_offer_revision(222, Some(5), Some("fingerprint-after"), &offer),
+            None,
+            "changed catalog must reject even when revisions coincide"
+        );
+    }
+
+    #[test]
+    fn same_session_notification_invalidates_even_with_identical_contents() {
+        // Same live session, identical catalog bytes after a list-change
+        // notification: the digest still matches, but the revision advanced.
+        // Strict same-epoch pinning must still invalidate the old offer.
+        let digest = "fingerprint-identical".to_string();
+        let offer = McpToolOffer {
+            revision: 0,
+            catalog_digest: digest.clone(),
+            session_epoch: 111,
+        };
+        assert_eq!(
+            pinned_offer_revision(111, Some(1), Some(&digest), &offer),
+            None,
+            "same-session notification must invalidate even when contents are identical"
+        );
+        // The fresh offer from the same session stays valid.
+        let fresh = McpToolOffer {
+            revision: 1,
+            catalog_digest: digest.clone(),
+            session_epoch: 111,
+        };
+        assert_eq!(
+            pinned_offer_revision(111, Some(1), Some(&digest), &fresh),
+            Some(1),
+            "current same-session offer must stay valid"
+        );
+        // A dirty session (no clean revision) never matches, even
+        // cross-epoch: an unseen notification fail-closes the dispatch.
+        let prior = McpToolOffer {
+            revision: 5,
+            catalog_digest: digest.clone(),
+            session_epoch: 999,
+        };
+        assert_eq!(
+            pinned_offer_revision(111, None, Some(&digest), &prior),
+            None,
+            "dirty session must not accept even a digest-matching prior offer"
+        );
+    }
+
+    #[test]
+    fn legacy_offers_without_epoch_and_missing_offers_fail_closed() {
+        // Old checkpoints serialize offers without `session_epoch`; the
+        // default is zero, which never matches. Missing offers (`None`)
+        // also never match.
+        let digest = "fingerprint".to_string();
+        let legacy: McpToolOffer = serde_json::from_value(
+            serde_json::json!({"revision": 0, "catalog_digest": digest.clone()}),
+        )
+        .expect("legacy offer must deserialize with default epoch");
+        assert_eq!(legacy.session_epoch, 0);
+        assert_eq!(
+            pinned_offer_revision(222, Some(0), Some(&digest), &legacy),
+            None,
+            "legacy offer without epoch must fail closed"
+        );
+        assert_eq!(
+            pinned_offer_revision(0, Some(0), Some(&digest), &legacy),
+            None,
+            "epoch zero never matches, even against itself"
+        );
+        // `matches_offer(None)` is fail-closed without consulting the catalog.
+        let tools = harness(Vec::new());
+        assert!(
+            !tools.matches_offer("fetch", None),
+            "missing offer must fail closed"
+        );
+        assert!(
+            !tools.matches_offer(
+                "fetch",
+                Some(&McpToolOffer {
+                    revision: 0,
+                    catalog_digest: digest,
+                    session_epoch: 0,
+                })
+            ),
+            "legacy epoch must fail closed through matches_offer"
+        );
+        // Fresh epochs are never zero, so new offers can match.
+        assert_ne!(next_session_epoch(), 0);
+        assert_ne!(next_session_epoch(), 0);
     }
 
     #[test]

@@ -6,9 +6,10 @@ use engine::{StepContext, StepError};
 use llm::{ChatContentPart, ChatMessage, ChatRequest, LlmRuntime, ToolSpec};
 use model::StructuredOutputMode;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::agent_tools::agent_tool_schema;
-use crate::mcp_tools::McpAgentTools;
+use crate::mcp_tools::{McpAgentTools, McpToolOffer};
 use crate::prompting::{read_bytes_bounded, resolve_workspace_read};
 use crate::request_policy::{
     EffectiveRequestPolicy, MediaInput, MediaInputKind, effective_request_policy,
@@ -389,14 +390,58 @@ pub(crate) fn scan_llm_text(
     gateway.scan_text(node, text)
 }
 
-pub(crate) fn tool_spec(
-    ctx: &StepContext<'_>,
-    tool: &ToolDecl,
-    mcp: &McpAgentTools,
-) -> Result<ToolSpec, StepError> {
-    if matches!(tool, ToolDecl::Mcp { .. }) {
-        return mcp.tool_spec(tool.name());
+pub(crate) struct AgentToolSpecs<'a>(Vec<AgentToolSpec<'a>>);
+
+enum AgentToolSpec<'a> {
+    Mcp(&'a str),
+    Local(ToolSpec),
+}
+
+impl<'a> AgentToolSpecs<'a> {
+    pub(crate) fn new(
+        ctx: &StepContext<'_>,
+        tools: impl IntoIterator<Item = &'a ToolDecl>,
+    ) -> Result<Self, StepError> {
+        let specs = tools
+            .into_iter()
+            .map(|tool| {
+                if matches!(tool, ToolDecl::Mcp { .. }) {
+                    Ok(AgentToolSpec::Mcp(tool.name()))
+                } else {
+                    local_tool_spec(ctx, tool).map(AgentToolSpec::Local)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self(specs))
     }
+
+    /// Capture exactly the MCP revisions advertised to this provider. A nested
+    /// specialist can refresh the shared catalog without changing this view.
+    pub(crate) fn snapshot(
+        &self,
+        mcp: &McpAgentTools,
+    ) -> (Vec<ToolSpec>, BTreeMap<&'a str, McpToolOffer>) {
+        let mut revisions = BTreeMap::new();
+        let mut server_revisions = BTreeMap::new();
+        let specs = self
+            .0
+            .iter()
+            .filter_map(|spec| match spec {
+                AgentToolSpec::Local(tool) => Some(tool.clone()),
+                AgentToolSpec::Mcp(alias) => {
+                    mcp.tool_spec(alias, &mut server_revisions)
+                        .map(|(tool, revision)| {
+                            revisions.insert(*alias, revision);
+                            tool
+                        })
+                }
+            })
+            .collect();
+        (specs, revisions)
+    }
+}
+
+fn local_tool_spec(ctx: &StepContext<'_>, tool: &ToolDecl) -> Result<ToolSpec, StepError> {
     if matches!(tool, ToolDecl::Skill { .. }) {
         return crate::skill_tool::skill_tool_spec(ctx, tool);
     }

@@ -18,13 +18,14 @@ use std::time::Instant;
 use crate::agent_tools::{dynamic_form_fields, validate_agent_tool_args};
 use crate::guardrail::GuardrailDecl;
 use crate::mcp_forms::mcp_argument_summary;
-use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
+use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
 use crate::prompting::utf8_head;
 use crate::request::scan_llm_text;
 use crate::search::{execute_web_search, http_body_value, url_host_matches};
 use crate::specialist::{SpecialistAgentSpec, execute_specialist_agent};
 use crate::tool_events::{
-    execute_mcp_tool, record_tool_call_failure, tool_call_error, tool_call_event, tool_call_outcome,
+    execute_mcp_tool, mcp_call_has_dispatch_state, record_tool_call_failure, tool_call_error,
+    tool_call_event, tool_call_outcome,
 };
 
 #[derive(Clone, Copy)]
@@ -138,10 +139,11 @@ fn agent_output_file_key(
 }
 
 pub(crate) struct AgentToolInvocation<'a> {
-    pub(crate) mcp: &'a McpAgentTools,
+    pub(crate) mcp: &'a mut McpAgentTools,
     pub(crate) tools: &'a [ToolDecl],
     pub(crate) name: &'a str,
     pub(crate) call_id: &'a str,
+    pub(crate) offered_mcp: Option<&'a McpToolOffer>,
     pub(crate) call_number: usize,
     pub(crate) args: &'a Value,
     /// Skills already activated in this agent run, keyed by
@@ -1209,6 +1211,7 @@ pub(crate) async fn execute_agent_tool(
         tools,
         name,
         call_id,
+        offered_mcp,
         call_number,
         args,
         activated_skills,
@@ -1567,6 +1570,11 @@ pub(crate) async fn execute_agent_tool(
             side_effects,
             ..
         } => {
+            if !mcp.matches_offer(name, offered_mcp)
+                && !mcp_call_has_dispatch_state(ctx, node, call_id)
+            {
+                return Ok(AgentToolOutcome::McpToolUnavailable);
+            }
             if *side_effects
                 && let Some(confirm) = ctx.run.require_side_effect(
                     ctx.journal,
@@ -1584,7 +1592,7 @@ pub(crate) async fn execute_agent_tool(
             {
                 return Ok(AgentToolOutcome::NeedsConfirm(confirm));
             }
-            execute_mcp_tool(ctx, node, mcp, name, args.clone(), call_id).await
+            execute_mcp_tool(ctx, node, mcp, name, args.clone(), call_id, offered_mcp).await
         }
         ToolDecl::Skill { resources, .. } => crate::skill_tool::execute_skill_tool(
             ctx,
@@ -2994,7 +3002,7 @@ mod approval_e2e {
             vars: &mut vars,
             llm: None,
         };
-        let mcp = McpAgentTools::prepare(&ctx, node, runtime, tools)
+        let mut mcp = McpAgentTools::prepare(&ctx, node, runtime, tools)
             .await
             .expect("no MCP tools should prepare cleanly");
         let mut activated = BTreeSet::new();
@@ -3007,10 +3015,11 @@ mod approval_e2e {
                 guardrails: &[],
             },
             AgentToolInvocation {
-                mcp: &mcp,
+                mcp: &mut mcp,
                 tools,
                 name,
                 call_id,
+                offered_mcp: None,
                 call_number: 0,
                 args,
                 activated_skills: &mut activated,
@@ -3038,6 +3047,7 @@ mod approval_e2e {
                     name: name.to_string(),
                     args: args.clone(),
                 }),
+                pending_mcp_offer: None,
                 pending_confirm: Some(confirm.clone()),
                 pending_mcp_call: None,
                 used_calls: BTreeMap::new(),
@@ -3166,7 +3176,7 @@ mod approval_e2e {
                 vars: &mut vars,
                 llm: None,
             };
-            let mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
+            let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
                 .await
                 .expect("prepare should succeed");
             let mut activated = BTreeSet::new();
@@ -3179,10 +3189,11 @@ mod approval_e2e {
                     guardrails: &[],
                 },
                 AgentToolInvocation {
-                    mcp: &mcp,
+                    mcp: &mut mcp,
                     tools: &tools,
                     name: "write",
                     call_id: "call-1",
+                    offered_mcp: None,
                     call_number: 0,
                     args: &restored.args,
                     activated_skills: &mut activated,
@@ -3210,10 +3221,11 @@ mod approval_e2e {
                     guardrails: &[],
                 },
                 AgentToolInvocation {
-                    mcp: &mcp,
+                    mcp: &mut mcp,
                     tools: &tools,
                     name: "write",
                     call_id: "call-1",
+                    offered_mcp: None,
                     call_number: 0,
                     args: &restored.args,
                     activated_skills: &mut activated,
@@ -3387,7 +3399,7 @@ mod approval_e2e {
                 vars: &mut vars,
                 llm: None,
             };
-            let mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
+            let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
                 .await
                 .expect("prepare should succeed");
             let mut activated = BTreeSet::new();
@@ -3403,10 +3415,11 @@ mod approval_e2e {
                     guardrails: &[],
                 },
                 AgentToolInvocation {
-                    mcp: &mcp,
+                    mcp: &mut mcp,
                     tools: &tools,
                     name: "fetch",
                     call_id: "call-1",
+                    offered_mcp: None,
                     call_number: 0,
                     args: &restored.args,
                     activated_skills: &mut activated,
@@ -3435,10 +3448,11 @@ mod approval_e2e {
                         guardrails: &[],
                     },
                     AgentToolInvocation {
-                        mcp: &mcp,
+                        mcp: &mut mcp,
                         tools: &tools,
                         name: "fetch",
                         call_id: "call-1",
+                        offered_mcp: None,
                         call_number: 0,
                         args: &restored.args,
                         activated_skills: &mut activated,
@@ -3533,7 +3547,7 @@ mod approval_e2e {
             vars: &mut vars,
             llm: None,
         };
-        let mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
+        let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
             .await
             .expect("prepare should succeed");
         let mut activated = BTreeSet::new();
@@ -3547,10 +3561,11 @@ mod approval_e2e {
                 guardrails: &[],
             },
             AgentToolInvocation {
-                mcp: &mcp,
+                mcp: &mut mcp,
                 tools: &tools,
                 name: "write",
                 call_id: "call-1",
+                offered_mcp: None,
                 call_number: 0,
                 args: &tampered,
                 activated_skills: &mut activated,
@@ -3605,7 +3620,7 @@ mod approval_e2e {
             vars: &mut vars,
             llm: None,
         };
-        let mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
+        let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &tools)
             .await
             .expect("prepare should succeed");
         let mut activated = BTreeSet::new();
@@ -3637,10 +3652,11 @@ mod approval_e2e {
                     guardrails: &[],
                 },
                 AgentToolInvocation {
-                    mcp: &mcp,
+                    mcp: &mut mcp,
                     tools: &tools,
                     name: "patch",
                     call_id: "call-1",
+                    offered_mcp: None,
                     call_number: 0,
                     args: &args,
                     activated_skills: &mut activated,
@@ -3697,10 +3713,11 @@ mod approval_e2e {
                 guardrails: &[],
             },
             AgentToolInvocation {
-                mcp: &mcp,
+                mcp: &mut mcp,
                 tools: &tools,
                 name: "patch",
                 call_id: "call-1",
+                offered_mcp: None,
                 call_number: 0,
                 args: &too_many,
                 activated_skills: &mut activated,

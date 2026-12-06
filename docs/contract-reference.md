@@ -4635,7 +4635,7 @@ against the current file contents.
   is the model-facing tool description; when omitted, qcg supplies a generic
   description naming the server and remote tool. Remote `tools/list` titles
   and descriptions are not forwarded. The model-visible input schema is
-  discovered from the MCP server at run time.
+  discovered at run time and [refreshed on supported tool-list notifications](llm-provider-guide.md#agent-mcp-tool-catalogs).
 - `agent`: a bounded specialist with `instructions`, an allowlist of sibling
   `tools`, invocation bound `max_calls`, `max_iterations`, `max_tokens_total`, required
   `max_tool_calls_total`, optional `input_schema` and package-relative

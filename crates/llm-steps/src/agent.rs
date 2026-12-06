@@ -21,7 +21,7 @@ use crate::agent_tools::{validate_agent_delegations, validate_agent_tool};
 use crate::completion::{complete_llm, local_exhaustion};
 use crate::context::{enforce_agent_transcript_limit, record_llm_validation_failure};
 use crate::guardrail::{apply_guardrails, validate_guardrails};
-use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
+use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
 use crate::output::write_output_file;
 use crate::prompting::{
@@ -29,8 +29,8 @@ use crate::prompting::{
     validate_agent_stop,
 };
 use crate::request::{
-    MessageRequestOptions, build_request_with_messages, build_user_message, scan_llm_text,
-    tool_spec,
+    AgentToolSpecs, MessageRequestOptions, build_request_with_messages, build_user_message,
+    scan_llm_text,
 };
 use crate::request_policy::{llm_params, require_prompt};
 use crate::schemas::{
@@ -38,6 +38,7 @@ use crate::schemas::{
     request_policy_schema,
 };
 use crate::tool_events::{
+    MCP_TOOL_UNAVAILABLE, mcp_call_has_dispatch_state, record_mcp_tool_unavailable,
     record_tool_call_failure, record_tool_call_failures, tool_call_error, tool_call_event,
     tool_call_outcome, tool_reported_error,
 };
@@ -55,6 +56,9 @@ pub(crate) struct AgentCheckpoint {
     pub(crate) tool_calls_total: usize,
     pub(crate) tool_call_counts: BTreeMap<String, usize>,
     pub(crate) pending_side_effect: Option<ChatToolCall>,
+    /// Exact catalog offer for an MCP side effect that may not have been sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_mcp_offer: Option<McpToolOffer>,
     /// Confirmation awaiting user decision for the pending call. Stored so
     /// resume re-emits the same operation instead of regenerating a
     /// different target with the same approval (A06).
@@ -647,11 +651,7 @@ impl StepExecutor for LlmAgentStep {
                 }
             }
         }
-        let tool_specs = params
-            .tools
-            .iter()
-            .map(|tool| tool_spec(ctx, tool, &mcp_tools))
-            .collect::<Result<Vec<_>, _>>()?;
+        let tool_specs = AgentToolSpecs::new(ctx, &params.tools)?;
         let mut tokens_total = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.tokens_total)
@@ -817,6 +817,7 @@ impl StepExecutor for LlmAgentStep {
                         tool_calls_total: turn_start_tool_calls_total,
                         tool_call_counts: turn_start_tool_call_counts.clone(),
                         pending_side_effect: None,
+                        pending_mcp_offer: None,
                         pending_confirm: None,
                         pending_mcp_call: resumed_mcp.clone(),
                         used_calls: used_calls.clone(),
@@ -840,6 +841,7 @@ impl StepExecutor for LlmAgentStep {
                         tool_calls_total: turn_start_tool_calls_total,
                         tool_call_counts: turn_start_tool_call_counts.clone(),
                         pending_side_effect: None,
+                        pending_mcp_offer: None,
                         pending_confirm: None,
                         pending_mcp_call: resumed_user.clone(),
                         used_calls: used_calls.clone(),
@@ -848,6 +850,7 @@ impl StepExecutor for LlmAgentStep {
                     &params.tools,
                 )?;
             }
+            let mut offered_mcp = BTreeMap::new();
             let (text_parts, tool_calls, stop, next_provider_state) = if resumed_this_turn {
                 // Execute the exact approved operation without asking the
                 // model to regenerate it (A06).
@@ -890,6 +893,9 @@ impl StepExecutor for LlmAgentStep {
                     None,
                 )
             } else {
+                mcp_tools.refresh(node).await?;
+                let (tool_specs, revisions) = tool_specs.snapshot(&mcp_tools);
+                offered_mcp = revisions;
                 let request = build_request_with_messages(
                     ctx,
                     node,
@@ -995,6 +1001,7 @@ impl StepExecutor for LlmAgentStep {
                                 tool_calls_total,
                                 tool_call_counts: tool_call_counts.clone(),
                                 pending_side_effect: None,
+                                pending_mcp_offer: None,
                                 pending_confirm: None,
                                 pending_mcp_call: None,
                                 used_calls: used_calls.clone(),
@@ -1148,8 +1155,29 @@ impl StepExecutor for LlmAgentStep {
                     )?;
                     return Err(error);
                 }
-                if let Err(error) =
-                    validate_agent_tool_call_args(node, &mcp_tools, &params.tools, &call)
+                let resumed = resumed_this_turn || resumed_mcp_this_turn;
+                let offered_revision = if resumed_this_turn {
+                    checkpoint.as_ref().and_then(|stored| stored.pending_mcp_offer.as_ref())
+                } else {
+                    offered_mcp.get(call.name.as_str())
+                };
+                let is_mcp = params.tools.iter().any(|tool| {
+                    matches!(tool, ToolDecl::Mcp { name, .. } if name == &call.name)
+                });
+                let dispatched = is_mcp && mcp_call_has_dispatch_state(
+                    ctx, node, &call.id
+                );
+                if is_mcp && !dispatched && !mcp_tools.matches_offer(&call.name, offered_revision) {
+                    let message = record_mcp_tool_unavailable(ctx, node, &call, None, tool_started)?;
+                    if resumed {
+                        return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
+                    }
+                    messages.push(message);
+                    continue;
+                }
+                if !dispatched
+                    && let Err(error) =
+                        validate_agent_tool_call_args(node, &mcp_tools, &params.tools, &call)
                 {
                     if let Some(message) = recover_agent_tool_call_failure(
                         ctx,
@@ -1262,6 +1290,7 @@ impl StepExecutor for LlmAgentStep {
                             tool_calls_total,
                             tool_call_counts: tool_call_counts.clone(),
                             pending_side_effect: Some(call.clone()),
+                            pending_mcp_offer: offered_revision.cloned(),
                             pending_confirm: None,
                             pending_mcp_call: None,
                             used_calls: used_calls.clone(),
@@ -1290,10 +1319,11 @@ impl StepExecutor for LlmAgentStep {
                     node,
                     services,
                     AgentToolInvocation {
-                        mcp: &mcp_tools,
+                        mcp: &mut mcp_tools,
                         tools: &params.tools,
                         name: &call.name,
                         call_id: &call.id,
+                        offered_mcp: offered_revision,
                         call_number,
                         args: &call.args,
                         activated_skills: &mut activated_skills,
@@ -1323,6 +1353,14 @@ impl StepExecutor for LlmAgentStep {
                         operation_id,
                     } => (value, false, Some(operation_id)),
                     AgentToolOutcome::Error(value) => (value, true, None),
+                    AgentToolOutcome::McpToolUnavailable => {
+                        let message = record_mcp_tool_unavailable(ctx, node, &call, None, tool_started)?;
+                        if resumed {
+                            return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
+                        }
+                        messages.push(message);
+                        continue;
+                    }
                     AgentToolOutcome::Handoff(value) => {
                         if let Err(error) = apply_guardrails(
                             ctx,
@@ -1475,6 +1513,7 @@ impl StepExecutor for LlmAgentStep {
                                 tool_calls_total: turn_start_tool_calls_total,
                                 tool_call_counts: turn_start_tool_call_counts.clone(),
                                 pending_side_effect: None,
+                                pending_mcp_offer: None,
                                 pending_confirm: None,
                                 pending_mcp_call,
                                 used_calls: used_calls.clone(),
@@ -1521,6 +1560,7 @@ impl StepExecutor for LlmAgentStep {
                                 tool_calls_total: turn_start_tool_calls_total,
                                 tool_call_counts: turn_start_tool_call_counts.clone(),
                                 pending_side_effect: Some(call.clone()),
+                                pending_mcp_offer: offered_revision.cloned(),
                                 pending_confirm: Some(confirm.clone()),
                                 pending_mcp_call: None,
                                 used_calls: used_calls.clone(),
@@ -1671,6 +1711,7 @@ impl StepExecutor for LlmAgentStep {
                     tool_calls_total,
                     tool_call_counts: tool_call_counts.clone(),
                     pending_side_effect: None,
+                    pending_mcp_offer: None,
                     pending_confirm: None,
                     pending_mcp_call: None,
                     used_calls: used_calls.clone(),
@@ -1930,6 +1971,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: None,
             pending_mcp_call: Some(McpSuspendedCall {
                 name: "search".into(),
@@ -2007,6 +2049,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: Some(api::ConfirmSpec {
                 id: "confirm-1".into(),
                 title: "Confirm".into(),
@@ -2031,6 +2074,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: None,
             pending_mcp_call: Some(McpSuspendedCall {
                 name: "search".into(),
@@ -2179,6 +2223,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: None,
             pending_mcp_call: Some(McpSuspendedCall {
                 name: "ask".into(),
@@ -2639,6 +2684,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: None,
             pending_mcp_call: None,
             used_calls: BTreeMap::new(),
@@ -2749,6 +2795,7 @@ mod tests {
             tool_calls_total: 0,
             tool_call_counts: BTreeMap::new(),
             pending_side_effect: None,
+            pending_mcp_offer: None,
             pending_confirm: None,
             pending_mcp_call: None,
             used_calls: BTreeMap::new(),

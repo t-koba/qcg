@@ -10,7 +10,11 @@ pub(crate) fn client_builder(
     timeout_seconds: u64,
     deny_private_ips: bool,
 ) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_seconds));
+    egress_client_builder(deny_private_ips).timeout(Duration::from_secs(timeout_seconds))
+}
+
+pub(crate) fn egress_client_builder(deny_private_ips: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
     if deny_private_ips {
         // A proxy could resolve the destination itself, and a reused connection
         // would skip resolution on a new hop. Neither can enforce this policy.

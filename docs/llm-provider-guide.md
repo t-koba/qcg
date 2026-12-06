@@ -1526,25 +1526,48 @@ Exa also exposes `web_fetch_exa`; Parallel exposes `web_fetch`. Bind fetch only
 when a workflow genuinely needs full-page retrieval. Search and fetched
 content remain untrusted model inputs.
 
-The MCP server's `tools/list` response supplies the input schema at run start.
-qcg validates every model-generated argument against that schema and validates
-`structuredContent` against the server's `outputSchema` when one is returned.
-Internal JSON Schema references are supported; external references are
-rejected and never fetched.
-Remote descriptions and schema annotations are treated as untrusted metadata;
-the contract's description is the trusted model-facing description. The
-contract's `max_calls` is limited to 10 and defaults to 3; one agent's total
-tool calls default to 32 and are bounded by `max_tool_calls_total`.
-An MCP `isError` tool response is returned to the agent as a generic failed
-tool result so it can use another declared tool or continue without that
-result. Upstream error content is not exposed. Transport failures, timeouts,
-permission failures, and schema violations remain fatal.
+### Agent MCP tool catalogs
+
+Agent MCP aliases use schemas discovered through the server's bounded
+`tools/list` response. qcg validates arguments against `inputSchema` and
+`structuredContent` against `outputSchema` when one is returned. Internal JSON
+Schema references are supported; external references are never fetched. Remote
+descriptions and schema annotations are untrusted; the contract supplies the
+model-facing description.
+
+When the server advertises `tools.listChanged`, older negotiated protocol
+versions can send `notifications/tools/list_changed` directly. On MCP
+`2026-07-28`, qcg requests the tool-list filter on `subscriptions/listen` and
+uses it only if acknowledged. Servers without notification support keep their
+initial snapshot. Direct `mcp.call` steps do not subscribe.
+
+Notifications are coalesced per session. Before the next agent or specialist
+model turn, qcg re-lists only dirty sessions and replaces their aliases and
+validators together. Only contract-declared bindings can appear: an absent
+binding on a watched server is omitted until the tool appears, and a removed
+binding disappears. A call from an outdated offer receives a generic tool
+error without invoking the server. This protects against changes qcg has
+received, not unannounced changes or calls already dispatched. If another
+change races with discovery, or a refresh fails, the affected aliases are
+withheld until a subsequent notification-driven refresh succeeds. If an
+accepted subscription ends, qcg withholds that session's aliases for the rest
+of the session; it does not poll or reopen the stream. Subscription setup is
+bounded by the profile timeout; an acknowledged stream lives with the session.
+
+The contract's `max_calls` defaults to 3 and the agent's total tool calls
+default to 32 (`max_tool_calls_total`). MCP `isError` responses are returned as
+generic tool failures without upstream error content. Execution-time transport,
+timeout, permission and schema failures are separate from catalog changes.
 
 Set `side_effects = true` for a tool that can change external state. Such a
 call uses the contract's `[permissions].side_effects` policy: `none` denies it,
 `confirm` pauses at a HITL confirmation, `dry_run_first` records a dry-run
-boundary before approval, and `allowed` permits it. Use `false` only when the
-bound MCP operation is known to be read-only.
+boundary before approval, and `allowed` permits it. A pending approval does
+not authorize dispatch under a different catalog: qcg checks the saved offer
+again when resuming, including after reconnecting. Older pending approvals
+without a saved offer cannot start a call. A dispatched task or elicitation
+can still resume its original invocation. Use `false` only when the bound
+MCP operation is known to be read-only.
 
 ## Secrets
 

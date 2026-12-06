@@ -172,7 +172,7 @@ fn classify_call_error(error: McpError, stage: &'static str) -> Failure {
             ContractMismatch(stage)
         }
         McpError::RemoteError { .. } => ProviderError(stage),
-        McpError::TaskUnrecoverable => ContractMismatch(stage),
+        McpError::TaskUnrecoverable | McpError::ToolListChanged => ContractMismatch(stage),
         McpError::Authorization(_)
         | McpError::Transport(_)
         | McpError::TimedOut { .. }

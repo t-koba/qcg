@@ -2,23 +2,24 @@ use crate::bounded_http::BoundedHttpClient;
 use crate::bounded_stdio::CloseReceipt;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelTaskParams, CancelTaskRequest,
-    CancelledNotification, CancelledNotificationParam, ClientRequest, GetExtensions, GetMeta,
-    GetTaskParams, GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams,
-    ProtocolVersion, RequestId, ServerResult, TaskPayload, Tool, UpdateTaskParams,
-    UpdateTaskRequest,
+    CancelledNotification, CancelledNotificationParam, ClientRequest, ErrorCode, GetExtensions,
+    GetMeta, GetTaskParams, GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams,
+    ProtocolVersion, RequestId, ServerResult, SubscriptionFilter, TaskPayload, Tool,
+    UpdateTaskParams, UpdateTaskRequest,
 };
 use rmcp::service::{
-    ClientLifecycleMode, ClientServiceExt as _, Peer, PeerRequestOptions, RoleClient,
-    RunningService, ServiceError,
+    ClientLifecycleMode, ClientServiceExt as _, Peer, PeerRequestOptions, RequestHandle,
+    RoleClient, RunningService, ServiceError,
 };
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use super::error::{
@@ -26,7 +27,7 @@ use super::error::{
     bound_task_poll_interval,
 };
 use super::profile::{CredentialGuard, McpProfile};
-use super::runtime::{ActiveSessionReservation, McpClient};
+use super::runtime::{ActiveSessionReservation, McpClient, signal_tool_list_changed};
 use super::transport::McpLifecycle;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
@@ -106,6 +107,7 @@ pub struct McpSession {
     pub(crate) credential_guard: CredentialGuard,
     pub(super) active_session: Option<ActiveSessionReservation>,
     poll_cancels: Mutex<Vec<JoinHandle<()>>>,
+    tool_list_listener: Option<JoinHandle<()>>,
     owned_close_receipt: Option<CloseReceipt>,
     task_origin: TaskSessionOrigin,
     #[cfg(feature = "test-probe")]
@@ -115,7 +117,7 @@ pub struct McpSession {
 enum ToolCallMode {
     DriveTask,
     Resumable,
-    Attempt,
+    Attempt(Option<u64>),
 }
 
 // A scheduler may drop the poll without ever polling its cancellation arm.
@@ -198,6 +200,7 @@ impl McpSession {
             credential_guard,
             active_session: None,
             poll_cancels: Mutex::default(),
+            tool_list_listener: None,
             owned_close_receipt: None,
             task_origin,
             #[cfg(feature = "test-probe")]
@@ -271,6 +274,72 @@ impl McpSession {
             return None;
         }
         self.profile.task_recipient_scope(&self.credential_guard)
+    }
+
+    /// Opt in to tool-list changes before the first agent discovery. Legacy
+    /// notifications use the handler; modern notifications require an acknowledged
+    /// listen filter. A server without support keeps a static list.
+    pub async fn watch_tool_list(&mut self) -> Result<bool, McpError> {
+        let client = self.client.as_ref().expect("active MCP client");
+        if client.service().tool_list_changes.get().is_some() {
+            return Ok(true);
+        }
+        let Some(info) = client.peer().peer_info() else {
+            return Ok(false);
+        };
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+        if filter.supported_by(&info.capabilities).tools_list_changed != Some(true) {
+            return Ok(false);
+        }
+        let changes = watch::Sender::new(Some(0u64));
+        if info.protocol_version >= ProtocolVersion::V_2026_07_28 {
+            let seconds = self.profile.spec.timeout_seconds;
+            let deadline = deadline_after(tokio::time::Instant::now(), seconds);
+            let mut subscription = tokio::select! {
+                biased;
+                _ = self.cancellation.cancelled() => return Err(McpError::Canceled),
+                _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
+                result = client.peer().listen(filter) => match result {
+                    Ok(subscription) => subscription,
+                    Err(ServiceError::McpError(error)) if error.code == ErrorCode::METHOD_NOT_FOUND => return Ok(false),
+                    Err(_) => return Err(McpError::ProtocolIncompatible { stage: "subscriptions/listen" }),
+                },
+            };
+            if subscription.acknowledged().tools_list_changed != Some(true) {
+                return Ok(false);
+            }
+            let changes = changes.clone();
+            let cancellation = self.cancellation.clone();
+            self.tool_list_listener = Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => break,
+                        result = subscription.next() => match result {
+                            // The SDK accepts only the requested notification category here.
+                            Ok(Some(_)) => signal_tool_list_changed(&changes),
+                            _ => break,
+                        },
+                    }
+                }
+                // Losing the stream is not evidence that the last list is current.
+                changes.send_replace(None);
+            }));
+        }
+        let _ = client.service().tool_list_changes.set(changes);
+        Ok(true)
+    }
+
+    /// Coalesced revision of the session's list, or `None` if its watch ended.
+    /// Sessions without notification support keep revision zero.
+    pub fn tool_list_revision(&self) -> Option<u64> {
+        self.client
+            .as_ref()
+            .expect("active MCP client")
+            .service()
+            .tool_list_changes
+            .get()
+            .map_or(Some(0), |changes| *changes.borrow())
     }
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
@@ -400,6 +469,40 @@ impl McpSession {
         cancellation: &'a CancellationToken,
         is_terminal: impl FnOnce() -> bool + Send + 'a,
     ) -> impl Future<Output = Result<McpCallOutcome, McpError>> + Send + 'a {
+        self.call_in_attempt(name, arguments, input, cancellation, is_terminal, None)
+    }
+
+    /// Like `call_tool_in_attempt`, but reject a new tools/call if the agent's
+    /// catalog revision changed before dispatch. Polling a started task is not
+    /// a new tools/call and retains its existing session binding.
+    pub fn call_agent_tool_in_attempt<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input: McpCallInput<'a>,
+        cancellation: &'a CancellationToken,
+        is_terminal: impl FnOnce() -> bool + Send + 'a,
+        tool_list_revision: u64,
+    ) -> impl Future<Output = Result<McpCallOutcome, McpError>> + Send + 'a {
+        self.call_in_attempt(
+            name,
+            arguments,
+            input,
+            cancellation,
+            is_terminal,
+            Some(tool_list_revision),
+        )
+    }
+
+    fn call_in_attempt<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input: McpCallInput<'a>,
+        cancellation: &'a CancellationToken,
+        is_terminal: impl FnOnce() -> bool + Send + 'a,
+        tool_list_revision: Option<u64>,
+    ) -> impl Future<Output = Result<McpCallOutcome, McpError>> + Send + 'a {
         let mut poll = TerminalTaskPoll {
             session: self,
             handle: input.task,
@@ -407,7 +510,12 @@ impl McpSession {
         };
         async move {
             let result = self
-                .call_tool_inner(name, arguments, input, ToolCallMode::Attempt)
+                .call_tool_inner(
+                    name,
+                    arguments,
+                    input,
+                    ToolCallMode::Attempt(tool_list_revision),
+                )
                 .await;
             // A connect-time token can be canceled inside the call before
             // the caller's outer select observes the same stop. A profile
@@ -475,7 +583,7 @@ impl McpSession {
                 handle,
                 input,
                 deadline,
-                !matches!(mode, ToolCallMode::Attempt),
+                !matches!(mode, ToolCallMode::Attempt(_)),
                 || {},
             )
             .await?
@@ -488,12 +596,17 @@ impl McpSession {
             let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
             params.input_responses = input.input_responses;
             params.request_state = input.request_state;
+            let revision = match mode {
+                ToolCallMode::Attempt(revision) => revision,
+                _ => None,
+            };
             match self
                 .start_tool_call(
                     params,
                     &sensitive_values,
                     input.traceparent.as_deref(),
                     deadline,
+                    revision,
                 )
                 .await?
             {
@@ -599,6 +712,7 @@ impl McpSession {
         sensitive_values: &[String],
         traceparent: Option<&str>,
         deadline: Option<tokio::time::Instant>,
+        revision: Option<u64>,
     ) -> Result<ToolCallResult, McpError> {
         let client = self.client.as_ref().expect("active MCP client");
         let (request, generation) = self.track_tool_call(params);
@@ -612,9 +726,21 @@ impl McpSession {
                 self.cancel_transport();
                 return Err(McpError::TimedOut { seconds: self.profile.spec.timeout_seconds });
             }
-            result = send_private_request(client.peer(), request.into(), None, traceparent) => {
-                result.map_err(|error| guarded_service_error(error, "tools/call", sensitive_values))?
-            }
+            result = async {
+                let peer = client.peer();
+                let map_error = |error| guarded_service_error(error, "tools/call", sensitive_values);
+                let mut queue = std::pin::pin!(queue_private_request(peer, request.into(), None, traceparent));
+                let handle = poll_fn(|cx| {
+                    // Check the offered revision until the SDK accepts
+                    // the request. Backpressure can suspend the enqueue;
+                    // once queued, the call is already dispatched.
+                    if revision.is_some_and(|revision| self.tool_list_revision() != Some(revision)) {
+                        return Poll::Ready(Err(McpError::ToolListChanged));
+                    }
+                    queue.as_mut().poll(cx).map(|result| result.map_err(map_error))
+                }).await?;
+                await_private_response(peer, handle).await.map_err(map_error)
+            } => result?,
         };
         match initial {
             ServerResult::CallToolResult(result) => Ok(ToolCallResult::Complete(result)),
@@ -916,6 +1042,12 @@ impl McpSession {
     }
 
     pub async fn close(mut self) -> Result<(), McpError> {
+        if let Some(listener) = &mut self.tool_list_listener {
+            listener.abort();
+            // Dropping the SDK subscription unregisters it and requests cancellation.
+            let _ = listener.await;
+        }
+        self.tool_list_listener = None;
         finish_poll_cancels(self.poll_cancels.get_mut().unwrap()).await;
         let sensitive_values = self.sensitive_values_for_close().await?;
         let result = self
@@ -960,19 +1092,33 @@ impl ToolCallGeneration {
 
 async fn send_private_request(
     peer: &Peer<RoleClient>,
-    mut request: ClientRequest,
+    request: ClientRequest,
     pin: Option<&TaskSessionPin>,
     traceparent: Option<&str>,
 ) -> Result<ServerResult, ServiceError> {
+    let handle = queue_private_request(peer, request, pin, traceparent).await?;
+    await_private_response(peer, handle).await
+}
+
+fn queue_private_request<'a>(
+    peer: &'a Peer<RoleClient>,
+    mut request: ClientRequest,
+    pin: Option<&TaskSessionPin>,
+    traceparent: Option<&str>,
+) -> impl Future<Output = Result<RequestHandle<RoleClient>, ServiceError>> + use<'a> {
     if let Some(traceparent) = traceparent {
         request.get_meta_mut().set_traceparent(traceparent);
     }
     if let Some(pin) = pin {
         request.extensions_mut().insert(pin.clone());
     }
-    let handle = peer
-        .send_cancellable_request(request, PeerRequestOptions::no_options())
-        .await?;
+    peer.send_cancellable_request(request, PeerRequestOptions::no_options())
+}
+
+async fn await_private_response(
+    peer: &Peer<RoleClient>,
+    handle: RequestHandle<RoleClient>,
+) -> Result<ServerResult, ServiceError> {
     let mut guard = CancelAbandonedRequest(peer, Some(handle.id.clone()));
     let result = handle.await_response().await;
     guard.1 = None;
@@ -1126,6 +1272,9 @@ async fn bounded_credential_values(
 
 impl Drop for McpSession {
     fn drop(&mut self) {
+        if let Some(listener) = &self.tool_list_listener {
+            listener.abort();
+        }
         self.cancellation.cancel();
         let mut cancels = std::mem::take(self.poll_cancels.get_mut().unwrap());
         if !cancels.is_empty()
@@ -1410,6 +1559,91 @@ mod tests {
         session.credential_guard = CredentialGuard::None;
         session.close().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tool_list_legacy_notification_rejects_stale_call_before_transport() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (send_change, change) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut lines = BufReader::new(reader).lines();
+            let initialize: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(initialize["method"], "initialize");
+            let reply = json!({"jsonrpc":"2.0", "id": initialize["id"], "result": {
+                "protocolVersion": ProtocolVersion::V_2025_11_25.as_str(),
+                "capabilities": {"tools": {"listChanged": true}},
+                "serverInfo": {"name":"changing-catalog", "version":"1"}
+            }});
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            let initialized: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(initialized["method"], "notifications/initialized");
+            change.await.unwrap();
+            writer
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n",
+                )
+                .await
+                .unwrap();
+            // No subscriptions/listen or stale tools/call is sent on this transport.
+            assert!(lines.next_line().await.unwrap().is_none());
+        });
+        let mut session = McpSession::serve(
+            stdio_task_profile(),
+            client,
+            CancellationToken::new(),
+            CredentialGuard::None,
+            TaskSessionOrigin::default(),
+        )
+        .await
+        .unwrap();
+        assert!(session.watch_tool_list().await.unwrap());
+        let revision = session.tool_list_revision().unwrap();
+        let mut changes = session
+            .client
+            .as_ref()
+            .unwrap()
+            .service()
+            .tool_list_changes
+            .get()
+            .unwrap()
+            .subscribe();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        session.credential_guard = CredentialGuard::DelayForTest {
+            delay: Duration::from_millis(100),
+            lookups: lookups.clone(),
+        };
+        {
+            let mut call = std::pin::pin!(session.call_agent_tool_in_attempt(
+                "removed",
+                json!({}),
+                McpCallInput::default(),
+                &session.cancellation,
+                || false,
+                revision,
+            ));
+            // Suspend after entering dispatch, before its credential lookup
+            // finishes. Don't poll the call again until the notification is
+            // observed, so this ordering doesn't depend on wall-clock timing.
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(lookups.load(Ordering::Relaxed), 1);
+            send_change.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), changes.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(session.tool_list_revision(), Some(revision));
+            assert!(matches!(call.await, Err(McpError::ToolListChanged)));
+        }
+        session.close().await.unwrap();
+        server.await.unwrap();
     }
 
     fn stdio_task_profile() -> McpProfile {
@@ -2051,6 +2285,7 @@ mod tests {
             credential_guard: CredentialGuard::None,
             active_session: None,
             poll_cancels: Mutex::default(),
+            tool_list_listener: None,
             owned_close_receipt: None,
             task_origin: TaskSessionOrigin::default(),
             #[cfg(feature = "test-probe")]

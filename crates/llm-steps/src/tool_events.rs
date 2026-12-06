@@ -1,7 +1,7 @@
 use api::{ToolCallError, ToolCallErrorCode, ToolCallEventData, ToolCallPhase, ToolCallStatus};
 use contract::NodeDef;
 use engine::{ResultExt, StepContext, StepError, tool_call_sources};
-use llm::ChatToolCall;
+use llm::{ChatMessage, ChatToolCall};
 use mcp::McpCallOutcome;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::mcp_forms::mcp_elicitation;
-use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
+use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpDispatch, McpToolOffer};
 use crate::prompting::utf8_head;
 use engine::{McpElicitation, McpResumeInput, McpTaskBinding, PendingMcpTask};
 
@@ -269,6 +269,51 @@ pub(crate) fn redacted_tool_call_args(args: &Value) -> Value {
     redacted
 }
 
+pub(crate) const MCP_TOOL_UNAVAILABLE: &str =
+    "MCP tool is no longer available with the offered schema";
+
+pub(crate) fn record_mcp_tool_unavailable(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    call: &ChatToolCall,
+    agent: Option<&str>,
+    started: Instant,
+) -> Result<ChatMessage, StepError> {
+    record_tool_call_failure(
+        ctx,
+        node,
+        call,
+        agent,
+        ToolCallPhase::InputValidation,
+        started,
+        ToolCallError {
+            code: ToolCallErrorCode::ExecutionFailed,
+            message: MCP_TOOL_UNAVAILABLE.into(),
+        },
+    )?;
+    let result = json!({"isError": true, "error": {"code": "tool_unavailable", "message": MCP_TOOL_UNAVAILABLE}}).to_string();
+    crate::request::scan_llm_text(ctx, node, &result)?;
+    Ok(ChatMessage::tool_result(call.id.clone(), result))
+}
+
+// This only exempts the early offer and schema checks. Execution still
+// verifies the task/elicitation binding or settles the durable operation.
+pub(crate) fn mcp_call_has_dispatch_state(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    call_id: &str,
+) -> bool {
+    let id = engine::operation_id_for(&ctx.run.run_id, &node.id, call_id);
+    matches!(
+        ctx.journal.operation_status(&id),
+        Some(
+            engine::OperationStatus::Started
+                | engine::OperationStatus::Succeeded
+                | engine::OperationStatus::FailedNoReplay
+        )
+    )
+}
+
 pub(crate) async fn execute_mcp_tool(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -276,6 +321,7 @@ pub(crate) async fn execute_mcp_tool(
     alias: &str,
     args: Value,
     call_id: &str,
+    offered_mcp: Option<&McpToolOffer>,
 ) -> Result<AgentToolOutcome, StepError> {
     let server = mcp
         .server_for(alias)
@@ -306,41 +352,68 @@ pub(crate) async fn execute_mcp_tool(
             "MCP call `{alias}` holds redacted arguments after a restart; refusing to execute placeholders remotely"
         ),
     };
-    let (task, task_input_requests, args) =
-        match ctx
-            .run
-            .load_pending_mcp_task(ctx.journal, node, &binding, &args)
-        {
-            Ok(Some(task)) => (Some(task.handle), task.input_requests, task.arguments),
-            Ok(None) => (None, None, args),
-            Err(_) if status.is_none() && engine::contains_redaction_marker(&args.to_string()) => {
-                return Err(placeholders());
-            }
-            Err(error) => return Err(error),
-        };
+    let (task, task_input_requests, preserved_output_schema, args) = match ctx
+        .run
+        .load_pending_mcp_task(ctx.journal, node, &binding, &args)
+    {
+        Ok(Some(task)) => (
+            Some(task.handle),
+            task.input_requests,
+            task.output_schema,
+            task.arguments,
+        ),
+        Ok(None) => (None, None, None, args),
+        Err(_) if status.is_none() && engine::contains_redaction_marker(&args.to_string()) => {
+            return Err(placeholders());
+        }
+        Err(error) => return Err(error),
+    };
     let pending_key = pending_key_for_agent_mcp(&node.id, server, alias, call_id, &args)?;
     let pending = state.mcp_pending.get(&pending_key);
     engine::check_mcp_task_pending(&node.id, pending, task.is_some())?;
-    if task.is_none() && pending.is_none() {
-        engine::refuse_mcp_without_continuation(&node.id, status, task_capable)?;
+    if pending.is_some() && status != Some(engine::OperationStatus::Started) {
+        return Err(StepError::failed(
+            &node.id,
+            "MCP continuation has no in-flight operation",
+        ));
     }
-    // Recheck the current destination policy before sending even an update.
-    mcp.authorize_destinations(ctx, node, alias, &args).await?;
-    let mut resume = match resume_agent_mcp_continuation(ctx, node, server, alias, &args, call_id)?
+    if pending
+        .and_then(|entry| entry.get("tool"))
+        .is_some_and(|tool| tool.as_str() != Some(remote_name))
     {
-        ContinuationDecision::Fresh if task.is_some() && pending.is_some() => {
-            return Err(StepError::failed(
-                &node.id,
-                "MCP task still requires an answer to its pending question",
-            ));
-        }
-        ContinuationDecision::Fresh => McpResumeInput::default(),
-        ContinuationDecision::Resume(input) => input,
-    };
+        return Err(StepError::failed(
+            &node.id,
+            "MCP continuation no longer matches its remote tool",
+        ));
+    }
+    if task.is_none() && pending.is_none() {
+        // An in-flight call without a receiver-issued continuation cannot
+        // be repeated, including when the server does not advertise Tasks.
+        engine::refuse_mcp_without_continuation(&node.id, status, true)?;
+    }
+    let is_continuation = task.is_some();
+    let settled = matches!(
+        status,
+        Some(engine::OperationStatus::Succeeded | engine::OperationStatus::FailedNoReplay)
+    );
+    if !is_continuation && pending.is_none() && !settled && !mcp.matches_offer(alias, offered_mcp) {
+        return Ok(AgentToolOutcome::McpToolUnavailable);
+    }
+    // Reapply the current destination policy even for continuations.
+    mcp.authorize_destinations(ctx, node, alias, &args).await?;
+    let (mut resume, fresh) =
+        match resume_agent_mcp_continuation(ctx, node, server, alias, &args, call_id)? {
+            ContinuationDecision::Fresh if pending.is_some() => {
+                return Err(StepError::failed(
+                    &node.id,
+                    "MCP call still requires an answer to its pending question",
+                ));
+            }
+            ContinuationDecision::Fresh => (McpResumeInput::default(), task.is_none()),
+            ContinuationDecision::Resume(input) => (input, false),
+        };
     resume.task = task;
     resume.task_input_requests = task_input_requests;
-    let fresh =
-        resume.task.is_none() && resume.request_state.is_none() && resume.input_responses.is_none();
     if engine::contains_redaction_marker(&args.to_string())
         && !(fresh && status == Some(engine::OperationStatus::Succeeded))
     {
@@ -377,6 +450,16 @@ pub(crate) async fn execute_mcp_tool(
         }
     };
     let fail_task = || fail_task_with_reason(engine::MCP_TASK_CONTINUATION_FAILED);
+    let mut dispatch = if fresh {
+        // The early check proved a fresh offer was present. A settled call
+        // must have returned from the guard without a dispatch permit.
+        let offer = offered_mcp
+            .filter(|_| !settled)
+            .ok_or_else(|| StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE))?;
+        McpDispatch::Offered(offer)
+    } else {
+        McpDispatch::Continuation
+    };
     let mut rounds = 0;
     while rounds < 10 {
         let call_result = mcp
@@ -387,10 +470,26 @@ pub(crate) async fn execute_mcp_tool(
                 &mut resume,
                 api::traceparent_for_scope(&ctx.run.run_id, &format!("step:{}", node.id)),
                 ctx.run,
+                preserved_output_schema.as_ref(),
+                dispatch,
             )
             .await;
         let outcome = match call_result {
-            Ok(outcome) => outcome,
+            Ok(Some(outcome)) => outcome,
+            Ok(None) if fresh && rounds == 0 => {
+                // This invocation obtained a guard, but the stale list was
+                // detected before a tools/call could be sent.
+                ctx.run.finish_external_operation_with(
+                    ctx.journal,
+                    node,
+                    &operation_id,
+                    engine::OperationOutcome::CleanError,
+                )?;
+                return Ok(AgentToolOutcome::McpToolUnavailable);
+            }
+            // An already suspended invocation remains pending; do not turn
+            // a refused continuation into a new model-generated operation.
+            Ok(None) => return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE)),
             Err(error) => {
                 if matches!(error, StepError::Cancelled) {
                     return Err(error);
@@ -421,6 +520,7 @@ pub(crate) async fn execute_mcp_tool(
                 return Err(error);
             }
         };
+        dispatch = McpDispatch::Continuation;
         match outcome {
             McpCallOutcome::Complete(value) => {
                 consume()?;
@@ -430,6 +530,16 @@ pub(crate) async fn execute_mcp_tool(
                 });
             }
             McpCallOutcome::TaskStarted(handle) => {
+                // For a durable task the sidecar schema (including explicit
+                // `None`) is authoritative: a fresh task stores the active
+                // catalog schema, while a continuation preserves the loaded
+                // value so a newer catalog schema never applies to a task
+                // that started without one.
+                let output_schema = if is_continuation {
+                    preserved_output_schema.clone()
+                } else {
+                    mcp.output_schema_for(alias)
+                };
                 match ctx.run.store_pending_mcp_task(
                     ctx.journal,
                     node,
@@ -437,7 +547,7 @@ pub(crate) async fn execute_mcp_tool(
                     PendingMcpTask {
                         handle: handle.clone(),
                         arguments: args.clone(),
-                        output_schema: None,
+                        output_schema,
                         input_requests: None,
                     },
                 ) {
@@ -554,6 +664,7 @@ pub(crate) async fn execute_mcp_tool(
                                 "pending_key": pending_key,
                                 "server": server,
                                 "alias": alias,
+                                "tool": remote_name,
                                 "call_id": call_id,
                                 "arguments": journal_args,
                                 "destinations": journal_destinations,

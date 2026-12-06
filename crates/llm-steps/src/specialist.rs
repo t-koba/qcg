@@ -18,12 +18,13 @@ use crate::guardrail::apply_guardrails;
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
 use crate::prompting::{append_agent_validation_retry, parse_agent_final, validate_agent_stop};
 use crate::request::{
-    MessageRequestOptions, build_request_with_messages, scan_llm_text, tool_spec,
+    AgentToolSpecs, MessageRequestOptions, build_request_with_messages, scan_llm_text,
 };
 use crate::routes::invocation_routes;
 use crate::tool_events::{
-    record_tool_call_failure, record_tool_call_failures, tool_call_error, tool_call_event,
-    tool_call_outcome, tool_reported_error,
+    mcp_call_has_dispatch_state, record_mcp_tool_unavailable, record_tool_call_failure,
+    record_tool_call_failures, tool_call_error, tool_call_event, tool_call_outcome,
+    tool_reported_error,
 };
 
 pub(crate) struct SpecialistAgentSpec<'a> {
@@ -46,7 +47,7 @@ pub(crate) async fn execute_specialist_agent(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
     services: AgentToolServices<'_>,
-    mcp: &McpAgentTools,
+    mcp: &mut McpAgentTools,
     all_tools: &[ToolDecl],
     writes: &mut AgentWrites,
     spec: SpecialistAgentSpec<'_>,
@@ -92,10 +93,7 @@ pub(crate) async fn execute_specialist_agent(
     let output_schema = output_schema_path
         .map(|path| load_agent_output_schema(&ctx.run.contract, &node.id, agent_name, path))
         .transpose()?;
-    let tool_specs = delegated_tools
-        .iter()
-        .map(|tool| tool_spec(ctx, tool, mcp))
-        .collect::<Result<Vec<_>, _>>()?;
+    let tool_specs = AgentToolSpecs::new(ctx, delegated_tools.iter().copied())?;
     let task = serde_json::to_string(args)?;
     let mut messages = vec![ChatMessage::text(
         "user",
@@ -131,6 +129,8 @@ pub(crate) async fn execute_specialist_agent(
         .step_err(&node.id)?;
     for turn in 0..max_iterations {
         enforce_agent_transcript_limit(ctx, node, &mut messages, Some(specialist_request))?;
+        mcp.refresh(node).await?;
+        let (tool_specs, offered_mcp) = tool_specs.snapshot(mcp);
         let request = build_request_with_messages(
             ctx,
             node,
@@ -309,18 +309,6 @@ pub(crate) async fn execute_specialist_agent(
                 )?;
                 return Err(error);
             }
-            if let Err(error) = validate_agent_tool_call_args(node, mcp, all_tools, &call) {
-                record_tool_call_failure(
-                    ctx,
-                    node,
-                    &call,
-                    Some(agent_name),
-                    ToolCallPhase::InputValidation,
-                    tool_started,
-                    tool_call_error(ToolCallErrorCode::InvalidArguments, &error),
-                )?;
-                return Err(error);
-            }
             if let Err(error) = charge_agent_tool_call(
                 &node.id,
                 &format!("specialist `{agent_name}`"),
@@ -338,6 +326,35 @@ pub(crate) async fn execute_specialist_agent(
                     ToolCallPhase::InputValidation,
                     tool_started,
                     tool_call_error(ToolCallErrorCode::BudgetExceeded, &error),
+                )?;
+                return Err(error);
+            }
+            let offered_revision = offered_mcp.get(call.name.as_str());
+            let is_mcp = delegated_tools
+                .iter()
+                .any(|tool| matches!(tool, ToolDecl::Mcp { name, .. } if name == &call.name));
+            let dispatched = is_mcp && mcp_call_has_dispatch_state(ctx, node, &call.id);
+            if is_mcp && !dispatched && !mcp.matches_offer(&call.name, offered_revision) {
+                messages.push(record_mcp_tool_unavailable(
+                    ctx,
+                    node,
+                    &call,
+                    Some(agent_name),
+                    tool_started,
+                )?);
+                continue;
+            }
+            if !dispatched
+                && let Err(error) = validate_agent_tool_call_args(node, mcp, all_tools, &call)
+            {
+                record_tool_call_failure(
+                    ctx,
+                    node,
+                    &call,
+                    Some(agent_name),
+                    ToolCallPhase::InputValidation,
+                    tool_started,
+                    tool_call_error(ToolCallErrorCode::InvalidArguments, &error),
                 )?;
                 return Err(error);
             }
@@ -408,6 +425,7 @@ pub(crate) async fn execute_specialist_agent(
                     tools: all_tools,
                     name: &call.name,
                     call_id: &call.id,
+                    offered_mcp: offered_revision,
                     call_number: tool_call_counts[&call.name],
                     args: &call.args,
                     activated_skills: &mut activated_skills,
@@ -437,6 +455,16 @@ pub(crate) async fn execute_specialist_agent(
                     operation_id,
                 } => (value, Some(operation_id)),
                 AgentToolOutcome::Error(value) => (value, None),
+                AgentToolOutcome::McpToolUnavailable => {
+                    messages.push(record_mcp_tool_unavailable(
+                        ctx,
+                        node,
+                        &call,
+                        Some(agent_name),
+                        tool_started,
+                    )?);
+                    continue;
+                }
                 AgentToolOutcome::Handoff(_) => {
                     let error = StepError::failed(
                         &node.id,

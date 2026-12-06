@@ -21,6 +21,8 @@ pub enum McpError {
     ProtocolIncompatible { stage: &'static str },
     #[error("MCP tool `{tool}` returned an error")]
     ToolFailed { tool: String, result: Value },
+    #[error("MCP tool list changed before dispatch")]
+    ToolListChanged,
     #[error("MCP task failed")]
     TaskFailed,
     #[error(

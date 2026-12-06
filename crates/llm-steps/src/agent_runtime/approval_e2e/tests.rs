@@ -14,6 +14,7 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use rmcp::{ErrorData, ServerHandler};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -44,6 +45,7 @@ struct CountingTool {
     task_cancelled: Arc<Notify>,
     task_sidecars: Option<camino::Utf8PathBuf>,
     result_override: Option<&'static str>,
+    catalog_changed: Arc<AtomicBool>,
 }
 
 impl ServerHandler for CountingTool {
@@ -66,7 +68,8 @@ impl ServerHandler for CountingTool {
             "properties": {
                 "url":{"type":"string"},
                 "urls":{"type":"array", "items":{"type":"string"}},
-                "query":{"type":"string"}
+                "query":{"type":"string"},
+                "no_state":{"type": if self.catalog_changed.load(Ordering::Relaxed) { "string" } else { "boolean" }}
             }
         })
         .as_object()
@@ -349,6 +352,7 @@ impl ServerHandler for CountingTool {
 }
 
 struct MockMcp {
+    catalog_changed: Arc<AtomicBool>,
     task_events: Arc<Mutex<Vec<&'static str>>>,
     task_polled: Arc<Notify>,
     task_cancelled: Arc<Notify>,
@@ -391,7 +395,9 @@ impl MockMcp {
         let task_events = Arc::new(Mutex::new(vec![]));
         let task_polled = Arc::new(Notify::new());
         let task_cancelled = Arc::new(Notify::new());
+        let catalog_changed = Arc::new(AtomicBool::new(false));
         let tool = CountingTool {
+            catalog_changed: catalog_changed.clone(),
             hits: hits.clone(),
             expected_echo,
             task_events: task_events.clone(),
@@ -422,6 +428,7 @@ impl MockMcp {
         let mut runtime = test_runtime();
         runtime.mcp = mcp::McpRuntime::from_specs(vec![spec]).unwrap();
         Self {
+            catalog_changed,
             hits,
             task_events,
             task_polled,
@@ -563,10 +570,30 @@ fn checkpoint(call: llm::ChatToolCall) -> AgentCheckpoint {
         tool_calls_total: 0,
         tool_call_counts: BTreeMap::new(),
         pending_side_effect: Some(call),
+        pending_mcp_offer: None,
         pending_confirm: None,
         pending_mcp_call: None,
         used_calls: BTreeMap::new(),
         removed_files: BTreeSet::new(),
+    }
+}
+
+async fn offered_checkpoint(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    runtime: &llm::LlmRuntime,
+    call: llm::ChatToolCall,
+) -> AgentCheckpoint {
+    let mut mcp = McpAgentTools::prepare(ctx, node, runtime, &tools())
+        .await
+        .unwrap();
+    let offer = mcp
+        .tool_offer(&call.name)
+        .expect("mock must offer the alias");
+    mcp.close_and_settle(ctx, node).await.unwrap();
+    AgentCheckpoint {
+        pending_mcp_offer: Some(offer),
+        ..checkpoint(call)
     }
 }
 
@@ -715,6 +742,626 @@ async fn agent_degrade_omits_unavailable_server_tools_from_the_model_request() {
 }
 
 #[tokio::test]
+async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
+    use crate::request::AgentToolSpecs;
+    use rmcp::{
+        model::SubscriptionFilter,
+        service::{SubscriptionContext, SubscriptionSink},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct ChangingCatalog {
+        lists: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+        subscription: Arc<Mutex<Option<SubscriptionSink>>>,
+        stopped: Arc<Notify>,
+    }
+    impl ServerHandler for ChangingCatalog {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(
+                ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_tool_list_changed()
+                    .build(),
+            )
+        }
+        fn accepted_subscription_filter(
+            &self,
+            requested: &SubscriptionFilter,
+        ) -> Option<SubscriptionFilter> {
+            assert_eq!(
+                *requested,
+                SubscriptionFilter::builder().tools_list_changed().build()
+            );
+            Some(requested.clone())
+        }
+        async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+            *self.subscription.lock().unwrap() = Some(context.sink().clone());
+            context.cancelled().await;
+            self.stopped.notify_one();
+            Ok(())
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let first = self.lists.fetch_add(1, Ordering::Relaxed) == 0;
+            let input = |kind| {
+                json!({"type":"object", "required":["query"],
+                "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
+            };
+            let tool = |name, kind| {
+                Tool::new(
+                    name,
+                    "untrusted description",
+                    input(kind).as_object().unwrap().clone(),
+                )
+            };
+            let output = |kind| {
+                Arc::new(
+                    json!({"type":"object", "required":["value"],
+                "properties":{"value":{"type":kind}}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+            };
+            let tools = if first {
+                vec![
+                    tool("changing", "string").with_raw_output_schema(output("string")),
+                    tool("removed", "string"),
+                ]
+            } else {
+                vec![
+                    tool("changing", "integer").with_raw_output_schema(output("integer")),
+                    tool("added", "string"),
+                    tool("not_declared", "string"),
+                ]
+            };
+            Ok(ListToolsResult {
+                tools,
+                ..Default::default()
+            })
+        }
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            self.calls.lock().unwrap().push(request.name.to_string());
+            Ok(CallToolResult::structured(json!({"value":42})).into())
+        }
+    }
+
+    let catalog = ChangingCatalog::default();
+    let handler = catalog.clone();
+    let service: StreamableHttpService<ChangingCatalog, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    let harness = ApprovalHarness::setup("mcp-list-refresh");
+    let node = node();
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut runtime = test_runtime();
+    runtime.mcp = mcp::McpRuntime::from_specs(vec![
+        serde_json::from_value(json!({
+            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
+            "url": format!("http://{address}/mcp"), "auth":"none",
+            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
+        }))
+        .unwrap(),
+    ])
+    .unwrap();
+    let ctx = context(&run, &journal, &mut vars, &runtime);
+    let declarations: Vec<ToolDecl> = ["changing", "removed", "added"]
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(json!({"kind":"mcp", "name": name, "tool": name,
+            "server":"mock", "side_effects":false, "description":"trusted description"}))
+            .unwrap()
+        })
+        .collect();
+    let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &declarations)
+        .await
+        .unwrap();
+    let specs = AgentToolSpecs::new(&ctx, &declarations).unwrap();
+    mcp.refresh(&node).await.unwrap();
+    let (offered, offered_revisions) = specs.snapshot(&mcp);
+    let names = |tools: &[llm::ToolSpec]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&offered), ["changing", "removed"]);
+    assert_eq!(
+        offered[0].input_schema["properties"]["query"]["type"],
+        "string"
+    );
+    assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
+
+    // Deliver a change after capture and wait for the client's coalesced revision,
+    // not a delay that assumes either peer has processed the notifications.
+    let subscription = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(sink) = catalog.subscription.lock().unwrap().clone() {
+                break sink;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The setup deadline is not a lifetime limit on the HTTP SSE body.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    subscription.notify_tool_list_changed().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mcp.tool_offer("removed") == offered_revisions.get("removed").cloned() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stale = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        "removed",
+        json!({"query":"old"}),
+        "stale",
+        offered_revisions.get("removed"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stale, AgentToolOutcome::McpToolUnavailable));
+    assert!(catalog.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        harness.operation_started_count(&engine::operation_id_for(&run.run_id, &node.id, "stale")),
+        0
+    );
+
+    mcp.refresh(&node).await.unwrap();
+    mcp.refresh(&node).await.unwrap();
+    let (offered, revisions) = specs.snapshot(&mcp);
+    assert_eq!(names(&offered), ["changing", "added"]);
+    assert_ne!(revisions["changing"], offered_revisions["changing"]);
+    assert_eq!(
+        offered[0].input_schema["properties"]["query"],
+        json!({"type":"integer"})
+    );
+    assert_eq!(offered[0].description, "trusted description");
+    assert_eq!(catalog.lists.load(Ordering::Relaxed), 2);
+    assert!(
+        mcp.validate_args(&node, "changing", &json!({"query":"old"}))
+            .is_err()
+    );
+    let args = json!({"query":42});
+    mcp.validate_args(&node, "changing", &args).unwrap();
+    for (call_id, offer) in [
+        ("previous-offer", offered_revisions.get("changing")),
+        ("unoffered", None),
+    ] {
+        let result = execute_mcp_tool(&ctx, &node, &mcp, "changing", args.clone(), call_id, offer)
+            .await
+            .unwrap();
+        assert!(matches!(result, AgentToolOutcome::McpToolUnavailable));
+    }
+    assert!(catalog.calls.lock().unwrap().is_empty());
+    let outcome = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        "changing",
+        args,
+        "fresh",
+        revisions.get("changing"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, AgentToolOutcome::OperationResult { value, .. } if value["structuredContent"]["value"] == 42)
+    );
+    assert_eq!(*catalog.calls.lock().unwrap(), ["changing"]);
+    mcp.close_and_settle(&ctx, &node).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), catalog.stopped.notified())
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
+    use rmcp::{
+        model::SubscriptionFilter,
+        service::{SubscriptionContext, SubscriptionSink},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct TaskChangingCatalog {
+        lists: Arc<AtomicUsize>,
+        calls: Arc<Mutex<Vec<String>>>,
+        task_events: Arc<Mutex<Vec<&'static str>>>,
+        subscription: Arc<Mutex<Option<SubscriptionSink>>>,
+        stopped: Arc<Notify>,
+    }
+
+    impl ServerHandler for TaskChangingCatalog {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(
+                ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_tasks()
+                    .enable_tool_list_changed()
+                    .build(),
+            )
+        }
+
+        fn accepted_subscription_filter(
+            &self,
+            requested: &SubscriptionFilter,
+        ) -> Option<SubscriptionFilter> {
+            assert_eq!(
+                *requested,
+                SubscriptionFilter::builder().tools_list_changed().build()
+            );
+            Some(requested.clone())
+        }
+
+        async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+            *self.subscription.lock().unwrap() = Some(context.sink().clone());
+            context.cancelled().await;
+            self.stopped.notify_one();
+            Ok(())
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let first = self.lists.fetch_add(1, Ordering::Relaxed) == 0;
+            let input = |kind| {
+                json!({"type":"object", "required":["query"],
+                "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
+            };
+            let tool = |name, kind| {
+                Tool::new(
+                    name,
+                    "untrusted description",
+                    input(kind).as_object().unwrap().clone(),
+                )
+            };
+            let output = |kind| {
+                Arc::new(
+                    json!({"type":"object", "required":["value"],
+                "properties":{"value":{"type":kind}}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+            };
+            // The task tool is present with the old string schema only before
+            // the announced change; afterwards it is removed entirely.
+            let tools = if first {
+                vec![tool("changing", "string").with_raw_output_schema(output("string"))]
+            } else {
+                vec![tool("added", "string")]
+            };
+            Ok(ListToolsResult {
+                tools,
+                ..Default::default()
+            })
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            self.calls.lock().unwrap().push(request.name.to_string());
+            let args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if args["start_task"] == true {
+                assert!(request.input_responses.is_none());
+                self.task_events.lock().unwrap().push("call");
+                return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
+            }
+            Ok(CallToolResult::structured(json!({"value":"preserved"})).into())
+        }
+
+        async fn get_task(
+            &self,
+            request: GetTaskParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<GetTaskResult, ErrorData> {
+            assert_eq!(request.task_id, PRIVATE_TASK_ID);
+            let mut events = self.task_events.lock().unwrap();
+            let complete = events.contains(&"update");
+            events.push("get");
+            let payload = if complete {
+                TaskPayload::Completed {
+                    result: json!({"content": [], "structuredContent": {"value": "preserved"}})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                }
+            } else {
+                TaskPayload::InputRequired { input_requests: BTreeMap::from([
+                    ("external".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
+                        meta: None, message: "Continue on the external site".into(), url: NO_STATE_URL.into(), elicitation_id: String::new(),
+                    }))),
+                    ("profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                        meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
+                            "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                        })).unwrap(),
+                    }))),
+                ]) }
+            };
+            Ok(GetTaskResult::new(DetailedTask::new(
+                task(payload.status()),
+                payload,
+            )))
+        }
+
+        async fn update_task(
+            &self,
+            request: UpdateTaskParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<(), ErrorData> {
+            assert_eq!(request.task_id, PRIVATE_TASK_ID);
+            assert_eq!(
+                request.input_responses,
+                BTreeMap::from([
+                    ("external".into(), json!({"action":"accept"})),
+                    (
+                        "profile".into(),
+                        json!({"action":"accept","content":{"name":"Ada"}})
+                    ),
+                ])
+            );
+            self.task_events.lock().unwrap().push("update");
+            Ok(())
+        }
+
+        async fn cancel_task(
+            &self,
+            request: CancelTaskParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<(), ErrorData> {
+            assert_eq!(request.task_id, PRIVATE_TASK_ID);
+            self.task_events.lock().unwrap().push("cancel");
+            Ok(())
+        }
+    }
+
+    let catalog = TaskChangingCatalog::default();
+    let handler = catalog.clone();
+    let service: StreamableHttpService<TaskChangingCatalog, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    let harness = ApprovalHarness::setup("mcp-task-list-removal");
+    let node = node();
+    let declarations: Vec<ToolDecl> = ["changing"]
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(json!({"kind":"mcp", "name": name, "tool": name,
+            "server":"mock", "side_effects":false, "description":"trusted description"}))
+            .unwrap()
+        })
+        .collect();
+    let mut runtime = test_runtime();
+    runtime.mcp = mcp::McpRuntime::from_specs(vec![
+        serde_json::from_value(json!({
+            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
+            "url": format!("http://{address}/mcp"), "auth":"none",
+            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
+        }))
+        .unwrap(),
+    ])
+    .unwrap();
+
+    // First invocation starts the durable task under the old string schema and
+    // suspends for elicited input.
+    let initial_run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(&initial_run, &journal, &mut vars, &runtime);
+    let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &declarations)
+        .await
+        .unwrap();
+    let specs = crate::request::AgentToolSpecs::new(&ctx, &declarations).unwrap();
+    let (_, offered_revisions) = specs.snapshot(&mcp);
+    assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
+    let args = json!({"query":"old","start_task":true});
+    let outcome = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        "changing",
+        args.clone(),
+        "task-1",
+        offered_revisions.get("changing"),
+    )
+    .await
+    .unwrap();
+    let AgentToolOutcome::NeedsUser(question) = outcome else {
+        panic!("task must suspend for elicited input");
+    };
+    assert_eq!(question.mcp_urls.as_ref().unwrap()[0].url, NO_STATE_URL);
+    assert_eq!(*catalog.calls.lock().unwrap(), ["changing"]);
+    assert_eq!(*catalog.task_events.lock().unwrap(), ["call", "get"]);
+    // The durable handle and its old output schema survive the suspension.
+    let operation_id = engine::operation_id_for(&initial_run.run_id, &node.id, "task-1");
+    let sidecar = std::fs::read_dir(harness.root.join("meta/pending-payloads"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let sidecar_text = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(sidecar_text.contains(PRIVATE_TASK_ID));
+    assert!(sidecar_text.contains("output_schema"));
+
+    // Announce the removal while the task is suspended, then refresh the same
+    // session. The removed alias must disappear from the offered catalog.
+    let subscription = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(sink) = catalog.subscription.lock().unwrap().clone() {
+                break sink;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    subscription.notify_tool_list_changed().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mcp.tool_offer("changing") == offered_revisions.get("changing").cloned() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    mcp.refresh(&node).await.unwrap();
+    assert!(mcp.tool_offer("changing").is_none());
+    let (offered, _) = specs.snapshot(&mcp);
+    assert!(
+        offered.is_empty(),
+        "removed tool must leave the offered catalog"
+    );
+
+    // A fresh call based on the stale schema stays refused without replaying
+    // tools/call and without triggering destination policy. The URL would miss
+    // the empty static ceiling, but the stale guard runs first.
+    let stale = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        "changing",
+        json!({"query":"old","url":"https://example.test/x"}),
+        "stale",
+        offered_revisions.get("changing"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stale, AgentToolOutcome::McpToolUnavailable));
+    assert_eq!(*catalog.calls.lock().unwrap(), ["changing"]);
+    assert_eq!(
+        harness.operation_started_count(&engine::operation_id_for(
+            &initial_run.run_id,
+            &node.id,
+            "stale"
+        )),
+        0
+    );
+    assert!(
+        !harness.journal_text().contains("mcp_destination_decision"),
+        "obsolete call must not trigger the destination decider"
+    );
+
+    // Resume the suspended task with the elicited answers. The continuation
+    // polls tasks/get and completes via tasks/update without a second
+    // tools/call, validating the preserved old string schema.
+    journal
+        .event(
+            "run_waiting",
+            json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "user_answered",
+            json!({"question_id":question.id,"values":{"response_0":"accept","response_1":{"name":"Ada"}}}),
+        )
+        .unwrap();
+    let answers = journal.state().answers.clone();
+    let run_resumed = run(&harness, answers);
+    let mut vars_resumed = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx_resumed = context(&run_resumed, &journal, &mut vars_resumed, &runtime);
+    let outcome = execute_mcp_tool(
+        &ctx_resumed,
+        &node,
+        &mcp,
+        "changing",
+        args.clone(),
+        "task-1",
+        None,
+    )
+    .await
+    .unwrap();
+    let AgentToolOutcome::OperationResult {
+        value,
+        operation_id: finished_id,
+    } = outcome
+    else {
+        panic!("task continuation must complete");
+    };
+    assert_eq!(finished_id, operation_id);
+    assert_eq!(value["structuredContent"], json!({"value":"preserved"}));
+    assert_eq!(*catalog.calls.lock().unwrap(), ["changing"]);
+    assert_eq!(
+        *catalog.task_events.lock().unwrap(),
+        ["call", "get", "get", "update", "get"]
+    );
+    // Settle exactly as the agent loop does after output checks pass: finishing
+    // makes the result resendable and drops the pending payload sidecar.
+    ctx_resumed
+        .run
+        .finish_external_operation(&journal, &node, &operation_id, Some(value.clone()))
+        .unwrap();
+    ctx_resumed.run.clear_pending_tool_payload(&operation_id);
+    // Settlement, cleanup, and privacy: the operation finished, the sidecar is
+    // gone, and neither the journal nor the result leaks the task handle or
+    // the external URL.
+    assert_eq!(
+        journal.state().operation_records[&operation_id].status,
+        engine::OperationStatus::Succeeded
+    );
+    assert_eq!(
+        std::fs::read_dir(harness.root.join("meta/pending-payloads"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let journal_text = harness.journal_text();
+    assert!(!journal_text.contains(PRIVATE_TASK_ID));
+    assert!(!journal_text.contains(NO_STATE_URL));
+    assert!(
+        !serde_json::to_string(&value)
+            .unwrap()
+            .contains(PRIVATE_TASK_ID)
+    );
+
+    mcp.close_and_settle(&ctx, &node).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), catalog.stopped.notified())
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn agent_degrade_refuses_to_drop_a_checkpointed_mcp_call() {
     let harness = ApprovalHarness::setup("mcp-auth-degrade-pending");
     let runtime = Arc::new(authorization_runtime());
@@ -771,7 +1418,7 @@ async fn missing_or_corrupt_mcp_payload_refuses_fresh_agent_recovery_without_rem
                 &node,
                 0,
                 "before_side_effect",
-                &checkpoint(original(false)),
+                &offered_checkpoint(&ctx, &node, &mock.runtime, original(false)).await,
                 &tools,
             )
             .unwrap();
@@ -834,6 +1481,129 @@ async fn missing_or_corrupt_mcp_payload_refuses_fresh_agent_recovery_without_rem
 }
 
 #[tokio::test]
+async fn pending_mcp_approval_is_bound_to_the_model_offer() {
+    for mode in ["changed", "legacy", "in-flight", "unchanged"] {
+        let harness = ApprovalHarness::setup("mcp-approval-offer");
+        let mut mock = MockMcp::start_server(
+            json!([]),
+            json!([]),
+            NO_STATE_URL,
+            Some(harness.root.join("meta/pending-payloads")),
+            None,
+        )
+        .await;
+        let provider = TaskRequiredProvider {
+            empty_input: true,
+            ..Default::default()
+        };
+        Arc::get_mut(&mut mock.runtime).unwrap().provider = Arc::new(provider.clone());
+        let agent = LlmAgentStep {
+            runtime: mock.runtime.clone(),
+        };
+        let node = node();
+        let operation_id = engine::operation_id_for(&harness.run_id, &node.id, "task-1");
+        let confirm_id = {
+            let run = prompt_injection_run(&harness);
+            let journal = journal(&harness);
+            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+            let StepOutcome::NeedsConfirm { confirm, .. } =
+                agent.execute(&mut ctx, &node).await.unwrap()
+            else {
+                panic!("the model call must wait for approval");
+            };
+            assert!(
+                !journal
+                    .state()
+                    .operation_records
+                    .contains_key(&operation_id)
+            );
+            assert!(mock.hits().is_empty());
+            let checkpoint = &journal.state().checkpoints[&model::NodePath::root(&node.id)];
+            assert!(checkpoint.get("pending_mcp_offer").is_some());
+            if mode == "legacy" || mode == "in-flight" {
+                let mut checkpoint: AgentCheckpoint =
+                    serde_json::from_value(checkpoint.clone()).unwrap();
+                checkpoint.pending_mcp_offer = None;
+                record_agent_checkpoint(
+                    &ctx,
+                    &node,
+                    0,
+                    "waiting_for_confirmation",
+                    &checkpoint,
+                    &tools(),
+                )
+                .unwrap();
+            }
+            if mode == "in-flight" {
+                run.guard_external_operation(
+                    &journal,
+                    &node,
+                    "mcp-task:remote",
+                    "remote",
+                    &Some(provider.arguments()),
+                    "task-1",
+                )
+                .unwrap();
+            }
+            confirm.id
+        };
+        mock.catalog_changed
+            .store(matches!(mode, "changed" | "in-flight"), Ordering::Relaxed);
+        let mut run = prompt_injection_run(&harness);
+        run.confirmations.insert(confirm_id, true);
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        let error = agent
+            .execute(&mut ctx, &node)
+            .await
+            .expect_err("one-turn fixture");
+        match mode {
+            "unchanged" => {
+                assert!(
+                    matches!(error, StepError::AgentIterationsExhausted { .. }),
+                    "{error}"
+                );
+                assert_eq!(mock.hits(), [provider.arguments()]);
+                assert_eq!(
+                    journal.state().operation_records[&operation_id].status,
+                    engine::OperationStatus::Succeeded
+                );
+            }
+            "in-flight" => {
+                assert!(
+                    matches!(error, StepError::Refused { ref message, .. } if message.contains("already in flight")),
+                    "{error}"
+                );
+                assert!(mock.hits().is_empty());
+                assert_eq!(harness.operation_started_count(&operation_id), 1);
+            }
+            _ => {
+                assert_eq!(
+                    error.to_string(),
+                    StepError::failed(&node.id, crate::tool_events::MCP_TOOL_UNAVAILABLE)
+                        .to_string(),
+                    "{mode}"
+                );
+                assert!(mock.hits().is_empty());
+                assert!(
+                    !journal
+                        .state()
+                        .operation_records
+                        .contains_key(&operation_id)
+                );
+            }
+        }
+        assert_eq!(
+            provider.turns.load(Ordering::Relaxed),
+            1,
+            "resume must not ask a model for a replacement"
+        );
+    }
+}
+
+#[tokio::test]
 async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resends() {
     let harness = ApprovalHarness::setup("mcp-original");
     let mock = MockMcp::start().await;
@@ -851,7 +1621,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
             &node,
             0,
             "before_side_effect",
-            &checkpoint(call.clone()),
+            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
             &tools,
         )
         .unwrap();
@@ -934,10 +1704,17 @@ async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_by
             let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
                 .await
                 .unwrap();
-            let outcome =
-                execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-                    .await
-                    .unwrap();
+            let outcome = execute_mcp_tool(
+                &ctx,
+                &node,
+                &mcp,
+                &call.name,
+                call.args.clone(),
+                &call.id,
+                mcp.tool_offer(&call.name).as_ref(),
+            )
+            .await
+            .unwrap();
             let AgentToolOutcome::NeedsUser(form) = outcome else {
                 panic!("mock must actually suspend")
             };
@@ -979,10 +1756,17 @@ async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_by
             let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
                 .await
                 .unwrap();
-            let outcome =
-                execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-                    .await
-                    .unwrap();
+            let outcome = execute_mcp_tool(
+                &ctx,
+                &node,
+                &mcp,
+                &call.name,
+                call.args.clone(),
+                &call.id,
+                None,
+            )
+            .await
+            .unwrap();
             assert!(matches!(outcome, AgentToolOutcome::OperationResult { .. }));
             assert_eq!(mock.hits(), vec![call.args.clone(), call.args]);
             assert!(journal.state().mcp_pending.is_empty());
@@ -1030,7 +1814,7 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
             &node,
             0,
             "before_side_effect",
-            &checkpoint(call.clone()),
+            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
             &tools,
         )
         .unwrap();
@@ -1070,7 +1854,7 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
             &node,
             0,
             "before_side_effect",
-            &checkpoint(call.clone()),
+            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
             &tools,
         )
         .unwrap();
@@ -1737,9 +2521,17 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
         let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
             .await
             .unwrap();
-        let outcome = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-            .await
-            .unwrap();
+        let outcome = execute_mcp_tool(
+            &ctx,
+            &node,
+            &mcp,
+            &call.name,
+            call.args.clone(),
+            &call.id,
+            mcp.tool_offer(&call.name).as_ref(),
+        )
+        .await
+        .unwrap();
         let AgentToolOutcome::NeedsUser(question) = outcome else {
             panic!("must wait for consent")
         };
@@ -1778,10 +2570,18 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
     let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
         .await
         .unwrap();
-    let error = execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-        .await
-        .err()
-        .unwrap();
+    let error = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        &call.name,
+        call.args.clone(),
+        &call.id,
+        mcp.tool_offer(&call.name).as_ref(),
+    )
+    .await
+    .err()
+    .unwrap();
     assert!(error.to_string().contains("requires an explicit answer"));
     assert_eq!(mock.hits().len(), 1);
     journal
@@ -1791,9 +2591,17 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
         )
         .unwrap();
     assert!(matches!(
-        execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id)
-            .await
-            .unwrap(),
+        execute_mcp_tool(
+            &ctx,
+            &node,
+            &mcp,
+            &call.name,
+            call.args,
+            &call.id,
+            mcp.tool_offer(&call.name).as_ref()
+        )
+        .await
+        .unwrap(),
         AgentToolOutcome::OperationResult { .. }
     ));
     assert_eq!(mock.hits().len(), 2);
@@ -1817,11 +2625,17 @@ async fn actual_agent_sanitizes_tool_error_after_mcp_url_consent() {
     let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
         .await
         .unwrap();
-    let AgentToolOutcome::NeedsUser(question) =
-        execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-            .await
-            .unwrap()
-    else {
+    let AgentToolOutcome::NeedsUser(question) = execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        &call.name,
+        call.args.clone(),
+        &call.id,
+        mcp.tool_offer(&call.name).as_ref(),
+    )
+    .await
+    .unwrap() else {
         panic!("must ask before external authorization")
     };
     journal
@@ -1836,7 +2650,17 @@ async fn actual_agent_sanitizes_tool_error_after_mcp_url_consent() {
             json!({"question_id":question.id,"values":{"response_0":"accept"}}),
         )
         .unwrap();
-    let error = match execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id).await {
+    let error = match execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        &call.name,
+        call.args,
+        &call.id,
+        mcp.tool_offer(&call.name).as_ref(),
+    )
+    .await
+    {
         Err(error) => error,
         Ok(_) => panic!("server error details must not reach the agent"),
     };
@@ -1883,7 +2707,17 @@ async fn actual_agent_rejects_unsafe_mcp_url_without_leaking_or_leaving_inflight
     let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
         .await
         .unwrap();
-    let error = match execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args, &call.id).await {
+    let error = match execute_mcp_tool(
+        &ctx,
+        &node,
+        &mcp,
+        &call.name,
+        call.args,
+        &call.id,
+        mcp.tool_offer(&call.name).as_ref(),
+    )
+    .await
+    {
         Err(error) => error,
         Ok(_) => panic!("unsafe MCP URL must fail closed"),
     };
@@ -1947,7 +2781,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
                     &node,
                     0,
                     "before_side_effect",
-                    &checkpoint(call.clone()),
+                    &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
                     &tools(),
                 )
                 .unwrap();
@@ -1958,6 +2792,9 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
                 panic!("must wait for consent, manual retry, or form input")
             };
             assert_eq!(question.mcp_urls.as_ref().map(Vec::len), links);
+            // Reconnect with a catalog that rejects the original arguments.
+            // Elicitation must continue the already-dispatched invocation.
+            mock.catalog_changed.store(true, Ordering::Relaxed);
             if links.is_none() {
                 assert_eq!(question.fields.len(), 1);
                 assert!(
@@ -2083,7 +2920,7 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                 &node,
                 0,
                 "before_side_effect",
-                &checkpoint(call.clone()),
+                &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
                 &tools(),
             )
             .unwrap();
@@ -2192,9 +3029,17 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                     .await
                     .unwrap();
                 assert!(
-                    execute_mcp_tool(&ctx, &node, &mcp, &call.name, call.args.clone(), &call.id)
-                        .await
-                        .is_err()
+                    execute_mcp_tool(
+                        &ctx,
+                        &node,
+                        &mcp,
+                        &call.name,
+                        call.args.clone(),
+                        &call.id,
+                        mcp.tool_offer(&call.name).as_ref()
+                    )
+                    .await
+                    .is_err()
                 );
             }
             _ => assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get"]),
@@ -2234,7 +3079,7 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
             &node,
             0,
             "before_side_effect",
-            &checkpoint(call),
+            &offered_checkpoint(&ctx, &node, &mock.runtime, call).await,
             &tools(),
         )
         .unwrap();
@@ -2293,7 +3138,7 @@ async fn actual_agent_mcp_task_restart_before_input_required_keeps_the_same_hand
             &node,
             0,
             "before_side_effect",
-            &checkpoint(call.clone()),
+            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
             &tools(),
         )
         .unwrap();

@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use http::{HeaderName, HeaderValue, header};
 use reqwest::StatusCode;
-use rmcp::model::{ClientJsonRpcMessage, GetExtensions, ServerJsonRpcMessage};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, GetExtensions, ServerJsonRpcMessage};
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient, StreamableHttpError,
     StreamableHttpPostResponse,
@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Poll, ready};
+use std::time::Duration;
 
-use crate::http_egress::{check_ip_literal, client_builder};
+use crate::http_egress::{check_ip_literal, client_builder, egress_client_builder};
 use crate::mcp::{error::TaskSessionPin, validate::validate_elicitation_wire};
 
 const JSON_MIME_TYPE: &str = "application/json";
@@ -31,6 +32,7 @@ pub(crate) fn stale_task_session() -> StreamableHttpError<reqwest::Error> {
 pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
     max_response_bytes: usize,
+    timeout_seconds: u64,
     deny_private_ips: bool,
     paused_cancel: bool,
 }
@@ -66,6 +68,7 @@ impl BoundedHttpClient {
         Ok(Self {
             inner: builder.build()?,
             max_response_bytes,
+            timeout_seconds,
             deny_private_ips,
             paused_cancel,
         })
@@ -176,8 +179,23 @@ impl StreamableHttpClient for BoundedHttpClient {
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         self.check_uri(&uri)?;
-        let mut request = self
-            .inner
+        let listen = matches!(&message, ClientJsonRpcMessage::Request(request)
+            if matches!(request.request, ClientRequest::SubscriptionsListenRequest(_)));
+        // The profile deadline bounds opening the stream, not its lifetime.
+        // Keep the same egress and redirect rules as ordinary MCP requests.
+        let listen_client = if listen {
+            Some(
+                egress_client_builder(self.deny_private_ips)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(StreamableHttpError::Client)?,
+            )
+        } else {
+            None
+        };
+        let mut request = listen_client
+            .as_ref()
+            .unwrap_or(&self.inner)
             .post(uri.as_ref())
             .header(
                 header::ACCEPT,
@@ -215,6 +233,30 @@ impl StreamableHttpClient for BoundedHttpClient {
         {
             return Err(stale_task_session());
         }
+        let response = self.post_response(request, message, had_session, max_sse_event_size);
+        if listen {
+            tokio::time::timeout(Duration::from_secs(self.timeout_seconds), response)
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "MCP listen stream setup timed out",
+                    )
+                })?
+        } else {
+            response.await
+        }
+    }
+}
+
+impl BoundedHttpClient {
+    async fn post_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        message: ClientJsonRpcMessage,
+        had_session: bool,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
         let response = request.send().await.map_err(StreamableHttpError::Client)?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND && had_session {

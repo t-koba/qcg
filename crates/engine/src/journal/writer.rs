@@ -1395,6 +1395,16 @@ impl JournalWriter {
         })
     }
 
+    /// Read one operation's status without cloning the folded run state.
+    pub fn operation_status(&self, operation_id: &str) -> Option<crate::OperationStatus> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .operation_records
+            .get(operation_id)
+            .map(|record| record.status)
+    }
+
     pub fn state(&self) -> crate::RunState {
         self.state
             .lock()
