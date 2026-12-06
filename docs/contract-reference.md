@@ -682,12 +682,14 @@ per-child consume. A fired node timeout or elapsed deadline cancels the node
 scope and allows a 5 s cooperative grace. A parent cancellation already set
 when grace starts returns cancellation for either deadline. During node-timeout
 grace, a settled child result is retained even if parent cancellation arrives;
-if no result settles, cancellation is returned. Otherwise cooperative child
-cancellation or grace expiry normalizes to the fired deadline (`TimedOut`,
-retryable, for node timeout; `ElapsedExceeded`, never retried, for elapsed
-deadline). A `NeedsUser` or `NeedsConfirm` settlement during elapsed-deadline
-grace is delivered with an `elapsed_exceeded` journal marker; other settlements
-do not extend the elapsed budget and report `ElapsedExceeded` (E11).
+if no result settles, cancellation is returned. Without parent cancellation,
+cooperative child cancellation or grace expiry yields retryable `TimedOut` for a
+node timeout. For an elapsed deadline, a parent cancellation observed when
+grace ends takes precedence over every settlement, including `NeedsUser` and
+`NeedsConfirm`, and over `ElapsedExceeded`. Otherwise a `NeedsUser` or
+`NeedsConfirm` settlement is delivered with an `elapsed_exceeded` journal
+marker, which does not extend the elapsed budget; other settlements or grace
+expiry report `ElapsedExceeded` (E11).
 Repair/regenerate cycles keep their own admission semantics.
 When elapsed-budget exhaustion is reported as a failure, its code remains
 `ElapsedExceeded`; the reason states which scope fired, so a limit that expired
