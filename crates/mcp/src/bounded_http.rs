@@ -580,6 +580,38 @@ fn check_sse_elicitation(event: Result<Sse, SseError>) -> Result<Sse, SseError> 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn bounded_sse_stream_accepts_exact_limit_across_crlf_chunks_and_resets() {
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"event: x\r")),
+            Ok(Bytes::from_static(b"\ndata: y\r")),
+            Ok(Bytes::from_static(b"\n\r")),
+            Ok(Bytes::from_static(b"\nevent: x\n")),
+            Ok(Bytes::from_static(b"data: y\n\n")),
+        ]);
+        let mut events = bounded_sse_stream(chunks, 17);
+
+        for _ in 0..2 {
+            let event = events.next().await.unwrap().unwrap();
+            assert_eq!(event.event.as_deref(), Some("x"));
+            assert_eq!(event.data.as_deref(), Some("y"));
+        }
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_sse_stream_rejects_over_limit_event_across_chunks() {
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"data: x")),
+            Ok(Bytes::from_static(b"y")),
+            Ok(Bytes::from_static(b"\n\n")),
+        ]);
+        let mut events = bounded_sse_stream(chunks, 8);
+
+        assert!(events.next().await.unwrap().is_err());
+        assert!(events.next().await.is_none());
+    }
+
     #[test]
     fn malformed_elicitation_cannot_fall_back_to_form_in_json_or_sse() {
         use serde_json::json;
