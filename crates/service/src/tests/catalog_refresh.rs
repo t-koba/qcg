@@ -105,7 +105,12 @@ capabilities = {{ tool_use = true }}
     .await
     .expect("initial failure remains visible and leaves the cache stale");
 
-    tokio::time::timeout(Duration::from_secs(120), &mut second_request_rx)
+    // The service clamps catalog refreshes to at least one minute. Advance
+    // paused time explicitly so the retry timer is driven before the bounded
+    // network wait, rather than racing Tokio's auto-advance against the socket.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(2), &mut second_request_rx)
         .await
         .expect("the stale catalog is retried on the interval")
         .expect("periodic catalog request reaches the local server");
