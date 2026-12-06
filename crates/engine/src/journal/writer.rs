@@ -491,20 +491,22 @@ fn read_state_file(
     let Some(limit) = max_state_bytes else {
         return std::fs::read(path).map_err(JournalError::Io);
     };
-    let read_limit = limit.checked_add(1).ok_or(JournalError::LimitExceeded {
-        resource: "state",
-        actual: usize::MAX,
-        limit,
-    })?;
+    let mut file = File::open(path)?;
+    let Some(read_limit) = limit.checked_add(1) else {
+        // `usize::MAX` is the maximum representable policy limit; the
+        // detection byte cannot be represented. Preserve the previous
+        // read-to-end behavior instead of rejecting even a missing cache.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    };
     let read_limit_u64 = u64::try_from(read_limit).map_err(|_| JournalError::LimitExceeded {
         resource: "state",
         actual: usize::MAX,
         limit,
     })?;
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(read_limit_u64)
-        .read_to_end(&mut bytes)?;
+    file.take(read_limit_u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(JournalError::LimitExceeded {
             resource: "state",
@@ -1860,6 +1862,24 @@ mod tests {
             }
         ));
         assert_eq!(std::fs::read(&state_path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
+    #[test]
+    fn maximum_state_limit_accepts_missing_and_existing_cache() {
+        let (dir, path) = marker_fail_dir("maximum-state-limit");
+        let limits = JournalLimits {
+            max_state_bytes: Some(usize::MAX),
+            ..JournalLimits::default()
+        };
+        drop(
+            JournalWriter::create_with_limits(&path, "maximum-limit-run", false, None, limits)
+                .expect("a missing cache is valid at the maximum state limit"),
+        );
+        drop(
+            JournalWriter::create_with_limits(&path, "maximum-limit-run", false, None, limits)
+                .expect("an existing cache is valid at the maximum state limit"),
+        );
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
