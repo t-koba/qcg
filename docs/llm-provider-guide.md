@@ -546,16 +546,19 @@ sha256 = "..."                            # optional pin
 Each remote source fetch and each provider model-discovery request uses
 `[operational_limits].catalog_fetch_timeout_seconds` (30 seconds shipped);
 both paths share the same resolved value. The cache is loaded at process start
-so validation stays deterministic offline. `qcg serve` refreshes stale sources
-in the background (failures are logged and retried, never fatal), and
-`qcg models --refresh` or
+so validation stays deterministic offline. In `qcg serve`, `refresh_seconds`
+is the TTL used to mark catalog metadata stale. The background task checks
+staleness at intervals of at least 60 seconds, using the configured TTL for
+longer intervals; a TTL below one minute does not cause sub-minute background
+polling. A failed background refresh leaves cached metadata in place, exposes
+the source error in the catalog view, and is logged and retried at a later
+check without stopping `qcg serve`. Use `qcg models --refresh` or
+`GET /api/llm/catalog?refresh=true` to request a refresh on demand.
+
 Local catalog source files and the catalog cache have the same 64 MiB byte
 limit as remote catalog sources. Oversized or non-regular files report an
 error; an unreadable cache is ignored with a visible error. Cache writes that
 exceed this limit are refused before publication.
-
-`GET /api/llm/catalog?refresh=true` re-fetch on demand. The view marks stale
-metadata and reports fetch errors.
 
 `GET /api/llm/catalog` and `qcg models` list providers, models, efforts,
 prices, and limits. Credentials and environment-variable values are never
