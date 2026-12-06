@@ -4888,14 +4888,15 @@ external references are rejected instead of being resolved over the network
 or from the filesystem.
 MCP result text remains untrusted data and is scanned for declared secret
 values before it is returned to the model. Discovery is limited to 100 pages,
-each input and output schema is limited to 256 KiB, and the profile's
-`max_response_bytes` limits protocol and metadata bodies, as well as the
+each input and output schema is limited to 256 KiB, and `max_response_bytes`
+limits MCP protocol and OAuth HTTP response bodies, including metadata,
+client-registration, and token replies. The same profile limit covers the
 cumulative UTF-8 size of cursor history retained for cycle detection during
-tool discovery. It also limits the compact JSON byte size of the outbound
-`tools/call` `arguments` object for both agent tools and direct `mcp.call`
-steps. Direct-step arguments are measured after template rendering. Oversized
-objects are rejected before sending `tools/call`; the limit on arguments does
-not include the surrounding JSON-RPC request.
+tool discovery and the compact JSON byte size of outbound `tools/call`
+`arguments` for both agent tools and direct `mcp.call` steps. Direct-step
+arguments are measured after template rendering. Oversized objects are rejected
+before sending `tools/call`; the argument limit excludes the surrounding
+JSON-RPC request.
 
 The profile's `timeout_seconds` (120 seconds by default) bounds MCP
 connection setup and operations, which honor the run cancellation token.

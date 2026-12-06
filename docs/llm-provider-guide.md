@@ -796,12 +796,13 @@ operations. Each tool call shares one deadline across credential reads,
 pending task, the client returns a timeout and tries `tasks/cancel` on the live
 session. Session close can wait up to 5 seconds for this best-effort cleanup;
 acknowledgement does not prove the remote work stopped. `max_response_bytes`
-defaults to `4194304` bytes and bounds MCP response and OAuth metadata bodies,
-as well as the cumulative UTF-8 size of cursor history retained for cycle
-detection during a paginated `tools/list` call. It also caps the compact JSON
-byte size of the outbound `tools/call` `arguments` object (not the whole
-request) for both agent MCP tools and direct `mcp.call` steps. Oversized
-arguments are rejected before `tools/call` is sent.
+defaults to `4194304` bytes and bounds MCP response bodies and OAuth HTTP
+response bodies, including metadata, client-registration, and token replies.
+The same limit covers the cumulative UTF-8 size of cursor history retained for
+cycle detection during a paginated `tools/list` call and the compact JSON byte
+size of outbound `tools/call` `arguments` (not the whole request) for both
+agent MCP tools and direct `mcp.call` steps. Oversized arguments are rejected
+before `tools/call` is sent.
 `tools_list_page_limit` defaults to `100` and caps the number of pages
 fetched for each `tools/list` operation (1 to 1000).
 `oauth_state_ttl_seconds` defaults to `600` and bounds the lifetime of a
