@@ -73,6 +73,9 @@ struct AgentSession {
     bindings: Vec<ToolBinding>,
     revision: Option<u64>,
     catalog_digest: Option<String>,
+    /// Failed refreshes stay dirty so a later provider boundary retries even
+    /// when the server emits no second list-change notification.
+    refresh_dirty: bool,
     /// Distinguishes this live connection from a prior one. A fresh
     /// `McpSession` resets its list revision to zero, so the revision alone
     /// cannot tell a same-session change from a reconnect.
@@ -643,6 +646,7 @@ impl McpAgentTools {
                             bindings,
                             revision,
                             catalog_digest: None,
+                            refresh_dirty: false,
                             session_epoch: next_session_epoch(),
                         },
                         watched,
@@ -766,9 +770,10 @@ impl McpAgentTools {
     pub(crate) async fn refresh(&mut self, node: &NodeDef) -> Result<(), StepError> {
         for (server, entry) in &mut self.sessions {
             let revision = entry.session.tool_list_revision();
-            if revision == entry.revision {
+            if !entry.refresh_dirty && revision == entry.revision {
                 continue;
             }
+            entry.refresh_dirty = true;
             entry.catalog_digest = None;
             let replacement = if revision.is_some() {
                 match entry.session.list_tools().await {
@@ -788,14 +793,16 @@ impl McpAgentTools {
             for (alias, _, _) in &entry.bindings {
                 self.tools.remove(alias);
             }
+            // Remember the observed revision for race detection. Only a
+            // completely resolved catalog clears dirty state; failures retry
+            // at the next provider boundary even with the same revision.
+            entry.revision = revision;
             if let Some(replacement) = replacement {
                 for (alias, tool) in replacement {
                     self.tools.insert(alias, tool);
                 }
+                entry.refresh_dirty = false;
             }
-            // Record the attempted revision, not the current one. If a change
-            // raced with discovery, the snapshot remains hidden and dirty.
-            entry.revision = revision;
         }
         Ok(())
     }

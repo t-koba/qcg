@@ -748,11 +748,12 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
         model::SubscriptionFilter,
         service::{SubscriptionContext, SubscriptionSink},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Clone, Default)]
     struct ChangingCatalog {
         lists: Arc<AtomicUsize>,
+        fail_next_list: Arc<AtomicBool>,
         calls: Arc<Mutex<Vec<String>>>,
         subscription: Arc<Mutex<Option<SubscriptionSink>>>,
         stopped: Arc<Notify>,
@@ -787,7 +788,11 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
             _: Option<PaginatedRequestParams>,
             _: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, ErrorData> {
-            let first = self.lists.fetch_add(1, Ordering::Relaxed) == 0;
+            let list_number = self.lists.fetch_add(1, Ordering::Relaxed);
+            if self.fail_next_list.swap(false, Ordering::Relaxed) {
+                return Err(ErrorData::internal_error("temporary list failure", None));
+            }
+            let first = list_number == 0;
             let input = |kind| {
                 json!({"type":"object", "required":["query"],
                 "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
@@ -930,6 +935,16 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
         0
     );
 
+    // Fail the first refresh after the notification. The old aliases and
+    // offer must stay hidden, but a later provider boundary must retry even
+    // though the server sends no second notification.
+    catalog.fail_next_list.store(true, Ordering::Relaxed);
+    mcp.refresh(&node).await.unwrap();
+    assert!(mcp.tool_offer("changing").is_none());
+    assert!(mcp.tool_offer("removed").is_none());
+    assert!(!mcp.matches_offer("changing", offered_revisions.get("changing")));
+    assert_eq!(catalog.lists.load(Ordering::Relaxed), 2);
+
     mcp.refresh(&node).await.unwrap();
     mcp.refresh(&node).await.unwrap();
     let (offered, revisions) = specs.snapshot(&mcp);
@@ -940,7 +955,7 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
         json!({"type":"integer"})
     );
     assert_eq!(offered[0].description, "trusted description");
-    assert_eq!(catalog.lists.load(Ordering::Relaxed), 2);
+    assert_eq!(catalog.lists.load(Ordering::Relaxed), 3);
     assert!(
         mcp.validate_args(&node, "changing", &json!({"query":"old"}))
             .is_err()
