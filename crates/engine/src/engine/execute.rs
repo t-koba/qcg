@@ -297,12 +297,29 @@ impl Engine {
                     "wave_start_failure"
                 };
                 states.insert(node.id.clone(), NodeState::Pending);
+                // Account for already-ready durable continuations queued behind the
+                // start failure before marking terminal stops.
+                let mut queued_start: Vec<WaveJoin> = Vec::new();
+                while let Some(ready) = tasks.try_join_next_with_id() {
+                    queued_start.push(ready);
+                }
+                let mut start_preserving = false;
+                for (_, (_, outcome)) in queued_start.iter().flatten() {
+                    start_preserving |= preserves_continuation(outcome.as_ref().map(Some));
+                }
                 abort_siblings(
                     context,
                     &mut tasks,
                     task_nodes.values().map(|(_, stop)| stop),
-                    false,
+                    start_preserving,
                 );
+                for ready in queued_start {
+                    let fact = record_wave_join(&journal, &mut task_nodes, &ready, cause, cause);
+                    fact_result = fact_result.and(fact);
+                    if let Ok((_, (node, outcome))) = ready {
+                        outcomes.insert(node.id.clone(), (node, outcome));
+                    }
+                }
                 while let Some(result) = tasks.join_next_with_id().await {
                     let fact = record_wave_join(&journal, &mut task_nodes, &result, cause, cause);
                     fact_result = fact_result.and(fact);
@@ -391,8 +408,44 @@ impl Engine {
                         }
                     };
                     if terminal && !abort_on_settle {
+                        // A durable continuation may already be ready with its join queued
+                        // behind this failure. Drain ready joins nonblockingly before
+                        // marking terminal stops so a queued NeedsUser, NeedsConfirm,
+                        // or resumable-agent preserves persisted MCP tasks.
+                        let mut queued: Vec<WaveJoin> = Vec::new();
+                        while let Some(ready) = tasks.try_join_next_with_id() {
+                            queued.push(ready);
+                        }
+                        let mut preserving = preserving_continuation;
+                        for (_, (_, outcome)) in queued.iter().flatten() {
+                            preserving |= preserves_continuation(outcome.as_ref().map(Some));
+                        }
                         abort_on_settle = true;
-                        abort_siblings(context, &mut tasks, task_nodes.values().map(|(_, stop)| stop), preserving_continuation);
+                        abort_siblings(
+                            context,
+                            &mut tasks,
+                            task_nodes.values().map(|(_, stop)| stop),
+                            preserving,
+                        );
+                        for ready in queued {
+                            let fact = record_wave_join(
+                                &journal,
+                                &mut task_nodes,
+                                &ready,
+                                "fail_fast",
+                                "fail_fast",
+                            );
+                            fact_result = fact_result.and(fact);
+                            match ready {
+                                Ok((_, (node, outcome))) => {
+                                    outcomes.insert(node.id.clone(), (node, outcome));
+                                }
+                                Err(error) if error.is_cancelled() => {}
+                                Err(error) => {
+                                    join_errors.push(join_task_error(error));
+                                }
+                            }
+                        }
                     }
                 }
                 else => break,

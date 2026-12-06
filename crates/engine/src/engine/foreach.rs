@@ -201,18 +201,87 @@ impl Engine {
                 _ => false,
             };
             if terminal {
-                let preserving_continuation = match &result {
+                let mut preserving = match &result {
                     Ok((_, (_, _, _, outcome))) => preserves_continuation(
                         outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
                     ),
                     Err(_) => false,
                 };
-                abort_siblings(
-                    context,
-                    &mut tasks,
-                    task_stops.values(),
-                    preserving_continuation,
+                // Account for already-ready durable continuations queued behind this
+                // failure before marking terminal stops.
+                let mut queued = Vec::new();
+                while let Some(ready) = tasks.try_join_next_with_id() {
+                    queued.push(ready);
+                }
+                let mut queued_indices = Vec::with_capacity(queued.len());
+                for ready in &queued {
+                    let queued_id = match ready {
+                        Ok((id, _)) => *id,
+                        Err(error) => error.id(),
+                    };
+                    let queued_index = task_indices
+                        .remove(&queued_id)
+                        .expect("registered foreach task");
+                    task_stops.remove(&queued_id);
+                    if let Ok((_, (_, _, _, outcome))) = ready {
+                        preserving |= preserves_continuation(
+                            outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
+                        );
+                    }
+                    queued_indices.push(queued_index);
+                }
+                abort_siblings(context, &mut tasks, task_stops.values(), preserving);
+                let first = reporter.record(
+                    result.map(|(_, report)| report),
+                    index,
+                    parent_cancelled,
+                    false,
                 );
+                // Record queued ready joins exactly once as drained siblings.
+                let mut queued_terminals = BTreeMap::new();
+                let mut queued_write_error: Option<EngineError> = None;
+                for (ready, queued_index) in queued.into_iter().zip(queued_indices) {
+                    match reporter.record(
+                        ready.map(|(_, report)| report),
+                        queued_index,
+                        parent_cancelled,
+                        true,
+                    ) {
+                        Ok(Some(terminal_result)) => {
+                            queued_terminals.insert(queued_index, terminal_result);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            queued_write_error.get_or_insert(error);
+                        }
+                    }
+                }
+                if let Some(error) = queued_write_error {
+                    // Quiesce remaining siblings before surfacing the queued fact failure.
+                    let drained = reporter
+                        .drain(&mut tasks, &mut task_indices, parent_cancelled)
+                        .await;
+                    let mut terminals = drained?;
+                    terminals.extend(queued_terminals);
+                    if let Some(result) = first?
+                        && (!unreported || terminals.is_empty())
+                    {
+                        terminals.insert(index, result);
+                    }
+                    return Err(error);
+                }
+                // Join even if persisting the first report failed.
+                let drained = reporter
+                    .drain(&mut tasks, &mut task_indices, parent_cancelled)
+                    .await;
+                let mut terminals = drained?;
+                terminals.extend(queued_terminals);
+                if let Some(result) = first?
+                    && (!unreported || terminals.is_empty())
+                {
+                    terminals.insert(index, result);
+                }
+                return select_foreach_terminal(terminals, files);
             }
             let first = reporter.record(
                 result.map(|(_, report)| report),
@@ -224,7 +293,34 @@ impl Engine {
                 if first.is_ok() {
                     continue;
                 }
-                abort_siblings(context, &mut tasks, task_stops.values(), false);
+                // The first report failed to persist; a queued durable continuation
+                // still preserves persisted MCP tasks.
+                let mut preserving = false;
+                let mut queued = Vec::new();
+                while let Some(ready) = tasks.try_join_next_with_id() {
+                    queued.push(ready);
+                }
+                let mut queued_drain = Vec::new();
+                for ready in queued {
+                    let queued_id = match &ready {
+                        Ok((id, _)) => *id,
+                        Err(error) => error.id(),
+                    };
+                    let queued_index = task_indices
+                        .remove(&queued_id)
+                        .expect("registered foreach task");
+                    task_stops.remove(&queued_id);
+                    if let Ok((_, (_, _, _, outcome))) = &ready {
+                        preserving |= preserves_continuation(
+                            outcome.as_ref().map(|(_, outcome)| outcome.as_ref()),
+                        );
+                    }
+                    queued_drain.push((ready.map(|(_, report)| report), queued_index));
+                }
+                abort_siblings(context, &mut tasks, task_stops.values(), preserving);
+                for (ready, queued_index) in queued_drain {
+                    let _ = reporter.record(ready, queued_index, parent_cancelled, true);
+                }
             }
             // Join even if persisting the first report failed.
             let drained = reporter

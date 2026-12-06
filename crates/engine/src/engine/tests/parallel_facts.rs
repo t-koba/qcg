@@ -308,6 +308,240 @@ async fn parallel_facts_success_replays_and_streams_without_state_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Failure-first with an already-ready durable continuation: the pending sibling's
+// persisted MCP task must stay resumable. Deterministic via semaphores, no sleeps:
+// pending announces entry (2 permits), failure settles first and wakes the queued
+// interaction, so the failure join is queued ahead of the already-ready interaction.
+#[derive(Clone)]
+struct QueuedWaveStep {
+    entered: Arc<Semaphore>,
+    failure_signal: Arc<Semaphore>,
+    stops: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl StepExecutor for QueuedWaveStep {
+    fn type_id(&self) -> &'static str {
+        "test.queued_wave"
+    }
+
+    fn traits(&self) -> StepTraits {
+        StepTraits {
+            parallel_safe: true,
+            ..StepTraits::default()
+        }
+    }
+
+    async fn execute(
+        &self,
+        ctx: &mut StepContext<'_>,
+        node: &NodeDef,
+    ) -> Result<StepOutcome, StepError> {
+        match node.id.as_str() {
+            "failure" => {
+                self.entered.acquire().await.unwrap().forget();
+                self.failure_signal.add_permits(1);
+                Err(StepError::failed(&node.id, "fail-fast trigger"))
+            }
+            "interaction" => {
+                self.entered.acquire().await.unwrap().forget();
+                self.failure_signal.acquire().await.unwrap().forget();
+                Ok(StepOutcome::NeedsUser {
+                    question: api::FormSpec {
+                        id: "wave-question".into(),
+                        title: "private prompt".into(),
+                        mcp_urls: None,
+                        title_i18n: Default::default(),
+                        fields: vec![],
+                    },
+                    files: vec![],
+                })
+            }
+            _ => {
+                let _guard = ObserveStop(ctx.run, &self.stops);
+                self.entered.add_permits(2);
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_queued_interaction_preserves_pending_task() {
+    let entered = Arc::new(Semaphore::new(0));
+    let failure_signal = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let probe = QueuedWaveStep {
+        entered: Arc::clone(&entered),
+        failure_signal: Arc::clone(&failure_signal),
+        stops: Arc::clone(&stops),
+    };
+    let mut registry = StepRegistry::new();
+    registry.register(probe);
+    let mut manifest = manifest(
+        ["failure", "interaction", "pending"]
+            .into_iter()
+            .map(|id| node(id, "test.queued_wave"))
+            .collect(),
+    );
+    manifest.parallel = ["failure", "interaction", "pending"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let dir = temp_run_dir("wave-queued-interaction");
+    let _guard = TempGuard(dir.clone());
+    let contract = test_contract(&dir, manifest);
+    let mut options = run_options(dir.join("workspace"));
+    options.max_parallel_steps = 3;
+    let result = tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        Engine::new(registry).run_with_id(
+            "wave-queued".into(),
+            dir.join("meta"),
+            contract,
+            BTreeMap::new(),
+            options,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(EngineError::NeedsUser { .. })),
+        "queued interaction must win over the earlier failure: {result:?}"
+    );
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [false],
+        "pending sibling must stay resumable when a durable continuation was already ready"
+    );
+    let events = journal_events(&dir);
+    assert_eq!(facts(&events).len(), 3);
+    assert_eq!(fact(&events, "failure")["classification"], "task_error");
+    let interaction = fact(&events, "interaction");
+    assert_eq!(interaction["classification"], "completed_terminal");
+    assert_eq!(interaction["outcome"], "needs_user");
+    let pending = fact(&events, "pending");
+    assert_eq!(pending["classification"], "scheduler_abort");
+    let joins: Vec<_> = events
+        .iter()
+        .filter(|event| event["t"] == "parallel_task_joined")
+        .collect();
+    assert_eq!(joins[0]["node"], "failure");
+    assert_eq!(joins[1]["node"], "interaction");
+    assert_join_before_settlement(&events);
+}
+
+#[tokio::test]
+async fn foreach_queued_interaction_preserves_pending_task() {
+    // Failure-first (index 1) with an already-ready interaction (index 0):
+    // index order selects the interaction, and the pending iteration at index 2
+    // must stay resumable. Deterministic via semaphores, no sleeps.
+    let entered = Arc::new(Semaphore::new(0));
+    let failure_signal = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    #[derive(Clone)]
+    struct QueuedForeachChild {
+        entered: Arc<Semaphore>,
+        failure_signal: Arc<Semaphore>,
+        stops: Arc<Mutex<Vec<bool>>>,
+    }
+    struct ObserveForeachStop<'a>(&'a RunContext, &'a Mutex<Vec<bool>>);
+    impl Drop for ObserveForeachStop<'_> {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0.is_terminal_stop());
+        }
+    }
+    #[async_trait]
+    impl StepExecutor for QueuedForeachChild {
+        fn type_id(&self) -> &'static str {
+            "test.queued_foreach_child"
+        }
+        crate::parallel_step_traits!();
+        async fn execute(
+            &self,
+            ctx: &mut StepContext<'_>,
+            node: &NodeDef,
+        ) -> Result<StepOutcome, StepError> {
+            match ctx.vars.item().and_then(Value::as_str).unwrap_or("") {
+                "pending" => {
+                    let _guard = ObserveForeachStop(ctx.run, &self.stops);
+                    self.entered.add_permits(2);
+                    std::future::pending().await
+                }
+                "failure" => {
+                    self.entered.acquire().await.unwrap().forget();
+                    self.failure_signal.add_permits(1);
+                    Err(StepError::failed(&node.id, "fail-fast trigger"))
+                }
+                _ => {
+                    self.entered.acquire().await.unwrap().forget();
+                    self.failure_signal.acquire().await.unwrap().forget();
+                    Ok(StepOutcome::NeedsUser {
+                        question: api::FormSpec {
+                            id: "foreach-question".into(),
+                            title: "private prompt".into(),
+                            mcp_urls: None,
+                            title_i18n: Default::default(),
+                            fields: vec![],
+                        },
+                        files: vec![],
+                    })
+                }
+            }
+        }
+    }
+
+    let child = QueuedForeachChild {
+        entered: Arc::clone(&entered),
+        failure_signal: Arc::clone(&failure_signal),
+        stops: Arc::clone(&stops),
+    };
+    let each = foreach_node("each", "body", "inputs.items", 3, 10);
+    let mut manifest = manifest(vec![each]);
+    manifest.inputs = foreach_items_input();
+    manifest.blocks.insert(
+        "body".into(),
+        vec![node("child", "test.queued_foreach_child")],
+    );
+    let mut registry = StepRegistry::new();
+    registry.register(TestForeachStep);
+    registry.register(child);
+    let dir = temp_run_dir("foreach-queued-interaction");
+    let _guard = TempGuard(dir.clone());
+    let result = tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        run_engine_with(
+            manifest,
+            registry,
+            BTreeMap::from([("items".into(), json!(["interaction", "failure", "pending"]))]),
+            dir.clone(),
+            100,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(EngineError::NeedsUser { .. })),
+        "index-ordered interaction must win: {result:?}"
+    );
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [false],
+        "pending iteration must stay resumable when a durable continuation was already ready"
+    );
+    let events = journal_events(&dir);
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["t"] == "foreach_iteration_settled" || event["t"] == "foreach_sibling_drained"
+        })
+        .collect();
+    assert_eq!(reports[0]["t"], "foreach_iteration_settled");
+    assert_eq!(reports[0]["index"], 1, "failure must be joined first");
+    assert_eq!(reports[1]["t"], "foreach_sibling_drained");
+    assert_eq!(reports[1]["index"], 0, "the queued interaction follows it");
+}
+
 async fn run_wave(
     manifest: Manifest,
     registry: StepRegistry,
