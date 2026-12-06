@@ -18,12 +18,31 @@ use super::types::{
     Engine, EngineError, RunContext, failure_detail_for_error, with_failed_evidence,
 };
 
-/// Admission-time bounds shared by backoff and attempts; None means unconfigured (E10).
+/// Attempt bounds and retry disposition; None means a deadline is unconfigured (E10).
 #[derive(Clone, Copy)]
 struct AttemptBounds {
     timeout_secs: Option<u64>,
     elapsed_limit: Option<u64>,
-    backoff_ms: u64,
+    can_retry: bool,
+}
+
+/// A node-timeout abandonment is terminal only when neither the current
+/// attempt nor any enclosing attempt can retry it. Parent cancellation and
+/// the elapsed deadline are handled separately: parent wins at grace entry
+/// and expiry is observed through `is_terminal_stop`'s deadline check, so
+/// they never need a terminal token of their own here.
+fn should_cancel_terminal(
+    can_retry: bool,
+    enclosing_can_retry: bool,
+    parent_cancelled: bool,
+) -> bool {
+    !can_retry && !enclosing_can_retry && !parent_cancelled
+}
+
+/// Children of this attempt inherit retryability from any enclosing attempt
+/// or from this attempt's own remaining retries.
+fn enclosing_for_children(enclosing_can_retry: bool, can_retry: bool) -> bool {
+    enclosing_can_retry || can_retry
 }
 
 /// The compatibility policy controls only whether terminal reports stop sibling work.
@@ -499,11 +518,6 @@ impl Engine {
         let max_attempts = retry.max_attempts as usize;
         // Read limits once per admission; every arm uses them and None means unconfigured (E10).
         let elapsed_limit = elapsed_limit_secs(&context.contract);
-        let bounds = AttemptBounds {
-            timeout_secs: retry.timeout_secs,
-            elapsed_limit,
-            backoff_ms: retry.backoff_ms,
-        };
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -512,6 +526,11 @@ impl Engine {
                 budget.consume(&node.id)?;
                 journal.event("budget_charged", json!({ "node": node.id, "amount": 1 }))?;
             }
+            let bounds = AttemptBounds {
+                timeout_secs: retry.timeout_secs,
+                elapsed_limit,
+                can_retry: attempt < max_attempts,
+            };
             let result = self
                 .execute_attempt(context, journal, vars, budget, node, bounds)
                 .await;
@@ -522,7 +541,7 @@ impl Engine {
                     | StepError::TimedOut { .. }
                     | StepError::AgentIterationsExhausted { .. }
                     | StepError::LocalResourceExhausted { .. }),
-                )) if attempt < max_attempts => {
+                )) if bounds.can_retry => {
                     journal.event(
                         "step_retry",
                         json!({
@@ -534,7 +553,7 @@ impl Engine {
                     )?;
                     // Check elapsed/cancel even for zero backoff; biased polling resolves races (E10/E11).
                     let backoff =
-                        tokio::time::sleep(std::time::Duration::from_millis(bounds.backoff_ms));
+                        tokio::time::sleep(std::time::Duration::from_millis(retry.backoff_ms));
                     tokio::pin!(backoff);
                     if let Some(deadline) = context.elapsed_deadline {
                         // The hard elapsed deadline wins over backoff: a
@@ -587,7 +606,21 @@ impl Engine {
     ) -> Result<StepOutcome, EngineError> {
         // Rebuild a child token per attempt: parent cancel reaches every gateway; a node timeout cancels only this attempt (B11).
         let node_stop = context.cancellation.child_token();
+        // Keep terminal stops separate so even a nested executor can distinguish
+        // run cancellation from a retryable timeout in an enclosing attempt.
+        // A child (e.g. foreach subflow) may exhaust its own retries while an
+        // enclosing attempt can still replay it and resume its persisted MCP
+        // task, so only the outermost exhaustion cancels the terminal task.
+        let enclosing_can_retry = context.enclosing_can_retry;
+        let terminal_stop = context
+            .terminal_cancellation
+            .as_ref()
+            .unwrap_or(&context.cancellation)
+            .child_token();
         let mut node_context = context.clone();
+        node_context.terminal_cancellation = Some(terminal_stop.clone());
+        node_context.enclosing_can_retry =
+            enclosing_for_children(enclosing_can_retry, bounds.can_retry);
         node_context.cancellation = node_stop.clone();
         node_context.cmd = context.cmd.clone().with_cancellation(node_stop.clone());
         node_context.http = context.http.clone().with_cancellation(node_stop.clone());
@@ -604,6 +637,13 @@ impl Engine {
                 // the outcome is deterministic (E11).
                 biased;
                 _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+                    if should_cancel_terminal(
+                        bounds.can_retry,
+                        enclosing_can_retry,
+                        context.cancellation.is_cancelled(),
+                    ) {
+                        terminal_stop.cancel();
+                    }
                     node_stop.cancel();
                     // Parent cancellation wins at grace entry for either deadline (E11).
                     if grace_entry_parent_cancelled(context) {
@@ -781,6 +821,26 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_disposition_needs_no_enclosing_retry() {
+        // Retryable at this level never cancels: the task stays resumable.
+        assert!(!should_cancel_terminal(true, false, false));
+        assert!(!should_cancel_terminal(true, true, false));
+        // An enclosing retry preserves the task even when this level is exhausted.
+        assert!(!should_cancel_terminal(false, true, false));
+        // Parent cancellation wins at grace entry without a terminal token.
+        assert!(!should_cancel_terminal(false, false, true));
+        assert!(!should_cancel_terminal(false, true, true));
+        // Only the outermost exhaustion without parent cancellation cancels.
+        assert!(should_cancel_terminal(false, false, false));
+        // Children inherit retryability from any enclosing attempt or the
+        // current attempt's own remaining retries.
+        assert!(!enclosing_for_children(false, false));
+        assert!(enclosing_for_children(false, true));
+        assert!(enclosing_for_children(true, false));
+        assert!(enclosing_for_children(true, true));
+    }
 
     #[test]
     fn combined_wave_errors_preserve_resumable_agent_marker() {

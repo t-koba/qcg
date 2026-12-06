@@ -21,6 +21,8 @@ use rmcp::{ErrorData, ServerHandler};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 const PRIVATE_TASK: &str = "test-direct-private-task";
 
@@ -44,6 +46,8 @@ struct CountingTool {
     expected_echo: &'static str,
     updates: Arc<Mutex<Vec<Value>>>,
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_polled: Arc<Notify>,
+    task_cancelled: Arc<Notify>,
 }
 
 impl ServerHandler for CountingTool {
@@ -254,7 +258,16 @@ impl ServerHandler for CountingTool {
         _: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
         assert_eq!(request.task_id, PRIVATE_TASK);
-        let empty_input = self.hits.lock().unwrap().last().unwrap()["empty_input"] == true;
+        let (blocked, empty_input) = {
+            let hits = self.hits.lock().unwrap();
+            let args = hits.last().unwrap();
+            (args["blocked"] == true, args["empty_input"] == true)
+        };
+        if blocked {
+            self.task_events.lock().unwrap().push("get");
+            self.task_polled.notify_one();
+            return std::future::pending().await;
+        }
         let mut events = self.task_events.lock().unwrap();
         let pending_empty = empty_input
             && events.iter().filter(|&&event| event == "get-empty").count() < EMPTY_TASK_POLLS;
@@ -305,6 +318,11 @@ impl ServerHandler for CountingTool {
     ) -> Result<(), ErrorData> {
         assert_eq!(request.task_id, PRIVATE_TASK);
         self.task_events.lock().unwrap().push("cancel");
+        self.task_cancelled.notify_one();
+        if self.hits.lock().unwrap().last().unwrap()["blocked"] == true {
+            // Exercise cleanup failure without exposing the private handle.
+            return Err(ErrorData::invalid_params(PRIVATE_TASK, None));
+        }
         Ok(())
     }
 }
@@ -312,6 +330,8 @@ impl ServerHandler for CountingTool {
 struct MockMcp {
     updates: Arc<Mutex<Vec<Value>>>,
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_polled: Arc<Notify>,
+    task_cancelled: Arc<Notify>,
     hits: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
     runtime: mcp::McpRuntime,
@@ -329,14 +349,22 @@ impl MockMcp {
     }
 
     async fn start_with_echo(expected_echo: &'static str) -> Self {
+        Self::start_with_timeout(expected_echo, 3).await
+    }
+
+    async fn start_with_timeout(expected_echo: &'static str, timeout_seconds: u64) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
         let updates = Arc::new(Mutex::new(vec![]));
         let task_events = Arc::new(Mutex::new(vec![]));
+        let task_polled = Arc::new(Notify::new());
+        let task_cancelled = Arc::new(Notify::new());
         let tool = CountingTool {
             hits: hits.clone(),
             expected_echo,
             updates: updates.clone(),
             task_events: task_events.clone(),
+            task_polled: task_polled.clone(),
+            task_cancelled: task_cancelled.clone(),
         };
         let service: StreamableHttpService<CountingTool, LocalSessionManager> =
             StreamableHttpService::new(
@@ -353,13 +381,15 @@ impl MockMcp {
         let spec = serde_json::from_value(json!({
             "id": "mock", "transport": "streamable_http", "lifecycle": "discover",
             "url": format!("http://{address}/mcp"), "auth": "none",
-            "allowed_hosts": ["127.0.0.1"], "timeout_seconds": 3
+            "allowed_hosts": ["127.0.0.1"], "timeout_seconds": timeout_seconds
         }))
         .unwrap();
 
         Self {
             updates,
             task_events,
+            task_polled,
+            task_cancelled,
             hits,
             task,
             runtime: mcp::McpRuntime::from_specs(vec![spec]).unwrap(),
@@ -1565,6 +1595,150 @@ fn cleanup_policy_never_hides_invalid_completed_output_even_when_optional() {
             assert_eq!(fact["result"]["value"], json!({"invalid": true}));
             assert_policy(fact, policy);
         }
+    }
+}
+
+#[tokio::test]
+async fn direct_mcp_task_cancels_only_on_final_node_timeout_or_run_elapsed() {
+    use engine::{Engine, EngineError, RunOptions, StepRegistry};
+
+    const LIMIT: u64 = 10;
+    for elapsed in [false, true] {
+        let mock = MockMcp::start_with_timeout(NO_STATE_URL, 60).await;
+        let harness = Harness::with_manifest(&format!(
+            r#"
+[generator]
+id = "terminal-task"
+name = "Terminal task"
+version = "0.1.0"
+[permissions]
+fs_read = []
+fs_write = []
+network = ["127.0.0.1"]
+commands = []
+side_effects = "none"
+containers = {{}}
+{budget}
+[[flow]]
+id = "call"
+type = "mcp.call"
+[flow.retry]
+max_attempts = 2
+backoff_ms = 0
+on_indeterminate = "fail"
+timeout_secs = {timeout}
+[flow.params]
+server = "mock"
+tool = "echo"
+side_effects = false
+optional = true
+arguments = {{ task = true, blocked = true }}
+"#,
+            budget = if elapsed {
+                format!("[budget]\nmax_elapsed_seconds = {LIMIT}")
+            } else {
+                String::new()
+            },
+            timeout = if elapsed { LIMIT * 2 } else { LIMIT },
+        ));
+        let run = &harness.run;
+        let mut registry = StepRegistry::new();
+        registry.register(McpCallStep {
+            runtime: Arc::new(mock.runtime.clone()),
+        });
+        let engine = Engine::new(registry);
+        let mut execution = Box::pin(engine.run_with_id(
+            run.run_id.clone(),
+            run.metadata.clone(),
+            run.contract.clone(),
+            BTreeMap::new(),
+            RunOptions {
+                elapsed_budget_mode: Default::default(),
+                output_dir: run.workspace.clone(),
+                json_events: false,
+                event_sender: None,
+                interactive: false,
+                answers: BTreeMap::new(),
+                confirmations: BTreeMap::new(),
+                max_total_steps: 10,
+                max_parallel_steps: 1,
+                parallel_compatibility: Default::default(),
+                llm_provider: None,
+                llm_seed_override: None,
+                run_refs: BTreeMap::new(),
+                reuse: None,
+                scheduler_yield: Default::default(),
+                cancellation: run.cancellation.clone(),
+                shutdown: None,
+            },
+        ));
+        let attempts = if elapsed { 1 } else { 2 };
+        for attempt in 1..=attempts {
+            tokio::select! {
+                result = &mut execution => panic!("attempt {attempt} ended before polling: {result:?}"),
+                polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
+                    polled.expect("tasks/get was not observed"),
+            }
+            assert_eq!(
+                mock.hits.lock().unwrap().len(),
+                1,
+                "never replay tools/call"
+            );
+            assert_eq!(*mock.task_events.lock().unwrap(), vec!["get"; attempt]);
+            let sidecars = run.metadata.join("pending-payloads");
+            let mut payloads = std::fs::read_dir(sidecars).unwrap();
+            let path = payloads.next().unwrap().unwrap().path();
+            assert!(payloads.next().is_none());
+            assert!(
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains(PRIVATE_TASK)
+            );
+
+            // Fire the deadline only once the remote poll is active. Use
+            // real time for loopback I/O, not for deadline ordering.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(LIMIT)).await;
+            tokio::time::resume();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(3), execution)
+            .await
+            .unwrap()
+            .expect_err("the original deadline must win");
+        if elapsed {
+            assert!(
+                matches!(
+                    error,
+                    EngineError::Step(StepError::ElapsedExceeded {
+                        limit_secs: LIMIT,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    EngineError::Step(StepError::TimedOut {
+                        timeout_secs: LIMIT,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(3), mock.task_cancelled.notified())
+            .await
+            .expect("best-effort task cancellation must reach the server");
+        let mut expected = vec!["get"; attempts];
+        expected.push("cancel");
+        assert_eq!(*mock.task_events.lock().unwrap(), expected);
+        assert!(
+            !std::fs::read_to_string(run.metadata.join("journal.jsonl"))
+                .unwrap()
+                .contains(PRIVATE_TASK)
+        );
     }
 }
 

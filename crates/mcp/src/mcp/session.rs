@@ -14,9 +14,11 @@ use rmcp::service::{
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::error::{
@@ -24,7 +26,7 @@ use super::error::{
     bound_task_poll_interval,
 };
 use super::profile::{CredentialGuard, McpProfile};
-use super::runtime::McpClient;
+use super::runtime::{ActiveSessionReservation, McpClient};
 use super::transport::McpLifecycle;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
@@ -102,11 +104,48 @@ pub struct McpSession {
     pub(crate) client: Option<RunningService<RoleClient, McpClient>>,
     pub(crate) cancellation: CancellationToken,
     pub(crate) credential_guard: CredentialGuard,
-    pub(crate) active_sessions: Option<Arc<AtomicUsize>>,
+    pub(super) active_session: Option<ActiveSessionReservation>,
+    poll_cancels: Mutex<Vec<JoinHandle<()>>>,
     owned_close_receipt: Option<CloseReceipt>,
     task_origin: TaskSessionOrigin,
     #[cfg(feature = "test-probe")]
     force_session_bound_task_handles_for_test: bool,
+}
+
+enum ToolCallMode {
+    DriveTask,
+    Resumable,
+    Attempt,
+}
+
+// A scheduler may drop the poll without ever polling its cancellation arm.
+// The guard starts cleanup before the enclosing session can close or drop.
+struct TerminalTaskPoll<'a, F: FnOnce() -> bool> {
+    session: &'a McpSession,
+    handle: Option<&'a McpTaskHandle>,
+    is_terminal: Option<F>,
+}
+
+impl<F: FnOnce() -> bool> Drop for TerminalTaskPoll<'_, F> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle
+            && self.is_terminal.take().is_some_and(|test| test())
+            && handle.matches_recipient(
+                self.session.task_recipient_scope(),
+                &self.session.task_origin,
+            )
+            && let Some(cleanup) = self.session.start_task_cancel(handle)
+        {
+            self.session.poll_cancels.lock().unwrap().push(cleanup);
+        }
+    }
+}
+
+async fn finish_poll_cancels(cancels: &mut Vec<JoinHandle<()>>) {
+    while let Some(cancel) = cancels.last_mut() {
+        let _ = cancel.await;
+        cancels.pop();
+    }
 }
 
 impl McpSession {
@@ -144,7 +183,8 @@ impl McpSession {
             client: Some(client),
             cancellation,
             credential_guard,
-            active_sessions: None,
+            active_session: None,
+            poll_cancels: Mutex::default(),
             owned_close_receipt: None,
             task_origin,
             #[cfg(feature = "test-probe")]
@@ -308,7 +348,12 @@ impl McpSession {
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
         match self
-            .call_tool_inner(name, arguments, McpCallInput::default(), true)
+            .call_tool_inner(
+                name,
+                arguments,
+                McpCallInput::default(),
+                ToolCallMode::DriveTask,
+            )
             .await?
         {
             McpCallOutcome::Complete(value) => Ok(value),
@@ -333,7 +378,39 @@ impl McpSession {
         arguments: Value,
         input: McpCallInput<'_>,
     ) -> Result<McpCallOutcome, McpError> {
-        self.call_tool_inner(name, arguments, input, false).await
+        self.call_tool_inner(name, arguments, input, ToolCallMode::Resumable)
+            .await
+    }
+
+    /// Resumable call whose enclosing attempt owns cancellation. Dropping the
+    /// call on a retryable timeout leaves the persisted task alone; a terminal
+    /// stop requests cancellation even if the scheduler aborts the attempt.
+    /// Poll using the attempt token, and keep the session through close.
+    pub fn call_tool_in_attempt<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        input: McpCallInput<'a>,
+        cancellation: &'a CancellationToken,
+        is_terminal: impl FnOnce() -> bool + Send + 'a,
+    ) -> impl Future<Output = Result<McpCallOutcome, McpError>> + Send + 'a {
+        let mut poll = TerminalTaskPoll {
+            session: self,
+            handle: input.task,
+            is_terminal: Some(is_terminal),
+        };
+        async move {
+            let result = self
+                .call_tool_inner(name, arguments, input, ToolCallMode::Attempt)
+                .await;
+            // A connect-time token can be canceled inside the call before
+            // the caller's outer select observes the same stop.
+            if !cancellation.is_cancelled() {
+                poll.is_terminal = None;
+            }
+            drop(poll);
+            result
+        }
     }
 
     async fn call_tool_inner(
@@ -341,7 +418,7 @@ impl McpSession {
         name: &str,
         arguments: Value,
         input: McpCallInput<'_>,
-        drive_task: bool,
+        mode: ToolCallMode,
     ) -> Result<McpCallOutcome, McpError> {
         let McpCallInput {
             input_responses,
@@ -376,6 +453,7 @@ impl McpSession {
                         task_input_requests,
                         poll_empty_task_input,
                         traceparent.as_deref(),
+                        !matches!(mode, ToolCallMode::Attempt),
                     )
                     .await;
             }
@@ -396,7 +474,7 @@ impl McpSession {
                         self.best_effort_cancel_task(&handle);
                         return Err(McpError::TaskUnrecoverable);
                     }
-                    if drive_task {
+                    if matches!(mode, ToolCallMode::DriveTask) {
                         let current = self.sensitive_values().await?;
                         if self
                             .check_tool_response(&handle, "task handle", &current)
@@ -406,7 +484,7 @@ impl McpSession {
                             return Err(McpError::TaskUnrecoverable);
                         }
                         let result = self
-                            .poll_task(&handle, None, None, false, traceparent.as_deref())
+                            .poll_task(&handle, None, None, false, traceparent.as_deref(), true)
                             .await?;
                         if matches!(result, ToolCallResult::InputRequired(_)) {
                             self.best_effort_cancel_task(&handle);
@@ -563,6 +641,7 @@ impl McpSession {
         expected_input_requests: Option<&BTreeMap<String, Value>>,
         poll_empty_task_input: bool,
         traceparent: Option<&str>,
+        cancel_on_session_stop: bool,
     ) -> Result<ToolCallResult, McpError> {
         let peer = self.client.as_ref().expect("active MCP client").peer();
         let task_id = handle.task_id();
@@ -730,7 +809,9 @@ impl McpSession {
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => {
-                self.best_effort_cancel_task(handle);
+                if cancel_on_session_stop {
+                    self.best_effort_cancel_task(handle);
+                }
                 Err(McpError::Canceled)
             }
             result = polling => result,
@@ -751,14 +832,17 @@ impl McpSession {
     }
 
     fn best_effort_cancel_task(&self, handle: &McpTaskHandle) {
-        if let Some(client) = self.client.as_ref() {
-            let peer = client.peer().clone();
-            let handle = handle.clone();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, send_task_cancel(&peer, &handle))
-                    .await;
-            });
-        }
+        self.start_task_cancel(handle);
+    }
+
+    fn start_task_cancel(&self, handle: &McpTaskHandle) -> Option<JoinHandle<()>> {
+        let peer = self.client.as_ref()?.peer().clone();
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let handle = handle.clone();
+        Some(runtime.spawn(async move {
+            let _ =
+                tokio::time::timeout(TASK_CANCEL_TIMEOUT, send_task_cancel(&peer, &handle)).await;
+        }))
     }
 
     pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) {
@@ -776,6 +860,7 @@ impl McpSession {
     }
 
     pub async fn close(mut self) -> Result<(), McpError> {
+        finish_poll_cancels(self.poll_cancels.get_mut().unwrap()).await;
         let sensitive_values = self.sensitive_values_for_close().await?;
         let result = self
             .client
@@ -983,9 +1068,21 @@ async fn bounded_credential_values(
 impl Drop for McpSession {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        drop(self.client.take());
-        if let Some(active_sessions) = self.active_sessions.take() {
-            active_sessions.fetch_sub(1, Ordering::AcqRel);
+        let mut cancels = std::mem::take(self.poll_cancels.get_mut().unwrap());
+        if !cancels.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // The peer alone does not keep rmcp's RunningService alive.
+            // Hold the client and its reservation through bounded cleanup.
+            let client = self.client.take();
+            let reservation = self.active_session.take();
+            runtime.spawn(async move {
+                finish_poll_cancels(&mut cancels).await;
+                drop(client);
+                drop(reservation);
+            });
+        } else {
+            drop(self.client.take());
         }
     }
 }
@@ -1077,6 +1174,7 @@ mod tests {
     use super::*;
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn tool_page_reflection_rechecks_prior_pages_when_credentials_change() {
@@ -1692,7 +1790,8 @@ mod tests {
             client: None,
             cancellation: CancellationToken::new(),
             credential_guard: CredentialGuard::None,
-            active_sessions: None,
+            active_session: None,
+            poll_cancels: Mutex::default(),
             owned_close_receipt: None,
             task_origin: TaskSessionOrigin::default(),
             #[cfg(feature = "test-probe")]

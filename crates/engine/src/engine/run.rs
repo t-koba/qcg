@@ -690,6 +690,8 @@ impl Engine {
             llm_seed_override: options.llm_seed_override,
             templates: TemplateService,
             cancellation: options.cancellation.clone(),
+            terminal_cancellation: None,
+            enclosing_can_retry: false,
             parallel_compatibility: options.parallel_compatibility,
             snapshot_source: self.snapshot_source.clone(),
             run_refs: Arc::new(options.run_refs),

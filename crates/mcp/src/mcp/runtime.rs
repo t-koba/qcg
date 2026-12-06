@@ -109,30 +109,20 @@ pub struct McpRuntime {
     inner: Arc<McpRuntimeInner>,
 }
 
-// RAII reservation so a dropped or failed connect future still returns the
-// active session count. Ownership moves to McpSession on success via disarm.
-struct ActiveSessionReservation {
-    counter: Option<Arc<AtomicUsize>>,
-}
+// A failed setup returns the reservation; a live session owns it until
+// its transport is released, including when task cancellation defers drop.
+pub(super) struct ActiveSessionReservation(Arc<AtomicUsize>);
 
 impl ActiveSessionReservation {
     fn acquire(counter: Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
-        Self {
-            counter: Some(counter),
-        }
-    }
-
-    fn disarm(mut self) -> Arc<AtomicUsize> {
-        self.counter.take().expect("reservation holds a counter")
+        Self(counter)
     }
 }
 
 impl Drop for ActiveSessionReservation {
     fn drop(&mut self) {
-        if let Some(counter) = self.counter.take() {
-            counter.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -841,7 +831,7 @@ impl McpRuntime {
                         .await?
                 }
             };
-            session.active_sessions = Some(reservation.disarm());
+            session.active_session = Some(reservation);
             Ok(session)
         };
         let session = run_connection_setup(
@@ -1324,17 +1314,6 @@ mod tests {
             assert_eq!(counter.load(Ordering::Acquire), 1);
             // Dropping the future (or failing to connect) must not leak the count.
         }
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn disarmed_reservation_keeps_count_for_session() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let reservation = ActiveSessionReservation::acquire(Arc::clone(&counter));
-        let owned = reservation.disarm();
-        assert_eq!(counter.load(Ordering::Acquire), 1);
-        // Session Drop returns the count instead.
-        owned.fetch_sub(1, Ordering::AcqRel);
         assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 

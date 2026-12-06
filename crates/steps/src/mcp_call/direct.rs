@@ -176,10 +176,11 @@ pub(crate) async fn execute_direct_mcp_call(
     while rounds < 10 {
         // Node token covers this later wait and timeout/parent cancel; connect token cannot cover it. Cancellation records no completion.
         let outcome = tokio::select! {
+            biased;
             _ = ctx.run.cancellation.cancelled() => return Err(StepError::Cancelled),
             outcome = tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_seconds),
-                session.call_tool_with_input(
+                session.call_tool_in_attempt(
                     tool_name,
                     arguments.clone(),
                     McpCallInput {
@@ -193,9 +194,14 @@ pub(crate) async fn execute_direct_mcp_call(
                             &format!("step:{}", node.id),
                         )),
                     },
+                    &ctx.run.cancellation,
+                    || ctx.run.is_terminal_stop(),
                 ),
             ) => outcome,
         };
+        if ctx.run.cancellation.is_cancelled() {
+            return Err(StepError::Cancelled);
+        }
         let outcome = match outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(McpError::TaskUnrecoverable | McpError::TaskFailed)) => {

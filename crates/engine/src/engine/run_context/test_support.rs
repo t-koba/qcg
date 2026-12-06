@@ -44,6 +44,8 @@ impl RunContext {
             llm_seed_override: None,
             templates: crate::TemplateService,
             cancellation: tokio_util::sync::CancellationToken::new(),
+            terminal_cancellation: None,
+            enclosing_can_retry: false,
             parallel_compatibility: policy::scheduling::ParallelCompatibility::default(),
             elapsed_deadline: None,
             snapshot_source: None,

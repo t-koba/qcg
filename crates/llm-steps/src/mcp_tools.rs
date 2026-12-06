@@ -764,7 +764,7 @@ impl McpAgentTools {
         args: Value,
         resume: &mut McpResumeInput,
         traceparent: String,
-        cancellation: &tokio_util::sync::CancellationToken,
+        run: &engine::RunContext,
     ) -> Result<McpCallOutcome, StepError> {
         let tool = self.tools.get(alias).ok_or_else(|| {
             StepError::failed(
@@ -783,10 +783,11 @@ impl McpAgentTools {
         // node scope (timeout or parent cancel) must stop the wait even
         // when the session outlives it.
         let outcome = tokio::select! {
-            _ = cancellation.cancelled() => {
+            biased;
+            _ = run.cancellation.cancelled() => {
                 return Err(StepError::Cancelled);
             }
-            result = entry.session.call_tool_with_input(
+            result = entry.session.call_tool_in_attempt(
                 &tool.remote_name,
                 args,
                 McpCallInput {
@@ -797,8 +798,13 @@ impl McpAgentTools {
                     poll_empty_task_input: !resume.url_consent,
                     traceparent: Some(traceparent.clone()),
                 },
+                &run.cancellation,
+                || run.is_terminal_stop(),
             ) => result,
         };
+        if run.cancellation.is_cancelled() {
+            return Err(StepError::Cancelled);
+        }
         let private = !resume.private_urls.is_empty();
         let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
         if matches!(

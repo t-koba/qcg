@@ -415,6 +415,18 @@ const PENDING_PAYLOAD_MAX_BYTES: usize = policy::TOOL_EVENT_VALUE_LIMIT_BYTES + 
 // which inherits the resolved state ceiling (`runtime.state_limit_bytes`,
 // defaulting exactly like `JournalLimits::from`).
 impl RunContext {
+    /// A stopped attempt may still be retried. Only a terminal stop should
+    /// abandon an in-flight remote task whose handle was persisted for retry.
+    pub fn is_terminal_stop(&self) -> bool {
+        self.terminal_cancellation
+            .as_ref()
+            .unwrap_or(&self.cancellation)
+            .is_cancelled()
+            || self
+                .elapsed_deadline
+                .is_some_and(|clock| tokio::time::Instant::now() >= clock.deadline)
+    }
+
     /// Operation-result sidecar bound for this run. Mirrors the journal
     /// state ceiling resolution (`None` means the default, never
     /// unlimited), so raising or lowering `state_limit_bytes` reaches the
@@ -1732,6 +1744,8 @@ mod tests {
             run_refs: Arc::new(std::collections::BTreeMap::new()),
             reuse: None,
             cancellation: CancellationToken::new(),
+            terminal_cancellation: None,
+            enclosing_can_retry: false,
             parallel_compatibility: policy::scheduling::ParallelCompatibility::default(),
             elapsed_deadline: None,
             snapshot_source: None,

@@ -2537,6 +2537,119 @@ async fn foreach_child_timeout_wins_over_parent_timeout() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
+#[tokio::test]
+async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
+    // A foreach child may exhaust its own retries while the enclosing foreach
+    // attempt can still replay it: the first timeout must not cancel the
+    // persisted MCP task (is_terminal_stop stays false so a replay resumes),
+    // while the outermost exhaustion must cancel it (is_terminal_stop true).
+    use std::sync::Mutex as StdMutex;
+
+    struct TerminalProbeStep {
+        calls: Arc<AtomicUsize>,
+        observations: Arc<StdMutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl StepExecutor for TerminalProbeStep {
+        fn type_id(&self) -> &'static str {
+            "test.terminal_probe"
+        }
+
+        fn traits(&self) -> StepTraits {
+            StepTraits {
+                parallel_safe: true,
+                ..StepTraits::default()
+            }
+        }
+
+        async fn execute(
+            &self,
+            ctx: &mut StepContext<'_>,
+            _node: &NodeDef,
+        ) -> Result<StepOutcome, StepError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    Ok(StepOutcome::Success {
+                        output: None,
+                        files: vec![],
+                    })
+                }
+                _ = ctx.run.cancellation.cancelled() => {
+                    // Mirrors the MCP `call_tool_in_attempt` terminal check:
+                    // a terminal stop abandons the persisted task, while a
+                    // retryable stop leaves it for the enclosing replay.
+                    let terminal = ctx.run.is_terminal_stop();
+                    self.observations
+                        .lock()
+                        .expect("probe observations lock")
+                        .push(terminal);
+                    Err(StepError::Cancelled)
+                }
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observations: Arc<StdMutex<Vec<bool>>> = Arc::new(StdMutex::new(Vec::new()));
+    let probe = TerminalProbeStep {
+        calls: Arc::clone(&calls),
+        observations: Arc::clone(&observations),
+    };
+    let mut outer = foreach_node("each", "each_body", "inputs.items", 1, 10);
+    outer.retry = Some(RetryPolicy {
+        max_attempts: 2,
+        backoff_ms: 0,
+        timeout_secs: None,
+        on_indeterminate: contract::RetryOnIndeterminate::Fail,
+    });
+    let mut manifest = manifest(vec![outer]);
+    manifest.inputs = foreach_items_input();
+    manifest.blocks.insert(
+        "each_body".into(),
+        vec![retry_node("child", "test.terminal_probe", 1, 0, Some(1))],
+    );
+    let run_dir = temp_run_dir("nested-retry-terminal");
+    let mut registry = StepRegistry::new();
+    registry.register(TestForeachStep);
+    registry.register(probe);
+    let error = run_engine_with(
+        manifest,
+        registry,
+        BTreeMap::from([("items".into(), json!(["a"]))]),
+        run_dir.clone(),
+        100,
+    )
+    .await
+    .expect_err("the nested timeouts must exhaust the outer retry");
+    assert!(
+        matches!(
+            error,
+            EngineError::Step(StepError::TimedOut {
+                timeout_secs: 1,
+                ..
+            })
+        ),
+        "the inner 1s timeout must surface after outer exhaustion: {error}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the outer retry must replay the child once"
+    );
+    let seen = observations
+        .lock()
+        .expect("probe observations lock")
+        .clone();
+    assert_eq!(
+        seen,
+        vec![false, true],
+        "the first timeout must stay resumable for the outer replay, the final one must abandon the task"
+    );
+    let _ = std::fs::remove_dir_all(&run_dir);
+}
+
 /// Explicit continuation contract: node kind alone (including `llm.agent`)
 /// never synthesizes a resumable continuation, and a checkpoint alone never
 /// authorizes replay. Only durable typed interactions (`NeedsUser` /

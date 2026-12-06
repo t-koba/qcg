@@ -29,9 +29,12 @@ pub(super) fn settle_direct_mcp(
     let execution = match execution {
         Err(error) => {
             event.error = Some(&error);
-            event.degraded = params.optional;
+            // A cooperative node stop is not an optional transport failure.
+            // Let the engine classify it as cancellation or a node timeout.
+            let degrade = params.optional && !matches!(error, StepError::Cancelled);
+            event.degraded = degrade;
             record_direct_mcp_tool_event(ctx, node, event)?;
-            return if params.optional {
+            return if degrade {
                 Ok(StepOutcome::success(None))
             } else {
                 Err(error)

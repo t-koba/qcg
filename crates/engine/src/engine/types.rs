@@ -292,6 +292,11 @@ pub struct RunContext {
     pub llm_seed_override: Option<u64>,
     pub templates: TemplateService,
     pub cancellation: CancellationToken,
+    pub(crate) terminal_cancellation: Option<CancellationToken>,
+    /// Whether an enclosing executor attempt can still retry if this attempt
+    /// fails. A nested timeout must not abandon its persisted MCP task while
+    /// an outer attempt can replay it; only the outermost exhaustion cancels.
+    pub(crate) enclosing_can_retry: bool,
     pub parallel_compatibility: policy::scheduling::ParallelCompatibility,
     /// Monotonic deadline derived from the run's `max_elapsed_seconds`
     /// budget (a `tokio::time::Instant`, never wall time). Nodes stop with

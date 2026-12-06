@@ -16,6 +16,9 @@ use rmcp::transport::streamable_http_server::{
 use rmcp::{ErrorData, ServerHandler};
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+use tokio::sync::Notify;
+
 const PRIVATE_TASK_ID: &str = "test-receiver-issued-private-task";
 
 fn task(status: TaskStatus) -> Task {
@@ -37,6 +40,8 @@ struct CountingTool {
     hits: Arc<Mutex<Vec<Value>>>,
     expected_echo: &'static str,
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_polled: Arc<Notify>,
+    task_cancelled: Arc<Notify>,
     task_sidecars: Option<camino::Utf8PathBuf>,
     result_override: Option<&'static str>,
 }
@@ -257,7 +262,16 @@ impl ServerHandler for CountingTool {
             }),
             "the handle must be durable before every tasks/get"
         );
-        let empty_input = self.hits.lock().unwrap().last().unwrap()["empty_input"] == true;
+        let (blocked, empty_input) = {
+            let hits = self.hits.lock().unwrap();
+            let args = hits.last().unwrap();
+            (args["blocked"] == true, args["empty_input"] == true)
+        };
+        if blocked {
+            self.task_events.lock().unwrap().push("get");
+            self.task_polled.notify_one();
+            return std::future::pending().await;
+        }
         let mut events = self.task_events.lock().unwrap();
         if events.contains(&"expire") {
             events.push("get");
@@ -329,12 +343,15 @@ impl ServerHandler for CountingTool {
     ) -> Result<(), ErrorData> {
         assert_eq!(request.task_id, PRIVATE_TASK_ID);
         self.task_events.lock().unwrap().push("cancel");
+        self.task_cancelled.notify_one();
         Ok(())
     }
 }
 
 struct MockMcp {
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_polled: Arc<Notify>,
+    task_cancelled: Arc<Notify>,
     hits: Arc<Mutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
     runtime: Arc<llm::LlmRuntime>,
@@ -372,10 +389,14 @@ impl MockMcp {
     ) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
         let task_events = Arc::new(Mutex::new(vec![]));
+        let task_polled = Arc::new(Notify::new());
+        let task_cancelled = Arc::new(Notify::new());
         let tool = CountingTool {
             hits: hits.clone(),
             expected_echo,
             task_events: task_events.clone(),
+            task_polled: task_polled.clone(),
+            task_cancelled: task_cancelled.clone(),
             task_sidecars,
             result_override,
         };
@@ -403,6 +424,8 @@ impl MockMcp {
         Self {
             hits,
             task_events,
+            task_polled,
+            task_cancelled,
             task,
             runtime: Arc::new(runtime),
         }
@@ -2185,6 +2208,63 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
             assert!(!value.contains(PRIVATE_TASK_ID));
             assert!(!value.contains(NO_STATE_URL));
         }
+    }
+}
+
+#[tokio::test]
+async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
+    for abort in [false, true] {
+        let harness = ApprovalHarness::setup("mcp-task-terminal-stop");
+        let sidecars = harness.root.join("meta/pending-payloads");
+        let mock = MockMcp::start_server(json!([]), json!([]), "safe", Some(sidecars), None).await;
+        let node = node();
+        let call = llm::ChatToolCall {
+            args: json!({"start_task": true, "blocked": true, "query": "original"}),
+            ..original(false)
+        };
+        let agent = LlmAgentStep {
+            runtime: mock.runtime.clone(),
+        };
+        let run = run(&harness, BTreeMap::new());
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        record_agent_checkpoint(
+            &ctx,
+            &node,
+            0,
+            "before_side_effect",
+            &checkpoint(call),
+            &tools(),
+        )
+        .unwrap();
+
+        let mut execution = Box::pin(agent.execute(&mut ctx, &node));
+        tokio::select! {
+            result = &mut execution => panic!("agent ended before polling: {result:?}"),
+            polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
+                polled.expect("tasks/get was not observed"),
+        }
+        run.cancellation.cancel();
+        if abort {
+            // A parallel parent may abort without polling the child again.
+            drop(execution);
+        } else {
+            let outcome = tokio::time::timeout(Duration::from_secs(3), execution)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, Err(StepError::Cancelled)), "{outcome:?}");
+            assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get", "cancel"]);
+        }
+        tokio::time::timeout(Duration::from_secs(3), mock.task_cancelled.notified())
+            .await
+            .expect("cancel must reach the task before the transport is dropped");
+        assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get", "cancel"]);
+        assert!(
+            !std::fs::read_to_string(run.metadata.join("journal.jsonl"))
+                .unwrap()
+                .contains(PRIVATE_TASK_ID)
+        );
     }
 }
 
