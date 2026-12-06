@@ -691,6 +691,15 @@ filename such as `report.md`, not a fetch target). Names must be non-empty,
 unique, free of control characters, and at most 128 bytes; the list holds at
 most 1,000 entries (the `tools_list_page_limit` maximum).
 
+These policies authorize an invocation, not every downstream effect: depending
+on server semantics and credential scope, a permitted MCP call may read or
+modify related backend objects not named in its arguments. A qcg confirmation
+covers the declared invocation and arguments, not hidden backend effects; qcg
+cannot generically inspect or restrict those object-level effects. Enforce
+object permissions with the MCP service's own authorization and least-privilege,
+role-scoped credentials; qcg's connection and recognizable host-target
+controls do not provide a generic backend object-access guarantee.
+
 `lifecycle` selects MCP session negotiation explicitly: `initialize` uses the
 widely deployed initialize handshake, while `discover` requires the modern
 `server/discover` lifecycle and is the default for custom profiles. Use

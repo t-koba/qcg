@@ -4636,6 +4636,11 @@ against the current file contents.
   description naming the server and remote tool. Remote `tools/list` titles
   and descriptions are not forwarded. The model-visible input schema is
   discovered at run time and [refreshed on supported tool-list notifications](llm-provider-guide.md#agent-mcp-tool-catalogs).
+  This binding and any qcg confirmation authorize the invocation, not the
+  server's downstream object-level effects; those depend on server semantics
+  and credential scope.
+  Enforce object permissions with server-side authorization and least-privilege
+  credentials ([MCP server profiles](llm-provider-guide.md#mcp-server-profiles)).
 - `agent`: a bounded specialist with `instructions`, an allowlist of sibling
   `tools`, invocation bound `max_calls`, `max_iterations`, `max_tokens_total`, required
   `max_tool_calls_total`, optional `input_schema` and package-relative
