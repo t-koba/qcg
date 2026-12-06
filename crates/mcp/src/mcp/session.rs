@@ -420,6 +420,23 @@ impl McpSession {
         }
     }
 
+    /// Check the caller's cancellation after its call branch wins, before
+    /// handing off the outcome. Only a newly returned task has no persisted
+    /// handle to resume, so only that outcome needs remote cleanup here.
+    pub fn check_attempt_handoff(
+        &self,
+        cancellation: &CancellationToken,
+        outcome: Option<&McpCallOutcome>,
+    ) -> Result<(), McpError> {
+        if !cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(McpCallOutcome::TaskStarted(handle)) = outcome {
+            self.cancel_task(handle);
+        }
+        Err(McpError::Canceled)
+    }
+
     async fn call_tool_inner(
         &self,
         name: &str,
@@ -843,16 +860,13 @@ impl McpSession {
         }
     }
 
-    /// Best-effort remote task cleanup, detached so an observed
-    /// cancellation keeps its `Canceled` classification even against short
-    /// profile deadlines: awaiting cleanup inside the profile timeout lets
-    /// the deadline overwrite `Canceled` with `TimedOut`. `tasks/cancel` is
-    /// cooperative, so acknowledgement never proves work stopped. The
-    /// detached attempt stays bounded by its own 5s timeout, matching
-    /// session close.
+    /// Start best-effort remote task cleanup without delaying the call's
+    /// result. Keep the transport alive through this bounded attempt even
+    /// if the caller immediately closes or drops the session. `tasks/cancel`
+    /// is cooperative: acknowledgement does not prove the work stopped.
     pub fn cancel_task(&self, handle: &McpTaskHandle) {
         if handle.matches_recipient(self.task_recipient_scope(), &self.task_origin) {
-            self.best_effort_cancel_task(handle);
+            self.queue_poll_cancel(handle);
         }
     }
 
@@ -1610,6 +1624,33 @@ mod tests {
         };
         assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
         session.credential_guard = CredentialGuard::None;
+        session.close().await.unwrap();
+        let (methods, _) = peer.await.unwrap();
+        assert_eq!(methods, ["initialize", "tools/call", "tasks/cancel"]);
+    }
+
+    #[tokio::test]
+    async fn attempt_cancellation_at_handoff_cancels_new_task() {
+        let (session, peer) = connect_task_stdio(
+            stdio_task_profile(),
+            StdioTaskBehavior::StaysWorking {
+                acknowledge_cancel: true,
+            },
+        )
+        .await;
+        let attempt = CancellationToken::new();
+        let outcome = session
+            .call_tool_in_attempt("task", json!({}), McpCallInput::default(), &attempt, || {
+                false
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, McpCallOutcome::TaskStarted(_)));
+
+        // Stop after the call has returned the handle, before persistence.
+        attempt.cancel();
+        let result = session.check_attempt_handoff(&attempt, Some(&outcome));
+        assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
         session.close().await.unwrap();
         let (methods, _) = peer.await.unwrap();
         assert_eq!(methods, ["initialize", "tools/call", "tasks/cancel"]);

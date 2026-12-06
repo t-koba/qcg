@@ -199,9 +199,15 @@ pub(crate) async fn execute_direct_mcp_call(
                 ),
             ) => outcome,
         };
-        if ctx.run.cancellation.is_cancelled() {
-            return Err(StepError::Cancelled);
-        }
+        session
+            .check_attempt_handoff(
+                &ctx.run.cancellation,
+                outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.as_ref().ok()),
+            )
+            .map_err(|_| StepError::Cancelled)?;
         let outcome = match outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(McpError::TaskUnrecoverable | McpError::TaskFailed)) => {

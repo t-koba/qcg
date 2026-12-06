@@ -802,9 +802,10 @@ impl McpAgentTools {
                 || run.is_terminal_stop(),
             ) => result,
         };
-        if run.cancellation.is_cancelled() {
-            return Err(StepError::Cancelled);
-        }
+        entry
+            .session
+            .check_attempt_handoff(&run.cancellation, outcome.as_ref().ok())
+            .map_err(|_| StepError::Cancelled)?;
         let private = !resume.private_urls.is_empty();
         let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
         if matches!(
