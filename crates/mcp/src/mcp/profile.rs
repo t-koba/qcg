@@ -14,6 +14,7 @@ use rmcp::transport::auth::{
 };
 #[cfg(feature = "mcp-oauth")]
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::sync::Arc;
 #[cfg(feature = "mcp-oauth")]
 use std::time::{Duration, Instant};
@@ -123,6 +124,52 @@ impl McpProfile {
 
     pub fn max_response_bytes(&self) -> usize {
         self.spec.max_response_bytes
+    }
+
+    /// Writes compact JSON tool arguments, stopping at the profile's byte limit.
+    /// Use a sink to check the size without retaining a second copy of the arguments.
+    pub fn write_tool_arguments(
+        &self,
+        arguments: &serde_json::Value,
+        output: impl Write,
+    ) -> Result<(), McpError> {
+        struct BoundedOutput<W> {
+            inner: W,
+            remaining: usize,
+        }
+
+        impl<W: Write> Write for BoundedOutput<W> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if bytes.len() > self.remaining {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                let written = self.inner.write(bytes)?;
+                self.remaining -= written;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let limit = self.max_response_bytes();
+        serde_json::to_writer(
+            BoundedOutput {
+                inner: output,
+                remaining: limit,
+            },
+            arguments,
+        )
+        .map_err(|error| {
+            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                McpError::Configuration(format!(
+                    "MCP tool arguments exceed MCP profile limit of {limit} bytes"
+                ))
+            } else {
+                McpError::Configuration("could not encode MCP tool arguments".into())
+            }
+        })
     }
 
     pub fn credential_env_names(&self) -> Vec<String> {

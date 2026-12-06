@@ -81,16 +81,12 @@ impl StepExecutor for McpCallStep {
             &params.arguments,
             Some(profile.max_response_bytes()),
         )?;
-        let argument_bytes = serde_json::to_vec(&arguments)?;
-        if argument_bytes.len() > profile.max_response_bytes() {
-            return Err(StepError::failed(
-                &node.id,
-                format!(
-                    "mcp.call arguments exceed MCP profile limit of {} bytes",
-                    profile.max_response_bytes()
-                ),
-            ));
-        }
+        // Preflight before destination authorization or connecting (which can
+        // launch a process). Reuse the encoded bytes for the confirmation hash.
+        let mut argument_bytes = Vec::new();
+        profile
+            .write_tool_arguments(&arguments, &mut argument_bytes)
+            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
         validate_mcp_call_arguments(node, params.input_schema.as_ref(), &arguments)?;
         authorize_direct_destinations(ctx, node, profile, &params.server, &params.tool, &arguments)
             .await?;

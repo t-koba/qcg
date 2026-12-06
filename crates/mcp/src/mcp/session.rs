@@ -452,12 +452,21 @@ impl McpSession {
             input.traceparent = None;
         }
         let task = input.task;
-        if let Some(handle) = task
-            && (handle.task_id().is_empty()
+        if let Some(handle) = task {
+            if handle.task_id().is_empty()
                 || self.supports_tasks() != Some(true)
-                || !handle.matches_recipient(self.task_recipient_scope(), &self.task_origin))
-        {
-            return Err(McpError::TaskUnrecoverable);
+                || !handle.matches_recipient(self.task_recipient_scope(), &self.task_origin)
+            {
+                return Err(McpError::TaskUnrecoverable);
+            }
+        } else {
+            // Polling a task does not send arguments. New tools/call requests
+            // must fit even before looking up credentials (which may refresh OAuth).
+            if self.cancellation.is_cancelled() {
+                return Err(McpError::Canceled);
+            }
+            self.profile
+                .write_tool_arguments(&arguments, std::io::sink())?;
         }
         let sensitive_values = self.call_sensitive_values(deadline, task).await?;
         let result = if let Some(handle) = task {
@@ -471,11 +480,11 @@ impl McpSession {
             )
             .await?
         } else {
-            let arguments = arguments.as_object().cloned().ok_or_else(|| {
-                McpError::Configuration(format!(
+            let Value::Object(arguments) = arguments else {
+                return Err(McpError::Configuration(format!(
                     "MCP tool `{name}` arguments must be a JSON object"
-                ))
-            })?;
+                )));
+            };
             let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
             params.input_responses = input.input_responses;
             params.request_state = input.request_state;
@@ -1586,6 +1595,56 @@ mod tests {
         .unwrap();
         assert_eq!(session.supports_tasks(), Some(true));
         (session, server)
+    }
+
+    #[tokio::test]
+    async fn attempt_checks_serialized_arguments_before_credentials_and_transport() {
+        let mut profile = stdio_task_profile();
+        let limit = 1024;
+        Arc::make_mut(&mut profile.spec).max_response_bytes = limit;
+        let (mut session, peer) = connect_task_stdio(
+            profile,
+            StdioTaskBehavior::StaysWorking {
+                acknowledge_cancel: true,
+            },
+        )
+        .await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        session.credential_guard = CredentialGuard::DelayForTest {
+            delay: Duration::ZERO,
+            lookups: lookups.clone(),
+        };
+        // Include UTF-8 and an escaped newline so bytes, not characters or
+        // unencoded string lengths, determine whether the argument object fits.
+        let prefix = "雪\n";
+        let padding = "x".repeat(limit - json!({"value": prefix}).to_string().len());
+        let fits = json!({"value": format!("{prefix}{padding}")});
+        let oversized = json!({"value": format!("{prefix}{padding}x")});
+        assert_eq!(fits.to_string().len(), limit);
+        assert_eq!(oversized.to_string().len(), limit + 1);
+        let attempt = CancellationToken::new();
+        let error = session
+            .call_tool_in_attempt("task", oversized, McpCallInput::default(), &attempt, || {
+                false
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, McpError::Configuration(ref message)
+            if message == &format!("MCP tool arguments exceed MCP profile limit of {limit} bytes")),
+            "{error:?}"
+        );
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        session.credential_guard = CredentialGuard::None;
+        let outcome = session
+            .call_tool_in_attempt("task", fits, McpCallInput::default(), &attempt, || false)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, McpCallOutcome::TaskStarted(_)));
+        session.close().await.unwrap();
+        let (methods, _) = peer.await.unwrap();
+        assert_eq!(methods, ["initialize", "tools/call"]);
     }
 
     #[tokio::test]
