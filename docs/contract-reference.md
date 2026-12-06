@@ -4882,10 +4882,15 @@ each input and output schema is limited to 256 KiB, and the profile's
 cumulative UTF-8 size of cursor history retained for cycle detection during
 tool discovery.
 
-MCP calls use the profile's timeout (120 seconds by default), honor the run
-cancellation token, and close the protocol session when the run ends. A run
-cancelled through the API therefore cancels in-flight MCP discovery or calls as
-well as the LLM loop.
+The profile's `timeout_seconds` (120 seconds by default) bounds MCP
+connection setup and operation phases, which honor the run cancellation token.
+`tools/list` shares one deadline across credential reads and pagination. For
+`tools/call`, the setting bounds the tool operation, including task polling, but
+is not an end-to-end deadline: credential-value snapshots before and after the
+operation each receive a fresh profile timeout, so total wall time may exceed
+the setting. Protocol sessions close when the run ends; a run cancelled through
+the API therefore cancels in-flight MCP discovery or calls as well as the LLM
+loop.
 
 Each MCP profile explicitly selects the `initialize` lifecycle or the 2026-07-28
 `server/discover` lifecycle. Custom profiles default to `discover`, while known
