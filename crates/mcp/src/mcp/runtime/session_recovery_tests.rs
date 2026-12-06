@@ -448,8 +448,10 @@ async fn oauth_task_pin_survives_get_404_but_is_rechecked_after_auth() {
     );
     let session_id = Some(Arc::from("1"));
     assert!(matches!(
-        client.get_stream(uri.clone(), session_id.clone(), None, None, HashMap::new()).await,
-        Err(StreamableHttpError::Client(error)) if error.status() == Some(StatusCode::NOT_FOUND)
+        client
+            .get_stream(uri.clone(), session_id.clone(), None, None, HashMap::new())
+            .await,
+        Err(StreamableHttpError::SessionExpired)
     ));
     assert!(handle.matches_recipient(None, &origin));
 
