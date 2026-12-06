@@ -149,6 +149,12 @@ pub(crate) enum ProfileCredentialStore {
         release: Arc<tokio::sync::Notify>,
         completed: Arc<tokio::sync::Notify>,
     },
+    #[cfg(test)]
+    DelayedSaveForTest {
+        backing: InMemoryCredentialStore,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
 }
 
 #[cfg(feature = "mcp-oauth")]
@@ -244,6 +250,8 @@ impl CredentialStore for ProfileCredentialStore {
             Self::PendingForTest => std::future::pending::<Option<StoredCredentials>>().await,
             #[cfg(test)]
             Self::DelayedClearForTest { .. } => None,
+            #[cfg(test)]
+            Self::DelayedSaveForTest { backing, .. } => backing.load().await?,
         };
         if credentials
             .as_ref()
@@ -274,6 +282,16 @@ impl CredentialStore for ProfileCredentialStore {
             Self::DelayedClearForTest { .. } => Err(AuthError::CredentialStoreError(
                 "delayed clear test store cannot save credentials".into(),
             )),
+            #[cfg(test)]
+            Self::DelayedSaveForTest {
+                backing,
+                started,
+                release,
+            } => {
+                started.notify_one();
+                release.notified().await;
+                backing.save(credentials).await
+            }
         }
     }
 
@@ -283,6 +301,8 @@ impl CredentialStore for ProfileCredentialStore {
             Self::Memory(store) => store.clear().await,
             #[cfg(test)]
             Self::PendingForTest => Ok(()),
+            #[cfg(test)]
+            Self::DelayedSaveForTest { backing, .. } => backing.clear().await,
             #[cfg(test)]
             Self::DelayedClearForTest {
                 started,

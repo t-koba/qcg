@@ -449,15 +449,20 @@ browser, then the provider redirects to `GET /api/mcp/oauth/callback`. qcg
 validates the single-use state, exchanges the code, and stores the resulting
 credentials in the OS keyring by default. `DELETE` on the authorization path
 clears the profile's stored OAuth credentials and any pending authorization.
-OAuth authorization start and clear operations are bounded by the profile's
-`timeout_seconds`. If a clear times out or its client disconnects after the OS
-keyring delete has started, the delete continues in the background while
-retaining the profile's lifecycle lock; in-memory authorization and pending
-state are cleared only after the credential deletion succeeds. Other
-authorization mutations serialize behind that clear, so retrying the delete is
-safe. `DELETE` on its `/pending` subpath cancels only an in-progress browser
-flow, so it cannot erase credentials from a callback that won the completion
-race.
+OAuth authorization start, callback completion, and clear operations are
+bounded by the profile's `timeout_seconds`. If a callback times out or its
+client disconnects after its single-use state is consumed, callback processing
+and any credential save continue in the background while retaining the
+profile's lifecycle lock; successful completion also updates the in-memory
+authorized client before releasing that lock. Check authorization status after
+a callback timeout before starting another flow. If a clear times out or its
+client disconnects after the OS keyring delete has started, the delete continues
+in the background while retaining the same lifecycle lock; in-memory
+authorization and pending state are cleared only after the credential deletion
+succeeds. Other authorization mutations serialize behind the in-flight
+operation. `DELETE` on the `/pending` subpath cancels only an in-progress
+browser flow, so it cannot erase credentials from a callback that won the
+completion race.
 
 The authorization endpoints are available only when qcg listens on a loopback
 address and reject a different request `Origin`. The callback is intentionally

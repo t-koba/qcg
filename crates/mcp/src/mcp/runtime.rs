@@ -464,6 +464,7 @@ impl McpRuntime {
 
     #[cfg(feature = "mcp-oauth")]
     async fn complete_oauth_authorization(&self, callback_url: &str) -> Result<String, McpError> {
+        let start = tokio::time::Instant::now();
         let callback =
             Url::parse(callback_url).map_err(|error| McpError::Authorization(error.to_string()))?;
         let csrf = callback
@@ -479,34 +480,76 @@ impl McpRuntime {
             .map(|authorization| authorization.server_id.clone())
             .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
         let profile = self.resolve(&server_id)?;
+        let seconds = profile.spec.timeout_seconds;
+        let deadline = deadline_after(start, seconds);
         let lifecycle_gate = self.lifecycle_gate(&server_id)?;
-        let _lifecycle =
-            acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
-        let mut authorization = self
-            .inner
-            .pending
-            .lock()
-            .await
+        let (lifecycle, mut pending) = tokio::select! {
+            biased;
+            _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
+            guards = async {
+                let lifecycle = lifecycle_gate.lock_owned().await;
+                (lifecycle, self.inner.pending.lock().await)
+            } => guards,
+        };
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(McpError::TimedOut { seconds });
+        }
+        let mut authorization = pending
             .remove(&csrf)
             .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+        drop(pending);
         if authorization.expires_at <= Instant::now() {
             return Err(McpError::Authorization("OAuth state expired".into()));
         }
-        authorization
-            .state
-            .handle_callback_url(callback_url)
-            .await
-            .map_err(auth_error)?;
-        let OAuthState::Authorized(manager) = authorization.state else {
-            return Err(McpError::Authorization(
-                "OAuth callback did not complete authorization".into(),
-            ));
+        let runtime = self.clone();
+        let profile = profile.clone();
+        let callback_url = callback_url.to_owned();
+        // Dropping the caller's join handle detaches the task. Keep the gate until
+        // the credential write and the corresponding cache insertion are settled.
+        let server_id = authorization.server_id.clone();
+        let server_id_for_log = server_id.clone();
+        let (completion, result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _lifecycle = lifecycle;
+            let callback_result = async {
+                authorization
+                    .state
+                    .handle_callback_url(&callback_url)
+                    .await
+                    .map_err(auth_error)?;
+                let OAuthState::Authorized(manager) = authorization.state else {
+                    return Err(McpError::Authorization(
+                        "OAuth callback did not complete authorization".into(),
+                    ));
+                };
+                runtime.inner.authorized_clients.lock().await.insert(
+                    server_id.clone(),
+                    AuthClient::new(mcp_http_client(&profile)?, manager),
+                );
+                Ok(server_id)
+            }
+            .await;
+            if let Err(Err(error)) = completion.send(callback_result) {
+                tracing::warn!(
+                    server_id = %server_id_for_log,
+                    error = %error,
+                    "MCP OAuth callback failed after the caller stopped waiting"
+                );
+            }
+        });
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
+            result = result => result.unwrap_or_else(|_| {
+                Err(McpError::Authorization(
+                    "MCP OAuth callback task stopped unexpectedly".into(),
+                ))
+            }),
         };
-        self.inner.authorized_clients.lock().await.insert(
-            authorization.server_id.clone(),
-            AuthClient::new(mcp_http_client(profile)?, manager),
-        );
-        Ok(authorization.server_id)
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(McpError::TimedOut { seconds });
+        }
+        result
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
@@ -1464,6 +1507,177 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_callback_timeout_keeps_lifecycle_gate_until_save_finishes() {
+        check_delayed_callback(false).await;
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn authorization_callback_cancellation_keeps_lifecycle_gate_until_save_finishes() {
+        check_delayed_callback(true).await;
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    async fn check_delayed_callback(cancel_caller: bool) {
+        use rmcp::transport::auth::{OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRequest};
+        use tokio::{sync::Notify, time::timeout};
+
+        struct TokenExchangeClient;
+
+        impl OAuthHttpClient for TokenExchangeClient {
+            fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+                assert_eq!(request.request.uri().path(), "/token");
+                Box::pin(async {
+                    Ok(oauth2::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(br#"{"access_token":"test-token","token_type":"Bearer"}"#.to_vec())
+                        .unwrap())
+                })
+            }
+        }
+
+        let server_id = "delayed-save-store";
+        let issuer = "https://auth.example.com";
+        let redirect = "http://127.0.0.1/callback";
+        let watchdog = Duration::from_secs(3);
+        let spec: McpServerSpec = toml::from_str(
+            r#"
+                id = "delayed-save-store"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = ["agent.example.com", "auth.example.com"]
+                auth = "oauth"
+                oauth_store = "memory"
+                timeout_seconds = 1
+            "#,
+        )
+        .unwrap();
+        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let backing = InMemoryCredentialStore::new();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = ProfileCredentialStore::DelayedSaveForTest {
+            backing: backing.clone(),
+            started: started.clone(),
+            release: release.clone(),
+        };
+        Arc::get_mut(&mut runtime.inner)
+            .unwrap()
+            .stores
+            .insert(server_id.into(), store.clone());
+
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://agent.example.com/mcp",
+            Arc::new(TokenExchangeClient),
+        )
+        .await
+        .unwrap();
+        manager.set_metadata(
+            serde_json::from_value(serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": "https://auth.example.com/authorize",
+                "token_endpoint": "https://auth.example.com/token",
+            }))
+            .unwrap(),
+        );
+        manager.set_credential_store(AuthorizationSessionCredentialStore::new(
+            store,
+            Some(issuer.into()),
+        ));
+        let session = AuthorizationSession::new(
+            manager,
+            AuthorizationRequest::new(redirect).with_preregistered_client("test-client"),
+        )
+        .await
+        .unwrap_or_else(|(_, error)| panic!("authorization session failed: {error}"));
+        let csrf = Url::parse(session.get_authorization_url())
+            .unwrap()
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .unwrap();
+        let mut callback = Url::parse(redirect).unwrap();
+        callback.query_pairs_mut().extend_pairs([
+            ("code", "test-code"),
+            ("state", csrf.as_str()),
+            ("iss", issuer),
+        ]);
+        runtime.inner.pending.lock().await.insert(
+            csrf,
+            PendingAuthorization {
+                server_id: server_id.into(),
+                state: OAuthState::Session(session),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        let gate = runtime.lifecycle_gate(server_id).unwrap();
+        if !cancel_caller {
+            // Timing out before taking the gate must leave the same callback usable.
+            let _lifecycle = gate.lock().await;
+            let result = timeout(watchdog, runtime.complete_authorization(callback.as_str()))
+                .await
+                .expect("callback must not wait past its deadline for the gate");
+            assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+        }
+
+        let mut caller = Box::pin(runtime.complete_authorization(callback.as_str()));
+        timeout(watchdog, async {
+            tokio::select! {
+                biased;
+                _ = started.notified() => {},
+                result = &mut caller => panic!("callback finished before save started: {result:?}"),
+            }
+        })
+        .await
+        .expect("callback must reach the issuer-bound store");
+        if cancel_caller {
+            drop(caller);
+        } else {
+            let result = timeout(watchdog, caller)
+                .await
+                .expect("callback must not wait past its deadline for save");
+            assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
+        }
+
+        assert!(matches!(
+            runtime.complete_authorization(callback.as_str()).await,
+            Err(McpError::Authorization(message)) if message == "OAuth state is unknown or expired"
+        ));
+        let (clear, cancel) = timeout(watchdog, async {
+            tokio::join!(
+                runtime.clear_authorization(server_id),
+                runtime.cancel_pending_authorization(server_id),
+            )
+        })
+        .await
+        .expect("authorization mutations must respect their deadlines");
+        assert!(matches!(clear, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(cancel, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(runtime.inner.authorized_clients.lock().await.is_empty());
+
+        release.notify_one();
+        let _lifecycle = timeout(watchdog, gate.lock())
+            .await
+            .expect("callback must release the gate after save");
+        assert!(
+            runtime
+                .inner
+                .authorized_clients
+                .lock()
+                .await
+                .contains_key(server_id)
+        );
+        let saved = backing
+            .load()
+            .await
+            .unwrap()
+            .expect("missing saved credentials");
+        assert_eq!(saved.issuer.as_deref(), Some(issuer));
+        assert!(saved.token_response.is_some());
     }
 
     #[cfg(feature = "mcp-oauth")]
