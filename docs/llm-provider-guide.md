@@ -781,8 +781,12 @@ expires after `oauth_state_ttl_seconds`. TinyFish's bundled `tinyfish` profile
 uses this OAuth flow, does not use `TINYFISH_API_KEY`, and requires one-time
 authorization from the loopback Connections panel.
 
-`timeout_seconds` defaults to `120` and applies to connection and MCP
-operations. `max_response_bytes` defaults to `4194304` and bounds MCP response
+`timeout_seconds` defaults to `120` and bounds connection setup and MCP
+operation phases. It is not a whole-call deadline for `call_tool`: credential-value
+snapshots before and after its timeout-wrapped tool operation each have a fresh
+profile timeout, so total wall time can exceed the setting. The tool operation
+itself, including task polling, remains bounded by it. `max_response_bytes`
+defaults to `4194304` and bounds MCP response
 and OAuth metadata bodies; it also caps the cumulative UTF-8 size of cursor
 history retained for cycle detection during a paginated `tools/list` call.
 `tools_list_page_limit` defaults to `100` and caps the number of pages

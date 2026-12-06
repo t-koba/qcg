@@ -1159,8 +1159,10 @@ mod tests {
         assert!(ensure_tool_list_within_response_limit(2, 1, "size-test").is_err());
     }
 
-    #[tokio::test]
-    async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
+    async fn connect_http_test_session(
+        id: &str,
+        timeout_seconds: u64,
+    ) -> (McpSession, tokio::task::JoinHandle<()>) {
         use crate::{McpAccess, McpRuntime};
         use axum::{Json, Router, routing::post};
 
@@ -1176,6 +1178,7 @@ mod tests {
                         "cacheScope": "private"
                     }),
                     "tools/list" => json!({"tools": []}),
+                    "tools/call" => json!({"content": []}),
                     method => panic!("unexpected request method: {method}"),
                 };
                 Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
@@ -1185,12 +1188,12 @@ mod tests {
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let spec = serde_json::from_value(json!({
-            "id": "list-deadline",
+            "id": id,
             "transport": "streamable_http",
             "lifecycle": "discover",
             "url": url,
             "allowed_hosts": ["127.0.0.1"],
-            "timeout_seconds": 3,
+            "timeout_seconds": timeout_seconds,
         }))
         .unwrap();
         let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
@@ -1201,11 +1204,16 @@ mod tests {
             host_cgroup: None,
             effects: None,
         };
-        let mut session = runtime
-            .connect("list-deadline", &access, CancellationToken::new())
+        let session = runtime
+            .connect(id, &access, CancellationToken::new())
             .await
             .unwrap();
-        // Each lookup fits by itself, but together they exceed the listing budget.
+        (session, server)
+    }
+
+    #[tokio::test]
+    async fn list_tools_deadline_includes_the_post_page_credential_lookup() {
+        let (mut session, server) = connect_http_test_session("list-deadline", 3).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
             delay: Duration::from_secs(2),
@@ -1220,6 +1228,38 @@ mod tests {
         session.credential_guard = CredentialGuard::None;
         session.close().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_tool_credential_snapshots_have_independent_deadlines() {
+        let (mut session, server) = connect_http_test_session("call-timeout", 2).await;
+        let delay = Duration::from_millis(1_100);
+        let lookups = Arc::new(AtomicUsize::new(0));
+        session.credential_guard = CredentialGuard::DelayForTest {
+            delay,
+            lookups: lookups.clone(),
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = session.call_tool("test-tool", json!({})).await;
+        let elapsed = started.elapsed();
+        let lookup_count = lookups.load(Ordering::Relaxed);
+        session.credential_guard = CredentialGuard::None;
+        session.close().await.unwrap();
+        server.abort();
+
+        assert!(
+            matches!(&result, Ok(value) if value["content"] == json!([])),
+            "{result:?}"
+        );
+        assert_eq!(
+            lookup_count, 2,
+            "must read credentials before and after the call"
+        );
+        assert!(
+            elapsed > Duration::from_secs(2),
+            "two separately bounded snapshots should allow total time beyond the 2s profile timeout; elapsed {elapsed:?}"
+        );
     }
 
     fn stdio_task_profile() -> McpProfile {
