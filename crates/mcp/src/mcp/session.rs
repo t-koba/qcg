@@ -134,9 +134,8 @@ impl<F: FnOnce() -> bool> Drop for TerminalTaskPoll<'_, F> {
                 self.session.task_recipient_scope(),
                 &self.session.task_origin,
             )
-            && let Some(cleanup) = self.session.start_task_cancel(handle)
         {
-            self.session.poll_cancels.lock().unwrap().push(cleanup);
+            self.session.queue_poll_cancel(handle);
         }
     }
 }
@@ -197,14 +196,6 @@ impl McpSession {
     pub fn with_owned_close_receipt(mut self, receipt: CloseReceipt) -> Self {
         self.owned_close_receipt = Some(receipt);
         self
-    }
-
-    async fn sensitive_values(&self) -> Result<Vec<String>, McpError> {
-        let deadline = deadline_after(
-            tokio::time::Instant::now(),
-            self.profile.spec.timeout_seconds,
-        );
-        self.sensitive_values_until(deadline).await
     }
 
     async fn sensitive_values_until(
@@ -404,8 +395,9 @@ impl McpSession {
                 .call_tool_inner(name, arguments, input, ToolCallMode::Attempt)
                 .await;
             // A connect-time token can be canceled inside the call before
-            // the caller's outer select observes the same stop.
-            if !cancellation.is_cancelled() {
+            // the caller's outer select observes the same stop. A profile
+            // timeout already queued its own cleanup for a pending task.
+            if !cancellation.is_cancelled() || matches!(result, Err(McpError::TimedOut { .. })) {
                 poll.is_terminal = None;
             }
             drop(poll);
@@ -417,23 +409,17 @@ impl McpSession {
         &self,
         name: &str,
         arguments: Value,
-        input: McpCallInput<'_>,
+        mut input: McpCallInput<'_>,
         mode: ToolCallMode,
     ) -> Result<McpCallOutcome, McpError> {
-        let McpCallInput {
-            input_responses,
-            request_state,
-            task,
-            task_input_requests,
-            poll_empty_task_input,
-            traceparent,
-        } = input;
-        let traceparent = self
-            .profile
-            .spec
-            .propagate_trace_context
-            .then_some(traceparent)
-            .flatten();
+        let deadline = deadline_after(
+            tokio::time::Instant::now(),
+            self.profile.spec.timeout_seconds,
+        );
+        if !self.profile.spec.propagate_trace_context {
+            input.traceparent = None;
+        }
+        let task = input.task;
         if let Some(handle) = task
             && (handle.task_id().is_empty()
                 || self.supports_tasks() != Some(true)
@@ -441,32 +427,32 @@ impl McpSession {
         {
             return Err(McpError::TaskUnrecoverable);
         }
-        let seconds = self.profile.spec.timeout_seconds;
-        let sensitive_values = self.sensitive_values().await?;
-        let call = async {
-            if let Some(handle) = task {
-                self.check_tool_response(handle, "task handle", &sensitive_values)?;
-                return self
-                    .poll_task(
-                        handle,
-                        input_responses,
-                        task_input_requests,
-                        poll_empty_task_input,
-                        traceparent.as_deref(),
-                        !matches!(mode, ToolCallMode::Attempt),
-                    )
-                    .await;
-            }
+        let sensitive_values = self.call_sensitive_values(deadline, task).await?;
+        let result = if let Some(handle) = task {
+            self.check_tool_response(handle, "task handle", &sensitive_values)?;
+            self.poll_task(
+                handle,
+                input,
+                deadline,
+                !matches!(mode, ToolCallMode::Attempt),
+            )
+            .await?
+        } else {
             let arguments = arguments.as_object().cloned().ok_or_else(|| {
                 McpError::Configuration(format!(
                     "MCP tool `{name}` arguments must be a JSON object"
                 ))
             })?;
             let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
-            params.input_responses = input_responses;
-            params.request_state = request_state;
+            params.input_responses = input.input_responses;
+            params.request_state = input.request_state;
             match self
-                .start_tool_call(params, &sensitive_values, traceparent.as_deref())
+                .start_tool_call(
+                    params,
+                    &sensitive_values,
+                    input.traceparent.as_deref(),
+                    deadline,
+                )
                 .await?
             {
                 ToolCallResult::TaskStarted(handle) => {
@@ -475,7 +461,7 @@ impl McpSession {
                         return Err(McpError::TaskUnrecoverable);
                     }
                     if matches!(mode, ToolCallMode::DriveTask) {
-                        let current = self.sensitive_values().await?;
+                        let current = self.call_sensitive_values(deadline, Some(&handle)).await?;
                         if self
                             .check_tool_response(&handle, "task handle", &current)
                             .is_err()
@@ -483,31 +469,33 @@ impl McpSession {
                             self.best_effort_cancel_task(&handle);
                             return Err(McpError::TaskUnrecoverable);
                         }
-                        let result = self
-                            .poll_task(&handle, None, None, false, traceparent.as_deref(), true)
-                            .await?;
+                        let poll_input = McpCallInput {
+                            traceparent: input.traceparent,
+                            ..Default::default()
+                        };
+                        let result = self.poll_task(&handle, poll_input, deadline, true).await?;
                         if matches!(result, ToolCallResult::InputRequired(_)) {
-                            self.best_effort_cancel_task(&handle);
+                            self.queue_poll_cancel(&handle);
                         }
-                        Ok(result)
+                        result
                     } else {
-                        Ok(ToolCallResult::TaskStarted(handle))
+                        ToolCallResult::TaskStarted(handle)
                     }
                 }
-                result => Ok(result),
+                result => result,
             }
         };
-        let result = match tokio::time::timeout(Duration::from_secs(seconds), call).await {
-            Ok(result) => result?,
-            Err(_) => {
-                self.cancel_transport();
-                return Err(McpError::TimedOut { seconds });
-            }
+        let pending_task = match &result {
+            ToolCallResult::TaskStarted(handle) => Some(handle),
+            ToolCallResult::InputRequired(_) => task,
+            ToolCallResult::Complete(_) => None,
         };
-        let sensitive_values = match self.sensitive_values().await {
+        let sensitive_values = match self.call_sensitive_values(deadline, pending_task).await {
             Ok(values) => values,
             Err(error) => {
-                if let ToolCallResult::TaskStarted(handle) = &result {
+                if !matches!(error, McpError::TimedOut { .. })
+                    && let ToolCallResult::TaskStarted(handle) = &result
+                {
                     self.best_effort_cancel_task(handle);
                 }
                 return Err(error);
@@ -543,6 +531,22 @@ impl McpSession {
         }
     }
 
+    async fn call_sensitive_values(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        pending_task: Option<&McpTaskHandle>,
+    ) -> Result<Vec<String>, McpError> {
+        self.sensitive_values_until(deadline)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, McpError::TimedOut { .. })
+                    && let Some(handle) = pending_task
+                {
+                    self.queue_poll_cancel(handle);
+                }
+            })
+    }
+
     fn check_tool_response(
         &self,
         value: &impl Serialize,
@@ -566,13 +570,19 @@ impl McpSession {
         params: CallToolRequestParams,
         sensitive_values: &[String],
         traceparent: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<ToolCallResult, McpError> {
         let client = self.client.as_ref().expect("active MCP client");
         let (request, generation) = self.track_tool_call(params);
         let initial = tokio::select! {
+            biased;
             _ = self.cancellation.cancelled() => {
                 self.cancel_transport();
                 return Err(McpError::Canceled);
+            }
+            _ = wait_for_deadline(deadline) => {
+                self.cancel_transport();
+                return Err(McpError::TimedOut { seconds: self.profile.spec.timeout_seconds });
             }
             result = send_private_request(client.peer(), request.into(), None, traceparent) => {
                 result.map_err(|error| guarded_service_error(error, "tools/call", sensitive_values))?
@@ -637,12 +647,18 @@ impl McpSession {
     async fn poll_task(
         &self,
         handle: &McpTaskHandle,
-        mut input_responses: Option<InputResponses>,
-        expected_input_requests: Option<&BTreeMap<String, Value>>,
-        poll_empty_task_input: bool,
-        traceparent: Option<&str>,
+        input: McpCallInput<'_>,
+        deadline: Option<tokio::time::Instant>,
         cancel_on_session_stop: bool,
     ) -> Result<ToolCallResult, McpError> {
+        let McpCallInput {
+            mut input_responses,
+            task_input_requests: expected_input_requests,
+            poll_empty_task_input,
+            traceparent,
+            ..
+        } = input;
+        let traceparent = traceparent.as_deref();
         let peer = self.client.as_ref().expect("active MCP client").peer();
         let task_id = handle.task_id();
         let polling = async {
@@ -650,7 +666,7 @@ impl McpSession {
             let mut answered = BTreeMap::new();
             loop {
                 tokio::time::sleep(Duration::from_millis(poll_interval)).await;
-                let current_sensitive_values = self.sensitive_values().await?;
+                let current_sensitive_values = self.credential_guard.values().await?;
                 let result = send_private_request(
                     peer,
                     GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
@@ -721,7 +737,8 @@ impl McpSession {
                             // A request may have been superseded while the caller was away.
                             responses.retain(|id, _| input.input_requests.contains_key(id));
                             if !responses.is_empty() {
-                                let current_sensitive_values = self.sensitive_values().await?;
+                                let current_sensitive_values =
+                                    self.credential_guard.values().await?;
                                 self.check_tool_response(
                                     &input,
                                     "input request",
@@ -814,6 +831,10 @@ impl McpSession {
                 }
                 Err(McpError::Canceled)
             }
+            _ = wait_for_deadline(deadline) => {
+                self.queue_poll_cancel(handle);
+                Err(McpError::TimedOut { seconds: self.profile.spec.timeout_seconds })
+            }
             result = polling => result,
         }
     }
@@ -833,6 +854,14 @@ impl McpSession {
 
     fn best_effort_cancel_task(&self, handle: &McpTaskHandle) {
         self.start_task_cancel(handle);
+    }
+
+    fn queue_poll_cancel(&self, handle: &McpTaskHandle) {
+        if let Some(cleanup) = self.start_task_cancel(handle) {
+            let mut cancels = self.poll_cancels.lock().unwrap();
+            cancels.retain(|cancel| !cancel.is_finished());
+            cancels.push(cleanup);
+        }
     }
 
     fn start_task_cancel(&self, handle: &McpTaskHandle) -> Option<JoinHandle<()>> {
@@ -1329,35 +1358,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_tool_credential_snapshots_have_independent_deadlines() {
-        let (mut session, server) = connect_http_test_session("call-timeout", 2).await;
-        let delay = Duration::from_millis(1_100);
+    async fn call_tool_credential_snapshots_share_the_profile_deadline() {
+        let (mut session, server) = connect_http_test_session("call-deadline", 2).await;
         let lookups = Arc::new(AtomicUsize::new(0));
         session.credential_guard = CredentialGuard::DelayForTest {
-            delay,
+            // Each lookup fits on its own, but together they exceed the deadline.
+            delay: Duration::from_millis(1_100),
             lookups: lookups.clone(),
         };
 
-        let started = tokio::time::Instant::now();
         let result = session.call_tool("test-tool", json!({})).await;
-        let elapsed = started.elapsed();
-        let lookup_count = lookups.load(Ordering::Relaxed);
+        assert_eq!(
+            lookups.load(Ordering::Relaxed),
+            2,
+            "must reach the post-call lookup"
+        );
+        assert!(
+            matches!(result, Err(McpError::TimedOut { seconds: 2 })),
+            "{result:?}"
+        );
         session.credential_guard = CredentialGuard::None;
         session.close().await.unwrap();
         server.abort();
-
-        assert!(
-            matches!(&result, Ok(value) if value["content"] == json!([])),
-            "{result:?}"
-        );
-        assert_eq!(
-            lookup_count, 2,
-            "must read credentials before and after the call"
-        );
-        assert!(
-            elapsed > Duration::from_secs(2),
-            "two separately bounded snapshots should allow total time beyond the 2s profile timeout; elapsed {elapsed:?}"
-        );
     }
 
     fn stdio_task_profile() -> McpProfile {
@@ -1397,9 +1419,15 @@ mod tests {
         }
     }
 
+    enum StdioTaskBehavior {
+        AskApproval,
+        RepeatApproval,
+        StaysWorking,
+    }
+
     async fn connect_task_stdio(
         profile: McpProfile,
-        empty_then_repeat_after_update: bool,
+        behavior: StdioTaskBehavior,
     ) -> (
         McpSession,
         tokio::task::JoinHandle<(Vec<String>, Vec<Value>)>,
@@ -1451,15 +1479,17 @@ mod tests {
                         "ttlMs": 0,
                         "cacheScope": "private"
                     }),
-                    "notifications/initialized" => continue,
+                    "notifications/initialized" | "notifications/cancelled" => continue,
                     "tools/call" => json!(CreateTaskResult::new(task.clone())),
                     "tasks/get" => {
                         assert_eq!(request["params"]["taskId"], task.task_id);
-                        let payload = if !updated {
+                        let payload = if matches!(behavior, StdioTaskBehavior::StaysWorking) {
+                            TaskPayload::Working
+                        } else if !updated {
                             TaskPayload::InputRequired {
                                 input_requests: input_requests.clone(),
                             }
-                        } else if empty_then_repeat_after_update {
+                        } else if matches!(behavior, StdioTaskBehavior::RepeatApproval) {
                             let payload = match post_update_gets {
                                 0 => TaskPayload::InputRequired {
                                     input_requests: BTreeMap::new(),
@@ -1486,6 +1516,12 @@ mod tests {
                         );
                         updated = true;
                         json!({})
+                    }
+                    "tasks/cancel" if matches!(behavior, StdioTaskBehavior::StaysWorking) => {
+                        assert_eq!(request["params"]["taskId"], task.task_id);
+                        requests.push(method.to_owned());
+                        // No acknowledgement: close must finish after the cleanup timeout.
+                        continue;
                     }
                     _ => panic!("unexpected request method: {method}"),
                 };
@@ -1519,6 +1555,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_poll_profile_timeout_cancels_on_the_live_session() {
+        let (session, peer) =
+            connect_task_stdio(stdio_task_profile(), StdioTaskBehavior::StaysWorking).await;
+        let McpCallOutcome::TaskStarted(handle) = session
+            .call_tool_with_input("task", json!({}), McpCallInput::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a task handle");
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            session.call_tool_in_attempt(
+                "task",
+                json!({}),
+                McpCallInput {
+                    task: Some(&handle),
+                    ..Default::default()
+                },
+                &CancellationToken::new(),
+                || false,
+            ),
+        )
+        .await
+        .expect("the call must time out without waiting for cleanup");
+        assert!(
+            matches!(result, Err(McpError::TimedOut { seconds: 2 })),
+            "{result:?}"
+        );
+
+        let close_started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            TASK_CANCEL_TIMEOUT + Duration::from_secs(2),
+            session.close(),
+        )
+        .await
+        .expect("an unacknowledged tasks/cancel must not hold the session open indefinitely")
+        .unwrap();
+        assert!(
+            close_started.elapsed() >= TASK_CANCEL_TIMEOUT,
+            "close must drain bounded cleanup"
+        );
+        let (methods, _) = peer.await.unwrap();
+        assert!(methods.iter().any(|method| method == "tasks/get"));
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| *method == "tasks/cancel")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn traceparent_is_opt_in_for_tool_calls_and_task_continuations() {
         const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
 
@@ -1528,7 +1618,8 @@ mod tests {
         ] {
             for enabled in [false, true] {
                 let profile = stdio_task_profile_with_trace_context(enabled, lifecycle);
-                let (session, peer) = connect_task_stdio(profile, false).await;
+                let (session, peer) =
+                    connect_task_stdio(profile, StdioTaskBehavior::AskApproval).await;
                 let tool_args = json!({
                     "prompt": "not-trace-metadata",
                     "authorization": "test-credential-value",
@@ -1623,8 +1714,9 @@ mod tests {
     #[tokio::test]
     async fn unscoped_task_resumes_only_on_the_issuing_live_session() {
         let profile = stdio_task_profile();
-        let (issuer, issuer_peer) = connect_task_stdio(profile.clone(), false).await;
-        let (other, other_peer) = connect_task_stdio(profile, false).await;
+        let (issuer, issuer_peer) =
+            connect_task_stdio(profile.clone(), StdioTaskBehavior::AskApproval).await;
+        let (other, other_peer) = connect_task_stdio(profile, StdioTaskBehavior::AskApproval).await;
         let McpCallOutcome::TaskStarted(handle) = issuer
             .call_tool_with_input("task", json!({}), McpCallInput::default())
             .await
@@ -1711,7 +1803,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_status_makes_an_answered_form_actionable_again() {
-        let (session, peer) = connect_task_stdio(stdio_task_profile(), true).await;
+        let (session, peer) =
+            connect_task_stdio(stdio_task_profile(), StdioTaskBehavior::RepeatApproval).await;
         let McpCallOutcome::TaskStarted(handle) = session
             .call_tool_with_input("task", json!({}), McpCallInput::default())
             .await

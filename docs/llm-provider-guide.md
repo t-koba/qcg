@@ -782,10 +782,11 @@ uses this OAuth flow, does not use `TINYFISH_API_KEY`, and requires one-time
 authorization from the loopback Connections panel.
 
 `timeout_seconds` defaults to `120` and bounds connection setup and MCP
-operation phases. It is not a whole-call deadline for `call_tool`: credential-value
-snapshots before and after its timeout-wrapped tool operation each have a fresh
-profile timeout, so total wall time can exceed the setting. The tool operation
-itself, including task polling, remains bounded by it. `max_response_bytes`
+operations. Each tool call shares one deadline across credential reads,
+`tools/call`, and any task polling. When that deadline expires with a known
+pending task, the client returns a timeout and tries `tasks/cancel` on the live
+session. Session close can wait up to 5 seconds for this best-effort cleanup;
+acknowledgement does not prove the remote work stopped. `max_response_bytes`
 defaults to `4194304` and bounds MCP response
 and OAuth metadata bodies; it also caps the cumulative UTF-8 size of cursor
 history retained for cycle detection during a paginated `tools/list` call.
