@@ -651,9 +651,16 @@ fn validate_procfs_coverage() -> std::io::Result<()> {
             "/proc is not mounted in this PID namespace",
         ));
     }
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mounts = std::io::BufReader::new(std::fs::File::open("/proc/self/mountinfo")?);
+    validate_procfs_mountinfo(mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_procfs_mountinfo(mounts: impl std::io::BufRead) -> std::io::Result<()> {
+    let mut found_proc = false;
     for line in mounts.lines() {
         // mountinfo: ... mount_point ... - fstype source super_options
+        let line = line?;
         let fields: Vec<&str> = line.split_whitespace().collect();
         let Some(sep) = fields.iter().position(|field| *field == "-") else {
             continue;
@@ -661,6 +668,7 @@ fn validate_procfs_coverage() -> std::io::Result<()> {
         if fields.get(4) != Some(&"/proc") || fields.get(sep + 1) != Some(&"proc") {
             continue;
         }
+        found_proc = true;
         let options = fields.get(sep + 3).copied().unwrap_or("");
         if options.split(',').any(|option| {
             option
@@ -672,7 +680,11 @@ fn validate_procfs_coverage() -> std::io::Result<()> {
             ));
         }
     }
-    Ok(())
+    if found_proc {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("/proc is not mounted as procfs"))
+    }
 }
 
 /// Parses the process-group field (fifth field, index 2 after `comm`) from a
@@ -966,6 +978,38 @@ mod tests {
         unsafe { libc::killpg(pgid, libc::SIGKILL) };
         let _ = leader.wait();
         let _ = worker.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_mountinfo_requires_a_proc_mount() {
+        let mounts = "36 25 0:32 / /mnt rw - ext4 /dev/root rw\n";
+        let error = validate_procfs_mountinfo(std::io::Cursor::new(mounts))
+            .expect_err("missing proc mount must fail closed");
+        assert_eq!(error.to_string(), "/proc is not mounted as procfs");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_mountinfo_accepts_visible_proc_without_hidepid() {
+        let mounts = concat!(
+            "36 25 0:32 / /mnt rw - ext4 /dev/root rw\n",
+            "37 25 0:33 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n",
+        );
+        validate_procfs_mountinfo(std::io::Cursor::new(mounts))
+            .expect("visible proc mount without hidepid is trustworthy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_mountinfo_rejects_hidepid() {
+        let mounts = "37 25 0:33 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n";
+        let error = validate_procfs_mountinfo(std::io::Cursor::new(mounts))
+            .expect_err("hidepid proc mount must fail closed");
+        assert_eq!(
+            error.to_string(),
+            "/proc is mounted with hidepid; group membership is not observable"
+        );
     }
 
     #[cfg(target_os = "linux")]
