@@ -333,11 +333,21 @@ pub struct RunRefMaterial {
     pub bytes: Vec<u8>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct FailFastTestHook {
+    pub(crate) cutoff: Arc<tokio::sync::Notify>,
+    pub(crate) resume: Arc<tokio::sync::Notify>,
+    pub(crate) handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) container_timeouts: policy::ContainerTimeouts,
     pub(crate) registry: StepRegistry,
     pub(crate) snapshot_source: Option<Arc<dyn RunSnapshotSource>>,
+    #[cfg(test)]
+    pub(crate) test_hook: Option<Arc<FailFastTestHook>>,
 }
 
 #[derive(Debug, Deserialize)]

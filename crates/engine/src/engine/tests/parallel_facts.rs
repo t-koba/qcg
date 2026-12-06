@@ -594,3 +594,313 @@ async fn run_wave(
         )
         .await
 }
+
+// Late-terminal cutoff regressions: the fail-fast cutoff is the candidate set
+// collected before sibling stop/abort. Late joins keep facts and quiescence
+// but never change the selected terminal outcome. No sleeps: the scheduler
+// pauses after the cutoff is collected, the test completes the late sibling
+// in that pause, waits for its JoinSet task to finish, then resumes.
+async fn wait_handle_finished(handle: &tokio::task::AbortHandle) {
+    tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("late sibling JoinSet task must finish while the scheduler is paused");
+}
+
+#[derive(Clone)]
+struct LateWaveStep {
+    entered: Arc<Semaphore>,
+    release_late: Arc<Semaphore>,
+    stops: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl StepExecutor for LateWaveStep {
+    fn type_id(&self) -> &'static str {
+        "test.late_wave"
+    }
+    fn traits(&self) -> StepTraits {
+        StepTraits {
+            parallel_safe: true,
+            ..StepTraits::default()
+        }
+    }
+    async fn execute(
+        &self,
+        ctx: &mut StepContext<'_>,
+        node: &NodeDef,
+    ) -> Result<StepOutcome, StepError> {
+        match node.id.as_str() {
+            "failure" => {
+                // Wait until the pending sibling is in flight, then fail. The
+                // late interaction is still blocked, so the cutoff is {failure}.
+                self.entered.acquire().await.unwrap().forget();
+                Err(StepError::failed(&node.id, "fail-fast trigger"))
+            }
+            "late" => {
+                // Completes only in the scheduler pause, after the cutoff.
+                self.release_late.acquire().await.unwrap().forget();
+                Ok(StepOutcome::NeedsUser {
+                    question: api::FormSpec {
+                        id: "wave-late-question".into(),
+                        title: "late prompt".into(),
+                        mcp_urls: None,
+                        title_i18n: Default::default(),
+                        fields: vec![],
+                    },
+                    files: vec![],
+                })
+            }
+            _ => {
+                let _guard = ObserveStop(ctx.run, &self.stops);
+                self.entered.add_permits(1);
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn parallel_late_interaction_does_not_override_cutoff_failure() {
+    let entered = Arc::new(Semaphore::new(0));
+    let release_late = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let probe = LateWaveStep {
+        entered: Arc::clone(&entered),
+        release_late: Arc::clone(&release_late),
+        stops: Arc::clone(&stops),
+    };
+    let mut registry = StepRegistry::new();
+    registry.register(probe);
+    let mut manifest = manifest(
+        ["failure", "late", "pending"]
+            .into_iter()
+            .map(|id| node(id, "test.late_wave"))
+            .collect(),
+    );
+    manifest.parallel = ["failure", "late", "pending"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let hook = Arc::new(crate::engine::FailFastTestHook::default());
+    let dir = temp_run_dir("wave-late-cutoff");
+    let _guard = TempGuard(dir.clone());
+    let contract = test_contract(&dir, manifest);
+    let mut options = run_options(dir.join("workspace"));
+    options.max_parallel_steps = 3;
+    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
+    let run_dir = dir.clone();
+    let run = tokio::spawn(async move {
+        engine
+            .run_with_id(
+                "wave-late-cutoff".into(),
+                run_dir.join("meta"),
+                contract,
+                BTreeMap::new(),
+                options,
+            )
+            .await
+    });
+    // Pause point: initial terminal plus all currently-ready joins collected.
+    tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        hook.cutoff.notified(),
+    )
+    .await
+    .expect("scheduler must reach the fail-fast cutoff");
+    // Complete the late sibling in the pause.
+    release_late.add_permits(1);
+    let late_handle = {
+        let handles = hook.handles.lock().unwrap();
+        assert_eq!(
+            handles.len(),
+            3,
+            "all wave siblings must be spawned before the cutoff"
+        );
+        handles[1].clone()
+    };
+    wait_handle_finished(&late_handle).await;
+    hook.resume.notify_one();
+    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
+        .await
+        .expect("run must settle")
+        .expect("run task stays alive");
+    let error = result.expect_err("cutoff failure must win over the late interaction");
+    assert!(
+        error.to_string().contains("fail-fast trigger"),
+        "late interaction must not override the cutoff: {error:?}"
+    );
+    assert!(
+        !matches!(
+            error,
+            EngineError::NeedsUser { .. } | EngineError::NeedsConfirm { .. }
+        ),
+        "run must not return the late interaction: {error:?}"
+    );
+    // The in-flight pending sibling saw the cutoff terminal stop.
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [true],
+        "pending terminal stop must follow the cutoff, not the late interaction"
+    );
+    let events = journal_events(&dir);
+    assert_eq!(facts(&events).len(), 3, "late joins still require facts");
+    assert_eq!(fact(&events, "failure")["classification"], "task_error");
+    let late = fact(&events, "late");
+    assert_eq!(late["classification"], "completed_terminal");
+    assert_eq!(late["outcome"], "needs_user");
+    assert_eq!(late["question_id"], "wave-late-question");
+    assert_eq!(
+        fact(&events, "pending")["classification"],
+        "scheduler_abort"
+    );
+    assert_join_before_settlement(&events);
+}
+
+#[derive(Clone)]
+struct LateForeachChild {
+    entered: Arc<Semaphore>,
+    release_failure: Arc<Semaphore>,
+    stops: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl StepExecutor for LateForeachChild {
+    fn type_id(&self) -> &'static str {
+        "test.late_foreach_child"
+    }
+    crate::parallel_step_traits!();
+    async fn execute(
+        &self,
+        ctx: &mut StepContext<'_>,
+        node: &NodeDef,
+    ) -> Result<StepOutcome, StepError> {
+        match ctx.vars.item().and_then(Value::as_str).unwrap_or("") {
+            "pending" => {
+                let _guard = ObserveStop(ctx.run, &self.stops);
+                self.entered.add_permits(2);
+                std::future::pending().await
+            }
+            "failure" => {
+                // Finishes only in the scheduler pause, after the cutoff.
+                self.release_failure.acquire().await.unwrap().forget();
+                Err(StepError::failed(&node.id, "fail-fast trigger"))
+            }
+            _ => {
+                // Higher-index interaction settles first, so the cutoff holds it.
+                self.entered.acquire().await.unwrap().forget();
+                Ok(StepOutcome::NeedsUser {
+                    question: api::FormSpec {
+                        id: "foreach-late-question".into(),
+                        title: "late prompt".into(),
+                        mcp_urls: None,
+                        title_i18n: Default::default(),
+                        fields: vec![],
+                    },
+                    files: vec![],
+                })
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreach_late_failure_does_not_override_cutoff_interaction() {
+    // Items: failure at 0 finishes late, pending at 1 stays in flight,
+    // interaction at 2 settles first and owns the cutoff.
+    let entered = Arc::new(Semaphore::new(0));
+    let release_failure = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let child = LateForeachChild {
+        entered: Arc::clone(&entered),
+        release_failure: Arc::clone(&release_failure),
+        stops: Arc::clone(&stops),
+    };
+    let each = foreach_node("each", "body", "inputs.items", 3, 10);
+    let mut manifest = manifest(vec![each]);
+    manifest.inputs = foreach_items_input();
+    manifest.blocks.insert(
+        "body".into(),
+        vec![node("child", "test.late_foreach_child")],
+    );
+    let mut registry = StepRegistry::new();
+    registry.register(TestForeachStep);
+    registry.register(child);
+    let hook = Arc::new(crate::engine::FailFastTestHook::default());
+    let dir = temp_run_dir("foreach-late-cutoff");
+    let _guard = TempGuard(dir.clone());
+    let contract = test_contract(&dir, manifest);
+    let mut options = run_options(dir.join("workspace"));
+    options.max_parallel_steps = 3;
+    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
+    let run_dir = dir.clone();
+    let run = tokio::spawn(async move {
+        engine
+            .run_with_id(
+                "foreach-late-cutoff".into(),
+                run_dir.join("meta"),
+                contract,
+                BTreeMap::from([("items".into(), json!(["failure", "pending", "interaction"]))]),
+                options,
+            )
+            .await
+    });
+    tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        hook.cutoff.notified(),
+    )
+    .await
+    .expect("scheduler must reach the fail-fast cutoff");
+    // Lower-index failure finishes only in the pause.
+    release_failure.add_permits(1);
+    let failure_handle = {
+        let handles = hook.handles.lock().unwrap();
+        assert_eq!(
+            handles.len(),
+            3,
+            "all foreach iterations must be spawned before the cutoff"
+        );
+        handles[0].clone()
+    };
+    wait_handle_finished(&failure_handle).await;
+    hook.resume.notify_one();
+    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
+        .await
+        .expect("run must settle")
+        .expect("run task stays alive");
+    assert!(
+        matches!(result, Err(EngineError::NeedsUser { .. })),
+        "cutoff interaction must win over the late lower-index failure: {result:?}"
+    );
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [false],
+        "pending task must stay resumable under the cutoff interaction"
+    );
+    let events = journal_events(&dir);
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["t"] == "foreach_iteration_settled" || event["t"] == "foreach_sibling_drained"
+        })
+        .collect();
+    assert_eq!(
+        reports.len(),
+        3,
+        "late joins still require facts and quiescence"
+    );
+    assert_eq!(reports[0]["t"], "foreach_iteration_settled");
+    assert_eq!(
+        reports[0]["index"], 2,
+        "interaction must be the cutoff terminal"
+    );
+    // The late lower-index failure is recorded but never selected.
+    let late = reports
+        .iter()
+        .find(|event| event["index"] == 0)
+        .expect("late failure fact");
+    assert_eq!(late["t"], "foreach_sibling_drained");
+}

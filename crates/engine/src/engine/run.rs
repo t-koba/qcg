@@ -100,7 +100,18 @@ impl Engine {
             container_timeouts: policy::ContainerTimeouts::default(),
             registry,
             snapshot_source: None,
+            #[cfg(test)]
+            test_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_hook(
+        mut self,
+        hook: std::sync::Arc<super::types::FailFastTestHook>,
+    ) -> Self {
+        self.test_hook = Some(hook);
+        self
     }
 
     /// Serve other runs' states to `await` nodes. The service sets this;

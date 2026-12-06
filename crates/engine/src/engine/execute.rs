@@ -275,6 +275,12 @@ impl Engine {
         let mut outcomes = BTreeMap::new();
         let mut join_errors: Vec<EngineError> = Vec::new();
         let mut abort_on_settle = false;
+        // Fail-fast cutoff: the candidate set collected before sibling
+        // stop/abort. Cancellation and the returned terminal selection use
+        // this same set; late joins are still recorded as facts and drained
+        // to quiescence but never change the selected outcome.
+        let mut cutoff_ids: Option<std::collections::BTreeSet<String>> = None;
+        let mut cutoff_join_len: usize = 0;
         let mut parent_cancelled = false;
         let mut start_error = None;
         let mut child_reads = Vec::new();
@@ -350,6 +356,13 @@ impl Engine {
                     .await;
                 (node, outcome)
             });
+            #[cfg(test)]
+            if let Some(hook) = self.test_hook.as_ref() {
+                hook.handles
+                    .lock()
+                    .expect("test hook handles")
+                    .push(task.clone());
+            }
             task_nodes.insert(task.id(), (node_id, stop));
             started_count += 1;
         }
@@ -359,7 +372,8 @@ impl Engine {
 
         // Abort siblings on the first terminal outcome; external cancellation aborts all.
         // Join facts retain unresolved execution separately from settlement.
-        // Drain to quiescence; late outcomes win, missing reports prove neither failure nor replay safety.
+        // Drain to quiescence; late joins are recorded but never change the
+        // cutoff selection, missing reports prove neither failure nor replay safety.
         loop {
             if tasks.is_empty() {
                 break;
@@ -412,9 +426,16 @@ impl Engine {
                         // behind this failure. Drain ready joins nonblockingly before
                         // marking terminal stops so a queued NeedsUser, NeedsConfirm,
                         // or resumable-agent preserves persisted MCP tasks.
+                        // The collected set is the fail-fast cutoff: cancellation
+                        // and the returned selection both use exactly this set.
                         let mut queued: Vec<WaveJoin> = Vec::new();
                         while let Some(ready) = tasks.try_join_next_with_id() {
                             queued.push(ready);
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = self.test_hook.as_ref() {
+                            hook.cutoff.notify_one();
+                            hook.resume.notified().await;
                         }
                         let mut preserving = preserving_continuation;
                         for (_, (_, outcome)) in queued.iter().flatten() {
@@ -446,6 +467,12 @@ impl Engine {
                                 }
                             }
                         }
+                        // Freeze the cutoff after the initial terminal and all
+                        // currently-ready joins are collected. Late joins are
+                        // still recorded and drained, but excluded from the
+                        // returned selection below.
+                        cutoff_ids = Some(outcomes.keys().cloned().collect());
+                        cutoff_join_len = join_errors.len();
                     }
                 }
                 else => break,
@@ -461,13 +488,23 @@ impl Engine {
             vars.read_recorder().merge(&reads);
         }
         fact_result?;
-        let mut terminal_errors: Vec<EngineError> = join_errors;
-        // Reported cancellations accompanying an interaction remain interruptions.
-        let hitl_pending = outcomes.values().any(|(_, outcome)| {
-            matches!(
-                outcome,
-                Ok(StepOutcome::NeedsUser { .. }) | Ok(StepOutcome::NeedsConfirm { .. })
-            )
+        // The cutoff selection uses only candidates collected before
+        // sibling stop/abort. Late joins keep their facts and successful
+        // outcomes still settle, but late terminals never change the
+        // returned outcome or the interruption classification.
+        let in_cutoff = |id: &str| cutoff_ids.as_ref().is_none_or(|ids| ids.contains(id));
+        let mut terminal_errors: Vec<EngineError> = if cutoff_ids.is_some() {
+            join_errors.into_iter().take(cutoff_join_len).collect()
+        } else {
+            join_errors
+        };
+        // Reported cancellations accompanying a cutoff interaction remain interruptions.
+        let hitl_pending = outcomes.iter().any(|(id, (_, outcome))| {
+            in_cutoff(id)
+                && matches!(
+                    outcome,
+                    Ok(StepOutcome::NeedsUser { .. }) | Ok(StepOutcome::NeedsConfirm { .. })
+                )
         });
         for node in nodes {
             let Some((node, outcome)) = outcomes.remove(&node.id) else {
@@ -478,6 +515,9 @@ impl Engine {
                 )?;
                 continue;
             };
+            // Late joins settle their journal/state but never join the
+            // cutoff selection; only cutoff candidates choose the return.
+            let in_selection = in_cutoff(&node.id);
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -498,7 +538,9 @@ impl Engine {
                             "step_interrupted",
                             json!({ "node": node.id, "reason": "agent failure defers to sequential re-entry; will resume", "parallel": true }),
                         )?;
-                        terminal_errors.push(error);
+                        if in_selection {
+                            terminal_errors.push(error);
+                        }
                         continue;
                     }
                     let reason = failure_detail_for_error(&error);
@@ -507,7 +549,9 @@ impl Engine {
                         "step_finished",
                         json!({ "node": node.id, "status": "failed", "reason": reason, "parallel": true }),
                     )?;
-                    terminal_errors.push(error);
+                    if in_selection {
+                        terminal_errors.push(error);
+                    }
                     continue;
                 }
             };
@@ -544,10 +588,12 @@ impl Engine {
                         "step_finished",
                         with_failed_evidence(json!({ "node": node.id, "status": "needs_user", "question": crate::journal_question(&question), "files": file_pins, "parallel": true }), &NO_OUTPUT, &[])?,
                     )?;
-                    terminal_errors.push(EngineError::NeedsUser {
-                        question_id: question.id.clone(),
-                        question: Box::new(question),
-                    });
+                    if in_selection {
+                        terminal_errors.push(EngineError::NeedsUser {
+                            question_id: question.id.clone(),
+                            question: Box::new(question),
+                        });
+                    }
                 }
                 StepOutcome::NeedsConfirm { confirm, files } => {
                     // The strict confirm_request schema excludes failed evidence. Pin produced files.
@@ -556,10 +602,12 @@ impl Engine {
                         "confirm_request",
                         json!({ "node": node.id, "confirm": confirm, "files": file_pins, "parallel": true }),
                     )?;
-                    terminal_errors.push(EngineError::NeedsConfirm {
-                        confirm_id: confirm.id.clone(),
-                        confirm: Box::new(confirm),
-                    });
+                    if in_selection {
+                        terminal_errors.push(EngineError::NeedsConfirm {
+                            confirm_id: confirm.id.clone(),
+                            confirm: Box::new(confirm),
+                        });
+                    }
                 }
             }
         }

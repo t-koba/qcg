@@ -181,6 +181,13 @@ impl Engine {
                         .await;
                     (index, owner, iteration_vars, outcome)
                 });
+                #[cfg(test)]
+                if let Some(hook) = self.test_hook.as_ref() {
+                    hook.handles
+                        .lock()
+                        .expect("test hook handles")
+                        .push(task.clone());
+                }
                 task_indices.insert(task.id(), index);
                 task_stops.insert(task.id(), stop);
             }
@@ -204,6 +211,8 @@ impl Engine {
                 // Include ready joins and replayed reports when determining which
                 // terminal result index order will return. A later interaction must
                 // not preserve siblings when an earlier failure actually wins.
+                // The collected set is the fail-fast cutoff: cancellation and
+                // the returned lowest-index selection both use exactly it.
                 let mut queued = Vec::new();
                 while let Some(ready) = tasks.try_join_next_with_id() {
                     queued.push(ready);
@@ -219,6 +228,11 @@ impl Engine {
                         .expect("registered foreach task");
                     task_stops.remove(&queued_id);
                     queued_indices.push(queued_index);
+                }
+                #[cfg(test)]
+                if let Some(hook) = self.test_hook.as_ref() {
+                    hook.cutoff.notify_one();
+                    hook.resume.notified().await;
                 }
                 let preserving = selected_foreach_terminal_preserves_continuation(
                     &terminals,
@@ -269,17 +283,24 @@ impl Engine {
                     return Err(error);
                 }
                 // Join even if persisting the first report failed.
-                let drained = reporter
+                // Late joins are still recorded as sibling facts and drained
+                // to quiescence, but the returned lowest-index selection uses
+                // only the cutoff set (replayed + initial + queued).
+                // Preserve late facts/quiescence; a late write failure still
+                // surfaces after the drain, but late terminals do not select.
+                let _ = reporter
                     .drain(&mut tasks, &mut task_indices, parent_cancelled)
-                    .await;
-                terminals.extend(drained?);
-                terminals.extend(queued_terminals);
+                    .await?;
+                let mut cutoff = std::mem::take(&mut terminals);
+                cutoff.extend(queued_terminals);
                 if let Some(result) = first?
-                    && (!unreported || terminals.is_empty())
+                    && (!unreported || cutoff.is_empty())
                 {
-                    terminals.insert(index, result);
+                    cutoff.insert(index, result);
                 }
-                return select_foreach_terminal(terminals, files);
+                // Late terminals keep their sibling facts; file/read
+                // accumulation already happened inside the drain.
+                return select_foreach_terminal(cutoff, files);
             }
             let first = reporter.record(
                 result.map(|(_, report)| report),
