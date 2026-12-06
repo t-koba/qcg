@@ -110,29 +110,26 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn mcp_daemon_policy_reaches_provision_and_failed_connection_cleanup() {
-        let Some(daemon) = crate::daemon_policy_test_support::Daemon::isolated(
-            "tests::mcp_daemon_policy_reaches_provision_and_failed_connection_cleanup",
-        ) else {
-            return;
-        };
+    fn daemon_runtime_and_access(
+        daemon: &crate::daemon_policy_test_support::Daemon,
+    ) -> (McpRuntime, McpAccess) {
+        let command = vec!["mcp-server".into()];
         let mut spec = remote_spec();
         spec.id = "daemon-test".into();
         spec.transport = McpTransport::Stdio;
         spec.auth = McpAuth::None;
         spec.url = None;
-        spec.command = vec!["mcp-server".into()];
+        spec.command = command.clone();
         spec.allowed_hosts.clear();
         spec.timeout_seconds = 3;
         let timeouts = policy::ContainerTimeouts::from_seconds([1; 5]).unwrap();
-        let runtime = McpRuntime::from_specs(vec![spec.clone()])
+        let runtime = McpRuntime::from_specs(vec![spec])
             .unwrap()
             .with_container_timeouts(timeouts);
-        let mut access = McpAccess {
+        let access = McpAccess {
             network_hosts: BTreeSet::new(),
             commands: vec![McpCommandAccess {
-                argv: spec.command.clone(),
+                argv: command,
                 isolation: McpCommandIsolation::Container,
                 image: Some(format!("images:alpine@sha256:{}", "a".repeat(64))),
                 runtime: Some(McpContainerRuntime::Incus),
@@ -141,79 +138,147 @@ mod tests {
             host_cgroup: None,
             effects: None,
         };
-        for (mode, stage) in [
-            ("hang-admin", "discover-pool"),
-            ("hang-init", "init"),
-            ("hang-start", "start"),
-            ("hang-probe", "wait-ready"),
-        ] {
-            daemon.mode(mode);
-            let start = std::time::Instant::now();
-            let error = runtime
+        (runtime, access)
+    }
+
+    #[cfg(unix)]
+    async fn assert_mcp_daemon_stage_timeout(test_name: &str, mode: &str, stage: &str) {
+        let Some(daemon) = crate::daemon_policy_test_support::Daemon::isolated(test_name) else {
+            return;
+        };
+        let (runtime, access) = daemon_runtime_and_access(&daemon);
+        daemon.mode(mode);
+        let start = std::time::Instant::now();
+        let error = runtime
+            .connect(
+                "daemon-test",
+                &access,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("daemon stage should time out");
+        assert!(error.to_string().contains(stage), "{mode}: {error}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(daemon.log().contains("delete -f"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_admin_discovery_timeout_is_bounded() {
+        assert_mcp_daemon_stage_timeout(
+            "tests::mcp_daemon_admin_discovery_timeout_is_bounded",
+            "hang-admin",
+            "discover-pool",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_initialize_timeout_is_bounded() {
+        assert_mcp_daemon_stage_timeout(
+            "tests::mcp_daemon_initialize_timeout_is_bounded",
+            "hang-init",
+            "init",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_start_timeout_is_bounded() {
+        assert_mcp_daemon_stage_timeout(
+            "tests::mcp_daemon_start_timeout_is_bounded",
+            "hang-start",
+            "start",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_probe_timeout_is_bounded() {
+        assert_mcp_daemon_stage_timeout(
+            "tests::mcp_daemon_probe_timeout_is_bounded",
+            "hang-probe",
+            "wait-ready",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_mcp_daemon_failed_connection_cleanup(test_name: &str, docker: bool) {
+        let Some(daemon) = crate::daemon_policy_test_support::Daemon::isolated(test_name) else {
+            return;
+        };
+        let (runtime, mut access) = daemon_runtime_and_access(&daemon);
+        if docker {
+            access.commands[0].runtime = Some(McpContainerRuntime::Docker);
+            access.commands[0].image = Some(format!("alpine@sha256:{}", "a".repeat(64)));
+        }
+        daemon.mode("hang-stop");
+        let start = std::time::Instant::now();
+        assert!(
+            runtime
                 .connect(
                     "daemon-test",
                     &access,
-                    tokio_util::sync::CancellationToken::new(),
+                    tokio_util::sync::CancellationToken::new()
                 )
                 .await
-                .err()
-                .expect("daemon stage should time out");
-            assert!(error.to_string().contains(stage), "{mode}: {error}");
-            assert!(start.elapsed() < Duration::from_secs(4));
-            assert!(daemon.log().contains("delete -f"));
-        }
-        // The fake workload exits without an MCP handshake. Its live session
-        // guard must retain the same stop policy after provisioning succeeds.
-        for docker in [false, true] {
-            if docker {
-                access.commands[0].runtime = Some(McpContainerRuntime::Docker);
-                access.commands[0].image = Some(format!("alpine@sha256:{}", "a".repeat(64)));
-            }
-            daemon.mode("hang-stop");
-            let start = std::time::Instant::now();
-            assert!(
-                runtime
-                    .connect(
-                        "daemon-test",
-                        &access,
-                        tokio_util::sync::CancellationToken::new()
-                    )
-                    .await
-                    .is_err()
-            );
-            // The connect's own failure is bounded by the stage timeouts; the
-            // cleanup it started is bounded by the join, so the two windows
-            // are measured separately.
-            assert!(start.elapsed() < Duration::from_secs(4));
-            assert_eq!(
-                container::await_outstanding_cleanups(
-                    crate::daemon_policy_test_support::CLEANUP_JOIN_BOUND
-                )
-                .await
-                .outstanding,
-                0
-            );
-            // The captured stop timeout must reach the failed connection's
-            // cleanup: the daemon hangs for eight seconds on stop, so a
-            // prompt removal proves the frozen timeout was used.
-            let (stop, removal) = if docker {
-                ("kill ", "rm -f")
-            } else {
-                ("stop -f", "delete -f")
-            };
-            let gap = daemon
-                .gap_between(stop, removal)
-                .unwrap_or_else(|| panic!("the failed connection never reached {removal}"));
-            assert!(
-                gap < crate::daemon_policy_test_support::STOP_TIMEOUT_GAP_BOUND,
-                "the failed connection ignored the frozen stop timeout: {gap:?}"
-            );
-            let log = daemon.log();
-            assert!(
-                log.contains(if docker { "rm -f qcg-" } else { "delete -f" }),
-                "{log}"
-            );
-        }
+                .is_err()
+        );
+        // The connect's own failure is bounded by stage timeouts; cleanup is
+        // bounded by the join, so the two windows are measured separately.
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(
+            container::await_outstanding_cleanups(
+                crate::daemon_policy_test_support::CLEANUP_JOIN_BOUND
+            )
+            .await
+            .outstanding,
+            0
+        );
+        // The fake daemon hangs for eight seconds on stop. Prompt removal
+        // proves cleanup received the captured one-second stop timeout.
+        let (stop, removal) = if docker {
+            ("kill ", "rm -f")
+        } else {
+            ("stop -f", "delete -f")
+        };
+        let gap = daemon
+            .gap_between(stop, removal)
+            .unwrap_or_else(|| panic!("the failed connection never reached {removal}"));
+        assert!(
+            gap < crate::daemon_policy_test_support::STOP_TIMEOUT_GAP_BOUND,
+            "the failed connection ignored the frozen stop timeout: {gap:?}"
+        );
+        let log = daemon.log();
+        assert!(
+            log.contains(if docker { "rm -f qcg-" } else { "delete -f" }),
+            "{log}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_incus_failed_connection_cleanup_uses_frozen_policy() {
+        assert_mcp_daemon_failed_connection_cleanup(
+            "tests::mcp_daemon_incus_failed_connection_cleanup_uses_frozen_policy",
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_daemon_docker_failed_connection_cleanup_uses_frozen_policy() {
+        assert_mcp_daemon_failed_connection_cleanup(
+            "tests::mcp_daemon_docker_failed_connection_cleanup_uses_frozen_policy",
+            true,
+        )
+        .await;
     }
 
     #[test]
