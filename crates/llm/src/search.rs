@@ -27,7 +27,7 @@ fn default_url_pointer() -> String {
     "/url".into()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchProviderSpec {
     pub id: String,
@@ -64,6 +64,35 @@ pub struct SearchProviderSpec {
     pub auth_query_param: Option<String>,
     #[serde(default)]
     pub auth_prefix: String,
+}
+
+impl std::fmt::Debug for SearchProviderSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SearchProviderSpec")
+            .field("id", &self.id)
+            .field("endpoint", &self.endpoint.as_ref().map(|_| "<configured>"))
+            .field("endpoint_env", &self.endpoint_env)
+            .field("method", &self.method)
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("query_names", &self.query.keys().collect::<Vec<_>>())
+            .field("body_field_names", &self.body.keys().collect::<Vec<_>>())
+            .field("query_param", &self.query_param)
+            .field("query_is_array", &self.query_is_array)
+            .field("limit_param", &self.limit_param)
+            .field("results_pointer", &self.results_pointer)
+            .field("title_pointer", &self.title_pointer)
+            .field("url_pointer", &self.url_pointer)
+            .field("snippet_pointer", &self.snippet_pointer)
+            .field("api_key_env", &self.api_key_env)
+            .field("auth_header", &self.auth_header)
+            .field("auth_query_param", &self.auth_query_param)
+            .field(
+                "auth_prefix",
+                &(!self.auth_prefix.is_empty()).then_some("<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl SearchProviderSpec {
@@ -434,6 +463,46 @@ mod tests {
         let file = crate::ProvidersFile::parse(text)?;
         let default = file.default.and_then(|default| default.search);
         Ok(SearchRuntime::from_specs(default, file.search_provider))
+    }
+
+    #[test]
+    fn search_provider_spec_debug_hides_configured_values() {
+        let spec: SearchProviderSpec = toml::from_str(
+            r#"
+                id = "debug"
+                endpoint = "https://search.example.test/search"
+                method = "post"
+                headers = { "X-Private-Token" = "debug-header-secret" }
+                query = { tenant = "debug-query-secret" }
+                body = { private_field = "debug-body-secret" }
+                query_param = "query"
+                results_pointer = "/results"
+                api_key_env = "SEARCH_DEBUG_KEY"
+                auth_header = "X-API-Key"
+                auth_prefix = "debug-prefix-secret"
+            "#,
+        )
+        .unwrap();
+        spec.validate()
+            .expect("valid search provider configuration");
+
+        let debug = format!("{spec:?}");
+        for secret in [
+            "search.example.test",
+            "debug-header-secret",
+            "debug-query-secret",
+            "debug-body-secret",
+            "debug-prefix-secret",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        assert_eq!(spec.headers["X-Private-Token"], "debug-header-secret");
+        assert_eq!(spec.query["tenant"], "debug-query-secret");
+        assert_eq!(
+            spec.body["private_field"],
+            serde_json::json!("debug-body-secret")
+        );
+        assert_eq!(spec.auth_prefix, "debug-prefix-secret");
     }
 
     #[test]
