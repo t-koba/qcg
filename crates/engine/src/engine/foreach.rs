@@ -514,10 +514,15 @@ fn iteration_preserves_continuation(result: &IterationResult) -> bool {
         Err(error) => preserves_continuation(Err(error)),
     }
 }
-fn joined_terminal_candidate(index: usize, result: &JoinedForeachTask) -> Option<(usize, bool)> {
+fn joined_terminal_candidate(
+    index: usize,
+    result: &JoinedForeachTask,
+    drained: bool,
+) -> Option<(usize, bool)> {
     match result {
         Ok((_, (_, _, _, Ok((_, None))))) => None,
         Ok((_, (_, _, _, outcome))) => Some((index, iteration_preserves_continuation(outcome))),
+        Err(_) if drained => None,
         Err(_) => Some((index, false)),
     }
 }
@@ -542,10 +547,12 @@ fn selected_foreach_terminal_preserves_continuation(
     let mut selected = terminals
         .first_key_value()
         .map(|(&index, result)| (index, iteration_preserves_continuation(result)));
+    // Drained JoinErrors are recorded but discarded, so they cannot win the
+    // selector or justify stopping a resumable sibling.
     for (ready, &index) in queued.iter().zip(queued_indices) {
-        consider_terminal_candidate(&mut selected, joined_terminal_candidate(index, ready));
+        consider_terminal_candidate(&mut selected, joined_terminal_candidate(index, ready, true));
     }
-    let current_candidate = joined_terminal_candidate(current_index, current);
+    let current_candidate = joined_terminal_candidate(current_index, current, false);
     if !unreported || selected.is_none() {
         consider_terminal_candidate(&mut selected, current_candidate);
     }

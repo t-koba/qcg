@@ -407,6 +407,124 @@ async fn resumed_foreach_keeps_lower_index_failure_over_new_interaction() {
 }
 
 #[tokio::test]
+async fn queued_join_error_does_not_stop_task_when_interaction_is_returned() {
+    let dir = temp_run_dir("queued-join-error-selection");
+    let _cleanup = TempCleanup(dir.clone());
+    let workspace = dir.join("workspace");
+    let metadata = dir.join("meta");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&metadata).unwrap();
+    let parent = foreach_node("each", "body", "inputs.items", 2, 10);
+    let mut manifest = manifest(vec![parent]);
+    manifest.inputs = foreach_items_input();
+    manifest
+        .blocks
+        .insert("body".into(), vec![node("child", "test.unused")]);
+    let contract = test_contract(&dir, manifest);
+    let context = RunContext::for_tests(
+        "queued-join-error".into(),
+        workspace.clone(),
+        metadata.clone(),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let journal = JournalWriter::create(
+        &metadata.join("journal.jsonl"),
+        "queued-join-error",
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Model an already-joined interaction and a lower-index JoinError queued
+    // behind it. Drained JoinErrors are journaled but do not enter the selector.
+    let interaction = StepOutcome::NeedsUser {
+        question: api::FormSpec {
+            id: "queued-question".into(),
+            title: "question".into(),
+            mcp_urls: None,
+            title_i18n: Default::default(),
+            fields: vec![],
+        },
+        files: vec![],
+    };
+    let mut current_tasks: JoinSet<ForeachTaskOutcome> = JoinSet::new();
+    current_tasks.spawn(async move {
+        (
+            1,
+            "each[1]/child".into(),
+            ValueBag::default(),
+            Ok((vec![], Some(interaction))),
+        )
+    });
+    let current = current_tasks.join_next_with_id().await.unwrap();
+    let mut panicking_tasks: JoinSet<ForeachTaskOutcome> = JoinSet::new();
+    panicking_tasks.spawn(async { panic!("queued iteration panic") });
+    let queued = panicking_tasks.join_next_with_id().await.unwrap();
+    assert!(queued.is_err());
+    assert_eq!(joined_terminal_candidate(0, &queued, true), None);
+    assert_eq!(
+        joined_terminal_candidate(0, &queued, false),
+        Some((0, false))
+    );
+
+    let queued_indices = [0];
+    let preserving = selected_foreach_terminal_preserves_continuation(
+        &BTreeMap::new(),
+        1,
+        &current,
+        false,
+        std::slice::from_ref(&queued),
+        &queued_indices,
+    );
+
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let entered = Arc::new(Semaphore::new(0));
+    let (pending_context, stop) = child_terminal_context(&context);
+    let observed = Arc::clone(&stops);
+    let ready = Arc::clone(&entered);
+    let mut siblings: JoinSet<ForeachTaskOutcome> = JoinSet::new();
+    siblings.spawn(async move {
+        let _guard = ObservePendingStop(&pending_context, &observed);
+        ready.add_permits(1);
+        std::future::pending().await
+    });
+    entered.acquire().await.unwrap().forget();
+    abort_siblings(&context, &mut siblings, std::iter::once(&stop), preserving);
+    while siblings.join_next().await.is_some() {}
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [false],
+        "returned interaction must keep the sibling task resumable"
+    );
+
+    let mut vars = ValueBag::default();
+    let mut files = vec![];
+    let mut reporter = ForeachReporter {
+        vars: &mut vars,
+        files: &mut files,
+        journal: &journal,
+        node: "each",
+        workspace: &workspace,
+        traces: HashMap::new(),
+    };
+    let selected = reporter
+        .record(current.map(|(_, report)| report), 1, false, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        reporter
+            .record(queued.map(|(_, report)| report), 0, false, true)
+            .unwrap()
+            .is_none()
+    );
+    let outcome = select_foreach_terminal(BTreeMap::from([(1, selected)]), files).unwrap();
+    assert!(matches!(outcome, StepOutcome::NeedsUser { .. }));
+}
+
+#[tokio::test]
 async fn resumed_check_failure_terminally_stops_pending_sibling() {
     mixed_case(false, 0, 1, false, true, true).await;
 }
