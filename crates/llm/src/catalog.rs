@@ -912,14 +912,31 @@ fn merge_model(base: &ModelSpec, over: &ModelSpec) -> ModelSpec {
 }
 
 fn snapshot_stale(fetched_at: Option<&str>, refresh_seconds: u64) -> bool {
+    snapshot_stale_at(fetched_at, refresh_seconds, chrono::Utc::now())
+}
+
+fn snapshot_stale_at(
+    fetched_at: Option<&str>,
+    refresh_seconds: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     let Some(fetched_at) = fetched_at else {
         return true;
     };
     let Ok(fetched_at) = chrono::DateTime::parse_from_rfc3339(fetched_at) else {
         return true;
     };
-    let age = chrono::Utc::now().signed_duration_since(fetched_at.with_timezone(&chrono::Utc));
-    age.num_seconds() < 0 || age.num_seconds() as u64 > refresh_seconds
+    let age = now.signed_duration_since(fetched_at.with_timezone(&chrono::Utc));
+    if age < chrono::Duration::zero() {
+        return true;
+    }
+    let Ok(ttl_seconds) = i64::try_from(refresh_seconds) else {
+        return false;
+    };
+    let Some(ttl) = chrono::Duration::try_seconds(ttl_seconds) else {
+        return false;
+    };
+    age > ttl
 }
 
 fn cache_status(config: &CatalogConfig, error: String) -> CatalogSourceStatus {
@@ -2227,6 +2244,35 @@ models_discovery = "openai"
         let exact = br#"{"value":"\u0073ecret"}"#;
         let decoded: Value = serde_json::from_slice(exact).expect("fixture JSON");
         assert!(credential_reflection(exact, &decoded, &credential).is_some());
+    }
+
+    #[test]
+    fn catalog_staleness_uses_subsecond_ttl_precision() {
+        let now = chrono::DateTime::parse_from_rfc3339("2025-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let exact = (now - chrono::Duration::seconds(60)).to_rfc3339();
+        assert!(
+            !snapshot_stale_at(Some(&exact), 60, now),
+            "the exact TTL boundary is not older than the configured interval"
+        );
+
+        let just_older =
+            (now - chrono::Duration::seconds(60) - chrono::Duration::nanoseconds(1)).to_rfc3339();
+        assert!(
+            snapshot_stale_at(Some(&just_older), 60, now),
+            "a refresh check just beyond the TTL must be stale, even within the same second"
+        );
+
+        let future = (now + chrono::Duration::seconds(1)).to_rfc3339();
+        assert!(
+            snapshot_stale_at(Some(&future), 60, now),
+            "future timestamps remain stale"
+        );
+        assert!(
+            !snapshot_stale_at(Some(&just_older), u64::MAX, now),
+            "unrepresentably large TTLs must not overflow or become stale"
+        );
     }
 
     #[test]
