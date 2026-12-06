@@ -487,7 +487,10 @@ An optional `[catalog]` section fetches model metadata from an external
 source. The `models_dev` kind accepts a models.dev `api.json` URL or a
 vendored file and maps `reasoning_options[type=effort]`, tool/structured
 output/attachment capabilities, context and output limits, and unit prices.
-Explicit `[[provider.models]]` metadata overlays external catalog entries
+The catalog status view omits URL user-info, query, and fragment values from
+source locations and fetch errors while using the full configured URL; local
+file-source paths remain visible for diagnosis. Explicit `[[provider.models]]`
+metadata overlays external catalog entries
 field by field. For a request, explicit contract rates likewise override the
 effective catalog model field by field. The cost meter then selects one pricing
 row among matching invocation routes and contract model entries: the first

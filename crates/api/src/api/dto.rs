@@ -421,9 +421,12 @@ pub struct LlmCatalogResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LlmCatalogSource {
     pub kind: String,
+    /// Source identifier; URL user-info, query, and fragment are omitted.
+    /// Local file paths are returned as configured.
     pub location: String,
     #[serde(default)]
     pub fetched_at: Option<String>,
+    /// Diagnostic text does not include URL credentials.
     #[serde(default)]
     pub error: Option<String>,
 }

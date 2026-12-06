@@ -58,7 +58,7 @@ pub enum CatalogSourceKind {
     ModelsDev,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogSourceSpec {
     pub kind: CatalogSourceKind,
@@ -71,11 +71,33 @@ pub struct CatalogSourceSpec {
     pub sha256: Option<String>,
 }
 
+impl std::fmt::Debug for CatalogSourceSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = self.url.as_deref().map(redact_catalog_url);
+        formatter
+            .debug_struct("CatalogSourceSpec")
+            .field("kind", &self.kind)
+            .field("url", &url)
+            .field("file", &self.file)
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+
 impl CatalogSourceSpec {
+    /// Returns the configured URL or file path without redaction. URL
+    /// credentials may be present; do not use this value in diagnostics.
     pub fn location(&self) -> &str {
         self.url
             .as_deref()
             .unwrap_or(self.file.as_deref().unwrap_or("<unset>"))
+    }
+
+    fn display_location(&self) -> String {
+        self.url
+            .as_deref()
+            .map(redact_catalog_url)
+            .unwrap_or_else(|| self.location().to_string())
     }
 
     pub fn kind_name(&self) -> &'static str {
@@ -83,6 +105,17 @@ impl CatalogSourceSpec {
             CatalogSourceKind::ModelsDev => "models_dev",
         }
     }
+}
+
+fn redact_catalog_url(value: &str) -> String {
+    let Ok(mut url) = url::Url::parse(value) else {
+        return "<invalid URL>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 impl CatalogConfig {
@@ -108,7 +141,8 @@ impl CatalogConfig {
                         parsed.scheme() == "http" && crate::config::is_loopback_host(&parsed);
                     if parsed.scheme() != "https" && !loopback_http {
                         return Err(format!(
-                            "[catalog.source] url `{url}` must use HTTPS (loopback HTTP is allowed for tests)"
+                            "[catalog.source] url `{}` must use HTTPS (loopback HTTP is allowed for tests)",
+                            redact_catalog_url(url)
                         ));
                     }
                 }
@@ -448,7 +482,7 @@ impl CatalogService {
             };
             statuses.push(CatalogSourceStatus {
                 kind: source.kind_name().to_string(),
-                location: source.location().to_string(),
+                location: source.display_location(),
                 fetched_at,
                 error,
             });
@@ -496,14 +530,14 @@ impl CatalogService {
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(format!(
                     "catalog source `{}` sha256 mismatch: expected {expected}, got {actual}",
-                    source.location()
+                    source.display_location()
                 ));
             }
         }
         let text = String::from_utf8(bytes).map_err(|error| {
             format!(
                 "catalog source `{}` is not UTF-8: {error}",
-                source.location()
+                source.display_location()
             )
         })?;
         let mut catalog = match source.kind {
@@ -514,22 +548,28 @@ impl CatalogService {
     }
 
     async fn fetch_url(&self, url: &str) -> Result<Vec<u8>, String> {
+        let display_url = redact_catalog_url(url);
         let response = self
             .client
             .get(url)
             .timeout(policy::catalog_fetch_timeout(policy::operational_limits()))
             .send()
             .await
-            .map_err(|error| format!("catalog fetch `{url}` failed: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "catalog fetch `{display_url}` failed: {}",
+                    error.without_url()
+                )
+            })?;
         if !response.status().is_success() {
             return Err(format!(
-                "catalog fetch `{url}` returned HTTP {}",
+                "catalog fetch `{display_url}` returned HTTP {}",
                 response.status().as_u16()
             ));
         }
         read_bounded(response, MODELS_DEV_BODY_LIMIT_BYTES)
             .await
-            .map_err(|error| format!("catalog fetch `{url}` failed: {error}"))
+            .map_err(|error| format!("catalog fetch `{display_url}` failed: {error}"))
     }
 
     /// Builds the view; discovery overlays explicit/cached metadata on demand
@@ -808,7 +848,7 @@ async fn read_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u
     read_body_bounded(response, limit)
         .await
         .map_err(|error| match error {
-            BodyReadError::Http(error) => error.to_string(),
+            BodyReadError::Http(error) => error.without_url().to_string(),
             BodyReadError::Limit | BodyReadError::Overflow => {
                 format!("response exceeded {limit} bytes")
             }
@@ -2696,6 +2736,16 @@ base_url = "https://example.test/v1"
         .expect("fixture should write");
     }
 
+    async fn read_request_headers(stream: &mut tokio::net::TcpStream) {
+        let mut headers = Vec::new();
+        let mut chunk = [0_u8; 512];
+        while !headers.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.expect("request should read");
+            assert_ne!(read, 0, "request closed before its headers completed");
+            headers.extend_from_slice(&chunk[..read]);
+        }
+    }
+
     #[tokio::test]
     async fn oversized_local_catalog_and_cache_fail_with_visible_errors() {
         let dir = temp_catalog_dir("bounded");
@@ -2777,6 +2827,136 @@ base_url = "https://example.test/v1"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn catalog_url_redaction_removes_userinfo_query_and_fragment() {
+        let value = "https://user:password@catalog.example/models.json?api_key=sentinel#fragment";
+        assert_eq!(
+            redact_catalog_url(value),
+            "https://catalog.example/models.json"
+        );
+        let source = CatalogSourceSpec {
+            kind: CatalogSourceKind::ModelsDev,
+            url: Some(value.into()),
+            file: None,
+            sha256: None,
+        };
+        let debug = format!("{source:?}");
+        assert!(debug.contains("catalog.example/models.json"));
+        assert!(
+            !["user", "password", "api_key", "sentinel", "fragment"]
+                .iter()
+                .any(|secret| debug.contains(secret)),
+            "source Debug output leaked URL credentials: {debug}"
+        );
+    }
+
+    #[test]
+    fn catalog_url_validation_errors_hide_query_credentials() {
+        let config = CatalogConfig {
+            source: vec![CatalogSourceSpec {
+                kind: CatalogSourceKind::ModelsDev,
+                url: Some("http://catalog.example/models.json?api_key=sentinel".into()),
+                file: None,
+                sha256: None,
+            }],
+            ..CatalogConfig::default()
+        };
+        let error = config.validate().expect_err("non-loopback HTTP is refused");
+        assert!(
+            !error.contains("sentinel"),
+            "validation leaked a query credential: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_url_credentials_are_hidden_from_source_status() {
+        let dir = temp_catalog_dir("source-url-redaction");
+        let listener = AsyncTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let (request_seen_tx, request_seen_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request should connect");
+            read_request_headers(&mut stream).await;
+            request_seen_tx.send(()).expect("test observes the request");
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .expect("error response writes");
+        });
+        let config = CatalogConfig {
+            cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
+            refresh_seconds: 3600,
+            source: vec![CatalogSourceSpec {
+                kind: CatalogSourceKind::ModelsDev,
+                url: Some(format!(
+                    "http://{address}/models.json?api_key=sentinel&version=1"
+                )),
+                file: None,
+                sha256: None,
+            }],
+        };
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("catalog service");
+        assert!(
+            service.refresh().await.is_err(),
+            "HTTP failure should remain visible"
+        );
+        request_seen_rx.await.expect("local source sees request");
+        server.await.expect("local source does not panic");
+        let view = service.view(false).await;
+        let output = serde_json::to_string(&view).expect("catalog view serializes");
+        assert!(
+            output.contains(&address.to_string()),
+            "safe host/path should remain visible"
+        );
+        assert!(
+            !output.contains("sentinel") && !output.contains("api_key"),
+            "source status or error leaked query credentials: {output}"
+        );
+        std::fs::remove_dir_all(&dir).expect("test directory cleans");
+    }
+
+    #[tokio::test]
+    async fn catalog_transport_errors_hide_url_credentials() {
+        let dir = temp_catalog_dir("source-url-transport-error");
+        let listener = AsyncTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request should connect");
+            read_request_headers(&mut stream).await;
+            drop(stream);
+        });
+        let config = CatalogConfig {
+            cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
+            refresh_seconds: 3600,
+            source: vec![CatalogSourceSpec {
+                kind: CatalogSourceKind::ModelsDev,
+                url: Some(format!(
+                    "http://{address}/models.json?token=transport-secret"
+                )),
+                file: None,
+                sha256: None,
+            }],
+        };
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("catalog service");
+        let error = service
+            .refresh()
+            .await
+            .expect_err("server close should fail the response");
+        server.await.expect("local source does not panic");
+        let view = service.view(false).await;
+        let output = serde_json::to_string(&view).expect("catalog view serializes");
+        assert!(
+            !error.contains("transport-secret") && !output.contains("transport-secret"),
+            "transport diagnostic leaked URL credentials: {error}; {output}"
+        );
+        assert!(output.contains(&address.to_string()));
+        std::fs::remove_dir_all(&dir).expect("test directory cleans");
+    }
+
     #[tokio::test]
     async fn refresh_guard_covers_remote_fetch() {
         let dir = temp_catalog_dir("refresh-lock");
@@ -2788,13 +2968,7 @@ base_url = "https://example.test/v1"
         let (release_response_tx, release_response_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("request should connect");
-            let mut headers = Vec::new();
-            let mut chunk = [0_u8; 512];
-            while !headers.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).await.expect("request should read");
-                assert_ne!(read, 0, "request closed before its headers completed");
-                headers.extend_from_slice(&chunk[..read]);
-            }
+            read_request_headers(&mut stream).await;
             request_seen_tx
                 .send(())
                 .expect("test observes in-flight request");

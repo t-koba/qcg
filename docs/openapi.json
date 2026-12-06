@@ -2182,6 +2182,7 @@
         "properties": {
           "error": {
             "default": null,
+            "description": "Diagnostic text does not include URL credentials.",
             "type": [
               "string",
               "null"
@@ -2198,6 +2199,7 @@
             "type": "string"
           },
           "location": {
+            "description": "Source identifier; URL user-info, query, and fragment are omitted.\nLocal file paths are returned as configured.",
             "type": "string"
           }
         },

@@ -711,9 +711,16 @@ type QcgModel69 = {
  * LlmCatalogSource
  */
 type QcgModel70 = {
+    /**
+     * Diagnostic text does not include URL credentials.
+     */
     error: string | null;
     fetched_at: string | null;
     kind: string;
+    /**
+     * Source identifier; URL user-info, query, and fragment are omitted.
+     * Local file paths are returned as configured.
+     */
     location: string;
 };
 
