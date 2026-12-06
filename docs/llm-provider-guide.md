@@ -561,9 +561,10 @@ check without stopping `qcg serve`. Use `qcg models --refresh` or
 Local catalog source files and the catalog cache have the same 64 MiB byte
 limit as remote catalog sources. Oversized or non-regular files report an
 error; an unreadable cache is ignored with a visible error. Cache writes that
-exceed this limit are refused before publication. A failed cache write
-or publish leaves the previous cache in place, is reported, and removes its
-staging file.
+exceed this limit are refused before publication. Cache writes are reported
+when they fail, and the previous cache remains in place until atomic
+publication succeeds. Staging-file cleanup after a failure is best-effort;
+filesystem permissions may prevent removal.
 
 `GET /api/llm/catalog` and `qcg models` list providers, models, efforts,
 prices, and limits. Credentials and environment-variable values are never
