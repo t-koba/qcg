@@ -240,6 +240,28 @@ fn safe_internal_diagnostic(error: &impl std::fmt::Display) -> String {
     }
 }
 
+impl std::fmt::Display for ApiHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.problem.title, self.problem.detail)
+    }
+}
+
+impl axum::response::IntoResponse for ApiHttpError {
+    fn into_response(self) -> axum::response::Response {
+        let status =
+            StatusCode::from_u16(self.problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut response = (status, Json(self.problem)).into_response();
+        if let Some(location) = self.location {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        response
+    }
+}
+
 #[cfg(test)]
 mod internal_diagnostic_tests {
     use super::*;
@@ -269,27 +291,5 @@ mod internal_diagnostic_tests {
     fn manual_reconciliation_diagnostic_is_preserved_for_operator_logs() {
         let raw = "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required";
         assert_eq!(safe_internal_diagnostic(&raw), raw);
-    }
-}
-
-impl std::fmt::Display for ApiHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.problem.title, self.problem.detail)
-    }
-}
-
-impl axum::response::IntoResponse for ApiHttpError {
-    fn into_response(self) -> axum::response::Response {
-        let status =
-            StatusCode::from_u16(self.problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = (status, Json(self.problem)).into_response();
-        if let Some(location) = self.location {
-            response.headers_mut().insert(header::LOCATION, location);
-        }
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/problem+json"),
-        );
-        response
     }
 }
