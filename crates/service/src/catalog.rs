@@ -10,6 +10,84 @@ use contract::{Contract, PackagePathError};
 use policy::is_safe_relative_path;
 use tokio::io::AsyncReadExt as _;
 
+/// Open generator asset handle: the already-open file plus its exact
+/// metadata length after the per-asset limit check.
+#[derive(Debug)]
+pub struct OpenGeneratorAsset {
+    file: tokio::fs::File,
+    len: u64,
+    path: String,
+}
+
+impl OpenGeneratorAsset {
+    pub fn size_bytes(&self) -> u64 {
+        self.len
+    }
+
+    /// Read exactly the opened file's admitted length and reject shrink/growth.
+    /// The caller can reserve `size_bytes()` before calling this method.
+    pub async fn read_stable(self) -> Result<Vec<u8>, ApiError> {
+        let capacity = usize::try_from(self.len)
+            .map_err(|_| api_internal("generator asset size exceeds address space"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(api_internal)?;
+        bytes.resize(capacity, 0);
+        let mut file = self.file;
+        file.read_exact(&mut bytes).await.map_err(|error| {
+            api_internal(format!(
+                "generator asset `{}` changed during read: expected {} bytes: {error}",
+                self.path, self.len
+            ))
+        })?;
+        // Probe separately so growth detection never reallocates beyond the
+        // admitted response length.
+        let mut extra = [0_u8; 1];
+        if file.read(&mut extra).await.map_err(api_internal)? != 0 {
+            return Err(api_internal(format!(
+                "generator asset `{}` changed during read: more than {} bytes",
+                self.path, self.len
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod generator_asset_read_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stable_asset_read_rejects_shrink_and_growth() {
+        for (original_len, changed_len) in [(4_u64, 3_u64), (3_u64, 4_u64)] {
+            let path =
+                std::env::temp_dir().join(format!("qcg-generator-asset-{}", uuid::Uuid::now_v7()));
+            std::fs::write(&path, vec![b'x'; original_len as usize])
+                .expect("temporary asset should be created");
+            let file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .await
+                .expect("temporary asset should open");
+            let asset = OpenGeneratorAsset {
+                file,
+                len: original_len,
+                path: path.display().to_string(),
+            };
+            asset
+                .file
+                .set_len(changed_len)
+                .await
+                .expect("open asset should change length");
+            assert!(
+                asset.read_stable().await.is_err(),
+                "stable reader must reject length change from {original_len} to {changed_len}"
+            );
+            std::fs::remove_file(path).expect("temporary asset should be removed");
+        }
+    }
+}
+
 impl LocalService {
     pub async fn list_generators(&self) -> Result<Vec<GeneratorSummary>, ApiError> {
         let mut generators = Vec::new();
@@ -65,14 +143,21 @@ impl LocalService {
         })
     }
 
-    pub async fn read_generator_asset_with_limit(
+    /// Open a declared generator asset for buffered serving.
+    ///
+    /// The declared path is validated, resolved with symlink containment,
+    /// and opened; the returned handle pins the file whose metadata length
+    /// is reported. The per-asset limit is enforced against that exact
+    /// metadata length before the caller reserves response budget or reads
+    /// a content byte, so the HTTP layer can admit the exact size first.
+    pub async fn open_generator_asset_with_limit(
         &self,
-        id: String,
-        path: String,
+        id: &str,
+        path: &str,
         max_bytes: Option<usize>,
-    ) -> Result<Vec<u8>, ApiError> {
-        let contract = self.load_generator(&id)?;
-        if !is_safe_relative_path(&path)
+    ) -> Result<OpenGeneratorAsset, ApiError> {
+        let contract = self.load_generator(id)?;
+        if !is_safe_relative_path(path)
             || path.to_ascii_lowercase().contains("%2e")
             || path.to_ascii_lowercase().contains("%2f")
             || path.to_ascii_lowercase().contains("%5c")
@@ -86,7 +171,7 @@ impl LocalService {
             .assets
             .files
             .iter()
-            .any(|file| file == &path);
+            .any(|file| file == path);
         let in_dir = contract.manifest.assets.dirs.iter().any(|dir| {
             path.strip_prefix(dir)
                 .is_some_and(|suffix| suffix.starts_with('/') && suffix.len() > 1)
@@ -96,7 +181,7 @@ impl LocalService {
                 "generator asset `{path}` was not declared"
             )));
         }
-        let requested = match contract.resolve_package_path(&path) {
+        let requested = match contract.resolve_package_path(path) {
             Ok(path) => path,
             Err(PackagePathError::Path { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -112,33 +197,54 @@ impl LocalService {
             }
             Err(error) => return Err(api_internal(error)),
         };
+        // Keep the pre-open regular-file check: opening a FIFO can block
+        // before metadata is available. Recheck the already-open handle below
+        // to bind the reported type and length to the file we read.
         if !requested.is_file() {
             return Err(ApiError::not_found(format!(
                 "generator asset `{path}` was not found"
             )));
         }
+        let file = tokio::fs::File::open(requested).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found(format!("generator asset `{path}` was not found"))
+            } else {
+                api_internal(error)
+            }
+        })?;
+        let metadata = file.metadata().await.map_err(api_internal)?;
+        if !metadata.is_file() {
+            return Err(ApiError::not_found(format!(
+                "generator asset `{path}` was not found"
+            )));
+        }
+        let len = metadata.len();
         // An unset operator limit is not "unbounded": a package asset is read
         // into memory to be served, so it inherits the hard default.
         let limit = max_bytes.unwrap_or(policy::DEFAULT_MAX_ASSET_BYTES);
-        let file = tokio::fs::File::open(requested)
-            .await
-            .map_err(api_internal)?;
-        let mut bytes = Vec::new();
-        file.take(
-            u64::try_from(limit)
-                .map_err(|_| api_internal("generator asset limit does not fit in u64"))?
-                .saturating_add(1),
-        )
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(api_internal)?;
-        if bytes.len() > limit {
+        if len > limit as u64 {
             return Err(ApiError::TooLarge {
-                actual_bytes: bytes.len(),
+                actual_bytes: usize::try_from(len).unwrap_or(usize::MAX),
                 limit_bytes: limit,
             });
         }
-        Ok(bytes)
+        Ok(OpenGeneratorAsset {
+            file,
+            len,
+            path: path.to_string(),
+        })
+    }
+
+    pub async fn read_generator_asset_with_limit(
+        &self,
+        id: String,
+        path: String,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let open = self
+            .open_generator_asset_with_limit(&id, &path, max_bytes)
+            .await?;
+        open.read_stable().await
     }
 }
 

@@ -6,7 +6,8 @@ use std::sync::{
 };
 
 /// Covers four default-sized (16 MiB) artifact, run-list/run-view, mutation
-/// snapshot, bounded journal, generator list/detail, catalog, or MCP server-list bodies.
+/// snapshot, bounded journal, generator list/detail, generator asset, catalog,
+/// or MCP server-list bodies.
 pub(crate) const DEFAULT_MAX_ARTIFACT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]

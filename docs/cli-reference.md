@@ -674,7 +674,8 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   direct CLI behavior are unchanged.
 - `MAX_ARTIFACT_RESPONSE_BYTES` (default `67108864`, 64 MiB;
   `--max-artifact-response-bytes`): aggregate response-owned bytes for
-  `GET /api/generators`, `GET /api/generators/{id}`, `GET /api/runs`,
+  `GET /api/generators`, `GET /api/generators/{id}`,
+  `GET /api/generators/{id}/assets/{path...}`, `GET /api/runs`,
   `GET /api/runs/{id}`,
   `GET /api/runs/{id}/artifacts`, single-artifact
   `GET /api/runs/{id}/artifacts/{path...}`, bounded
@@ -685,17 +686,20 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   boot and required to be positive. The default admits four 16 MiB bodies.
   Generator list/detail, paginated run-list, JSON run-view, bounded journal
   snapshots, merged journal views, POST snapshots, catalog, and MCP server-list
-  responses determine
-  and reserve their exact body size before buffering; JSON routes count their
+  responses determine and reserve their exact body size before buffering; JSON routes count their
   serialized size, while journal views merged with an observation stream use
   a fixed-memory size scan. The
   run-list, detail, run-view, bounded journal snapshots, and merged journal
   views keep conditional exact-body ETag/`If-None-Match` 304 paths; the list, catalog, and MCP server
   list keep plain 200 JSON bodies. Single-artifact responses reserve the full
-  artifact size (also for ranges) before body reads. Reservations remain with
+  artifact size (also for ranges) before body reads. Generator asset responses
+  open the declared asset, enforce the per-asset limit against the open
+  handle's metadata length, and reserve exactly that length before allocating
+  or reading. Reservations remain with
   response bytes/body until drop; errors release them. A body over budget
   returns `413`; temporary exhaustion returns `503` before response-body
-  buffering. Single-artifact bodies are reserved before file reads. JSON and
+  buffering. Single-artifact and generator asset bodies are reserved before
+  file reads. JSON and
   bounded-journal `304` responses release their temporary reservation;
   single-artifact `304` responses verify without
   retaining a snapshot and are not charged. Per-response limits are unchanged.
@@ -704,9 +708,11 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   means the response exceeds the configured limit; raise that budget to admit it.
   This is not a total-RSS bound and does not cover metadata, allocator or
   streaming overhead, or other endpoints (including the unbounded live journal
-  tail served directly, zip, bundles, generator assets, and mutation responses
+  tail served directly, zip, bundles, and mutation responses
   other than the snapshots listed above). A journal view merged with its
   observation stream is measured and budgeted even when the journal is
   unbounded.
 - `MAX_ASSET_BYTES` (default `16777216`, 16 MiB): maximum bytes for one served
   generator package asset. Omitted means the hard default, never unlimited.
+  Served assets are buffered response bodies and must also fit
+  `MAX_ARTIFACT_RESPONSE_BYTES`.

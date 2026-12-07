@@ -1,7 +1,6 @@
 use anyhow::Result;
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
@@ -120,17 +119,26 @@ pub(crate) async fn read_generator_asset(
     State(state): State<Arc<AppState>>,
     Path((id, path)): Path<(String, String)>,
 ) -> Result<Response, ApiHttpError> {
-    let bytes = state
+    // Exact-size admission before response-byte allocation: open the declared
+    // asset, enforce the per-asset limit against the open handle's metadata
+    // length, then reserve exactly that length from the shared aggregate
+    // response budget before allocating or reading. The complete
+    // stable-length file is read on the same handle; a short or long read
+    // fails before headers. The reservation stays attached to the body until
+    // drop, so concurrent retained bodies share the aggregate bound.
+    let open = state
         .service
-        .read_generator_asset_with_limit(id, path.clone(), state.asset_limit)
+        .open_generator_asset_with_limit(&id, &path, state.asset_limit)
         .await
         .map_err(ApiHttpError::from_api)?;
+    let reservation = state.artifact_response_budget.reserve(open.size_bytes())?;
+    let bytes = open.read_stable().await.map_err(ApiHttpError::from_api)?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type_for_name(&path))
         .header(header::CONTENT_DISPOSITION, "inline")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(bytes))
+        .body(reservation.into_body(bytes))
         .map_err(ApiHttpError::internal)
 }
 
@@ -629,6 +637,348 @@ mod generator_detail_response_tests {
         // Conditional validation failed after serialization/admission; dropping
         // that error path must release the body's reservation.
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+}
+
+#[cfg(test)]
+mod generator_asset_response_tests {
+    use super::*;
+    use axum::extract::State;
+
+    fn test_workspace_root() -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|path| path.parent())
+                .expect("workspace root should exist")
+                .to_path_buf(),
+        )
+        .expect("workspace root should be UTF-8")
+    }
+
+    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
+    }
+
+    fn asset_fixture_len(asset: &str) -> u64 {
+        let root = test_workspace_root().join("fixtures/generators/assets-demo");
+        std::fs::metadata(root.join(asset))
+            .unwrap_or_else(|_| panic!("asset fixture `{asset}` should exist"))
+            .len()
+    }
+
+    fn asset_fixture_bytes(asset: &str) -> Vec<u8> {
+        let root = test_workspace_root().join("fixtures/generators/assets-demo");
+        std::fs::read(root.join(asset))
+            .unwrap_or_else(|_| panic!("asset fixture `{asset}` should be readable"))
+    }
+
+    #[tokio::test]
+    async fn asset_within_budget_serves_exact_body_with_headers() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-ok");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let expected = asset_fixture_bytes("index.html");
+        assert!(!expected.is_empty(), "asset fixture must be nonempty");
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let response = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "index.html".to_string())),
+        )
+        .await
+        .expect("within-budget asset should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8",
+            "asset must keep its content type"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "inline",
+            "asset must keep its inline disposition"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "asset must keep its cache headers"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("asset body should be readable");
+        assert_eq!(&body[..], &expected[..]);
+        drop(body);
+        // Dropping the body releases the reservation: the full asset still admits.
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(expected.len() as u64)
+                .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn asset_holds_reservation_while_body_is_alive() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-held");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let len = asset_fixture_len("index.html");
+        assert!(len > 0, "asset fixture must be nonempty");
+        // Exact-fit budget so a held reservation is observable.
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(len)).unwrap();
+        let response = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "index.html".to_string())),
+        )
+        .await
+        .expect("exact-fit asset should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        // The 200 body still owns its reservation: no further byte admits.
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("asset body should be readable");
+        assert_eq!(body.len() as u64, len);
+        drop(body);
+        // Dropping the body releases the reservation.
+        drop(state.artifact_response_budget.reserve(len).unwrap());
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retained_asset_bodies_exhaust_budget_with_503() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-503");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let len = asset_fixture_len("index.html");
+        assert!(len > 1, "asset fixture must exceed one byte, got {len}");
+        // One retained asset body fills the budget exactly.
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(len)).unwrap();
+        let first = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "index.html".to_string())),
+        )
+        .await
+        .expect("first asset should succeed while budget is free");
+        assert_eq!(first.status(), StatusCode::OK);
+        // A concurrent retained body cannot admit: aggregate exhaustion is 503.
+        let error = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "ui/app.js".to_string())),
+        )
+        .await
+        .expect_err("second asset must fail while the first body is retained");
+        assert_eq!(
+            error.problem.status, 503,
+            "concurrent retained asset must be 503, got {error:?}"
+        );
+        assert_eq!(error.problem.code, "service_unavailable");
+        // The failed admission retained nothing beyond the first body: it still
+        // holds the whole budget.
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        // Releasing the first body frees the exact budget for the next asset.
+        let body = axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .expect("first body should be readable");
+        assert_eq!(body.len() as u64, len);
+        drop(body);
+        let second = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "ui/app.js".to_string())),
+        )
+        .await
+        .expect("asset should succeed after the retained body is dropped");
+        assert_eq!(second.status(), StatusCode::OK);
+        let second_body = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .expect("second body should be readable");
+        assert_eq!(&second_body[..], &asset_fixture_bytes("ui/app.js")[..]);
+        drop(second_body);
+        // Dropping the second body releases its reservation.
+        drop(state.artifact_response_budget.reserve(len).unwrap());
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn asset_over_per_asset_limit_fails_413_without_retaining() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-limit-413");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let len = asset_fixture_len("index.html");
+        assert!(len > 1, "asset fixture must exceed one byte, got {len}");
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().asset_limit = Some((len - 1) as usize);
+        let error = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "index.html".to_string())),
+        )
+        .await
+        .expect_err("over-limit asset must fail");
+        assert_eq!(
+            error.problem.status, 413,
+            "per-asset over-limit must be 413, got {error:?}"
+        );
+        assert_eq!(error.problem.code, "payload_too_large");
+        // The failed admission must not retain body bytes: a 1-byte probe
+        // still admits (proving `used` is back at zero).
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .expect("413 path must not retain body bytes"),
+        );
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn asset_over_aggregate_budget_fails_413_without_retaining() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-budget-413");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let len = asset_fixture_len("index.html");
+        assert!(len > 1, "asset fixture must exceed one byte, got {len}");
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(len - 1)).unwrap();
+        let error = read_generator_asset(
+            State(state.clone()),
+            Path(("assets-demo".to_string(), "index.html".to_string())),
+        )
+        .await
+        .expect_err("over-budget asset must fail");
+        assert_eq!(
+            error.problem.status, 413,
+            "oversize asset must be 413, got {error:?}"
+        );
+        assert_eq!(error.problem.code, "payload_too_large");
+        // The failed admission must not retain the large body: a 1-byte probe
+        // still admits (proving `used` is back at zero), while the full
+        // asset still fails as a single response over the limit.
+        let probe = state
+            .artifact_response_budget
+            .reserve(1)
+            .expect("413 path must not retain body bytes");
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(len)
+                .unwrap_err()
+                .problem
+                .status,
+            413
+        );
+        drop(probe);
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn asset_open_reports_exact_stable_length_and_limit_semantics() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generator-asset-open");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let expected = asset_fixture_bytes("index.html");
+        let open = service
+            .open_generator_asset_with_limit("assets-demo", "index.html", None)
+            .await
+            .expect("asset should open");
+        assert_eq!(
+            open.size_bytes(),
+            expected.len() as u64,
+            "open handle must report the exact metadata length"
+        );
+        // The compat read path serves the same stable bytes.
+        let bytes = service
+            .read_generator_asset_with_limit(
+                "assets-demo".to_string(),
+                "index.html".to_string(),
+                None,
+            )
+            .await
+            .expect("compat read should succeed");
+        assert_eq!(bytes, expected);
+        // A per-asset limit one byte short of the exact size fails 413 with
+        // the stable length, and an exact-fit limit admits.
+        let limit_err = service
+            .open_generator_asset_with_limit("assets-demo", "index.html", Some(expected.len() - 1))
+            .await
+            .expect_err("one-byte-short limit must fail");
+        match limit_err {
+            api::ApiError::TooLarge {
+                actual_bytes,
+                limit_bytes,
+            } => {
+                assert_eq!(actual_bytes, expected.len());
+                assert_eq!(limit_bytes, expected.len() - 1);
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+        let exact = service
+            .open_generator_asset_with_limit("assets-demo", "index.html", Some(expected.len()))
+            .await
+            .expect("exact-fit limit should admit");
+        assert_eq!(exact.size_bytes(), expected.len() as u64);
+        drop(exact);
         let _ = std::fs::remove_dir_all(&runs);
     }
 }
