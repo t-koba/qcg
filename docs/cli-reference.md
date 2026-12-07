@@ -677,15 +677,15 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `GET /api/runs/{id}`,
   `GET /api/runs/{id}/artifacts`, single-artifact
   `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs` /
-  `POST /api/runs/{id}/fork` snapshots, and `GET /api/llm/catalog` in
-  `qcg serve`, including in-memory and
-  durable idempotency replays after restart. Frozen at
+  `POST /api/runs/{id}/fork` snapshots, `GET /api/llm/catalog`, and
+  `GET /api/mcp/servers` in `qcg serve`. Supported idempotency replays share
+  the budget, including durable replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
-  Generator list/detail, JSON run-view, POST snapshot, and catalog responses count and
-  reserve their exact
+  Generator list/detail, JSON run-view, POST snapshot, catalog, and MCP
+  server-list responses count and reserve their exact
   serialized size before buffering; the detail keeps its conditional
-  exact-body ETag/`If-None-Match` 304 path while the list and catalog keep
-  plain 200 JSON bodies;
+  exact-body ETag/`If-None-Match` 304 path while the list, catalog, and MCP
+  server list keep plain 200 JSON bodies;
   single-artifact responses reserve the full artifact size (also for ranges)
   before body reads. Reservations remain with response bytes/body until drop;
   errors release them. A body over budget returns `413`; temporary exhaustion

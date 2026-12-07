@@ -584,9 +584,10 @@ range response.
 of 16 MiB and 1,000 entries.
 These are provisional product-policy defaults, not customer-calibrated values, a p95
 target, or a peak-RSS guarantee. Each route enforces its per-request ceiling.
-The generator list/detail responses, the JSON run-view and mutation snapshot responses, and single-artifact downloads
-additionally share the response-byte budget below; other routes have no shared
-response-memory budget.
+The generator list/detail and MCP server-list responses, the JSON run-view and
+mutation snapshot responses, and single-artifact downloads additionally share
+the response-byte budget below; other routes have no shared response-memory
+budget.
 Direct CLI export (`qcg runs export`) uses the unbounded default and never applies
 the provisional profile; only HTTP applies `artifact_limits.effective()`.
 
@@ -604,20 +605,22 @@ never unlimited.
 `POST /api/runs/{id}/fork`, `POST /api/runs/{id}/continue`,
 `PUT /api/runs/{id}/questions/{qid}`,
 `PUT /api/runs/{id}/confirmations/{cid}`,
-`POST /api/runs/{id}:cancel`, and `GET /api/llm/catalog` responses, including
-unkeyed responses and
-in-memory and durable idempotency replays after restart. The default admits four
+`POST /api/runs/{id}:cancel`, `GET /api/llm/catalog`, and `GET /api/mcp/servers`
+responses. The budget applies to unkeyed requests and supported in-memory or
+durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
 boot; zero refuses startup.
 
-The generator list/detail, JSON run-view, mutation snapshot, and catalog responses count their serialized bytes
-without retaining a body, enforce the per-response limit, and reserve the exact
-size before buffering JSON. Small responses use only their actual serialized
-size, not the per-response maximum. The exact-body ETag and `If-None-Match`
+The generator list/detail, JSON run-view, mutation snapshot, catalog, and MCP
+server-list responses count their serialized bytes without retaining a body,
+enforce the per-response limit, and reserve the exact size before buffering
+JSON. Small responses use only their actual serialized size, not the
+per-response maximum. The exact-body ETag and `If-None-Match`
 behavior are unchanged; `304` releases the temporary serialization reservation immediately.
-The generator list and catalog responses share the same aggregate budget with the same 413/503
-behavior, but keep their plain 200 JSON bodies without conditional ETag handling,
-while the generator detail keeps its conditional exact-body ETag/`If-None-Match`
+The generator list, catalog, and MCP server-list responses share the same
+aggregate budget with the same 413/503 behavior, but keep their plain 200 JSON
+bodies without conditional ETag handling, while the generator detail keeps its
+conditional exact-body ETag/`If-None-Match`
 304 path on top of the same budget.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
