@@ -4,7 +4,7 @@ use super::idempotency::{IdempotentCall, with_idempotency};
 use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
 use axum::Json;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::IntoResponse as _;
@@ -13,7 +13,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::StreamExt as FuturesStreamExt;
 use std::convert::Infallible;
 use std::io::{self, Write};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 pub(crate) async fn run_snapshot(
     State(state): State<Arc<AppState>>,
@@ -1259,52 +1261,206 @@ async fn read_pinned_journal(
     Ok(bytes)
 }
 
-/// Merges two NDJSON record streams by their shared seq space. A line that
-/// does not parse or carries no seq fails the request instead of being
-/// dropped silently: the journal view must never hide corruption.
-fn merge_record_streams(
-    durable: &[u8],
-    observed: &[u8],
-    expected_len: u64,
-) -> Result<Vec<u8>, ApiHttpError> {
-    fn decode(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, ApiHttpError> {
-        let mut decoded = Vec::new();
-        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
+/// Fixed streaming chunk for merged journal bodies: the merged view never
+/// retains a full merged-body buffer, only the two filtered source buffers,
+/// sorted record indices, and one chunk.
+const MERGED_JOURNAL_CHUNK_BYTES: usize = 8 * 1024;
+
+/// One nonblank NDJSON line owned by either pinned source buffer. `offset`
+/// and `len` index that source (`0` durable, `1` observed); `terminated`
+/// records whether the stored line already ends with `\n`.
+struct MergedJournalRecord {
+    seq: u64,
+    source: u8,
+    offset: usize,
+    len: usize,
+    terminated: bool,
+}
+
+/// Decodes the `seq` order of one filtered source buffer. A line that does
+/// not parse or carries no seq fails the request instead of being dropped
+/// silently: the journal view must never hide corruption.
+fn decode_journal_records(
+    bytes: &[u8],
+    source: u8,
+) -> Result<Vec<MergedJournalRecord>, ApiHttpError> {
+    let mut decoded = Vec::new();
+    let mut offset = 0_usize;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let len = line.len();
+        let terminated = line.ends_with(b"\n");
+        if !line.iter().all(u8::is_ascii_whitespace) {
             let seq = serde_json::from_slice::<serde_json::Value>(line)
                 .ok()
                 .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64))
                 .ok_or_else(|| ApiHttpError::internal("journal line carries no seq"))?;
-            decoded.push((seq, line));
+            decoded.push(MergedJournalRecord {
+                seq,
+                source,
+                offset,
+                len,
+                terminated,
+            });
         }
-        Ok(decoded)
+        offset = offset
+            .checked_add(len)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
     }
-    let mut merged = decode(durable)?;
-    merged.extend(decode(observed)?);
-    merged.sort_by_key(|(seq, _)| *seq);
-    let expected_len = usize::try_from(expected_len)
-        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
-    let mut bytes = Vec::with_capacity(expected_len);
-    for (_, line) in merged {
-        let line_len = line.len() + usize::from(!line.ends_with(b"\n"));
-        let next_len = bytes
-            .len()
+    Ok(decoded)
+}
+
+/// Merged seq order over both pinned source buffers. Durable records precede
+/// observed records on equal seq via the explicit source tie-breaker; stable
+/// sorting preserves each source's file order among records with equal seq.
+fn sorted_merged_records(
+    durable: &[u8],
+    observed: &[u8],
+) -> Result<Vec<MergedJournalRecord>, ApiHttpError> {
+    let mut merged = decode_journal_records(durable, 0)?;
+    merged.extend(decode_journal_records(observed, 1)?);
+    merged.sort_by(|left, right| {
+        left.seq
+            .cmp(&right.seq)
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    Ok(merged)
+}
+
+/// Exact-body validator for the merged view without a merged-body buffer:
+/// hashes the same bytes the stream serves (newline-normalized lines in
+/// merged seq order) so the digest can never diverge from the body.
+fn merged_journal_etag(
+    durable: &Bytes,
+    observed: &Bytes,
+    records: &[MergedJournalRecord],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    for record in records {
+        let source: &[u8] = if record.source == 0 {
+            durable
+        } else {
+            observed
+        };
+        hasher.update(&source[record.offset..record.offset + record.len]);
+        if !record.terminated {
+            hasher.update(b"\n");
+        }
+    }
+    weak_etag(&hex::encode(hasher.finalize()))
+}
+
+/// Bounded streaming body over the two owned source buffers and their sorted
+/// record indices. Emits fixed-size chunks without a full merged-body
+/// buffer. Holds the shared response-budget [`Reservation`] while the body is
+/// unpolled; the reservation is released when the stream completes (taken
+/// eagerly) or when the stream — and therefore the body — is dropped.
+struct MergedJournalStream {
+    durable: Bytes,
+    observed: Bytes,
+    records: Vec<MergedJournalRecord>,
+    next: usize,
+    offset: usize,
+    reservation: Option<super::artifact_response::Reservation>,
+}
+
+impl futures_util::Stream for MergedJournalStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.next >= self.records.len() {
+            self.reservation.take();
+            return Poll::Ready(None);
+        }
+        let mut chunk = Vec::with_capacity(MERGED_JOURNAL_CHUNK_BYTES);
+        while chunk.len() < MERGED_JOURNAL_CHUNK_BYTES && self.next < self.records.len() {
+            let record = &self.records[self.next];
+            let source: &[u8] = if record.source == 0 {
+                &self.durable
+            } else {
+                &self.observed
+            };
+            let total = record.len + usize::from(!record.terminated);
+            let remaining = total - self.offset;
+            let want = (MERGED_JOURNAL_CHUNK_BYTES - chunk.len()).min(remaining);
+            if self.offset < record.len {
+                let take = want.min(record.len - self.offset);
+                chunk.extend_from_slice(
+                    &source[record.offset + self.offset..record.offset + self.offset + take],
+                );
+                self.offset += take;
+                if take < want {
+                    chunk.push(b'\n');
+                    self.offset += 1;
+                }
+            } else {
+                debug_assert!(!record.terminated);
+                chunk.push(b'\n');
+                self.offset += 1;
+            }
+            if self.offset >= total {
+                self.next += 1;
+                self.offset = 0;
+            }
+        }
+        Poll::Ready(Some(Ok(Bytes::from(chunk))))
+    }
+}
+
+/// Merged journal response over the owned filtered buffers: moves the `Vec`s
+/// into `Bytes` without copying, validates every line, checks the exact
+/// output length, hashes the exact served bytes once for the weak exact-body
+/// validator, and streams the merged order in fixed-size chunks with a known
+/// `Content-Length`. A matching `If-None-Match` yields 304 and releases the
+/// reservation without polling the body.
+fn merged_journal_response(
+    headers: &HeaderMap,
+    durable: Vec<u8>,
+    observed: Vec<u8>,
+    output_len: u64,
+    reservation: super::artifact_response::Reservation,
+) -> Result<Response, ApiHttpError> {
+    let durable = Bytes::from(durable);
+    let observed = Bytes::from(observed);
+    let records = sorted_merged_records(&durable, &observed)?;
+    let mut total = 0_u64;
+    for record in &records {
+        let line_len = (record.len as u64)
+            .checked_add(u64::from(!record.terminated))
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        total = total
             .checked_add(line_len)
             .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
-        if next_len > expected_len {
-            return Err(ApiHttpError::internal("journal changed while merging"));
-        }
-        bytes.extend_from_slice(line);
-        if !line.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
     }
-    if bytes.len() != expected_len {
+    if total != output_len {
         return Err(ApiHttpError::internal("journal changed while merging"));
     }
-    Ok(bytes)
+    let served = merged_journal_etag(&durable, &observed, &records);
+    let precondition = parse_if_none_match(headers)?;
+    if if_none_match_matches(&precondition, &current_opaque_tag(&served)) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, served)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .map_err(ApiHttpError::internal);
+    }
+    let stream = MergedJournalStream {
+        durable,
+        observed,
+        records,
+        next: 0,
+        offset: 0,
+        reservation: Some(reservation),
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::ETAG, served)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, output_len)
+        .body(Body::from_stream(stream))
+        .map_err(ApiHttpError::internal)
 }
 pub(crate) async fn read_journal(
     State(state): State<Arc<AppState>>,
@@ -1339,13 +1495,7 @@ pub(crate) async fn read_journal(
             read_nonblank_pinned_journal(&mut stream.file, stream.len, durable_len).await?;
         let observed =
             read_nonblank_pinned_journal(&mut audit, stream.audit_len, audit_len).await?;
-        let merged = merge_record_streams(&durable, &observed, output_len)?;
-        return reserved_conditional_response(
-            &headers,
-            merged,
-            reservation,
-            "application/x-ndjson",
-        );
+        return merged_journal_response(&headers, durable, observed, output_len, reservation);
     }
     if stream.limit.is_some() {
         // The open handle pins the durable file length. The service checked
@@ -3355,8 +3505,11 @@ mod tests {
         audit.push(b'\n');
         audit.extend_from_slice(&expected_audit[..expected_audit.len() - 1]);
         std::fs::write(run_dir.join("meta/audit.jsonl"), &audit).unwrap();
-        let merged_len = (journal.len() + expected_audit.len()) as u64;
-        let expected = merge_record_streams(&journal, &audit, merged_len).unwrap();
+        // The blank 1 MiB line is ignored and the unterminated audit tail
+        // gains a newline; seq 0 sorts before the durable seq 1.
+        let expected: Vec<u8> = [expected_audit.as_slice(), journal.as_slice()].concat();
+        let merged_len = expected.len() as u64;
+        assert_eq!(merged_len, (journal.len() + expected_audit.len()) as u64);
         set_budget(&mut state, merged_len);
         let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
             .await
@@ -3367,10 +3520,12 @@ mod tests {
             "application/x-ndjson"
         );
         assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&body[..], expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            merged_len.to_string().as_str()
+        );
+        // The reservation is held while the streaming body is unpolled.
         assert_eq!(
             state
                 .artifact_response_budget
@@ -3380,7 +3535,55 @@ mod tests {
                 .status,
             503
         );
-        drop(body);
+        // Fixed-size chunks with no full merged-body buffer: every data
+        // chunk stays within the 8 KiB bound and concatenates to the exact
+        // merged bytes.
+        let body = response.into_body();
+        let mut data = body.into_data_stream();
+        let mut collected = Vec::new();
+        let mut max_chunk = 0_usize;
+        while let Some(chunk) = FuturesStreamExt::next(&mut data).await {
+            let chunk = chunk.unwrap();
+            max_chunk = max_chunk.max(chunk.len());
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, expected);
+        assert!(
+            max_chunk <= MERGED_JOURNAL_CHUNK_BYTES,
+            "merged chunks must stay bounded: {max_chunk}"
+        );
+        // Completion releases the reservation even though the collected
+        // bytes are still alive: the stream owns the budget, not the output.
+        drop(state.artifact_response_budget.reserve(merged_len).unwrap());
+        drop(collected);
+
+        // Dropping an unpolled streaming body releases its reservation.
+        set_budget(&mut state, merged_len);
+        let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        drop(response.into_body());
+        drop(state.artifact_response_budget.reserve(merged_len).unwrap());
+
+        // A matching validator yields 304 without holding the budget.
+        set_budget(&mut state, merged_len);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, body_etag(&expected).parse().unwrap());
+        let response = read_journal(State(state.clone()), Path(run_id.into()), headers)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
+        drop(state.artifact_response_budget.reserve(merged_len).unwrap());
 
         let occupied = state.artifact_response_budget.reserve(merged_len).unwrap();
         assert_eq!(
@@ -3407,6 +3610,53 @@ mod tests {
                 .reserve(merged_len - 1)
                 .unwrap(),
         );
+
+        // Equal seq order: durable records precede observed records, while
+        // same-source duplicates retain file order.
+        set_budget(&mut state, merged_len);
+        let tie_audit =
+            b"{\"seq\":1,\"t\":\"audit-tie-first\"}\n{\"seq\":1,\"t\":\"audit-tie-second\"}\n";
+        std::fs::write(run_dir.join("meta/audit.jsonl"), tie_audit).unwrap();
+        let tie_expected: Vec<u8> = [journal.as_slice(), tie_audit.as_slice()].concat();
+        let tie_len = tie_expected.len() as u64;
+        set_budget(&mut state, tie_len);
+        let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::ETAG], body_etag(&tie_expected));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            &body[..],
+            tie_expected,
+            "durable seq 1 must precede observed seq 1"
+        );
+        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
+
+        // Corruption is never hidden: a line without `seq` (or invalid JSON)
+        // fails the request and releases the reservation.
+        set_budget(&mut state, tie_len);
+        std::fs::write(run_dir.join("meta/audit.jsonl"), b"{\"t\":\"no-seq\"}\n").unwrap();
+        assert_eq!(
+            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            500
+        );
+        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
+        std::fs::write(run_dir.join("meta/audit.jsonl"), b"not json\n").unwrap();
+        assert_eq!(
+            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            500
+        );
+        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
         let _ = std::fs::remove_dir_all(&runs);
     }
 
