@@ -745,10 +745,13 @@ impl CatalogService {
             active_credentials.push(value.clone());
             request = attach_credential(request, spec.auth_header.as_deref(), &value)?;
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| format!("provider `{}` model discovery failed: {error}", spec.id))?;
+        let response = request.send().await.map_err(|error| {
+            format!(
+                "provider `{}` model discovery failed: {}",
+                spec.id,
+                error.without_url()
+            )
+        })?;
         if !response.status().is_success() {
             return Err(format!(
                 "provider `{}` model discovery returned HTTP {}",
@@ -2047,6 +2050,35 @@ models_discovery = "openai"
         assert!(
             provider.error.is_some(),
             "the genuine discovery failure must remain visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_transport_errors_hide_base_url_paths() {
+        use crate::provider::ProvidersFile;
+        let file = ProvidersFile::parse(
+            r#"
+[[provider]]
+id = "local"
+api = "chat_completions"
+base_url = "http://127.0.0.1:0/sentinel-private-path"
+models_discovery = "openai"
+"#,
+        )
+        .expect("registry must parse");
+        let service = CatalogService::new(file.provider, None).expect("catalog service");
+        let provider = service
+            .view(false)
+            .await
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "local")
+            .expect("provider view");
+        let error = provider.error.expect("transport failure remains visible");
+        assert!(error.contains("model discovery failed"), "{error}");
+        assert!(
+            !error.contains("sentinel-private-path"),
+            "the configured URL path must not be exposed: {error}"
         );
     }
 
