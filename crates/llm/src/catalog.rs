@@ -108,14 +108,14 @@ impl CatalogSourceSpec {
 }
 
 fn redact_catalog_url(value: &str) -> String {
-    let Ok(mut url) = url::Url::parse(value) else {
+    let Ok(url) = url::Url::parse(value) else {
         return "<invalid URL>".to_string();
     };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" {
+        return "<invalid URL>".to_string();
+    }
+    format!("{origin}/<path-redacted>")
 }
 
 impl CatalogConfig {
@@ -2908,7 +2908,7 @@ base_url = "https://example.test/v1"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    async fn read_request_headers(stream: &mut tokio::net::TcpStream) {
+    async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut headers = Vec::new();
         let mut chunk = [0_u8; 512];
         while !headers.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -2916,6 +2916,7 @@ base_url = "https://example.test/v1"
             assert_ne!(read, 0, "request closed before its headers completed");
             headers.extend_from_slice(&chunk[..read]);
         }
+        headers
     }
 
     #[tokio::test]
@@ -3000,11 +3001,11 @@ base_url = "https://example.test/v1"
     }
 
     #[test]
-    fn catalog_url_redaction_removes_userinfo_query_and_fragment() {
-        let value = "https://user:password@catalog.example/models.json?api_key=sentinel#fragment";
+    fn catalog_url_redaction_removes_userinfo_path_query_and_fragment() {
+        let value = "https://user:password@catalog.example:8443/private/sentinel.json?api_key=query-secret#fragment";
         assert_eq!(
             redact_catalog_url(value),
-            "https://catalog.example/models.json"
+            "https://catalog.example:8443/<path-redacted>"
         );
         let source = CatalogSourceSpec {
             kind: CatalogSourceKind::ModelsDev,
@@ -3013,21 +3014,32 @@ base_url = "https://example.test/v1"
             sha256: None,
         };
         let debug = format!("{source:?}");
-        assert!(debug.contains("catalog.example/models.json"));
+        assert!(debug.contains("catalog.example:8443/<path-redacted>"));
         assert!(
-            !["user", "password", "api_key", "sentinel", "fragment"]
-                .iter()
-                .any(|secret| debug.contains(secret)),
+            ![
+                "user",
+                "password",
+                "private",
+                "sentinel",
+                "json",
+                "api_key",
+                "query-secret",
+                "fragment"
+            ]
+            .iter()
+            .any(|secret| debug.contains(secret)),
             "source Debug output leaked URL credentials: {debug}"
         );
     }
 
     #[test]
-    fn catalog_url_validation_errors_hide_query_credentials() {
+    fn catalog_url_validation_errors_hide_path_and_query_credentials() {
         let config = CatalogConfig {
             source: vec![CatalogSourceSpec {
                 kind: CatalogSourceKind::ModelsDev,
-                url: Some("http://catalog.example/models.json?api_key=sentinel".into()),
+                url: Some(
+                    "http://catalog.example/private/sentinel.json?api_key=query-secret".into(),
+                ),
                 file: None,
                 sha256: None,
             }],
@@ -3035,13 +3047,19 @@ base_url = "https://example.test/v1"
         };
         let error = config.validate().expect_err("non-loopback HTTP is refused");
         assert!(
-            !error.contains("sentinel"),
-            "validation leaked a query credential: {error}"
+            error.contains("catalog.example/<path-redacted>"),
+            "validation should retain the safe origin: {error}"
+        );
+        assert!(
+            !["private", "sentinel", "json", "api_key", "query-secret"]
+                .iter()
+                .any(|secret| error.contains(secret)),
+            "validation leaked URL path or query data: {error}"
         );
     }
 
     #[tokio::test]
-    async fn catalog_url_credentials_are_hidden_from_source_status() {
+    async fn catalog_url_paths_and_credentials_are_hidden_from_source_status() {
         let dir = temp_catalog_dir("source-url-redaction");
         let listener = AsyncTcpListener::bind("127.0.0.1:0")
             .await
@@ -3050,8 +3068,10 @@ base_url = "https://example.test/v1"
         let (request_seen_tx, request_seen_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("request should connect");
-            read_request_headers(&mut stream).await;
-            request_seen_tx.send(()).expect("test observes the request");
+            let request = read_request_headers(&mut stream).await;
+            request_seen_tx
+                .send(request)
+                .expect("test observes the request");
             stream
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await
@@ -3063,7 +3083,7 @@ base_url = "https://example.test/v1"
             source: vec![CatalogSourceSpec {
                 kind: CatalogSourceKind::ModelsDev,
                 url: Some(format!(
-                    "http://{address}/models.json?api_key=sentinel&version=1"
+                    "http://{address}/path-secret-sentinel/models.json?api_key=query-sentinel&version=1"
                 )),
                 file: None,
                 sha256: None,
@@ -3074,31 +3094,46 @@ base_url = "https://example.test/v1"
             service.refresh().await.is_err(),
             "HTTP failure should remain visible"
         );
-        request_seen_rx.await.expect("local source sees request");
+        let request = request_seen_rx.await.expect("local source sees request");
+        assert!(
+            request.starts_with(
+                b"GET /path-secret-sentinel/models.json?api_key=query-sentinel&version=1 HTTP/1.1\r\n"
+            ),
+            "the configured request URL must remain unchanged"
+        );
         server.await.expect("local source does not panic");
         let view = service.view(false).await;
         let output = serde_json::to_string(&view).expect("catalog view serializes");
+        assert!(output.contains(&address.to_string()));
+        assert!(output.contains("<path-redacted>"));
         assert!(
-            output.contains(&address.to_string()),
-            "safe host/path should remain visible"
-        );
-        assert!(
-            !output.contains("sentinel") && !output.contains("api_key"),
-            "source status or error leaked query credentials: {output}"
+            ![
+                "path-secret-sentinel",
+                "models.json",
+                "query-sentinel",
+                "api_key"
+            ]
+            .iter()
+            .any(|secret| output.contains(secret)),
+            "source status or error leaked URL path/query data: {output}"
         );
         std::fs::remove_dir_all(&dir).expect("test directory cleans");
     }
 
     #[tokio::test]
-    async fn catalog_transport_errors_hide_url_credentials() {
+    async fn catalog_transport_errors_hide_url_paths_and_credentials() {
         let dir = temp_catalog_dir("source-url-transport-error");
         let listener = AsyncTcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener should bind");
         let address = listener.local_addr().expect("listener address");
+        let (request_seen_tx, request_seen_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("request should connect");
-            read_request_headers(&mut stream).await;
+            let request = read_request_headers(&mut stream).await;
+            request_seen_tx
+                .send(request)
+                .expect("test observes the request");
             drop(stream);
         });
         let config = CatalogConfig {
@@ -3107,7 +3142,7 @@ base_url = "https://example.test/v1"
             source: vec![CatalogSourceSpec {
                 kind: CatalogSourceKind::ModelsDev,
                 url: Some(format!(
-                    "http://{address}/models.json?token=transport-secret"
+                    "http://{address}/path-transport-secret/models.json?token=transport-secret"
                 )),
                 file: None,
                 sha256: None,
@@ -3118,13 +3153,23 @@ base_url = "https://example.test/v1"
             .refresh()
             .await
             .expect_err("server close should fail the response");
+        let request = request_seen_rx.await.expect("local source sees request");
+        assert!(
+            request.starts_with(
+                b"GET /path-transport-secret/models.json?token=transport-secret HTTP/1.1\r\n"
+            ),
+            "the configured request URL must remain unchanged"
+        );
         server.await.expect("local source does not panic");
         let view = service.view(false).await;
         let output = serde_json::to_string(&view).expect("catalog view serializes");
         assert!(
-            !error.contains("transport-secret") && !output.contains("transport-secret"),
-            "transport diagnostic leaked URL credentials: {error}; {output}"
+            !["path-transport-secret", "transport-secret", "models.json"]
+                .iter()
+                .any(|secret| error.contains(secret) || output.contains(secret)),
+            "transport diagnostic leaked URL path/query data: {error}; {output}"
         );
+        assert!(output.contains("<path-redacted>"));
         assert!(output.contains(&address.to_string()));
         std::fs::remove_dir_all(&dir).expect("test directory cleans");
     }

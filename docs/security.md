@@ -32,6 +32,10 @@ instance, including other runs in its runs directory. Use qcg only for trusted
 shared use, or enforce per-user or per-tenant separation outside qcg with separate
 service instances and runs directories or an owner-aware gateway.
 
+LLM catalog source diagnostics expose only the URL origin (scheme, host, and
+port). User-info, path, query, and fragment are redacted while fetches use the
+full configured URL; local file-source paths remain visible for diagnosis.
+
 The default run-store mode exclusively owns a runs directory. The explicit
 `shared-filesystem` mode permits multiple services only when the storage
 provides reliable advisory locks. A run-level lease prevents duplicate engine
