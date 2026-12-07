@@ -669,11 +669,12 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   1,000 entries) for those routes only, never unlimited. Larger explicit
   values are honored as per-response limits; run-view JSON and single-artifact
   responses must also fit `MAX_ARTIFACT_RESPONSE_BYTES` (raise that budget
-  separately when needed). Other routes (`bundle`, run-list) are not covered; producer
-  `output_*` limits and direct CLI behavior are unchanged.
+  separately when needed). The run-list uses the aggregate response-byte budget
+  but not the per-artifact limits; bundles, producer `output_*` limits, and
+  direct CLI behavior are unchanged.
 - `MAX_ARTIFACT_RESPONSE_BYTES` (default `67108864`, 64 MiB;
   `--max-artifact-response-bytes`): aggregate response-owned bytes for
-  `GET /api/generators`, `GET /api/generators/{id}`,
+  `GET /api/generators`, `GET /api/generators/{id}`, `GET /api/runs`,
   `GET /api/runs/{id}`,
   `GET /api/runs/{id}/artifacts`, single-artifact
   `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs` /
@@ -681,11 +682,11 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `GET /api/mcp/servers` in `qcg serve`. Supported idempotency replays share
   the budget, including durable replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
-  Generator list/detail, JSON run-view, POST snapshot, catalog, and MCP
-  server-list responses count and reserve their exact
-  serialized size before buffering; the detail keeps its conditional
-  exact-body ETag/`If-None-Match` 304 path while the list, catalog, and MCP
-  server list keep plain 200 JSON bodies;
+  Generator list/detail, paginated run-list, JSON run-view, POST snapshot,
+  catalog, and MCP server-list responses count and reserve their exact
+  serialized size before buffering; the run-list, detail, and run-view keep
+  their conditional exact-body ETag/`If-None-Match` 304 paths, while the list,
+  catalog, and MCP server list keep plain 200 JSON bodies;
   single-artifact responses reserve the full artifact size (also for ranges)
   before body reads. Reservations remain with response bytes/body until drop;
   errors release them. A body over budget returns `413`; temporary exhaustion
@@ -696,8 +697,7 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   retrying the same idempotency key replays it when capacity frees. A `413`
   means the response exceeds the configured limit; raise that budget to admit it.
   This is not a total-RSS bound and does not cover metadata, allocator or
-  streaming overhead, or other endpoints (including zip, bundles, run-list
-  (`GET /api/runs`), generator assets,
-  and mutation responses other than the snapshots listed above).
+  streaming overhead, or other endpoints (including zip, bundles, generator
+  assets, and mutation responses other than the snapshots listed above).
 - `MAX_ASSET_BYTES` (default `16777216`, 16 MiB): maximum bytes for one served
   generator package asset. Omitted means the hard default, never unlimited.

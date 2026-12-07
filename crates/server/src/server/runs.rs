@@ -11,7 +11,7 @@ use super::error::ApiHttpError;
 use super::idempotency::{
     IdempotentCall, StartIdempotencyLookup, lookup_start_idempotency, with_idempotency,
 };
-use super::run_detail::{conditional_response, json_response_with_etag};
+use super::run_detail::{json_response_with_etag, reserved_conditional_response};
 
 pub(crate) async fn list_runs(
     State(state): State<Arc<AppState>>,
@@ -68,12 +68,15 @@ pub(crate) async fn list_runs(
         })
         .await
         .map_err(ApiHttpError::from_api)?;
-    // Weak ETag over the exact list body (E16): any item move changes the
-    // validator, and `If-None-Match` (including `*` and weak comparison)
-    // yields 304 via the single conditional entry point. Syntactically
-    // invalid validators fail closed with 400 (E16).
-    let body = serde_json::to_vec(&response).map_err(ApiHttpError::internal)?;
-    conditional_response(&headers, body, "application/json")
+    // Count and reserve the exact JSON bytes before buffering this page; the
+    // same aggregate budget covers concurrent list bodies. The reserved
+    // conditional responder preserves the exact-body ETag/304 contract (E16).
+    let (body, reservation) = super::artifact_response::serialize_json(
+        &response,
+        state.artifact_response_budget.limit(),
+        &state.artifact_response_budget,
+    )?;
+    reserved_conditional_response(&headers, body, reservation, "application/json")
 }
 
 pub(crate) async fn start_run(
@@ -270,4 +273,147 @@ pub(crate) async fn fork_run(
         },
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use tokio_util::sync::CancellationToken;
+
+    struct TempGuard(camino::Utf8PathBuf);
+
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_root() -> (camino::Utf8PathBuf, TempGuard) {
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory should be UTF-8")
+            .join(format!("run-list-response-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("generators")).unwrap();
+        std::fs::create_dir_all(root.join("runs")).unwrap();
+        (root.clone(), TempGuard(root))
+    }
+
+    fn test_state(root: &camino::Utf8Path) -> Arc<AppState> {
+        let runs = root.join("runs");
+        let service = crate::test_service(root.join("generators"), runs.clone(), None)
+            .expect("service should initialize");
+        Arc::new(crate::test_state(
+            service,
+            runs,
+            None,
+            CancellationToken::new(),
+        ))
+    }
+
+    async fn list(state: &Arc<AppState>, headers: HeaderMap) -> Result<Response, ApiHttpError> {
+        list_runs(
+            State(state.clone()),
+            Query(api::RunListQuery::default()),
+            headers,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn run_list_response_preserves_etag_and_releases_budget_on_304() {
+        let (root, _temp) = temp_root();
+        let mut state = test_state(&root);
+        let response = list(&state, HeaderMap::new()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let etag = response.headers()[header::ETAG].clone();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            etag.as_bytes(),
+            super::super::run_detail::body_etag(&body).as_bytes()
+        );
+        let page: api::RunListResponse =
+            serde_json::from_slice(&body).expect("run list body should be valid JSON");
+        assert!(page.items.is_empty());
+        assert_eq!(page.next_cursor, None);
+        let body_len = body.len() as u64;
+        drop(body);
+
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(body_len)).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.clone());
+        let response = list(&state, headers).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()[header::ETAG], etag);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(body_len)
+                .expect("304 must release its temporary response reservation"),
+        );
+    }
+
+    #[tokio::test]
+    async fn run_list_response_rejects_oversize_and_shares_budget_until_drop() {
+        let (root, _temp) = temp_root();
+        let mut state = test_state(&root);
+        let response = list(&state, HeaderMap::new()).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_len = body.len() as u64;
+        drop(body);
+
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(body_len - 1))
+                .unwrap();
+        assert_eq!(
+            list(&state, HeaderMap::new())
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16()
+        );
+
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(body_len)).unwrap();
+        let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
+        assert_eq!(
+            list(&state, HeaderMap::new())
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        drop(occupied);
+
+        let response = list(&state, HeaderMap::new()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            list(&state, HeaderMap::new())
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            "a response body must retain its reservation until it is dropped"
+        );
+        drop(response);
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(body_len)
+                .expect("dropping the response must release the full reservation"),
+        );
+    }
 }

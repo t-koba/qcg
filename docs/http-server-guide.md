@@ -584,10 +584,10 @@ range response.
 of 16 MiB and 1,000 entries.
 These are provisional product-policy defaults, not customer-calibrated values, a p95
 target, or a peak-RSS guarantee. Each route enforces its per-request ceiling.
-The generator list/detail and MCP server-list responses, the JSON run-view and
-mutation snapshot responses, and single-artifact downloads additionally share
-the response-byte budget below; other routes have no shared response-memory
-budget.
+The generator list/detail and MCP server-list responses, the paginated
+run-list and JSON run-view responses, mutation snapshots, and single-artifact
+downloads additionally share the response-byte budget below; other routes have
+no shared response-memory budget.
 Direct CLI export (`qcg runs export`) uses the unbounded default and never applies
 the provisional profile; only HTTP applies `artifact_limits.effective()`.
 
@@ -599,7 +599,7 @@ never unlimited.
 
 `--max-artifact-response-bytes` (`MAX_ARTIFACT_RESPONSE_BYTES`, default
 `67108864`, 64 MiB) bounds aggregate response-owned bytes for concurrent
-`GET /api/generators`, `GET /api/generators/{id}`,
+`GET /api/generators`, `GET /api/generators/{id}`, `GET /api/runs`,
 `GET /api/runs/{id}`, `GET /api/runs/{id}/artifacts`,
 `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs`,
 `POST /api/runs/{id}/fork`, `POST /api/runs/{id}/continue`,
@@ -611,17 +611,15 @@ durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
 boot; zero refuses startup.
 
-The generator list/detail, JSON run-view, mutation snapshot, catalog, and MCP
-server-list responses count their serialized bytes without retaining a body,
-enforce the per-response limit, and reserve the exact size before buffering
-JSON. Small responses use only their actual serialized size, not the
-per-response maximum. The exact-body ETag and `If-None-Match`
-behavior are unchanged; `304` releases the temporary serialization reservation immediately.
-The generator list, catalog, and MCP server-list responses share the same
-aggregate budget with the same 413/503 behavior, but keep their plain 200 JSON
-bodies without conditional ETag handling, while the generator detail keeps its
-conditional exact-body ETag/`If-None-Match`
-304 path on top of the same budget.
+The generator list/detail, paginated run-list, JSON run-view, mutation
+snapshot, catalog, and MCP server-list responses count their serialized bytes
+without retaining a body, enforce the per-response limit, and reserve the exact
+size before buffering JSON. Small responses use only their actual serialized
+size, not the per-response maximum. The exact-body ETag and `If-None-Match`
+behavior is unchanged; `304` releases the temporary serialization reservation
+immediately. The paginated run-list, generator detail, and JSON run-view keep
+their conditional exact-body validators; the generator list, catalog, and MCP
+server list keep plain 200 JSON bodies without conditional ETag handling.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
 single-artifact `304` responses still verify the file but retain no snapshot
@@ -642,7 +640,8 @@ admitted.
 
 This bounds only the covered response-owned bytes, not total RSS, allocator
 or streaming overhead, metadata, or other endpoints (including zip, bundles,
-run-list (`GET /api/runs`), generator assets, and mutation responses other than the snapshots listed above). Raising
+generator assets, and mutation responses other than the snapshots listed
+above). Raising
 per-artifact limits does not raise this budget; configure it independently to
 admit larger responses.
 
@@ -697,8 +696,9 @@ aggregate byte admissions return `413`; entry admissions return `422`
 (`validation_failed`, field `artifacts`). Verification and preparation I/O
 failures also precede headers and retain their normal error classifications.
 
-Out of scope here: `GET /api/runs` summaries (`RunListItem` carries no `OutputManifest`)
-are not covered by this profile. Snapshots bound raw
+`GET /api/runs` summaries (`RunListItem` carries no `OutputManifest`) do not
+use the per-artifact byte/entry profile above; their serialized pages are
+covered by `MAX_ARTIFACT_RESPONSE_BYTES` below. Snapshots bound raw
 `outputs.json` before deserialization and the complete `RunSnapshot` JSON before
 buffering, preserving exact-body `ETag`/`304`, `201` status/`Location`, and
 idempotent key-to-run replay without truncation (`413` before headers/body when
