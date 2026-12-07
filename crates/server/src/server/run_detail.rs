@@ -1067,11 +1067,91 @@ impl Write for ChannelWriter {
         Ok(())
     }
 }
+/// Counts the exact nonblank NDJSON bytes the merged view will serve without
+/// retaining the source files. The merge preserves every nonblank line and
+/// adds a newline only when a final line is unterminated.
+async fn count_journal_response_bytes(
+    file: &mut tokio::fs::File,
+    len: u64,
+) -> Result<u64, ApiHttpError> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(ApiHttpError::internal)?;
+    let mut remaining = len;
+    let mut chunk = [0; 8192];
+    let mut line_len = 0_u64;
+    let mut line_has_content = false;
+    let mut output_len = 0_u64;
+    while remaining != 0 {
+        let chunk_len = remaining.min(chunk.len() as u64) as usize;
+        let read = file
+            .read(&mut chunk[..chunk_len])
+            .await
+            .map_err(ApiHttpError::internal)?;
+        if read == 0 {
+            return Err(ApiHttpError::internal("journal changed while measuring"));
+        }
+        remaining -= read as u64;
+        for byte in &chunk[..read] {
+            line_len = line_len
+                .checked_add(1)
+                .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            if *byte == b'\n' {
+                if line_has_content {
+                    output_len = output_len
+                        .checked_add(line_len)
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                }
+                line_len = 0;
+                line_has_content = false;
+            } else if !byte.is_ascii_whitespace() {
+                line_has_content = true;
+            }
+        }
+    }
+    if line_len != 0 && line_has_content {
+        let final_len = line_len
+            .checked_add(1)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        output_len = output_len
+            .checked_add(final_len)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+    }
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(ApiHttpError::internal)?;
+    Ok(output_len)
+}
+
+async fn read_pinned_journal(
+    file: &mut tokio::fs::File,
+    len: u64,
+) -> Result<Vec<u8>, ApiHttpError> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(ApiHttpError::internal)?;
+    let len = usize::try_from(len)
+        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)
+        .await
+        .map_err(ApiHttpError::internal)?;
+    Ok(bytes)
+}
+
 /// Merges two NDJSON record streams by their shared seq space. A line that
 /// does not parse or carries no seq fails the request instead of being
 /// dropped silently: the journal view must never hide corruption.
-fn merge_record_streams(durable: &[u8], observed: &[u8]) -> Result<Vec<u8>, ApiHttpError> {
-    let decode = |bytes: &[u8]| -> Result<Vec<(u64, Vec<u8>)>, ApiHttpError> {
+fn merge_record_streams(
+    durable: &[u8],
+    observed: &[u8],
+    expected_len: u64,
+) -> Result<Vec<u8>, ApiHttpError> {
+    fn decode(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, ApiHttpError> {
         let mut decoded = Vec::new();
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -1081,19 +1161,32 @@ fn merge_record_streams(durable: &[u8], observed: &[u8]) -> Result<Vec<u8>, ApiH
                 .ok()
                 .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64))
                 .ok_or_else(|| ApiHttpError::internal("journal line carries no seq"))?;
-            decoded.push((seq, line.to_vec()));
+            decoded.push((seq, line));
         }
         Ok(decoded)
-    };
+    }
     let mut merged = decode(durable)?;
     merged.extend(decode(observed)?);
     merged.sort_by_key(|(seq, _)| *seq);
-    let mut bytes = Vec::new();
+    let expected_len = usize::try_from(expected_len)
+        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
+    let mut bytes = Vec::with_capacity(expected_len);
     for (_, line) in merged {
-        bytes.extend_from_slice(&line);
+        let line_len = line.len() + usize::from(!line.ends_with(b"\n"));
+        let next_len = bytes
+            .len()
+            .checked_add(line_len)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        if next_len > expected_len {
+            return Err(ApiHttpError::internal("journal changed while merging"));
+        }
+        bytes.extend_from_slice(line);
         if !line.ends_with(b"\n") {
             bytes.push(b'\n');
         }
+    }
+    if bytes.len() != expected_len {
+        return Err(ApiHttpError::internal("journal changed while merging"));
     }
     Ok(bytes)
 }
@@ -1102,18 +1195,12 @@ pub(crate) async fn read_journal(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
-    // Constant-memory delivery: the bound (when configured) was already
-    // enforced against the file size at open, so no path allocates beyond
-    // its checked bound. The bounded path serves an exact-body validator
-    // (E16, single entry point below). The unbounded path serves a weak
-    // revision validator over (size + mtime) so both journal shapes carry a
-    // validator (E16 bounded/unbounded unification): hashing the full
-    // unbounded body upfront would defeat streaming and risk OOM, so the
-    // revision names the file version instead of the bytes, and clients use
-    // the snapshot ETag as the queue-revision alternative when they need
-    // exact-body semantics (E16). Both are bounded by the file size at open
-    // (explicit end, not only shutdown) so a slow client cannot hold
-    // graceful drain open forever (E05).
+    // Bounded journal snapshots are admitted against the aggregate response
+    // budget before their body is buffered and use exact-body validators.
+    // Unbounded live tails remain constant-memory streams with a weak
+    // revision validator over (size + mtime): hashing the full body upfront
+    // would defeat streaming and risk OOM. Both shapes pin the file size at
+    // open so slow clients cannot hold graceful drain open forever (E05).
     let shutdown = state.shutdown.clone();
     let mut stream = state
         .service
@@ -1122,80 +1209,33 @@ pub(crate) async fn read_journal(
         .map_err(ApiHttpError::from_api)?;
     // Merged view (ADR 0001): observation records live in the sibling
     // `audit.jsonl`, so the public journal view interleaves both streams by
-    // seq. Runs without an observation stream keep the constant-memory
-    // streaming path below unchanged.
+    // seq. Count exact output bytes with a fixed-size buffer, then reserve
+    // before reading or constructing the response body.
     if stream.audit.is_some() {
-        use tokio::io::AsyncReadExt as _;
-        let mut bytes = Vec::new();
-        match stream.limit {
-            Some(limit) => {
-                stream
-                    .file
-                    .take(limit.saturating_add(1) as u64)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(ApiHttpError::internal)?;
-                if bytes.len() > limit {
-                    return Err(ApiHttpError::from_api(api::ApiError::TooLarge {
-                        actual_bytes: bytes.len(),
-                        limit_bytes: limit,
-                    }));
-                }
-            }
-            None => {
-                stream
-                    .file
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(ApiHttpError::internal)?;
-            }
-        }
-        let mut observed = Vec::new();
-        if let Some(mut audit) = stream.audit {
-            // Bounded exactly like the durable branch: the limit was checked
-            // against the file size at open, and `take` keeps the allocation
-            // inside that same bound even if the file grows mid-read.
-            match stream.audit_limit {
-                Some(limit) => {
-                    audit
-                        .take(limit.saturating_add(1) as u64)
-                        .read_to_end(&mut observed)
-                        .await
-                        .map_err(ApiHttpError::internal)?;
-                    if observed.len() > limit {
-                        return Err(ApiHttpError::from_api(api::ApiError::TooLarge {
-                            actual_bytes: observed.len(),
-                            limit_bytes: limit,
-                        }));
-                    }
-                }
-                None => {
-                    audit
-                        .read_to_end(&mut observed)
-                        .await
-                        .map_err(ApiHttpError::internal)?;
-                }
-            }
-        }
-        let merged = merge_record_streams(&bytes, &observed)?;
-        return conditional_response(&headers, merged, "application/x-ndjson");
+        let mut audit = stream.audit.take().expect("checked above");
+        let durable_len = count_journal_response_bytes(&mut stream.file, stream.len).await?;
+        let audit_len = count_journal_response_bytes(&mut audit, stream.audit_len).await?;
+        let output_len = durable_len
+            .checked_add(audit_len)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        let reservation = state.artifact_response_budget.reserve(output_len)?;
+        let durable = read_pinned_journal(&mut stream.file, stream.len).await?;
+        let observed = read_pinned_journal(&mut audit, stream.audit_len).await?;
+        let merged = merge_record_streams(&durable, &observed, output_len)?;
+        return reserved_conditional_response(
+            &headers,
+            merged,
+            reservation,
+            "application/x-ndjson",
+        );
     }
-    if let Some(limit) = stream.limit {
-        use tokio::io::AsyncReadExt as _;
-        let mut bytes = Vec::new();
-        stream
-            .file
-            .take(limit.saturating_add(1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(ApiHttpError::internal)?;
-        if bytes.len() > limit {
-            return Err(ApiHttpError::from_api(api::ApiError::TooLarge {
-                actual_bytes: bytes.len(),
-                limit_bytes: limit,
-            }));
-        }
-        return conditional_response(&headers, bytes, "application/x-ndjson");
+    if stream.limit.is_some() {
+        // The open handle pins the durable file length. The service checked
+        // the per-run limit at open; reserve its exact response bytes before
+        // constructing the buffered body.
+        let reservation = state.artifact_response_budget.reserve(stream.len)?;
+        let bytes = read_pinned_journal(&mut stream.file, stream.len).await?;
+        return reserved_conditional_response(&headers, bytes, reservation, "application/x-ndjson");
     }
     // Unbounded live tail with a weak revision validator (E16): the ETag
     // names (size_at_open + mtime) so a changed journal moves the validator
@@ -3064,6 +3104,163 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&runs);
     }
+    #[tokio::test]
+    async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
+        use super::super::artifact_response::ArtifactResponseBudget;
+
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("journal-budget-{}", uuid::Uuid::now_v7()));
+        let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let generators = workspace.join("fixtures/generators");
+        let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
+        let run_id = "budget-journal";
+        let run_dir = runs.join(run_id);
+        std::fs::create_dir_all(run_dir.join("meta")).unwrap();
+        let started = serde_json::json!({
+            "t": "run_started",
+            "seq": 1,
+            "run_id": run_id,
+            "trace_id": "ab".repeat(16),
+            "span_id": "cd01",
+            "ts": "2099-01-01T00:00:00Z",
+            "generator": "hello-template@1.0.0",
+            "generator_path": generators.join("hello-template").as_str(),
+            "contract_sha256": "test",
+            "inputs": {},
+            "resource_hashes": [],
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": "wall_clock"
+        });
+        let journal = format!("{started}\n").into_bytes();
+        std::fs::write(run_dir.join("meta/journal.jsonl"), &journal).unwrap();
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let set_budget = |state: &mut Arc<AppState>, bytes| {
+            Arc::get_mut(state).unwrap().artifact_response_budget =
+                ArtifactResponseBudget::new(Some(bytes)).unwrap();
+        };
+        let body_len = journal.len() as u64;
+        set_budget(&mut state, body_len);
+        let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        assert_eq!(response.headers()[header::ETAG], body_etag(&journal));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], journal);
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        drop(body);
+        drop(state.artifact_response_budget.reserve(body_len).unwrap());
+
+        set_budget(&mut state, body_len - 1);
+        assert_eq!(
+            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            413
+        );
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(body_len - 1)
+                .unwrap(),
+        );
+        set_budget(&mut state, body_len);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, body_etag(&journal).parse().unwrap());
+        let response = read_journal(State(state.clone()), Path(run_id.into()), headers)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
+        drop(occupied);
+
+        let audit = b"  \n{\"seq\":0,\"t\":\"audit\"}";
+        std::fs::write(run_dir.join("meta/audit.jsonl"), audit).unwrap();
+        let expected_audit = b"{\"seq\":0,\"t\":\"audit\"}\n";
+        let merged_len = (journal.len() + expected_audit.len()) as u64;
+        let expected = merge_record_streams(&journal, audit, merged_len).unwrap();
+        set_budget(&mut state, merged_len);
+        let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], expected);
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(1)
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        drop(body);
+
+        let occupied = state.artifact_response_budget.reserve(merged_len).unwrap();
+        assert_eq!(
+            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            503
+        );
+        drop(occupied);
+        set_budget(&mut state, merged_len - 1);
+        assert_eq!(
+            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
+                .await
+                .unwrap_err()
+                .problem
+                .status,
+            413
+        );
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(merged_len - 1)
+                .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
     #[tokio::test]
     async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         use super::super::artifact_response::ArtifactResponseBudget;

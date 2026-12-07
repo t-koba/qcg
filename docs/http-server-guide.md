@@ -585,9 +585,12 @@ of 16 MiB and 1,000 entries.
 These are provisional product-policy defaults, not customer-calibrated values, a p95
 target, or a peak-RSS guarantee. Each route enforces its per-request ceiling.
 The generator list/detail and MCP server-list responses, the paginated
-run-list and JSON run-view responses, mutation snapshots, and single-artifact
-downloads additionally share the response-byte budget below; other routes have
-no shared response-memory budget.
+run-list, JSON run-view and bounded journal responses, mutation snapshots, and
+single-artifact downloads additionally share the response-byte budget below;
+the unbounded live journal tail served directly, and other streaming routes,
+have no shared response-memory budget. A journal view with an observation
+stream is merged and measured under the budget even when the journal itself is
+unbounded.
 Direct CLI export (`qcg runs export`) uses the unbounded default and never applies
 the provisional profile; only HTTP applies `artifact_limits.effective()`.
 
@@ -601,7 +604,9 @@ never unlimited.
 `67108864`, 64 MiB) bounds aggregate response-owned bytes for concurrent
 `GET /api/generators`, `GET /api/generators/{id}`, `GET /api/runs`,
 `GET /api/runs/{id}`, `GET /api/runs/{id}/artifacts`,
-`GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs`,
+`GET /api/runs/{id}/artifacts/{path...}`, bounded
+`GET /api/runs/{id}/journal` snapshots and buffered journal views merged with
+observation records, `POST /api/runs`,
 `POST /api/runs/{id}/fork`, `POST /api/runs/{id}/continue`,
 `PUT /api/runs/{id}/questions/{qid}`,
 `PUT /api/runs/{id}/confirmations/{cid}`,
@@ -611,15 +616,19 @@ durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
 boot; zero refuses startup.
 
-The generator list/detail, paginated run-list, JSON run-view, mutation
-snapshot, catalog, and MCP server-list responses count their serialized bytes
-without retaining a body, enforce the per-response limit, and reserve the exact
-size before buffering JSON. Small responses use only their actual serialized
-size, not the per-response maximum. The exact-body ETag and `If-None-Match`
-behavior is unchanged; `304` releases the temporary serialization reservation
-immediately. The paginated run-list, generator detail, and JSON run-view keep
-their conditional exact-body validators; the generator list, catalog, and MCP
-server list keep plain 200 JSON bodies without conditional ETag handling.
+The generator list/detail, paginated run-list, JSON run-view, bounded journal
+snapshot, merged journal view, mutation snapshot, catalog, and MCP server-list
+responses determine
+the exact body size, enforce the per-response limit, and reserve that size
+before buffering. JSON routes count serialized bytes without retaining a body;
+journal views merged with an observation stream use a fixed-memory scan of the
+pinned file lengths.
+Small responses reserve only their actual body size, not the per-response
+maximum. The exact-body ETag and `If-None-Match` behavior is unchanged; `304`
+releases the temporary reservation immediately. The paginated run-list,
+generator detail, JSON run-view, bounded journal snapshots, and merged journal
+views keep their conditional exact-body validators; the generator list, catalog, and MCP server list keep
+plain 200 JSON bodies without conditional ETag handling.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
 single-artifact `304` responses still verify the file but retain no snapshot
@@ -628,7 +637,8 @@ and do not use this budget.
 Reservations stay with the response bytes/body until dropped; serialization,
 verification, allocation and conditional-response errors release them. One
 body larger than the budget returns `413`; temporary aggregate exhaustion
-returns `503`, before response buffering (or single-artifact body reads).
+returns `503` before response-body buffering. Single-artifact bodies are
+reserved before file reads.
 These limits do not change the existing per-response byte and entry limits.
 A mutation may have committed before response admission fails;
 start/fork/continue errors retain `Location`. Once a keyed mutation commits,
@@ -752,9 +762,9 @@ identical validator. Queue movement, metrics,
 prompts, and approvals all change the body and therefore the validator.
 The run list, cost metrics, and single-artifact bodies carry validators
 (exact-body digest, or manifest sha256 for artifacts); the bounded journal
-snapshot carries an exact-body validator and the unbounded live tail carries
-a weak revision validator over (size + mtime), so both journal shapes are
-conditional. The generator list/catalog and the artifact zip carry no validator and always return
+snapshot carries an exact-body validator and uses the shared response budget,
+while the unbounded live tail carries a weak revision validator over (size +
+mtime), so both journal shapes are conditional. The generator list/catalog and the artifact zip carry no validator and always return
 `200` headers (cap failures surface as body stream errors): hashing the full
 archive upfront would defeat streaming. The generator detail carries an
 exact-body validator like snapshots and supports conditional `304` reads. The run bundle carries no validator;

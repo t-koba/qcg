@@ -677,27 +677,36 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `GET /api/generators`, `GET /api/generators/{id}`, `GET /api/runs`,
   `GET /api/runs/{id}`,
   `GET /api/runs/{id}/artifacts`, single-artifact
-  `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs` /
+  `GET /api/runs/{id}/artifacts/{path...}`, bounded
+  `GET /api/runs/{id}/journal` snapshots and merged journal views, `POST /api/runs` /
   `POST /api/runs/{id}/fork` snapshots, `GET /api/llm/catalog`, and
   `GET /api/mcp/servers` in `qcg serve`. Supported idempotency replays share
   the budget, including durable replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
-  Generator list/detail, paginated run-list, JSON run-view, POST snapshot,
-  catalog, and MCP server-list responses count and reserve their exact
-  serialized size before buffering; the run-list, detail, and run-view keep
-  their conditional exact-body ETag/`If-None-Match` 304 paths, while the list,
-  catalog, and MCP server list keep plain 200 JSON bodies;
-  single-artifact responses reserve the full artifact size (also for ranges)
-  before body reads. Reservations remain with response bytes/body until drop;
-  errors release them. A body over budget returns `413`; temporary exhaustion
-  returns `503` before buffering/reads. JSON `304` responses release their
-  temporary reservation; single-artifact `304` responses verify without
+  Generator list/detail, paginated run-list, JSON run-view, bounded journal
+  snapshots, merged journal views, POST snapshots, catalog, and MCP server-list
+  responses determine
+  and reserve their exact body size before buffering; JSON routes count their
+  serialized size, while journal views merged with an observation stream use
+  a fixed-memory size scan. The
+  run-list, detail, run-view, bounded journal snapshots, and merged journal
+  views keep conditional exact-body ETag/`If-None-Match` 304 paths; the list, catalog, and MCP server
+  list keep plain 200 JSON bodies. Single-artifact responses reserve the full
+  artifact size (also for ranges) before body reads. Reservations remain with
+  response bytes/body until drop; errors release them. A body over budget
+  returns `413`; temporary exhaustion returns `503` before response-body
+  buffering. Single-artifact bodies are reserved before file reads. JSON and
+  bounded-journal `304` responses release their temporary reservation;
+  single-artifact `304` responses verify without
   retaining a snapshot and are not charged. Per-response limits are unchanged.
   A `503` POST admission failure preserves the committed run and `Location`;
   retrying the same idempotency key replays it when capacity frees. A `413`
   means the response exceeds the configured limit; raise that budget to admit it.
   This is not a total-RSS bound and does not cover metadata, allocator or
-  streaming overhead, or other endpoints (including zip, bundles, generator
-  assets, and mutation responses other than the snapshots listed above).
+  streaming overhead, or other endpoints (including the unbounded live journal
+  tail served directly, zip, bundles, generator assets, and mutation responses
+  other than the snapshots listed above). A journal view merged with its
+  observation stream is measured and budgeted even when the journal is
+  unbounded.
 - `MAX_ASSET_BYTES` (default `16777216`, 16 MiB): maximum bytes for one served
   generator package asset. Omitted means the hard default, never unlimited.
