@@ -383,6 +383,23 @@ impl LocalService {
         &self,
         shutdown: CancellationToken,
     ) -> Option<JoinHandle<Result<(), ServiceError>>> {
+        self.start_catalog_refresh_inner(shutdown, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_catalog_refresh_with_retry_signal(
+        &self,
+        shutdown: CancellationToken,
+        retry_armed: std::sync::mpsc::Sender<()>,
+    ) -> Option<JoinHandle<Result<(), ServiceError>>> {
+        self.start_catalog_refresh_inner(shutdown, Some(retry_armed))
+    }
+
+    fn start_catalog_refresh_inner(
+        &self,
+        shutdown: CancellationToken,
+        retry_armed: Option<std::sync::mpsc::Sender<()>>,
+    ) -> Option<JoinHandle<Result<(), ServiceError>>> {
         let catalog = Arc::clone(&self.inner.llm_runtime.catalog);
         if !catalog.has_sources() {
             return None;
@@ -403,6 +420,9 @@ impl LocalService {
             }
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
+            if let Some(signal) = retry_armed {
+                let _ = signal.send(());
+            }
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),

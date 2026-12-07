@@ -29,7 +29,8 @@ async fn periodic_catalog_refresh_is_canceled_by_shutdown() {
     std::fs::create_dir_all(&dir).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (second_request_tx, mut second_request_rx) = oneshot::channel();
+    let (second_request_tx, second_request_rx) = std::sync::mpsc::channel();
+    let (retry_armed_tx, retry_armed_rx) = std::sync::mpsc::channel();
     let (release_response_tx, release_response_rx) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut first, _) = listener.accept().await.unwrap();
@@ -84,7 +85,7 @@ capabilities = {{ tool_use = true }}
     .unwrap();
     let shutdown = CancellationToken::new();
     let mut refresh = service
-        .start_catalog_refresh(shutdown.clone())
+        .start_catalog_refresh_with_retry_signal(shutdown.clone(), retry_armed_tx)
         .expect("configured catalog starts a refresh task");
 
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -107,15 +108,22 @@ capabilities = {{ tool_use = true }}
     .await
     .expect("initial failure remains visible and leaves the cache stale");
 
-    // The service clamps catalog refreshes to at least one minute. Advance
-    // paused time explicitly so the retry timer is driven before the bounded
-    // network wait, rather than racing Tokio's auto-advance against the socket.
-    tokio::time::advance(Duration::from_secs(60)).await;
-    tokio::task::yield_now().await;
-    tokio::time::timeout(Duration::from_secs(2), &mut second_request_rx)
+    // Wait until the periodic ticker is established before advancing paused
+    // time. Wall-clock channel bounds keep real TCP readiness independent of
+    // Tokio's virtual timeout auto-advance.
+    tokio::task::spawn_blocking(move || retry_armed_rx.recv_timeout(Duration::from_secs(2)))
         .await
-        .expect("the stale catalog is retried on the interval")
-        .expect("periodic catalog request reaches the local server");
+        .expect("retry timer signal task does not panic")
+        .expect("periodic refresh timer is armed");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    // Resume the clock before waiting on the real socket: with a paused
+    // clock Tokio may auto-advance through the catalog fetch timeout while
+    // the TCP request is still pending.
+    tokio::time::resume();
+    tokio::task::spawn_blocking(move || second_request_rx.recv_timeout(Duration::from_secs(2)))
+        .await
+        .expect("retry request wait task does not panic")
+        .expect("the stale catalog is retried on the interval");
     shutdown.cancel();
     let mut release_response = Some(release_response_tx);
     let (finished_before_grace, result) =
