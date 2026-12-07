@@ -36,10 +36,10 @@ impl ApiHttpError {
     }
 
     pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
-        // Keep internal detail out of HTTP responses, but retain a bounded,
-        // redacted diagnostic for operators to distinguish recovery failures.
+        // Never log arbitrary Display text: parser errors can contain user
+        // source. A fixed code preserves safe operator context without it.
         tracing::error!(
-            diagnostic = %safe_internal_diagnostic(&error),
+            diagnostic_code = internal_diagnostic_code(&error),
             "internal HTTP error"
         );
         Self::new(
@@ -188,58 +188,6 @@ impl ApiHttpError {
     }
 }
 
-const MAX_INTERNAL_DIAGNOSTIC_BYTES: usize = 1024;
-const OVERSIZED_INTERNAL_DIAGNOSTIC: &str = "[internal diagnostic omitted: exceeds 1024 bytes]";
-
-struct BoundedDiagnostic {
-    text: String,
-    exceeded_limit: bool,
-}
-
-impl std::fmt::Write for BoundedDiagnostic {
-    fn write_str(&mut self, value: &str) -> std::fmt::Result {
-        if self.text.len().saturating_add(value.len()) > MAX_INTERNAL_DIAGNOSTIC_BYTES {
-            self.exceeded_limit = true;
-            return Err(std::fmt::Error);
-        }
-        self.text.push_str(value);
-        Ok(())
-    }
-}
-
-fn safe_internal_diagnostic(error: &impl std::fmt::Display) -> String {
-    use std::fmt::Write as _;
-
-    let mut bounded = BoundedDiagnostic {
-        text: String::new(),
-        exceeded_limit: false,
-    };
-    if write!(&mut bounded, "{error}").is_err() || bounded.exceeded_limit {
-        return OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned();
-    }
-
-    let redacted =
-        policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(&bounded.text));
-    if redacted.len() > MAX_INTERNAL_DIAGNOSTIC_BYTES {
-        return OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned();
-    }
-    let single_line = redacted
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    if single_line.len() > MAX_INTERNAL_DIAGNOSTIC_BYTES {
-        OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned()
-    } else {
-        single_line
-    }
-}
-
 impl std::fmt::Display for ApiHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.problem.title, self.problem.detail)
@@ -262,34 +210,103 @@ impl axum::response::IntoResponse for ApiHttpError {
     }
 }
 
+// Classification uses only these fixed prefixes; cap formatting so raw error
+// source is never copied wholesale just to choose a safe log code.
+const INTERNAL_DIAGNOSTIC_PREFIX_BYTES: usize = 128;
+
+struct DiagnosticPrefix {
+    text: String,
+}
+
+impl std::fmt::Write for DiagnosticPrefix {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        let remaining = INTERNAL_DIAGNOSTIC_PREFIX_BYTES.saturating_sub(self.text.len());
+        let mut end = value.len().min(remaining);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.text.push_str(&value[..end]);
+        if end == value.len() {
+            Ok(())
+        } else {
+            Err(std::fmt::Error)
+        }
+    }
+}
+
+fn internal_diagnostic_code(error: &impl std::fmt::Display) -> &'static str {
+    use std::fmt::Write as _;
+
+    let mut prefix = DiagnosticPrefix {
+        text: String::new(),
+    };
+    let _ = write!(&mut prefix, "{error}");
+    let prefix = prefix.text.as_str();
+    if prefix.starts_with("expired legacy idempotency claim has no operation identity") {
+        "idempotency_reconciliation_required"
+    } else if prefix.starts_with("failed to parse manifest") {
+        "generator_manifest_parse_error"
+    } else if prefix.starts_with("failed to read manifest") {
+        "generator_manifest_read_error"
+    } else if prefix.starts_with("invalid manifest") {
+        "generator_manifest_validation_error"
+    } else if prefix.starts_with("invalid graph") {
+        "generator_graph_validation_error"
+    } else {
+        "internal_error"
+    }
+}
+
 #[cfg(test)]
 mod internal_diagnostic_tests {
     use super::*;
 
     #[test]
-    fn internal_diagnostic_redacts_credentials_and_urls_and_is_single_line() {
-        let raw = "manifest /private/root/qcg.toml api_key=key-secret https://example.invalid/a?token=url-secret\nparse failed";
-        let safe = safe_internal_diagnostic(&raw);
-        assert!(safe.contains("/private/root/qcg.toml"));
-        assert!(safe.contains("api_key=[REDACTED]"));
-        assert!(safe.contains("token=[REDACTED]"));
-        assert!(!safe.contains("key-secret"));
-        assert!(!safe.contains("url-secret"));
-        assert!(!safe.contains('\n'));
-    }
-
-    #[test]
-    fn oversized_internal_diagnostic_is_omitted() {
-        let raw = "x".repeat(MAX_INTERNAL_DIAGNOSTIC_BYTES + 1);
+    fn manifest_parse_code_hides_path_and_arbitrary_source_text() {
+        let raw = "failed to parse manifest `/private/root/qcg.toml`: TOML parse error\nprompt = \"confidential customer text\"";
         assert_eq!(
-            safe_internal_diagnostic(&raw),
-            OVERSIZED_INTERNAL_DIAGNOSTIC
+            internal_diagnostic_code(&raw),
+            "generator_manifest_parse_error"
         );
     }
 
     #[test]
-    fn manual_reconciliation_diagnostic_is_preserved_for_operator_logs() {
+    fn manifest_load_and_validation_failures_have_safe_categories() {
+        for (raw, expected) in [
+            (
+                "failed to read manifest `/private/root/qcg.toml`: permission denied",
+                "generator_manifest_read_error",
+            ),
+            (
+                "invalid manifest: confidential source line",
+                "generator_manifest_validation_error",
+            ),
+            (
+                "invalid graph: confidential source line",
+                "generator_graph_validation_error",
+            ),
+        ] {
+            assert_eq!(internal_diagnostic_code(&raw), expected);
+        }
+    }
+
+    #[test]
+    fn manual_reconciliation_has_a_distinguishable_static_code() {
         let raw = "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required";
-        assert_eq!(safe_internal_diagnostic(&raw), raw);
+        assert_eq!(
+            internal_diagnostic_code(&raw),
+            "idempotency_reconciliation_required"
+        );
+    }
+
+    #[test]
+    fn unknown_diagnostics_never_reach_the_log_code() {
+        let raw =
+            "internal failure with token=secret and https://example.invalid/path?api_key=secret";
+        assert_eq!(internal_diagnostic_code(&raw), "internal_error");
+        assert_eq!(
+            internal_diagnostic_code(&"x".repeat(INTERNAL_DIAGNOSTIC_PREFIX_BYTES * 10)),
+            "internal_error"
+        );
     }
 }
