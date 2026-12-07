@@ -32,6 +32,20 @@ fn attr<'a>(point: &'a Value, key: &str) -> Option<&'a str> {
         .as_str()
 }
 
+#[derive(Clone)]
+struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn counts(metrics: &Metrics) -> (u64, i64) {
     (
         metrics.durations.values().map(|h| h.count).sum(),
@@ -632,6 +646,47 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
     metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (2, 2));
     assert!(!store.marker(id).exists());
+}
+
+#[tokio::test]
+async fn metrics_run_read_logs_do_not_expose_store_paths() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let run_id = "run-1";
+    store.journal(run_id, &[]);
+    fs::write(store.marker(run_id), "1 1\n").unwrap();
+    let audit = store.runs().join(run_id).join("meta/audit.jsonl");
+    fs::create_dir(&audit).unwrap();
+
+    let Err(raw_error) = service
+        .read_pending_metrics_events(
+            run_id,
+            EventCursor::default(),
+            std::sync::Arc::clone(&lease.lock),
+        )
+        .await
+    else {
+        panic!("a non-plain audit journal must fail the metrics read");
+    };
+    assert!(raw_error.to_string().contains(audit.as_str()));
+
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    drop(_subscriber);
+
+    let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(output.contains("otlp_metrics_run_read_error"), "{output}");
+    assert!(output.contains(run_id), "{output}");
+    assert!(!output.contains(store.0.as_str()), "{output}");
+    assert!(!output.contains("audit.jsonl"), "{output}");
 }
 
 #[tokio::test]

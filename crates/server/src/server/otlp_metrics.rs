@@ -53,8 +53,11 @@ pub(super) async fn run_exporter(
         .build()
     {
         Ok(client) => client,
-        Err(error) => {
-            tracing::error!(%error, "OTLP metrics exporter could not start");
+        Err(_) => {
+            tracing::error!(
+                diagnostic_code = "otlp_metrics_client_build_error",
+                "OTLP metrics exporter could not start"
+            );
             return;
         }
     };
@@ -81,7 +84,18 @@ pub(super) async fn run_exporter(
                 metrics.export(&client, &config.export.endpoint, MetricsIndexLease::now().map_err(|error| error.to_string())?).await
             } => {
                 if let Err(error) = result {
-                    tracing::warn!(%error, "OTLP metrics cycle failed; pending snapshot will retry");
+                    if let Some(http_status) = super::otlp::retryable_http_status(&error) {
+                        tracing::warn!(
+                            diagnostic_code = "otlp_metrics_retryable_http_status",
+                            http_status,
+                            "OTLP metrics cycle failed; pending snapshot will retry"
+                        );
+                    } else {
+                        tracing::warn!(
+                            diagnostic_code = "otlp_metrics_cycle_error",
+                            "OTLP metrics cycle failed; pending snapshot will retry"
+                        );
+                    }
                 }
             }
         }
@@ -165,8 +179,8 @@ impl Metrics {
             {
                 Ok(Some(batch)) => batch,
                 Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(run_id = %run, %error, "OTLP metrics could not read an indexed run");
+                Err(_) => {
+                    tracing::warn!(run_id = %run, diagnostic_code = "otlp_metrics_run_read_error", "OTLP metrics could not read an indexed run");
                     index_errors += 1;
                     continue;
                 }

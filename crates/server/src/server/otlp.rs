@@ -337,8 +337,11 @@ pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
         .build()
     {
         Ok(client) => client,
-        Err(error) => {
-            tracing::error!(%error, "OTLP exporter client could not be built; export disabled");
+        Err(_) => {
+            tracing::error!(
+                diagnostic_code = "otlp_trace_client_build_error",
+                "OTLP exporter client could not be built; export disabled"
+            );
             return;
         }
     };
@@ -375,8 +378,11 @@ pub(super) async fn export_cycle(
 ) {
     let runs = match service.observable_run_ids().await {
         Ok(runs) => runs,
-        Err(error) => {
-            tracing::warn!(%error, "OTLP exporter could not list runs");
+        Err(_) => {
+            tracing::warn!(
+                diagnostic_code = "otlp_trace_run_list_error",
+                "OTLP exporter could not list runs"
+            );
             return;
         }
     };
@@ -421,7 +427,20 @@ pub(super) async fn export_cycle(
             }
             Err(error) => {
                 EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(run_id=%run,%error,"OTLP export failed; batch will retry");
+                if let Some(http_status) = retryable_http_status(&error) {
+                    tracing::warn!(
+                        run_id = %run,
+                        diagnostic_code = "otlp_trace_retryable_http_status",
+                        http_status,
+                        "OTLP export failed; batch will retry"
+                    );
+                } else {
+                    tracing::warn!(
+                        run_id = %run,
+                        diagnostic_code = "otlp_trace_export_error",
+                        "OTLP export failed; batch will retry"
+                    );
+                }
             }
         }
     }
@@ -471,6 +490,14 @@ async fn export_batch(
         }
     }
     Ok(())
+}
+
+pub(super) fn retryable_http_status(error: &str) -> Option<u16> {
+    let status = error
+        .strip_prefix("collector returned HTTP ")?
+        .parse::<u16>()
+        .ok()?;
+    matches!(status, 429 | 502 | 503 | 504).then_some(status)
 }
 
 #[derive(Debug)]
@@ -613,6 +640,23 @@ pub(super) fn parse_rejections(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn retryable_http_status_diagnostic_extracts_only_controlled_codes() {
+        for status in [429, 502, 503, 504] {
+            assert_eq!(
+                retryable_http_status(&format!("collector returned HTTP {status}")),
+                Some(status)
+            );
+        }
+        for error in [
+            "collector returned HTTP 400",
+            "collector returned HTTP 503 private detail",
+            "https://collector.example/private/path",
+        ] {
+            assert_eq!(retryable_http_status(error), None);
+        }
+    }
 
     #[test]
     fn endpoint_and_interval_are_resolved_strictly() {
