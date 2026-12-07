@@ -655,7 +655,10 @@ pub(crate) fn claim_pending_bound(
         match stage_pending(&tmp, &bytes) {
             Ok(()) => break tmp,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                tracing::warn!(path = %tmp, "claim staging collision; retrying with a fresh id");
+                tracing::warn!(
+                    diagnostic_code = "idempotency_claim_staging_collision",
+                    "claim staging collision; retrying with a fresh id"
+                );
                 continue;
             }
             Err(error) => {
@@ -1463,7 +1466,10 @@ pub(crate) fn store_ready_bound(
                     break tmp;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    tracing::warn!(path = %tmp, "ready staging collision; retrying with a fresh id");
+                    tracing::warn!(
+                        diagnostic_code = "idempotency_ready_staging_collision",
+                        "ready staging collision; retrying with a fresh id"
+                    );
                     continue;
                 }
                 Err(error) => return Err(error.to_string().into()),
@@ -1626,8 +1632,11 @@ pub(crate) fn find_orphan_bound(
         let bytes = match read_bounded_idempotency_file(&orphan_path) {
             BoundedRead::Present(bytes) => bytes,
             BoundedRead::Absent => continue,
-            BoundedRead::Unreadable(error) => {
-                tracing::warn!(path = %orphan_path, %error, "skipping unreadable orphan sidecar");
+            BoundedRead::Unreadable(_) => {
+                tracing::warn!(
+                    diagnostic_code = "idempotency_orphan_sidecar_unreadable",
+                    "skipping unreadable orphan sidecar"
+                );
                 continue;
             }
         };
@@ -1641,7 +1650,10 @@ pub(crate) fn find_orphan_bound(
                 {
                     return Err(format!("unusable orphan sidecar: {error}"));
                 }
-                tracing::warn!(path = %orphan_path, %error, "skipping corrupt orphan sidecar");
+                tracing::warn!(
+                    diagnostic_code = "idempotency_orphan_sidecar_corrupt",
+                    "skipping corrupt orphan sidecar"
+                );
                 continue;
             }
         };
@@ -1653,8 +1665,11 @@ pub(crate) fn find_orphan_bound(
         {
             let now = now_unix()?;
             if now.saturating_sub(record.created_at_unix) >= ttl.as_secs().max(1) {
-                if let Err(error) = std::fs::remove_file(orphan_path.as_std_path()) {
-                    tracing::warn!(path = %orphan_path, %error, "failed to reap expired orphan sidecar");
+                if std::fs::remove_file(orphan_path.as_std_path()).is_err() {
+                    tracing::warn!(
+                        diagnostic_code = "idempotency_orphan_sidecar_reap_failed",
+                        "failed to reap expired orphan sidecar"
+                    );
                 }
                 continue;
             }
@@ -2601,6 +2616,95 @@ mod tests {
             "matching release must remove the claim"
         );
         let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
+    }
+
+    #[derive(Clone)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
+        let runs_dir = temp_runs_dir("orphan-log-private-path-sentinel");
+        let _guard = TempGuard(runs_dir.clone());
+        let unreadable = runs_dir
+            .join("run-oversized")
+            .join("meta")
+            .join("idempotency.json");
+        std::fs::create_dir_all(unreadable.parent().expect("parent exists").as_std_path())
+            .expect("oversized sidecar directory should be created");
+        let file = std::fs::File::create(unreadable.as_std_path())
+            .expect("oversized sidecar should be created");
+        file.set_len(MAX_IDEMPOTENCY_FILE_BYTES + 1)
+            .expect("oversized sidecar should be sparse-extended");
+
+        let corrupt = runs_dir
+            .join("run-corrupt")
+            .join("meta")
+            .join("idempotency.json");
+        std::fs::create_dir_all(corrupt.parent().expect("parent exists").as_std_path())
+            .expect("corrupt sidecar directory should be created");
+        std::fs::write(
+            corrupt.as_std_path(),
+            b"raw-idempotency-source-sentinel: {not json",
+        )
+        .expect("corrupt sidecar should be written");
+
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(CapturedLogs(std::sync::Arc::clone(&buffer)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let found = find_orphan_bound(
+                &runs_dir,
+                "unrelated-key",
+                std::time::Duration::from_secs(3600),
+                None,
+            )
+            .expect("unrelated malformed sidecars should be skipped");
+            assert!(found.is_none());
+        });
+
+        let logs = String::from_utf8(
+            buffer
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .clone(),
+        )
+        .expect("log output should be UTF-8");
+        assert!(logs.contains("idempotency_orphan_sidecar_unreadable"));
+        assert!(logs.contains("idempotency_orphan_sidecar_corrupt"));
+        assert!(
+            !logs.contains(runs_dir.as_str()),
+            "private fixture path leaked: {logs}"
+        );
+        assert!(
+            !logs.contains("raw-idempotency-source-sentinel"),
+            "untrusted sidecar source leaked: {logs}"
+        );
     }
 
     #[test]
