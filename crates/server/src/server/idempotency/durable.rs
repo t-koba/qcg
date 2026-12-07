@@ -976,8 +976,9 @@ fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedRead {
         return BoundedRead::Unreadable(error.to_string());
     }
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
+        // Callers may log this diagnostic; do not attach the store path.
         return BoundedRead::Unreadable(format!(
-            "idempotency file `{path}` exceeds {MAX_IDEMPOTENCY_FILE_BYTES} bytes"
+            "idempotency file exceeds {MAX_IDEMPOTENCY_FILE_BYTES} bytes"
         ));
     }
     BoundedRead::Present(bytes)
@@ -2661,6 +2662,14 @@ mod tests {
             .expect("oversized sidecar should be created");
         file.set_len(MAX_IDEMPOTENCY_FILE_BYTES + 1)
             .expect("oversized sidecar should be sparse-extended");
+        let BoundedRead::Unreadable(read_error) = read_bounded_idempotency_file(&unreadable) else {
+            panic!("oversized sidecar should be unreadable");
+        };
+        assert!(read_error.contains("exceeds 65536 bytes"));
+        assert!(
+            !read_error.contains(runs_dir.as_str()),
+            "bounded-read diagnostic leaked the private path: {read_error}"
+        );
 
         let corrupt = runs_dir
             .join("run-corrupt")
