@@ -1125,6 +1125,122 @@ async fn count_journal_response_bytes(
     Ok(output_len)
 }
 
+/// Reads only nonblank lines from a pinned NDJSON file. Whitespace-only
+/// lines are ignored by the merged view, so do not allocate them; when a
+/// nonblank line has a whitespace prefix, reread that prefix only after its
+/// first content byte proves the line belongs in the output.
+async fn read_nonblank_pinned_journal(
+    file: &mut tokio::fs::File,
+    len: u64,
+    expected_output_len: u64,
+) -> Result<Vec<u8>, ApiHttpError> {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    let expected_output_len = usize::try_from(expected_output_len)
+        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(ApiHttpError::internal)?;
+    let mut output = Vec::with_capacity(expected_output_len);
+    let mut line = Vec::new();
+    let mut remaining = len;
+    let mut offset = 0_u64;
+    let mut line_start = 0_u64;
+    let mut line_len = 0_u64;
+    let mut line_has_content = false;
+    let mut chunk = [0; 8192];
+
+    while remaining != 0 {
+        let chunk_len = remaining.min(chunk.len() as u64) as usize;
+        let read = file
+            .read(&mut chunk[..chunk_len])
+            .await
+            .map_err(ApiHttpError::internal)?;
+        if read == 0 {
+            return Err(ApiHttpError::internal("journal changed while filtering"));
+        }
+        remaining -= read as u64;
+        let chunk_end = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+
+        for (index, byte) in chunk[..read].iter().enumerate() {
+            let absolute = offset + index as u64;
+            line_len = line_len
+                .checked_add(1)
+                .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            if *byte == b'\n' {
+                if line_has_content {
+                    line.push(*byte);
+                    let next_len = output
+                        .len()
+                        .checked_add(line.len())
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    if next_len > expected_output_len {
+                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                    }
+                    output.extend_from_slice(&line);
+                    line.clear();
+                }
+                line_start = absolute + 1;
+                line_len = 0;
+                line_has_content = false;
+            } else if byte.is_ascii_whitespace() {
+                if line_has_content {
+                    line.push(*byte);
+                }
+            } else {
+                if line_len > expected_output_len as u64 {
+                    return Err(ApiHttpError::internal("journal changed while filtering"));
+                }
+                if !line_has_content {
+                    if line_len == 1 {
+                        line.push(*byte);
+                    } else {
+                        let prefix_len = usize::try_from(line_len).map_err(|_| {
+                            ApiHttpError::internal("journal exceeds addressable memory")
+                        })?;
+                        line.resize(prefix_len, 0);
+                        file.seek(std::io::SeekFrom::Start(line_start))
+                            .await
+                            .map_err(ApiHttpError::internal)?;
+                        file.read_exact(&mut line)
+                            .await
+                            .map_err(ApiHttpError::internal)?;
+                        file.seek(std::io::SeekFrom::Start(chunk_end))
+                            .await
+                            .map_err(ApiHttpError::internal)?;
+                    }
+                    line_has_content = true;
+                } else {
+                    line.push(*byte);
+                }
+            }
+        }
+        offset = chunk_end;
+    }
+
+    if line_has_content {
+        let final_len = line
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        let next_len = output
+            .len()
+            .checked_add(final_len)
+            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+        if next_len > expected_output_len {
+            return Err(ApiHttpError::internal("journal changed while filtering"));
+        }
+        output.extend_from_slice(&line);
+        output.push(b'\n');
+    }
+    if output.len() != expected_output_len {
+        return Err(ApiHttpError::internal("journal changed while filtering"));
+    }
+    Ok(output)
+}
+
 async fn read_pinned_journal(
     file: &mut tokio::fs::File,
     len: u64,
@@ -1219,8 +1335,10 @@ pub(crate) async fn read_journal(
             .checked_add(audit_len)
             .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
         let reservation = state.artifact_response_budget.reserve(output_len)?;
-        let durable = read_pinned_journal(&mut stream.file, stream.len).await?;
-        let observed = read_pinned_journal(&mut audit, stream.audit_len).await?;
+        let durable =
+            read_nonblank_pinned_journal(&mut stream.file, stream.len, durable_len).await?;
+        let observed =
+            read_nonblank_pinned_journal(&mut audit, stream.audit_len, audit_len).await?;
         let merged = merge_record_streams(&durable, &observed, output_len)?;
         return reserved_conditional_response(
             &headers,
@@ -3105,6 +3223,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&runs);
     }
     #[tokio::test]
+    async fn merged_journal_filter_does_not_retain_large_blank_lines() {
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("journal-blank-lines-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&runs).unwrap();
+        let path = runs.join("journal.jsonl");
+        let record = b" \t{\"seq\":1}\n";
+        let mut source = vec![b' '; 1024 * 1024];
+        source.push(b'\n');
+        source.extend_from_slice(record);
+        std::fs::write(&path, &source).unwrap();
+
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let output_len = count_journal_response_bytes(&mut file, source.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(output_len, record.len() as u64);
+        let filtered = read_nonblank_pinned_journal(&mut file, source.len() as u64, output_len)
+            .await
+            .unwrap();
+        assert_eq!(filtered, record);
+        assert!(
+            filtered.capacity() < source.len() / 2,
+            "the retained buffer must scale with output bytes, not ignored source whitespace"
+        );
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
     async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
         use super::super::artifact_response::ArtifactResponseBudget;
 
@@ -3203,11 +3350,13 @@ mod tests {
         let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
         drop(occupied);
 
-        let audit = b"  \n{\"seq\":0,\"t\":\"audit\"}";
-        std::fs::write(run_dir.join("meta/audit.jsonl"), audit).unwrap();
-        let expected_audit = b"{\"seq\":0,\"t\":\"audit\"}\n";
+        let expected_audit = b" \t{\"seq\":0,\"t\":\"audit\"}\n";
+        let mut audit = vec![b' '; 1024 * 1024];
+        audit.push(b'\n');
+        audit.extend_from_slice(&expected_audit[..expected_audit.len() - 1]);
+        std::fs::write(run_dir.join("meta/audit.jsonl"), &audit).unwrap();
         let merged_len = (journal.len() + expected_audit.len()) as u64;
-        let expected = merge_record_streams(&journal, audit, merged_len).unwrap();
+        let expected = merge_record_streams(&journal, &audit, merged_len).unwrap();
         set_budget(&mut state, merged_len);
         let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
             .await
