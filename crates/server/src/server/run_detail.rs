@@ -685,6 +685,22 @@ fn conditional_response_with_etag(
         .body(body.into())
         .map_err(ApiHttpError::internal)
 }
+/// Budget-guarded conditional JSON body (generator detail): the caller has
+/// already counted and reserved the exact serialized size from the aggregate
+/// response budget. The reservation moves into the 200 body and stays held
+/// while the body is unpolled; a 304 or a builder error drops the `Body`
+/// without retaining bytes, releasing the reservation. The validator is the
+/// exact-body digest computed once here, so no caller-supplied ETag can
+/// diverge from the served bytes.
+pub(crate) fn reserved_conditional_response(
+    headers: &HeaderMap,
+    body: Vec<u8>,
+    reservation: super::artifact_response::Reservation,
+    content_type: &'static str,
+) -> Result<Response, ApiHttpError> {
+    let served = body_etag(&body);
+    conditional_response_with_etag(headers, reservation.into_body(body), content_type, &served)
+}
 /// Exact-body validator response shared by conditional reads and mutation
 /// responses: one builder so status-only callers cannot diverge the
 /// validator, content type, or cache headers (E16). `location` carries an

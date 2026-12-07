@@ -673,16 +673,19 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `output_*` limits and direct CLI behavior are unchanged.
 - `MAX_ARTIFACT_RESPONSE_BYTES` (default `67108864`, 64 MiB;
   `--max-artifact-response-bytes`): aggregate response-owned bytes for
-  `GET /api/generators`, `GET /api/runs/{id}`,
+  `GET /api/generators`, `GET /api/generators/{id}`,
+  `GET /api/runs/{id}`,
   `GET /api/runs/{id}/artifacts`, single-artifact
   `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs` /
   `POST /api/runs/{id}/fork` snapshots, and `GET /api/llm/catalog` in
   `qcg serve`, including in-memory and
   durable idempotency replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
-  Generator list, JSON run-view, POST snapshot, and catalog responses count and
+  Generator list/detail, JSON run-view, POST snapshot, and catalog responses count and
   reserve their exact
-  serialized size before buffering;
+  serialized size before buffering; the detail keeps its conditional
+  exact-body ETag/`If-None-Match` 304 path while the list and catalog keep
+  plain 200 JSON bodies;
   single-artifact responses reserve the full artifact size (also for ranges)
   before body reads. Reservations remain with response bytes/body until drop;
   errors release them. A body over budget returns `413`; temporary exhaustion
@@ -694,7 +697,7 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   means the response exceeds the configured limit; raise that budget to admit it.
   This is not a total-RSS bound and does not cover metadata, allocator or
   streaming overhead, or other endpoints (including zip, bundles, run-list
-  (`GET /api/runs`), generator detail/assets,
+  (`GET /api/runs`), generator assets,
   and mutation responses other than the snapshots listed above).
 - `MAX_ASSET_BYTES` (default `16777216`, 16 MiB): maximum bytes for one served
   generator package asset. Omitted means the hard default, never unlimited.
