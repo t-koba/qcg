@@ -683,6 +683,72 @@ mod generator_detail_response_tests {
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
         let _ = std::fs::remove_dir_all(&runs);
     }
+
+    #[tokio::test]
+    async fn internal_manifest_parse_error_does_not_disclose_fixture_path() {
+        use axum::response::IntoResponse as _;
+
+        let generators = temp_runs_dir("generator-detail-private");
+        let manifest_dir = generators.join("private-generator");
+        std::fs::create_dir_all(&manifest_dir).expect("generator directory should be created");
+        let manifest_path = manifest_dir.join("qcg.toml");
+        std::fs::write(&manifest_path, "not = [valid TOML")
+            .expect("invalid manifest should be written");
+        let runs = temp_runs_dir("generator-detail-private-runs");
+        let service = crate::test_service(generators.clone(), runs.clone(), None)
+            .expect("service should initialize");
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+
+        let error = describe_generator(
+            State(state),
+            Path("private-generator".to_string()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("malformed manifest should fail internally");
+        assert_eq!(
+            error.problem.status,
+            StatusCode::INTERNAL_SERVER_ERROR.as_u16()
+        );
+        assert_eq!(error.problem.code, "internal_error");
+
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("problem body should be readable");
+        let problem: serde_json::Value =
+            serde_json::from_slice(&body).expect("problem body should be valid JSON");
+        assert_eq!(
+            problem["type"],
+            "https://example.invalid/problems/internal_error"
+        );
+        assert_eq!(problem["title"], "Internal server error");
+        assert_eq!(
+            problem["status"],
+            StatusCode::INTERNAL_SERVER_ERROR.as_u16()
+        );
+        assert_eq!(problem["detail"], "An internal error occurred.");
+        assert_eq!(problem["instance"], "");
+        assert_eq!(problem["code"], "internal_error");
+        assert_eq!(problem["errors"], serde_json::json!([]));
+        assert!(
+            !String::from_utf8_lossy(&body).contains(manifest_path.as_str()),
+            "internal errors must not expose local manifest paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&generators);
+        let _ = std::fs::remove_dir_all(&runs);
+    }
 }
 
 #[cfg(test)]

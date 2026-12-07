@@ -35,12 +35,15 @@ impl ApiHttpError {
         )
     }
 
-    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(_error: impl std::fmt::Display) -> Self {
+        // Service and filesystem diagnostics may contain local paths or source
+        // text. Keep those details inside the service/CLI boundary; HTTP 500s
+        // expose only a stable, non-sensitive problem detail.
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error",
             "internal_error",
-            error.to_string(),
+            "An internal error occurred.",
             "",
             Vec::new(),
         )
