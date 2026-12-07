@@ -3038,10 +3038,16 @@ base_url = "https://example.test/v1"
             CatalogService::new(Vec::new(), Some(config)).expect("catalog service should build"),
         );
         let refresh_service = Arc::clone(&service);
-        let refresh = tokio::spawn(async move { refresh_service.refresh().await });
-        request_seen_rx
-            .await
-            .expect("refresh request reaches the local source");
+        let mut refresh = tokio::spawn(async move { refresh_service.refresh().await });
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("refresh completes before its local request is observed"),
+            request = tokio::time::timeout(Duration::from_secs(5), request_seen_rx) => {
+                request
+                    .expect("refresh request reaches the local source within five seconds")
+                    .expect("request sender stays available until the local source sees it");
+            }
+        }
         let guard_held_during_fetch = service.refresh_lock.try_lock().is_err();
         release_response_tx
             .send(())
