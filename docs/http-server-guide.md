@@ -602,17 +602,20 @@ never unlimited.
 `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs`,
 `POST /api/runs/{id}/fork`, `POST /api/runs/{id}/continue`,
 `PUT /api/runs/{id}/questions/{qid}`,
-`PUT /api/runs/{id}/confirmations/{cid}`, and
-`POST /api/runs/{id}:cancel` responses, including unkeyed responses and
+`PUT /api/runs/{id}/confirmations/{cid}`,
+`POST /api/runs/{id}:cancel`, and `GET /api/llm/catalog` responses, including
+unkeyed responses and
 in-memory and durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
 boot; zero refuses startup.
 
-The JSON run-view and mutation snapshot responses count their serialized bytes
+The JSON run-view, mutation snapshot, and catalog responses count their serialized bytes
 without retaining a body, enforce the per-response limit, and reserve the exact
 size before buffering JSON. Small responses use only their actual serialized
 size, not the per-response maximum. The exact-body ETag and `If-None-Match`
 behavior are unchanged; `304` releases the temporary serialization reservation immediately.
+The catalog response shares the same aggregate budget with the same 413/503
+behavior, but keeps its plain 200 JSON body without conditional ETag handling.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
 single-artifact `304` responses still verify the file but retain no snapshot

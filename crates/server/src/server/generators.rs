@@ -1,5 +1,5 @@
 use anyhow::Result;
-use api::{GeneratorSummary, LlmCatalogResponse};
+use api::GeneratorSummary;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -46,13 +46,27 @@ pub(crate) async fn list_generators(
 pub(crate) async fn llm_catalog(
     State(state): State<Arc<AppState>>,
     Query(query): Query<CatalogQuery>,
-) -> Result<Json<LlmCatalogResponse>, ApiHttpError> {
-    state
+) -> Result<Response, ApiHttpError> {
+    let catalog = state
         .service
         .llm_catalog(query.refresh)
         .await
-        .map(Json)
-        .map_err(ApiHttpError::from_api)
+        .map_err(ApiHttpError::from_api)?;
+    // Output-bound: count the catalog JSON without retaining it, then reserve
+    // the exact size from the aggregate response budget. Responses within the
+    // configured `max_artifact_response_bytes` budget keep the normal 200
+    // JSON body; oversize responses fail 413 before a large body is retained.
+    let (body, reservation) = super::artifact_response::serialize_json(
+        &catalog,
+        state.artifact_response_budget.limit(),
+        &state.artifact_response_budget,
+    )?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(reservation.into_body(body))
+        .map_err(ApiHttpError::internal)
 }
 
 pub(crate) async fn describe_generator(
@@ -87,4 +101,116 @@ pub(crate) async fn read_generator_asset(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
         .map_err(ApiHttpError::internal)
+}
+
+#[cfg(test)]
+mod catalog_response_tests {
+    use super::*;
+    use axum::extract::{Query, State};
+
+    fn test_workspace_root() -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root should exist")
+            .to_path_buf()
+    }
+
+    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
+    }
+
+    #[tokio::test]
+    async fn catalog_within_budget_serves_json_body() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("llm-catalog-ok");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let expected = service
+            .llm_catalog(false)
+            .await
+            .expect("catalog should load");
+        let expected_body = serde_json::to_vec(&expected).expect("catalog should serialize");
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let response = llm_catalog(State(state.clone()), Query(CatalogQuery { refresh: false }))
+            .await
+            .expect("within-budget catalog should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "catalog must keep its JSON content type"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("catalog body should be readable");
+        assert_eq!(&body[..], &expected_body[..]);
+        let parsed: api::LlmCatalogResponse =
+            serde_json::from_slice(&body).expect("catalog body must be valid JSON");
+        assert_eq!(parsed.providers.len(), expected.providers.len());
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn catalog_over_budget_fails_413_without_retaining_body() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("llm-catalog-413");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let catalog = service
+            .llm_catalog(false)
+            .await
+            .expect("catalog should load");
+        let full_len = serde_json::to_vec(&catalog)
+            .expect("catalog should serialize")
+            .len() as u64;
+        assert!(
+            full_len > 1,
+            "catalog fixture must serialize to more than one byte, got {full_len}"
+        );
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(full_len - 1))
+                .unwrap();
+        let error = llm_catalog(State(state.clone()), Query(CatalogQuery { refresh: false }))
+            .await
+            .expect_err("over-budget catalog must fail");
+        assert_eq!(
+            error.problem.status, 413,
+            "oversize catalog must be 413, got {error:?}"
+        );
+        assert_eq!(error.problem.code, "payload_too_large");
+        // The failed admission must not retain the large body: a 1-byte probe
+        // still admits (proving `used` is back at zero), while the full
+        // catalog still fails as a single response over the limit.
+        let probe = state
+            .artifact_response_budget
+            .reserve(1)
+            .expect("413 path must not retain body bytes");
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(full_len)
+                .unwrap_err()
+                .problem
+                .status,
+            413
+        );
+        drop(probe);
+        let _ = std::fs::remove_dir_all(&runs);
+    }
 }

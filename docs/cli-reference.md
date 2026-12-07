@@ -674,11 +674,12 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
 - `MAX_ARTIFACT_RESPONSE_BYTES` (default `67108864`, 64 MiB;
   `--max-artifact-response-bytes`): aggregate response-owned bytes for
   `GET /api/runs/{id}`, `GET /api/runs/{id}/artifacts`, single-artifact
-  `GET /api/runs/{id}/artifacts/{path...}`, and `POST /api/runs` /
-  `POST /api/runs/{id}/fork` snapshots in `qcg serve`, including in-memory and
+  `GET /api/runs/{id}/artifacts/{path...}`, `POST /api/runs` /
+  `POST /api/runs/{id}/fork` snapshots, and `GET /api/llm/catalog` in
+  `qcg serve`, including in-memory and
   durable idempotency replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
-  JSON run-view and POST snapshot responses count and reserve their exact
+  JSON run-view, POST snapshot, and catalog responses count and reserve their exact
   serialized size before buffering;
   single-artifact responses reserve the full artifact size (also for ranges)
   before body reads. Reservations remain with response bytes/body until drop;
@@ -691,6 +692,6 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   means the response exceeds the configured limit; raise that budget to admit it.
   This is not a total-RSS bound and does not cover metadata, allocator or
   streaming overhead, or other endpoints (including zip, bundles, run-list,
-  and other mutation responses).
+  and mutation responses other than the snapshots listed above).
 - `MAX_ASSET_BYTES` (default `16777216`, 16 MiB): maximum bytes for one served
   generator package asset. Omitted means the hard default, never unlimited.

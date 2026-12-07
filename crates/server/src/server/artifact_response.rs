@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Covers four default-sized (16 MiB) artifact, run-view, or mutation snapshot bodies.
+/// Covers four default-sized (16 MiB) artifact, run-view, mutation snapshot, or catalog bodies.
 pub(crate) const DEFAULT_MAX_ARTIFACT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -24,6 +24,10 @@ impl ArtifactResponseBudget {
             limit,
             used: AtomicU64::new(0),
         }))
+    }
+
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
     }
 
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Reservation, ApiHttpError> {
