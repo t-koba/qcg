@@ -563,8 +563,10 @@ limit as remote catalog sources. Oversized or non-regular files report an
 error; an unreadable cache is ignored with a visible error. Cache writes that
 exceed this limit are refused before publication. Cache writes are reported
 when they fail, and the previous cache remains in place until atomic
-publication succeeds. Staging-file cleanup after a failure is best-effort;
-filesystem permissions may prevent removal.
+publication succeeds. A local file source and cache destination must not
+resolve to the same path; a colliding refresh fails visibly without replacing
+the source or publishing the fetched snapshot. Staging-file cleanup after a
+failure is best-effort; filesystem permissions may prevent removal.
 
 `GET /api/llm/catalog` and `qcg models` list providers, models, efforts,
 prices, and limits. Credentials and environment-variable values are never

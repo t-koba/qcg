@@ -1098,6 +1098,44 @@ fn config_fingerprint(config: &CatalogConfig) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn cache_path_identity(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("catalog path has no file name"))?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(parent.canonicalize()?.join(file_name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_cache_path_does_not_replace_source(
+    config: &CatalogConfig,
+    cache: &Path,
+) -> Result<(), String> {
+    let cache_identity = cache_path_identity(cache)
+        .map_err(|_| "catalog cache path could not be checked for source conflicts".to_owned())?;
+    for source in &config.source {
+        let Some(file) = source.file.as_deref() else {
+            continue;
+        };
+        let source_path = PathBuf::from(expand_home(file));
+        let source_identity = cache_path_identity(&source_path).map_err(|_| {
+            "catalog source path could not be checked for cache conflicts".to_owned()
+        })?;
+        if cache_identity == source_identity {
+            return Err("catalog cache path must not replace a configured file source".into());
+        }
+    }
+    Ok(())
+}
+
 fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), String> {
     let Some(path) = cache_path(config) else {
         return Ok(());
@@ -1107,6 +1145,7 @@ fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), 
     };
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("catalog cache directory could not be created: {error}"))?;
+    ensure_cache_path_does_not_replace_source(config, &path)?;
     let mut cached = catalog.clone();
     if cached.fingerprint.is_none() {
         cached.fingerprint = Some(config_fingerprint(config));
@@ -2774,6 +2813,67 @@ base_url = "https://example.test/v1"
             format!(r#"{{"openai": {{"models": {{"{model}": {{"tool_call": true}}}}}}}}"#),
         )
         .expect("fixture should write");
+    }
+
+    #[tokio::test]
+    async fn cache_cannot_replace_its_local_file_source() {
+        let dir = temp_catalog_dir("cache-source-collision");
+        let source = dir.join("api.json");
+        write_models_dev(&source, "gpt-source");
+        let original = std::fs::read(&source).expect("source should read");
+        let config = file_source_config(&source, &source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+
+        let error = service
+            .refresh()
+            .await
+            .expect_err("cache must not replace its source");
+        assert!(error.contains("must not replace"), "{error}");
+        assert_eq!(
+            std::fs::read(&source).expect("source should remain"),
+            original
+        );
+        assert!(
+            service.is_stale(),
+            "a rejected cache write must not publish fresh data"
+        );
+        assert!(
+            service
+                .view(false)
+                .await
+                .sources
+                .iter()
+                .any(|status| status.kind == "cache" && status.error.is_some())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_cannot_replace_file_source_through_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_catalog_dir("cache-source-alias");
+        let real = dir.join("real");
+        std::fs::create_dir(&real).expect("source directory should create");
+        let source = real.join("api.json");
+        write_models_dev(&source, "gpt-source");
+        let original = std::fs::read(&source).expect("source should read");
+        let alias = dir.join("alias");
+        symlink(&real, &alias).expect("directory symlink should create");
+        let config = file_source_config(&alias.join("api.json"), &source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+
+        let error = service
+            .refresh()
+            .await
+            .expect_err("aliased cache must not replace its source");
+        assert!(error.contains("must not replace"), "{error}");
+        assert_eq!(
+            std::fs::read(&source).expect("source should remain"),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn read_request_headers(stream: &mut tokio::net::TcpStream) {

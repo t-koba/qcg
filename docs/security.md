@@ -390,6 +390,8 @@ size limit. Credentials and environment-variable values are never returned by
 `GET /api/llm/catalog` or `qcg models`. Fetched external catalogs are cached
 under `$DATA_HOME` (or the configured path) as metadata; `sha256` pins fetched
 bytes, and corrupt or stale caches are reported instead of silently trusted.
+A local catalog source cannot share the cache destination; a collision fails
+without replacing the source or publishing the fetched metadata.
 
 The `web.search` agent tool is an explicit opt-in. Its contract declaration
 contains only the selected `provider`, `max_results`, and `max_calls` in
