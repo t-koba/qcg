@@ -1,11 +1,12 @@
 use anyhow::Result;
 
 use axum::Json;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::config::AppState;
 use super::error::ApiHttpError;
@@ -27,8 +28,24 @@ pub(crate) async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-pub(crate) async fn openapi() -> Json<Value> {
-    Json(api::openapi_document(env!("CARGO_PKG_VERSION")))
+static OPENAPI_RESPONSE_BYTES: OnceLock<Bytes> = OnceLock::new();
+
+fn openapi_response_bytes() -> Bytes {
+    OPENAPI_RESPONSE_BYTES
+        .get_or_init(|| {
+            serde_json::to_vec(&api::openapi_document(env!("CARGO_PKG_VERSION")))
+                .expect("OpenAPI document must serialize")
+                .into()
+        })
+        .clone()
+}
+
+pub(crate) async fn openapi() -> Result<Response, ApiHttpError> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(openapi_response_bytes()))
+        .map_err(ApiHttpError::internal)
 }
 
 pub(crate) async fn list_generators(
@@ -140,6 +157,33 @@ pub(crate) async fn read_generator_asset(
         .header(header::CACHE_CONTROL, "no-store")
         .body(reservation.into_body(bytes))
         .map_err(ApiHttpError::internal)
+}
+
+#[cfg(test)]
+mod openapi_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn openapi_response_matches_the_document_and_keeps_json_content_type() {
+        let expected = serde_json::to_vec(&api::openapi_document(env!("CARGO_PKG_VERSION")))
+            .expect("OpenAPI document should serialize");
+        let response = openapi().await.expect("OpenAPI response should be built");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("OpenAPI body should be readable");
+        assert_eq!(&body[..], &expected[..]);
+
+        let first = openapi_response_bytes();
+        let second = openapi_response_bytes();
+        assert_eq!(first, second, "cached response bytes must be immutable");
+        assert_eq!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "cached response clones share one allocation"
+        );
+    }
 }
 
 #[cfg(test)]
