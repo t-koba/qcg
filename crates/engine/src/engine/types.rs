@@ -338,6 +338,10 @@ pub struct RunRefMaterial {
 pub(crate) struct FailFastTestHook {
     pub(crate) cutoff: Arc<tokio::sync::Notify>,
     pub(crate) resume: Arc<tokio::sync::Notify>,
+    pub(crate) pause_wave_start: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fail_next_wave_start: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) wave_start: Arc<tokio::sync::Notify>,
+    pub(crate) wave_start_resume: Arc<tokio::sync::Notify>,
     pub(crate) handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 

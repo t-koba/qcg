@@ -432,6 +432,108 @@ async fn parallel_queued_interaction_preserves_pending_task() {
 }
 
 #[tokio::test]
+async fn parallel_wave_start_failure_stops_siblings_despite_queued_interaction() {
+    let entered = Arc::new(Semaphore::new(0));
+    let failure_signal = Arc::new(Semaphore::new(0));
+    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let probe = QueuedWaveStep {
+        entered,
+        failure_signal,
+        stops: Arc::clone(&stops),
+    };
+    let mut registry = StepRegistry::new();
+    registry.register(probe);
+    let mut manifest = manifest(
+        ["failure", "interaction", "pending", "zz_not_started"]
+            .into_iter()
+            .map(|id| node(id, "test.queued_wave"))
+            .collect(),
+    );
+    manifest.parallel = ["failure", "interaction", "pending", "zz_not_started"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    let hook = Arc::new(crate::engine::FailFastTestHook::default());
+    hook.pause_wave_start
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = temp_run_dir("wave-start-error-queued-interaction");
+    let _guard = TempGuard(dir.clone());
+    let contract = test_contract(&dir, manifest);
+    let mut options = run_options(dir.join("workspace"));
+    options.max_parallel_steps = 4;
+    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
+    let run_dir = dir.clone();
+    let run = tokio::spawn(async move {
+        engine
+            .run_with_id(
+                "wave-start-error-queued-interaction".into(),
+                run_dir.join("meta"),
+                contract,
+                BTreeMap::new(),
+                options,
+            )
+            .await
+    });
+
+    tokio::time::timeout(
+        crate::test_support::TEST_LIVENESS_GUARD,
+        hook.wave_start.notified(),
+    )
+    .await
+    .expect("scheduler pauses after spawning the first three wave tasks");
+    let handles = {
+        let handles = hook.handles.lock().unwrap();
+        assert_eq!(handles.len(), 3, "three siblings start before the failure");
+        handles.clone()
+    };
+    wait_handle_finished(&handles[0]).await;
+    wait_handle_finished(&handles[1]).await;
+    assert!(
+        !handles[2].is_finished(),
+        "the stop observer remains in flight"
+    );
+
+    hook.fail_next_wave_start
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    hook.wave_start_resume.notify_one();
+    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
+        .await
+        .expect("run must settle after the wave-start failure")
+        .expect("run task stays alive");
+    let error = result.expect_err("start failure must win over the queued interaction");
+    assert!(
+        matches!(error, EngineError::Failed(ref message) if message == "test-injected step_started journal failure"),
+        "the expected cause is the injected start-event failure, got {error:?}"
+    );
+    assert_eq!(
+        *stops.lock().unwrap(),
+        [true],
+        "a sibling aborted by the returned start error must receive terminal stop"
+    );
+
+    let events = journal_events(&dir);
+    assert_eq!(
+        facts(&events).len(),
+        3,
+        "all started siblings retain join facts"
+    );
+    assert_eq!(fact(&events, "failure")["classification"], "task_error");
+    assert_eq!(fact(&events, "interaction")["outcome"], "needs_user");
+    assert_eq!(
+        fact(&events, "pending")["classification"],
+        "scheduler_abort"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event["t"] == "step_started" && event["node"] == "zz_not_started" }),
+        "the start failure prevents the fourth node from starting"
+    );
+    assert_join_before_settlement(&events);
+}
+
+#[tokio::test]
 async fn foreach_queued_interaction_preserves_pending_task_when_it_wins() {
     foreach_queued_terminal_case(
         ["interaction", "failure", "pending"],

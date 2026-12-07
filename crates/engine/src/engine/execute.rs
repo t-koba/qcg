@@ -289,6 +289,17 @@ impl Engine {
             // Check elapsed before start (E11); charge attempts in the retry wrapper (E10).
             let started = context.run_checkpoint().and_then(|()| {
                 states.insert(node.id.clone(), NodeState::Running);
+                // Exercise a non-cancellation start error without making the
+                // test depend on filesystem failure injection.
+                #[cfg(test)]
+                if self.test_hook.as_ref().is_some_and(|hook| {
+                    hook.fail_next_wave_start
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                }) {
+                    return Err(EngineError::Failed(
+                        "test-injected step_started journal failure".into(),
+                    ));
+                }
                 journal
                     .event(
                         "step_started",
@@ -303,21 +314,20 @@ impl Engine {
                     "wave_start_failure"
                 };
                 states.insert(node.id.clone(), NodeState::Pending);
-                // Account for already-ready durable continuations queued behind the
-                // start failure before marking terminal stops.
+                // Drain already-ready joins so their durable facts are retained,
+                // but this branch returns the start error rather than a sibling
+                // continuation. Such a continuation cannot suppress terminal
+                // stops for the remaining siblings; enclosing retry protection
+                // is still enforced by `abort_siblings`.
                 let mut queued_start: Vec<WaveJoin> = Vec::new();
                 while let Some(ready) = tasks.try_join_next_with_id() {
                     queued_start.push(ready);
-                }
-                let mut start_preserving = false;
-                for (_, (_, outcome)) in queued_start.iter().flatten() {
-                    start_preserving |= preserves_continuation(outcome.as_ref().map(Some));
                 }
                 abort_siblings(
                     context,
                     &mut tasks,
                     task_nodes.values().map(|(_, stop)| stop),
-                    start_preserving,
+                    false,
                 );
                 for ready in queued_start {
                     let fact = record_wave_join(&journal, &mut task_nodes, &ready, cause, cause);
@@ -365,6 +375,16 @@ impl Engine {
             }
             task_nodes.insert(task.id(), (node_id, stop));
             started_count += 1;
+            #[cfg(test)]
+            if let Some(hook) = self.test_hook.as_ref()
+                && started_count == 3
+                && hook
+                    .pause_wave_start
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                hook.wave_start.notify_one();
+                hook.wave_start_resume.notified().await;
+            }
         }
         if start_error.is_some() {
             nodes.truncate(started_count);
