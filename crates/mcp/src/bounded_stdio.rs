@@ -639,11 +639,13 @@ fn owned_group_has_live_member(process_group_id: i32) -> std::io::Result<bool> {
 }
 
 /// Verifies that a `/proc` scan can see exactly the processes in our PID
-/// namespace without `hidepid` filtering. The `/proc/self/ns/pid` identity must
-/// match `/proc/1/ns/pid`, proving that procfs's PID 1 belongs to the reader's
-/// namespace; PGID equality is retained only as an additional consistency
-/// check. A `hidepid` mount can hide a foreign-UID survivor that survived group
-/// delivery, so an incomplete view fails closed.
+/// namespace without `hidepid` filtering. `NStgid` in our own status record
+/// starts with the PID in the namespace used to mount procfs and ends with our
+/// PID in our innermost namespace. A single value matching `getpid()` proves
+/// those namespaces are the same without requiring ptrace access to another
+/// process. PGID equality remains an additional consistency check. A `hidepid`
+/// mount can hide a foreign-UID survivor that survived group delivery, so an
+/// incomplete view fails closed.
 #[cfg(target_os = "linux")]
 fn validate_procfs_coverage() -> std::io::Result<()> {
     let self_stat = std::fs::read_to_string("/proc/self/stat")?;
@@ -652,35 +654,35 @@ fn validate_procfs_coverage() -> std::io::Result<()> {
             "/proc is not mounted in this PID namespace",
         ));
     }
-    let self_pid_namespace = std::fs::read_link("/proc/self/ns/pid")?;
-    let init_pid_namespace = std::fs::read_link("/proc/1/ns/pid")?;
-    validate_procfs_pid_namespace(&self_pid_namespace, &init_pid_namespace)?;
+    let self_status = std::fs::read_to_string("/proc/self/status")?;
+    validate_procfs_pid_namespace(&self_status, unsafe { libc::getpid() })?;
     let mounts = std::io::BufReader::new(std::fs::File::open("/proc/self/mountinfo")?);
     validate_procfs_mountinfo(mounts)
 }
 
 #[cfg(target_os = "linux")]
-fn validate_procfs_pid_namespace(
-    self_namespace: &std::path::Path,
-    init_namespace: &std::path::Path,
-) -> std::io::Result<()> {
-    fn identity(target: &std::path::Path) -> std::io::Result<u64> {
-        let target = target
-            .to_str()
-            .and_then(|target| target.strip_prefix("pid:["))
-            .and_then(|target| target.strip_suffix(']'))
-            .filter(|target| !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or_else(|| std::io::Error::other("malformed PID namespace identity"))?;
-        let identity = target
-            .parse::<u64>()
-            .map_err(|_| std::io::Error::other("malformed PID namespace identity"))?;
-        if identity == 0 {
-            return Err(std::io::Error::other("malformed PID namespace identity"));
-        }
-        Ok(identity)
+fn validate_procfs_pid_namespace(self_status: &str, process_id: i32) -> std::io::Result<()> {
+    let mut fields = self_status
+        .lines()
+        .filter_map(|line| line.strip_prefix("NStgid:"));
+    let value = fields
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing NStgid PID namespace identity"))?;
+    if fields.next().is_some() {
+        return Err(std::io::Error::other("malformed PID namespace identity"));
     }
-
-    if identity(self_namespace)? != identity(init_namespace)? {
+    let mut ids = value.split_whitespace();
+    let id = ids
+        .next()
+        .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| std::io::Error::other("malformed PID namespace identity"))?;
+    let id = id
+        .parse::<i32>()
+        .map_err(|_| std::io::Error::other("malformed PID namespace identity"))?;
+    if id <= 0 || process_id <= 0 {
+        return Err(std::io::Error::other("malformed PID namespace identity"));
+    }
+    if ids.next().is_some() || id != process_id {
         return Err(std::io::Error::other(
             "/proc is not mounted in this PID namespace",
         ));
@@ -1015,17 +1017,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn procfs_pid_namespace_requires_matching_namespace_identities() {
-        validate_procfs_pid_namespace(
-            std::path::Path::new("pid:[4026531836]"),
-            std::path::Path::new("pid:[4026531836]"),
-        )
-        .expect("matching PID namespace identities should pass");
-        let error = validate_procfs_pid_namespace(
-            std::path::Path::new("pid:[4026531836]"),
-            std::path::Path::new("pid:[4026531837]"),
-        )
-        .expect_err("different PID namespace identities must fail closed");
+    fn procfs_pid_namespace_requires_one_matching_namespace_identity() {
+        validate_procfs_pid_namespace("Name:\ttest\nNStgid:\t42\n", 42)
+            .expect("one matching PID namespace identity should pass");
+        for ancestor_ids in ["NStgid:\t123 42\n", "NStgid:\t42 123\n"] {
+            let error = validate_procfs_pid_namespace(ancestor_ids, 42)
+                .expect_err("multiple namespace IDs must fail closed");
+            assert_eq!(
+                error.to_string(),
+                "/proc is not mounted in this PID namespace"
+            );
+        }
+        let error = validate_procfs_pid_namespace("NStgid:\t43\n", 42)
+            .expect_err("a mismatching process ID must fail closed");
         assert_eq!(
             error.to_string(),
             "/proc is not mounted in this PID namespace"
@@ -1036,22 +1040,19 @@ mod tests {
     #[test]
     fn procfs_pid_namespace_rejects_malformed_namespace_identities() {
         for malformed in [
-            "pid:[]",
-            "pid:[0]",
-            "pid:[x]",
-            "pid:[18446744073709551616]",
-            "mnt:[4026531836]",
-            "pid:[4026531836]tail",
+            "NStgid:\n",
+            "NStgid:\t0\n",
+            "NStgid:\t+42\n",
+            "NStgid:\t42x\n",
+            "NStgid:\t2147483648\n",
+            "NStgid:\t42\nNStgid:\t42\n",
         ] {
             assert!(
-                validate_procfs_pid_namespace(
-                    std::path::Path::new(malformed),
-                    std::path::Path::new("pid:[4026531836]"),
-                )
-                .is_err(),
+                validate_procfs_pid_namespace(malformed, 42).is_err(),
                 "malformed namespace identity must fail closed: {malformed}"
             );
         }
+        assert!(validate_procfs_pid_namespace("Name:\ttest\n", 42).is_err());
     }
 
     #[cfg(target_os = "linux")]
