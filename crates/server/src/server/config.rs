@@ -28,8 +28,8 @@ pub struct ServerConfig {
     /// Dedicated-route default (16 MiB); bundle/generic service stay explicit-only.
     pub max_artifact_bytes: Option<u64>,
     /// Aggregate artifact, run-list/run-view JSON, generator list/detail,
-    /// generator asset, LLM catalog, and MCP server-list response bytes;
-    /// omitted uses 64 MiB.
+    /// generator asset, LLM catalog, MCP server-list, and MCP authorization-start
+    /// response bytes; omitted uses 64 MiB.
     pub max_artifact_response_bytes: Option<u64>,
     /// Dedicated-route default (1,000 entries); bundle/generic stay explicit-only.
     pub max_artifact_entries: Option<usize>,

@@ -1,6 +1,4 @@
 use anyhow::Result;
-use api::McpAuthorizationStart;
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -11,6 +9,19 @@ use super::config::AppState;
 use super::error::ApiHttpError;
 use super::middleware::require_mcp_oauth_origin;
 
+fn mcp_json_response(
+    value: &impl serde::Serialize,
+    budget: &Arc<super::artifact_response::ArtifactResponseBudget>,
+) -> Result<Response, ApiHttpError> {
+    let (body, reservation) =
+        super::artifact_response::serialize_json(value, budget.limit(), budget)?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(reservation.into_body(body))
+        .map_err(ApiHttpError::internal)
+}
+
 pub(crate) async fn list_mcp_servers(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, ApiHttpError> {
@@ -19,40 +30,25 @@ pub(crate) async fn list_mcp_servers(
         .list_mcp_servers()
         .await
         .map_err(ApiHttpError::internal)?;
-    // Output-bound: count the servers JSON without retaining it, then reserve
-    // the exact size from the aggregate `max_artifact_response_bytes` budget.
-    // Responses within budget keep the normal plain 200 JSON body without
-    // conditional ETag handling (like the generator list/catalog routes, not
-    // the generator detail route); oversize responses fail 413 before a large
-    // body is retained.
-    let (body, reservation) = super::artifact_response::serialize_json(
-        &servers,
-        state.artifact_response_budget.limit(),
-        &state.artifact_response_budget,
-    )?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(reservation.into_body(body))
-        .map_err(ApiHttpError::internal)
+    mcp_json_response(&servers, &state.artifact_response_budget)
 }
 
 pub(crate) async fn start_mcp_authorization(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<McpAuthorizationStart>, ApiHttpError> {
+) -> Result<Response, ApiHttpError> {
     require_mcp_oauth_origin(&state, &headers)?;
     let callback_url = state
         .oauth_callback_url
         .as_deref()
         .ok_or_else(|| ApiHttpError::forbidden("MCP OAuth is not available on this listener"))?;
-    state
+    let authorization = state
         .service
         .start_mcp_authorization(&id, callback_url)
         .await
-        .map(Json)
-        .map_err(|error| ApiHttpError::bad_request(error.to_string()))
+        .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
+    mcp_json_response(&authorization, &state.artifact_response_budget)
 }
 
 pub(crate) async fn clear_mcp_authorization(
@@ -112,8 +108,9 @@ pub(crate) async fn complete_mcp_authorization(
 }
 
 #[cfg(test)]
-mod mcp_servers_response_tests {
+mod mcp_response_tests {
     use super::*;
+    use api::McpAuthorizationStart;
     use axum::extract::State;
 
     fn test_workspace_root() -> camino::Utf8PathBuf {
@@ -128,6 +125,49 @@ mod mcp_servers_response_tests {
         camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
             .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
+    }
+
+    #[tokio::test]
+    async fn mcp_authorization_start_response_is_json_and_reserves_shared_budget() {
+        let value = McpAuthorizationStart {
+            authorization_url: "https://auth.example.com/authorize?state=opaque".into(),
+        };
+        let expected = serde_json::to_vec(&value).expect("authorization response should serialize");
+        let budget = super::super::artifact_response::ArtifactResponseBudget::new(Some(
+            expected.len() as u64,
+        ))
+        .unwrap();
+        let response = mcp_json_response(&value, &budget)
+            .expect("authorization response within budget should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert!(!response.headers().contains_key(header::ETAG));
+        assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+        let exhausted = mcp_json_response(&value, &budget)
+            .expect_err("second body must wait for the shared response reservation");
+        assert_eq!(
+            exhausted.problem.status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        let body = axum::body::to_bytes(response.into_body(), expected.len())
+            .await
+            .expect("authorization response body should be readable");
+        assert_eq!(&body[..], &expected[..]);
+        drop(body);
+        let response = mcp_json_response(&value, &budget)
+            .expect("dropping the response body must release its reservation");
+        drop(response);
+
+        let too_small = super::super::artifact_response::ArtifactResponseBudget::new(Some(
+            expected.len() as u64 - 1,
+        ))
+        .unwrap();
+        let oversize = mcp_json_response(&value, &too_small)
+            .expect_err("response over its configured limit must fail");
+        assert_eq!(
+            oversize.problem.status,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16()
+        );
     }
 
     #[tokio::test]

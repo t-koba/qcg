@@ -584,13 +584,12 @@ range response.
 of 16 MiB and 1,000 entries.
 These are provisional product-policy defaults, not customer-calibrated values, a p95
 target, or a peak-RSS guarantee. Each route enforces its per-request ceiling.
-The generator list/detail and MCP server-list responses, the paginated
-run-list, JSON run-view and bounded journal responses, mutation snapshots, and
-single-artifact downloads additionally share the response-byte budget below;
-the unbounded live journal tail served directly, and other streaming routes,
-have no shared response-memory budget. A journal view with an observation
-stream is merged and measured under the budget even when the journal itself is
-unbounded.
+Generator list/detail, MCP server-list/OAuth-start JSON, paginated run-list,
+JSON run-view, bounded journal, mutation-snapshot, and single-artifact response
+bodies additionally share the response-byte budget below. The unbounded live
+journal tail served directly, and other streaming routes, have no shared
+response-memory budget. A journal view with an observation stream is merged and
+measured under the budget even when the journal itself is unbounded.
 Direct CLI export (`qcg runs export`) uses the unbounded default and never applies
 the provisional profile; only HTTP applies `artifact_limits.effective()`.
 
@@ -611,25 +610,27 @@ observation records, `POST /api/runs`,
 `POST /api/runs/{id}/fork`, `POST /api/runs/{id}/continue`,
 `PUT /api/runs/{id}/questions/{qid}`,
 `PUT /api/runs/{id}/confirmations/{cid}`,
-`POST /api/runs/{id}:cancel`, `GET /api/llm/catalog`, and `GET /api/mcp/servers`
-responses. The budget applies to unkeyed requests and supported in-memory or
+`POST /api/runs/{id}:cancel`, `GET /api/llm/catalog`, `GET /api/mcp/servers`,
+and `POST /api/mcp/servers/{id}/authorization` responses. The budget applies
+to unkeyed requests and supported in-memory or
 durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
 boot; zero refuses startup.
 
 The generator list/detail, paginated run-list, JSON run-view, bounded journal
-snapshot, merged journal view, mutation snapshot, catalog, and MCP server-list
-responses determine
-the exact body size, enforce the per-response limit, and reserve that size
-before buffering. JSON routes count serialized bytes without retaining a body;
+snapshot, merged journal view, mutation snapshot, catalog, MCP server-list, and
+MCP OAuth-start responses determine the exact body size, enforce the
+per-response limit, and reserve that size before buffering. JSON routes count
+serialized bytes without retaining a body;
 journal views merged with an observation stream use a fixed-memory scan of the
 pinned file lengths.
 Small responses reserve only their actual body size, not the per-response
 maximum. The exact-body ETag and `If-None-Match` behavior is unchanged; `304`
 releases the temporary reservation immediately. The paginated run-list,
 generator detail, JSON run-view, bounded journal snapshots, and merged journal
-views keep their conditional exact-body validators; the generator list, catalog, and MCP server list keep
-plain 200 JSON bodies without conditional ETag handling.
+views keep their conditional exact-body validators; the generator list, catalog,
+MCP server list, and MCP OAuth-start route keep plain 200 JSON bodies without
+conditional ETag handling or added cache-control headers.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
 single-artifact `304` responses still verify the file but retain no snapshot
