@@ -35,10 +35,13 @@ impl ApiHttpError {
         )
     }
 
-    pub(crate) fn internal(_error: impl std::fmt::Display) -> Self {
-        // Service and filesystem diagnostics may contain local paths or source
-        // text. Keep those details inside the service/CLI boundary; HTTP 500s
-        // expose only a stable, non-sensitive problem detail.
+    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
+        // Keep internal detail out of HTTP responses, but retain a bounded,
+        // redacted diagnostic for operators to distinguish recovery failures.
+        tracing::error!(
+            diagnostic = %safe_internal_diagnostic(&error),
+            "internal HTTP error"
+        );
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error",
@@ -182,6 +185,90 @@ impl ApiHttpError {
                 errors,
             }),
         }
+    }
+}
+
+const MAX_INTERNAL_DIAGNOSTIC_BYTES: usize = 1024;
+const OVERSIZED_INTERNAL_DIAGNOSTIC: &str = "[internal diagnostic omitted: exceeds 1024 bytes]";
+
+struct BoundedDiagnostic {
+    text: String,
+    exceeded_limit: bool,
+}
+
+impl std::fmt::Write for BoundedDiagnostic {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.text.len().saturating_add(value.len()) > MAX_INTERNAL_DIAGNOSTIC_BYTES {
+            self.exceeded_limit = true;
+            return Err(std::fmt::Error);
+        }
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+
+fn safe_internal_diagnostic(error: &impl std::fmt::Display) -> String {
+    use std::fmt::Write as _;
+
+    let mut bounded = BoundedDiagnostic {
+        text: String::new(),
+        exceeded_limit: false,
+    };
+    if write!(&mut bounded, "{error}").is_err() || bounded.exceeded_limit {
+        return OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned();
+    }
+
+    let redacted =
+        policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(&bounded.text));
+    if redacted.len() > MAX_INTERNAL_DIAGNOSTIC_BYTES {
+        return OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned();
+    }
+    let single_line = redacted
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    if single_line.len() > MAX_INTERNAL_DIAGNOSTIC_BYTES {
+        OVERSIZED_INTERNAL_DIAGNOSTIC.to_owned()
+    } else {
+        single_line
+    }
+}
+
+#[cfg(test)]
+mod internal_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn internal_diagnostic_redacts_credentials_and_urls_and_is_single_line() {
+        let raw = "manifest /private/root/qcg.toml api_key=key-secret https://example.invalid/a?token=url-secret\nparse failed";
+        let safe = safe_internal_diagnostic(&raw);
+        assert!(safe.contains("/private/root/qcg.toml"));
+        assert!(safe.contains("api_key=[REDACTED]"));
+        assert!(safe.contains("token=[REDACTED]"));
+        assert!(!safe.contains("key-secret"));
+        assert!(!safe.contains("url-secret"));
+        assert!(!safe.contains('\n'));
+    }
+
+    #[test]
+    fn oversized_internal_diagnostic_is_omitted() {
+        let raw = "x".repeat(MAX_INTERNAL_DIAGNOSTIC_BYTES + 1);
+        assert_eq!(
+            safe_internal_diagnostic(&raw),
+            OVERSIZED_INTERNAL_DIAGNOSTIC
+        );
+    }
+
+    #[test]
+    fn manual_reconciliation_diagnostic_is_preserved_for_operator_logs() {
+        let raw = "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required";
+        assert_eq!(safe_internal_diagnostic(&raw), raw);
     }
 }
 
