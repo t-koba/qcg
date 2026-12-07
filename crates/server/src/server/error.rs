@@ -245,6 +245,8 @@ fn internal_diagnostic_code(error: &impl std::fmt::Display) -> &'static str {
     let prefix = prefix.text.as_str();
     if prefix.starts_with("expired legacy idempotency claim has no operation identity") {
         "idempotency_reconciliation_required"
+    } else if prefix.starts_with("failed to load idempotency record") {
+        "idempotency_record_load_error"
     } else if prefix.starts_with(ARTIFACT_INTEGRITY_MISMATCH) {
         "artifact_integrity_mismatch"
     } else if prefix.starts_with("failed to parse manifest") {
@@ -291,6 +293,16 @@ mod internal_diagnostic_tests {
         ] {
             assert_eq!(internal_diagnostic_code(&raw), expected);
         }
+    }
+
+    #[test]
+    fn corrupt_idempotency_record_has_a_static_category() {
+        let raw =
+            "failed to load idempotency record: /private/runs/record.json contains secret=canary";
+        assert_eq!(
+            internal_diagnostic_code(&raw),
+            "idempotency_record_load_error"
+        );
     }
 
     #[test]

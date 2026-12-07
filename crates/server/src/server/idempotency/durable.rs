@@ -2109,10 +2109,9 @@ mod tests {
         else {
             panic!("a corrupt Ready record must fail the wait");
         };
-        assert!(
-            format!("{error:?}").contains("failed to load idempotency record"),
-            "the failure must name the corrupt record: {error:?}"
-        );
+        assert_eq!(error.problem.status, 500);
+        assert_eq!(error.problem.code, "internal_error");
+        assert_eq!(error.problem.detail, "An internal error occurred.");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(25),
             "the waiter must fail fast, not wait out the deadline: {:?}",
