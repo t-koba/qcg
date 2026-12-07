@@ -1,5 +1,5 @@
 use super::config::AppState;
-use super::error::ApiHttpError;
+use super::error::{ARTIFACT_INTEGRITY_MISMATCH, ApiHttpError};
 use super::idempotency::{IdempotentCall, with_idempotency};
 use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
@@ -826,12 +826,7 @@ pub(crate) async fn read_artifact(
         }));
     }
     if metadata.len() != artifact.bytes {
-        return Err(ApiHttpError::internal(format!(
-            "artifact `{}` bytes mismatch: manifest={}, actual={}",
-            artifact.path,
-            artifact.bytes,
-            metadata.len()
-        )));
+        return Err(ApiHttpError::internal(ARTIFACT_INTEGRITY_MISMATCH));
     }
     // Conditional responses verify without retaining a snapshot. All other
     // responses reserve the full manifest size before allocation or reading.

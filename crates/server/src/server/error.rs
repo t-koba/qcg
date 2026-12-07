@@ -213,6 +213,7 @@ impl axum::response::IntoResponse for ApiHttpError {
 // Classification uses only these fixed prefixes; cap formatting so raw error
 // source is never copied wholesale just to choose a safe log code.
 const INTERNAL_DIAGNOSTIC_PREFIX_BYTES: usize = 128;
+pub(crate) const ARTIFACT_INTEGRITY_MISMATCH: &str = "artifact integrity mismatch";
 
 struct DiagnosticPrefix {
     text: String,
@@ -244,6 +245,8 @@ fn internal_diagnostic_code(error: &impl std::fmt::Display) -> &'static str {
     let prefix = prefix.text.as_str();
     if prefix.starts_with("expired legacy idempotency claim has no operation identity") {
         "idempotency_reconciliation_required"
+    } else if prefix.starts_with(ARTIFACT_INTEGRITY_MISMATCH) {
+        "artifact_integrity_mismatch"
     } else if prefix.starts_with("failed to parse manifest") {
         "generator_manifest_parse_error"
     } else if prefix.starts_with("failed to read manifest") {
@@ -288,6 +291,16 @@ mod internal_diagnostic_tests {
         ] {
             assert_eq!(internal_diagnostic_code(&raw), expected);
         }
+    }
+
+    #[test]
+    fn artifact_integrity_failure_has_a_static_category() {
+        let raw =
+            format!("{ARTIFACT_INTEGRITY_MISMATCH}: /private/artifact; customer bytes are secret");
+        assert_eq!(
+            internal_diagnostic_code(&raw),
+            "artifact_integrity_mismatch"
+        );
     }
 
     #[test]
