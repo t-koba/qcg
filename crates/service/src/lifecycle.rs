@@ -1186,6 +1186,18 @@ impl LocalService {
         Ok(PreparedMcpAuthorization { prepared })
     }
 
+    pub async fn pending_mcp_authorization_server_id(
+        &self,
+        callback_url: &str,
+    ) -> Result<String, ServiceError> {
+        self.inner
+            .llm_runtime
+            .mcp
+            .pending_authorization_server_id(callback_url)
+            .await
+            .map_err(ServiceError::invalid)
+    }
+
     pub async fn complete_mcp_authorization(
         &self,
         callback_url: &str,

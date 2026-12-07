@@ -624,7 +624,8 @@ snapshot, merged journal view, mutation snapshot, catalog, MCP server-list, and
 MCP OAuth-start responses determine the exact body size, enforce the
 per-response limit, and reserve that size before buffering. The MCP OAuth
 callback computes and reserves the exact rendered HTML byte size before body
-allocation. JSON routes count serialized bytes without retaining a body;
+allocation and consumes pending state only after admission succeeds. JSON routes
+count serialized bytes without retaining a body;
 journal views merged with an observation stream use a fixed-memory scan of the
 pinned file lengths.
 Small responses reserve only their actual body size, not the per-response
@@ -652,7 +653,8 @@ asset bodies are reserved before file reads.
 These limits do not change the existing per-response byte and entry limits.
 A run mutation may have committed before response admission fails;
 start/fork/continue errors retain `Location`. MCP OAuth-start pending-session
-replacement occurs only after response admission succeeds. Once a keyed mutation
+replacement and OAuth callback state consumption occur only after response
+admission succeeds. Once a keyed mutation
 commits, its Ready record survives response-admission failure. After a temporary
 `503`, retrying with the same idempotency key replays the run snapshot once
 capacity is available, without repeating the mutation.

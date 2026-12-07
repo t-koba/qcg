@@ -689,7 +689,8 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   snapshots, merged journal views, POST snapshots, catalog, MCP server-list,
   and MCP OAuth-start responses determine and reserve their exact body size
   before buffering; the MCP OAuth callback reserves its exact rendered HTML
-  size before allocation. JSON routes count their serialized size, while journal
+  size before allocation and consumes pending state only after admission. JSON
+  routes count their serialized size, while journal
   views merged with an observation stream use
   a fixed-memory size scan. The
   run-list, detail, run-view, bounded journal snapshots, and merged journal

@@ -68,6 +68,16 @@ fn oauth_feature_error(server_id: &str) -> McpError {
     ))
 }
 
+#[cfg(feature = "mcp-oauth")]
+fn oauth_callback_state(callback_url: &str) -> Result<String, McpError> {
+    let callback =
+        Url::parse(callback_url).map_err(|error| McpError::Authorization(error.to_string()))?;
+    callback
+        .query_pairs()
+        .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+        .ok_or_else(|| McpError::Authorization("OAuth callback omitted state".into()))
+}
+
 pub(super) fn signal_tool_list_changed(changes: &watch::Sender<Option<u64>>) {
     changes.send_modify(|revision| *revision = revision.map(|value| value.wrapping_add(1)));
 }
@@ -519,6 +529,41 @@ impl McpRuntime {
         Err(oauth_feature_error(server_id))
     }
 
+    /// Look up the pending server without consuming its OAuth callback state.
+    /// Callers can prepare a response before completing the irreversible exchange.
+    pub async fn pending_authorization_server_id(
+        &self,
+        callback_url: &str,
+    ) -> Result<String, McpError> {
+        self.pending_oauth_authorization_server_id(callback_url)
+            .await
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    async fn pending_oauth_authorization_server_id(
+        &self,
+        callback_url: &str,
+    ) -> Result<String, McpError> {
+        let csrf = oauth_callback_state(callback_url)?;
+        self.inner
+            .pending
+            .lock()
+            .await
+            .get(&csrf)
+            .map(|authorization| authorization.server_id.clone())
+            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))
+    }
+
+    #[cfg(not(feature = "mcp-oauth"))]
+    async fn pending_oauth_authorization_server_id(
+        &self,
+        _callback_url: &str,
+    ) -> Result<String, McpError> {
+        Err(McpError::Configuration(
+            "OAuth authorization requires the `mcp-oauth` cargo feature".into(),
+        ))
+    }
+
     pub async fn complete_authorization(&self, callback_url: &str) -> Result<String, McpError> {
         self.complete_oauth_authorization(callback_url).await
     }
@@ -526,12 +571,7 @@ impl McpRuntime {
     #[cfg(feature = "mcp-oauth")]
     async fn complete_oauth_authorization(&self, callback_url: &str) -> Result<String, McpError> {
         let start = tokio::time::Instant::now();
-        let callback =
-            Url::parse(callback_url).map_err(|error| McpError::Authorization(error.to_string()))?;
-        let csrf = callback
-            .query_pairs()
-            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
-            .ok_or_else(|| McpError::Authorization("OAuth callback omitted state".into()))?;
+        let csrf = oauth_callback_state(callback_url)?;
         let server_id = self
             .inner
             .pending

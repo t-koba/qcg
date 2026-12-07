@@ -127,10 +127,21 @@ pub(crate) async fn complete_mcp_authorization(
     let callback_url = format!("{origin}{path_and_query}");
     let server_id = state
         .service
+        .pending_mcp_authorization_server_id(&callback_url)
+        .await
+        .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
+    let response = mcp_oauth_callback_response(&server_id, &state.artifact_response_budget)?;
+    let completed_server_id = state
+        .service
         .complete_mcp_authorization(&callback_url)
         .await
         .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
-    mcp_oauth_callback_response(&server_id, &state.artifact_response_budget)
+    if completed_server_id != server_id {
+        return Err(ApiHttpError::internal(
+            "MCP OAuth callback completed for a different server than prepared",
+        ));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -249,7 +260,7 @@ mod mcp_response_tests {
     }
 
     #[tokio::test]
-    async fn rejected_oauth_start_response_keeps_the_delivered_flow_usable() {
+    async fn mcp_oauth_budget_refusals_keep_pending_flow_usable() {
         use axum::routing::post;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -366,7 +377,7 @@ mod mcp_response_tests {
         app_state.artifact_response_budget =
             super::super::artifact_response::ArtifactResponseBudget::new(Some(response_bytes))
                 .unwrap();
-        let state = Arc::new(app_state);
+        let mut state = Arc::new(app_state);
         let headers = HeaderMap::from_iter([(
             header::ORIGIN,
             origin
@@ -422,19 +433,50 @@ mod mcp_response_tests {
             refused.problem.status,
             StatusCode::SERVICE_UNAVAILABLE.as_u16()
         );
-        drop(first_body);
 
         let first_state = url::Url::parse(&first_start.authorization_url)
             .unwrap()
             .query_pairs()
             .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
             .unwrap();
+        let callback_bytes = (MCP_OAUTH_CALLBACK_PREFIX.len()
+            + "oauth-transaction-test".len()
+            + MCP_OAUTH_CALLBACK_SUFFIX.len()) as u64;
+        assert!(callback_bytes < response_bytes);
+        let exhausted = complete_mcp_authorization(
+            State(state.clone()),
+            axum::extract::OriginalUri(callback_uri(&first_state)),
+        )
+        .await
+        .expect_err("callback must not consume state when aggregate admission is exhausted");
+        assert_eq!(
+            exhausted.problem.status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        drop(first_body);
+
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(callback_bytes - 1))
+                .unwrap();
+        let oversize = complete_mcp_authorization(
+            State(state.clone()),
+            axum::extract::OriginalUri(callback_uri(&first_state)),
+        )
+        .await
+        .expect_err("callback must not consume state when its body exceeds the per-response limit");
+        assert_eq!(
+            oversize.problem.status,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16()
+        );
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(callback_bytes))
+                .unwrap();
         let completed = complete_mcp_authorization(
             State(state.clone()),
             axum::extract::OriginalUri(callback_uri(&first_state)),
         )
         .await
-        .expect("the flow whose response was delivered must remain usable");
+        .expect("the flow whose response was delivered must remain usable after refusal");
         assert_eq!(completed.status(), StatusCode::OK);
         assert_eq!(
             completed.headers()[header::CONTENT_TYPE],
