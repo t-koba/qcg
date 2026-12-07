@@ -1861,7 +1861,11 @@ mod tests {
                 let error = claim_pending(&runs_dir, key, "digest", "run-A")
                     .expect_err("claim must fail closed on a FIFO record");
                 assert_eq!(error.problem.status, 500);
-                assert!(error.problem.detail.contains("not a regular file"));
+                assert_eq!(error.problem.detail, "An internal error occurred.");
+                assert!(
+                    !error.problem.detail.contains(path.as_str()),
+                    "FIFO path leaked through the public error"
+                );
                 // The failed snapshot must release the shared admission lock.
                 assert!(matches!(
                     claim_pending(&runs_dir, &format!("unrelated-{key}"), "digest", "run-B"),
