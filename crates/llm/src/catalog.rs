@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 const DISCOVERY_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -221,7 +221,9 @@ fn deserialize_model_errors<'de, D: serde::Deserializer<'de>>(
 struct Snapshot {
     /// Provider id -> merged explicit + external models.
     models: BTreeMap<String, Vec<ModelSpec>>,
-    external: ExternalCatalog,
+    /// Immutable shared ownership so view/read clones are O(1); a new Arc
+    /// is published only on successful refresh.
+    external: Arc<ExternalCatalog>,
     sources: Vec<CatalogSourceStatus>,
 }
 
@@ -346,7 +348,7 @@ impl CatalogService {
             snapshot: RwLock::new(Snapshot {
                 models: BTreeMap::new(),
                 sources,
-                external,
+                external: Arc::new(external),
             }),
             client,
         };
@@ -417,6 +419,7 @@ impl CatalogService {
     }
 
     fn rebuild_models(&self) {
+        // Arc clone is O(1); per-model merges below still clone specs.
         let external = self.read_snapshot().external.clone();
         let mut models = BTreeMap::new();
         for (provider_id, spec) in &self.specs {
@@ -507,7 +510,7 @@ impl CatalogService {
             // silently dropping metadata; the error stays visible.
             // Staleness recomputes from fetched_at on read (F09-01).
             if first_error.is_none() {
-                snapshot.external = merged.clone();
+                snapshot.external = Arc::new(merged);
             }
             snapshot.sources = statuses;
         }
@@ -1491,7 +1494,7 @@ id = "declared"
                 .snapshot
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            snapshot.external = external;
+            snapshot.external = Arc::new(external);
         }
         service.rebuild_models();
         for id in ["declared", "external-only"] {
@@ -1545,7 +1548,7 @@ sampling_removed_api_version = "2025-01-01"
                 .snapshot
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            snapshot.external = external;
+            snapshot.external = Arc::new(external);
         }
         service.rebuild_models();
         let capabilities = service
@@ -1588,7 +1591,7 @@ api_version = "2026-10-21"
                 .snapshot
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            snapshot.external = external;
+            snapshot.external = Arc::new(external);
         }
         service.rebuild_models();
         let capabilities = service
@@ -1994,7 +1997,7 @@ input_cost_per_million_usd = 3.0
                 .snapshot
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            snapshot.external = map_models_dev(MODELS_DEV_TIER_FIXTURE).unwrap();
+            snapshot.external = Arc::new(map_models_dev(MODELS_DEV_TIER_FIXTURE).unwrap());
         }
         let view = service.view(false).await;
         let provider = view
@@ -2456,6 +2459,64 @@ models_discovery = "openai"
         );
     }
 
+    #[tokio::test]
+    async fn external_snapshot_is_shared_and_published_on_refresh() {
+        // View/read paths share the external catalog via Arc instead of
+        // deep-cloning it; only a successful refresh publishes a new Arc.
+        let service = CatalogService::new(Vec::new(), None).expect("service should build");
+        {
+            let mut snapshot = service
+                .snapshot
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            snapshot.external = Arc::new(
+                map_models_dev(r#"{"openai":{"models":{"shared":{"tool_call":true}}}}"#).unwrap(),
+            );
+        }
+        let before = service.read_snapshot().external.clone();
+        service.rebuild_models();
+        assert!(
+            Arc::ptr_eq(&before, &service.read_snapshot().external.clone()),
+            "rebuild must share the external snapshot instead of replacing it"
+        );
+        let _ = service.view(false).await;
+        assert!(
+            Arc::ptr_eq(&before, &service.read_snapshot().external.clone()),
+            "view must share the external snapshot instead of replacing it"
+        );
+
+        let dir = temp_catalog_dir("shared-external");
+        let source = dir.join("api.json");
+        write_models_dev(&source, "gpt-shared");
+        let config = file_source_config(&dir.join("cache.json"), &source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+        let before = service.read_snapshot().external.clone();
+        service.refresh().await.expect("refresh should succeed");
+        let published = service.read_snapshot().external.clone();
+        assert!(
+            !Arc::ptr_eq(&before, &published),
+            "a successful refresh must publish a new external snapshot"
+        );
+        assert!(
+            published
+                .providers
+                .get("openai")
+                .is_some_and(|models| models.contains_key("gpt-shared")),
+            "the published snapshot must hold the refreshed models"
+        );
+        // A failed refresh keeps the previous Arc instead of clearing it.
+        std::fs::remove_file(&source).expect("source removal should succeed");
+        let _ = service
+            .refresh()
+            .await
+            .expect_err("refresh must fail without its source");
+        assert!(
+            Arc::ptr_eq(&published, &service.read_snapshot().external.clone()),
+            "a failed refresh must keep the previous external snapshot"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn cache_from_other_sources_is_ignored() {
         // F09-02: a cache fingerprint from different sources is never
@@ -2529,12 +2590,12 @@ label = "Explicit label"
             );
             let mut providers = BTreeMap::new();
             providers.insert("openai".to_string(), models);
-            snapshot.external = ExternalCatalog {
+            snapshot.external = Arc::new(ExternalCatalog {
                 fetched_at: Some(chrono::Utc::now().to_rfc3339()),
                 fingerprint: None,
                 providers,
                 model_errors: BTreeMap::new(),
-            };
+            });
         }
         service.rebuild_models();
         let runtime_pricing = service
@@ -2987,7 +3048,7 @@ base_url = "https://example.test/v1"
                 .snapshot
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
-            snapshot.external.fetched_at =
+            Arc::make_mut(&mut snapshot.external).fetched_at =
                 Some((chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339());
         }
         assert!(service.is_stale(), "TTL expiry must restore staleness");
