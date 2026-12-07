@@ -33,6 +33,29 @@ use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// OAuth state held until its response has been successfully prepared.
+pub struct PreparedMcpAuthorization {
+    prepared: llm::PreparedMcpAuthorization,
+}
+
+impl PreparedMcpAuthorization {
+    /// Build the response before publishing OAuth state; errors preserve any
+    /// previously delivered flow.
+    pub async fn commit_with<T, E>(
+        self,
+        prepare_response: impl FnOnce(&McpAuthorizationStart) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.prepared
+            .commit_with(|url| {
+                let authorization = McpAuthorizationStart {
+                    authorization_url: url.to_owned(),
+                };
+                prepare_response(&authorization)
+            })
+            .await
+    }
+}
+
 /// Retry after 2, 4, ... 64 rescan periods, then stay capped. Saturating
 /// duration arithmetic also supports very large configured cadences.
 fn recovery_retry_delay(interval: std::time::Duration, failures: u32) -> std::time::Duration {
@@ -1146,19 +1169,21 @@ impl LocalService {
         Ok(McpServerList { items })
     }
 
-    pub async fn start_mcp_authorization(
+    /// Prepare a new OAuth flow; the response builder decides whether to
+    /// commit it or leave the existing flow untouched.
+    pub async fn prepare_mcp_authorization(
         &self,
         id: &str,
         redirect_uri: &str,
-    ) -> Result<McpAuthorizationStart, ServiceError> {
-        let authorization_url = self
+    ) -> Result<PreparedMcpAuthorization, ServiceError> {
+        let prepared = self
             .inner
             .llm_runtime
             .mcp
-            .start_authorization(id, redirect_uri)
+            .prepare_authorization(id, redirect_uri)
             .await
             .map_err(ServiceError::invalid)?;
-        Ok(McpAuthorizationStart { authorization_url })
+        Ok(PreparedMcpAuthorization { prepared })
     }
 
     pub async fn complete_mcp_authorization(

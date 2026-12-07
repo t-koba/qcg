@@ -129,6 +129,56 @@ pub struct McpRuntime {
     inner: Arc<McpRuntimeInner>,
 }
 
+/// An OAuth session that is not visible to callbacks until its response is ready.
+pub struct PreparedAuthorization {
+    authorization_url: String,
+    #[cfg(feature = "mcp-oauth")]
+    csrf: String,
+    #[cfg(feature = "mcp-oauth")]
+    pending: PendingAuthorization,
+    #[cfg(feature = "mcp-oauth")]
+    inner: Arc<McpRuntimeInner>,
+    #[cfg(feature = "mcp-oauth")]
+    _lifecycle: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl PreparedAuthorization {
+    pub fn authorization_url(&self) -> &str {
+        &self.authorization_url
+    }
+
+    /// Build the response before publishing the pending session. An error
+    /// leaves any existing authorization flow untouched.
+    pub async fn commit_with<T, E>(
+        self,
+        prepare_response: impl FnOnce(&str) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let response = prepare_response(&self.authorization_url)?;
+        #[cfg(feature = "mcp-oauth")]
+        self.commit_pending().await;
+        Ok(response)
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    async fn commit_pending(self) {
+        let Self {
+            csrf,
+            pending: authorization,
+            inner,
+            _lifecycle: lifecycle,
+            ..
+        } = self;
+        let mut pending = inner.pending.lock().await;
+        let now = Instant::now();
+        pending.retain(|_, value| {
+            value.expires_at > now && value.server_id != authorization.server_id
+        });
+        pending.insert(csrf, authorization);
+        drop(pending);
+        drop(lifecycle);
+    }
+}
+
 // A failed setup returns the reservation; a live session owns it until
 // its transport is released, including when task cancellation defers drop.
 pub(super) struct ActiveSessionReservation(Arc<AtomicUsize>);
@@ -344,32 +394,34 @@ impl McpRuntime {
         )))
     }
 
-    pub async fn start_authorization(
+    /// Prepare OAuth state without replacing an existing flow. Call
+    /// [`PreparedAuthorization::commit_with`] only after the response is ready.
+    pub async fn prepare_authorization(
         &self,
         server_id: &str,
         redirect_uri: &str,
-    ) -> Result<String, McpError> {
+    ) -> Result<PreparedAuthorization, McpError> {
         let profile = self.resolve(server_id)?;
         if profile.spec.auth != McpAuth::Oauth {
             return Err(McpError::Configuration(format!(
                 "MCP server `{server_id}` does not use OAuth"
             )));
         }
-        self.start_oauth_authorization(server_id, profile, redirect_uri)
+        self.prepare_oauth_authorization(server_id, profile, redirect_uri)
             .await
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn start_oauth_authorization(
+    async fn prepare_oauth_authorization(
         &self,
         server_id: &str,
         profile: &McpProfile,
         redirect_uri: &str,
-    ) -> Result<String, McpError> {
+    ) -> Result<PreparedAuthorization, McpError> {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         // Share one budget across the gate, credential loading, and OAuth setup.
-        let operation = self.start_oauth_authorization_inner(server_id, profile, redirect_uri);
+        let operation = self.prepare_oauth_authorization_inner(server_id, profile, redirect_uri);
         tokio::pin!(operation);
         tokio::select! {
             biased;
@@ -379,14 +431,14 @@ impl McpRuntime {
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn start_oauth_authorization_inner(
+    async fn prepare_oauth_authorization_inner(
         &self,
         server_id: &str,
         profile: &McpProfile,
         redirect_uri: &str,
-    ) -> Result<String, McpError> {
+    ) -> Result<PreparedAuthorization, McpError> {
         let lifecycle_gate = self.lifecycle_gate(server_id)?;
-        let _lifecycle = lifecycle_gate.lock().await;
+        let lifecycle = lifecycle_gate.lock_owned().await;
         if self
             .inner
             .authorized_clients
@@ -443,28 +495,27 @@ impl McpRuntime {
             .ok_or_else(|| {
                 McpError::Authorization("authorization URL did not contain state".into())
             })?;
-        let mut pending = self.inner.pending.lock().await;
-        pending.retain(|_, value| value.expires_at > Instant::now());
-        pending.retain(|_, value| value.server_id != server_id);
-        pending.insert(
+        let pending = PendingAuthorization {
+            server_id: server_id.to_string(),
+            state,
+            expires_at: Instant::now() + Duration::from_secs(profile.spec.oauth_state_ttl_seconds),
+        };
+        Ok(PreparedAuthorization {
+            authorization_url,
             csrf,
-            PendingAuthorization {
-                server_id: server_id.to_string(),
-                state,
-                expires_at: Instant::now()
-                    + Duration::from_secs(profile.spec.oauth_state_ttl_seconds),
-            },
-        );
-        Ok(authorization_url)
+            pending,
+            inner: Arc::clone(&self.inner),
+            _lifecycle: lifecycle,
+        })
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
-    async fn start_oauth_authorization(
+    async fn prepare_oauth_authorization(
         &self,
         server_id: &str,
         _profile: &McpProfile,
         _redirect_uri: &str,
-    ) -> Result<String, McpError> {
+    ) -> Result<PreparedAuthorization, McpError> {
         Err(oauth_feature_error(server_id))
     }
 
@@ -1434,7 +1485,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            runtime.start_authorization("pending-start-store", "http://127.0.0.1/callback"),
+            runtime.prepare_authorization("pending-start-store", "http://127.0.0.1/callback"),
         )
         .await
         .expect("authorization startup must not outlive its profile timeout");
@@ -1868,7 +1919,7 @@ mod tests {
 
         let results = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(
-                runtime.start_authorization(
+                runtime.prepare_authorization(
                     "oauth-management-gate-timeout",
                     "http://127.0.0.1/callback",
                 ),

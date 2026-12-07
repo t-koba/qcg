@@ -24,6 +24,7 @@ pub(crate) use anthropic::parse_anthropic_response;
 #[cfg(test)]
 pub(crate) use config::*;
 pub use http_provider::*;
+pub use mcp::PreparedAuthorization as PreparedMcpAuthorization;
 #[cfg(test)]
 pub(crate) use parse::*;
 pub use payload::*;

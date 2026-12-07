@@ -43,12 +43,16 @@ pub(crate) async fn start_mcp_authorization(
         .oauth_callback_url
         .as_deref()
         .ok_or_else(|| ApiHttpError::forbidden("MCP OAuth is not available on this listener"))?;
-    let authorization = state
+    let prepared = state
         .service
-        .start_mcp_authorization(&id, callback_url)
+        .prepare_mcp_authorization(&id, callback_url)
         .await
         .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
-    mcp_json_response(&authorization, &state.artifact_response_budget)
+    prepared
+        .commit_with(|authorization| {
+            mcp_json_response(authorization, &state.artifact_response_budget)
+        })
+        .await
 }
 
 pub(crate) async fn clear_mcp_authorization(
@@ -168,6 +172,211 @@ mod mcp_response_tests {
             oversize.problem.status,
             StatusCode::PAYLOAD_TOO_LARGE.as_u16()
         );
+    }
+
+    struct TempRunsDir(camino::Utf8PathBuf);
+
+    impl Drop for TempRunsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.as_std_path());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_oauth_start_response_keeps_the_delivered_flow_usable() {
+        use axum::routing::post;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://localhost:{}", address.port());
+        let resource = format!("{origin}/mcp");
+        let issuer = format!("{origin}/issuer");
+        let metadata_resource = resource.clone();
+        let metadata_issuer = issuer.clone();
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                axum::routing::get(move || {
+                    let resource = metadata_resource.clone();
+                    let issuer = metadata_issuer.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "resource": resource,
+                            "authorization_servers": [issuer]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server/issuer",
+                axum::routing::get({
+                    let issuer = issuer.clone();
+                    move || {
+                        let issuer = issuer.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "issuer": issuer,
+                                "authorization_endpoint": format!("{issuer}/authorize"),
+                                "token_endpoint": format!("{issuer}/token"),
+                                "registration_endpoint": format!("{issuer}/register")
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/issuer/register",
+                post({
+                    let callback_origin = origin.clone();
+                    move || {
+                        let callback_origin = callback_origin.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "client_id": "test-client",
+                                "redirect_uris": [format!("{callback_origin}/callback")]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/issuer/token",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "access_token": "test-token",
+                        "token_type": "Bearer"
+                    }))
+                }),
+            );
+        let oauth_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let runs = TempRunsDir(temp_runs_dir("mcp-oauth-start-transaction"));
+        std::fs::create_dir_all(runs.0.as_std_path()).unwrap();
+        let providers = runs.0.join("providers.toml");
+        std::fs::write(
+            providers.as_std_path(),
+            format!(
+                r#"
+                [[mcp_server]]
+                id = "oauth-transaction-test"
+                transport = "streamable_http"
+                lifecycle = "initialize"
+                url = "{resource}"
+                auth = "oauth"
+                oauth_store = "memory"
+                allowed_hosts = ["localhost"]
+                timeout_seconds = 5
+                "#
+            ),
+        )
+        .unwrap();
+        let service = crate::test_service(
+            test_workspace_root().join("fixtures/generators"),
+            runs.0.clone(),
+            Some(providers),
+        )
+        .expect("service with the local OAuth provider should initialize");
+        let callback_url = format!("{origin}/callback");
+        // Determine the stable serialized size before creating the aggregate
+        // budget. OAuth state and PKCE values have fixed encoded lengths.
+        let sizing_response = service
+            .prepare_mcp_authorization("oauth-transaction-test", &callback_url)
+            .await
+            .expect("the local OAuth fixture should prepare")
+            .commit_with(|authorization| Ok::<_, std::convert::Infallible>(authorization.clone()))
+            .await
+            .expect("the local OAuth fixture should authorize");
+        let response_bytes = serde_json::to_vec(&sizing_response).unwrap().len() as u64;
+
+        let mut app_state = crate::test_state(
+            service,
+            runs.0.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        app_state.oauth_origin = Some(origin.clone());
+        app_state.oauth_allowed_origins.insert(origin.clone());
+        app_state.oauth_callback_url = Some(callback_url.clone());
+        app_state.artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(response_bytes))
+                .unwrap();
+        let state = Arc::new(app_state);
+        let headers = HeaderMap::from_iter([(
+            header::ORIGIN,
+            origin
+                .parse()
+                .expect("loopback origin should be a valid header"),
+        )]);
+
+        let first = start_mcp_authorization(
+            State(state.clone()),
+            Path("oauth-transaction-test".into()),
+            headers.clone(),
+        )
+        .await
+        .expect("first authorization response fits the shared budget");
+        assert_eq!(first.status(), StatusCode::OK);
+        let first_body = axum::body::to_bytes(first.into_body(), response_bytes as usize)
+            .await
+            .expect("authorization body should be readable");
+        assert_eq!(first_body.len() as u64, response_bytes);
+        let first_start: McpAuthorizationStart =
+            serde_json::from_slice(&first_body).expect("authorization response should be JSON");
+
+        let sizing_state = url::Url::parse(&sizing_response.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+            .unwrap();
+        let callback_uri = |state: &str| {
+            let mut callback = url::Url::parse(&callback_url).unwrap();
+            callback.query_pairs_mut().extend_pairs([
+                ("code", "test-code"),
+                ("state", state),
+                ("iss", issuer.as_str()),
+            ]);
+            callback.as_str().parse::<axum::http::Uri>().unwrap()
+        };
+        let superseded = complete_mcp_authorization(
+            State(state.clone()),
+            axum::extract::OriginalUri(callback_uri(&sizing_state)),
+        )
+        .await
+        .expect_err("successful response publication should replace the older flow");
+        assert_eq!(superseded.problem.status, StatusCode::BAD_REQUEST.as_u16());
+
+        let refused = start_mcp_authorization(
+            State(state.clone()),
+            Path("oauth-transaction-test".into()),
+            headers,
+        )
+        .await
+        .expect_err("the in-flight first body should exhaust the shared budget");
+        assert_eq!(
+            refused.problem.status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+
+        let first_state = url::Url::parse(&first_start.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+            .unwrap();
+        let completed = complete_mcp_authorization(
+            State(state.clone()),
+            axum::extract::OriginalUri(callback_uri(&first_state)),
+        )
+        .await
+        .expect("the flow whose response was delivered must remain usable");
+        assert_eq!(completed.status(), StatusCode::OK);
+        assert_eq!(
+            completed.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        drop(first_body);
+        state.shutdown.cancel();
+        drop(state);
+        oauth_server.abort();
     }
 
     #[tokio::test]

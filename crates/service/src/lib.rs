@@ -27,6 +27,7 @@ mod fork_plan;
 #[doc(hidden)]
 pub use fork_plan::{ForkFileObservation, ForkPlanBinding, PreparedForkPlan};
 mod lifecycle;
+pub use lifecycle::PreparedMcpAuthorization;
 mod queue;
 mod read_store;
 pub use read_store::with_acceptance_guard;
