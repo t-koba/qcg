@@ -3126,7 +3126,7 @@ base_url = "https://example.test/v1"
             .await
             .expect("listener should bind");
         let address = listener.local_addr().expect("listener address");
-        let (request_seen_tx, request_seen_rx) = oneshot::channel();
+        let (request_seen_tx, mut request_seen_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("request should connect");
             let request = read_request_headers(&mut stream).await;
@@ -3155,7 +3155,13 @@ base_url = "https://example.test/v1"
             service.refresh().await.is_err(),
             "HTTP failure should remain visible"
         );
-        let request = request_seen_rx.await.expect("local source sees request");
+        let request = match request_seen_rx.try_recv() {
+            Ok(request) => request,
+            Err(error) => {
+                server.abort();
+                panic!("local source did not observe request before refresh returned: {error:?}");
+            }
+        };
         assert!(
             request.starts_with(
                 b"GET /path-secret-sentinel/models.json?api_key=query-sentinel&version=1 HTTP/1.1\r\n"
@@ -3188,7 +3194,7 @@ base_url = "https://example.test/v1"
             .await
             .expect("listener should bind");
         let address = listener.local_addr().expect("listener address");
-        let (request_seen_tx, request_seen_rx) = oneshot::channel();
+        let (request_seen_tx, mut request_seen_rx) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("request should connect");
             let request = read_request_headers(&mut stream).await;
@@ -3214,7 +3220,13 @@ base_url = "https://example.test/v1"
             .refresh()
             .await
             .expect_err("server close should fail the response");
-        let request = request_seen_rx.await.expect("local source sees request");
+        let request = match request_seen_rx.try_recv() {
+            Ok(request) => request,
+            Err(error) => {
+                server.abort();
+                panic!("local source did not observe request before refresh returned: {error:?}");
+            }
+        };
         assert!(
             request.starts_with(
                 b"GET /path-transport-secret/models.json?token=transport-secret HTTP/1.1\r\n"
