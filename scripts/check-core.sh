@@ -17,6 +17,9 @@ _qcg_test_time_artifact="target/qcg-test-time-${GITHUB_RUN_ID:-local}-${GITHUB_R
 # 1.5x maximum margin because it is a short post-build invocation:
 #   default workspace: mean 149.00, sample SD 8.49, max 155 -> 175s
 #   MCP no-default: mean 14.00, sample SD 1.41, max 15 -> 19s
+#     (whole-command samples; the row is measured post-build after the
+#      MCP build split, so the unchanged ceiling is a conservative envelope
+#      until enough post-build samples exist to ratchet it down)
 #   MCP live server: mean 23.00, sample SD 2.83, max 25 -> 32s
 #   MCP no-default live server: mean 21.00, sample SD 2.83, max 23 -> 30s
 #   server no-default: whole-command sample (11, 11 s), margin 1.5 -> 17s
@@ -124,7 +127,7 @@ qcg_test_time() {
         qcg_rustc_version
         printf 'context: RUNNER_OS=%s rustc=%s\n\n' "${RUNNER_OS:-$(uname -s)}" "$_qcg_rustc_version_line"
         printf 'cargo_cache_exact_hit=%s restore_bracket_elapsed_s=%s (whole-second pre-test bracket; runner overhead included, cache post-save excluded)\n\n' "${QCG_RUST_CACHE_EXACT_HIT:-unknown}" "${QCG_RUST_CACHE_RESTORE_BRACKET_ELAPSED_S:-unknown}"
-        printf 'timing_budget_policy=%s Linux_exact_hit_rustc=%s budgets_s={default workspace:%s; MCP no-default:%s; server no-default:%s; MCP live server:%s; MCP no-default live server:%s}; other profiles unbudgeted. Values are Bash SECONDS whole-command invocation wall time including Cargo overhead, not pure test or per-test timing. server no-default measures the post-build Cargo test invocation; server no-default build is a separate visible, unbudgeted diagnostic.\n\n' "$QCG_TEST_TIME_BUDGET_POLICY_VERSION" "$QCG_TEST_TIME_BUDGET_RUSTC_VERSION" "$QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_SERVER_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_LIVE_SERVER_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_LIVE_SERVER_S"
+        printf 'timing_budget_policy=%s Linux_exact_hit_rustc=%s budgets_s={default workspace:%s; MCP no-default:%s; server no-default:%s; MCP live server:%s; MCP no-default live server:%s}; other profiles unbudgeted. Values are Bash SECONDS whole-command invocation wall time including Cargo overhead, not pure test or per-test timing. server no-default measures the post-build Cargo test invocation; server no-default build is a separate visible, unbudgeted diagnostic. MCP no-default also measures the post-build Cargo test invocation; its build row is the same kind of diagnostic.\n\n' "$QCG_TEST_TIME_BUDGET_POLICY_VERSION" "$QCG_TEST_TIME_BUDGET_RUSTC_VERSION" "$QCG_TEST_TIME_BUDGET_LINUX_DEFAULT_WORKSPACE_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_SERVER_NO_DEFAULT_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_LIVE_SERVER_S" "$QCG_TEST_TIME_BUDGET_LINUX_MCP_NO_DEFAULT_LIVE_SERVER_S"
         printf 'timing_budget_basis=Rust 1.100.0 exact-hit whole-command samples from runs 46733794421 and 46752999991: default 155/143s, MCP no-default 13/15s, server no-default 11/11s, MCP live 21/25s, MCP no-default live server 19/23s. Four ceilings use ceil(mean+3*sample_sd); server no-default uses ceil(1.5*max)=17s. These are engineering margins, not calibrated false-alarm guarantees.\n\n'
         printf 'Values use Bash SECONDS (whole-second resolution; a displayed 0 may mean <1s) and are whole-command invocation wall times. The server no-default test row is post-build; its separate build row records compilation. '
         printf "Cargo's normal \`test result ... finished in\` lines remain target-harness timing, not per-test timing.\n\n"
@@ -178,6 +181,10 @@ qcg_test_time "default workspace" cargo test --workspace --locked
 # configuration; server covers the no-CORS build (identical test names do not
 # imply identical compile-gated branches). Cargo 1.97+ denies local lint warnings
 # without RUSTFLAGS cache churn; scope it to these feature-off variants.
+# Separate compilation from the post-build test invocation budget. The
+# feature-off rebuild is otherwise charged to the MCP test budget while the
+# default-feature workspace build leaves a distinct target set behind.
+qcg_test_time "MCP no-default build" env CARGO_BUILD_WARNINGS=deny cargo test -p mcp --no-default-features --locked --no-run
 qcg_test_time "MCP no-default" env CARGO_BUILD_WARNINGS=deny cargo test -p mcp --no-default-features --locked
 # Separate compilation from the post-build test invocation budget.
 qcg_test_time "server no-default build" env CARGO_BUILD_WARNINGS=deny cargo test -p server --no-default-features --locked --no-run

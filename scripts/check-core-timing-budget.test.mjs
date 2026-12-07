@@ -42,6 +42,7 @@ test("v4 profile budgets only Linux exact-cache-hit rustc-1.100.0 invocations", 
     "175",
   );
   assert.equal(budgetFor("MCP no-default"), "19");
+  assert.equal(budgetFor("MCP no-default build"), "");
   assert.equal(budgetFor("server no-default"), "17");
   assert.equal(budgetFor("MCP live server"), "32");
   assert.equal(budgetFor("MCP no-default live server"), "30");
@@ -128,9 +129,10 @@ test("every timing ceiling follows its recorded exact-hit evidence", () => {
   assert.equal(Number(server[3]), Number(budgetFor("server no-default")));
   assert.ok(
     policy.includes(
-      'qcg_test_time "MCP no-default" env CARGO_BUILD_WARNINGS=deny cargo test -p mcp --no-default-features --locked\n',
+      'qcg_test_time "MCP no-default build" env CARGO_BUILD_WARNINGS=deny cargo test -p mcp --no-default-features --locked --no-run\n' +
+        'qcg_test_time "MCP no-default" env CARGO_BUILD_WARNINGS=deny cargo test -p mcp --no-default-features --locked\n',
     ),
-    "MCP no-default tests must deny local compiler lint warnings",
+    "MCP no-default must separate its build from the timed test invocation",
   );
   assert.ok(
     policy.includes(
@@ -294,6 +296,7 @@ test("timing report carries policy version, budget columns, and exceed note", ()
 rm -f "$GITHUB_STEP_SUMMARY"
 set +e
 qcg_test_time "default workspace" true
+qcg_test_time "MCP no-default build" true
 qcg_test_time "MCP no-default" true
 qcg_test_time "server no-default build" true
 qcg_test_time "server no-default" true
@@ -323,10 +326,12 @@ echo "rc=$?"`,
       /\| invocation \| result \| elapsed_s \| budget_s \| budget_result \|/,
     );
     assert.match(text, /\| default workspace \| passed \| \d+ \| 175 \| within \|/);
+    assert.match(text, /\| MCP no-default build \| passed \| \d+ \| none \| none \|/);
     assert.match(text, /\| MCP no-default \| passed \| \d+ \| 19 \| within \|/);
     assert.match(text, /\| default workspace \| passed \| 176 \| 175 \| exceeded \|/);
     assert.match(text, /server no-default measures the post-build Cargo test invocation/);
     assert.match(text, /server no-default build is a separate visible, unbudgeted diagnostic/);
+    assert.match(text, /MCP no-default also measures the post-build Cargo test invocation/);
     assert.match(text, /\| server no-default build \| passed \| \d+ \| none \| none \|/);
     assert.match(text, /\| server no-default \| passed \| \d+ \| 17 \| within \|/);
     assert.match(text, /\*\*qcg-test-time-budget exceeded\*\*/);
