@@ -536,4 +536,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn answer_payload_rejects_nested_fake_raw_values_with_bounded_input() {
+        let mut nested = "1".to_string();
+        for _ in 0..3 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+
+        let mut input = String::with_capacity(nested.len() + 24);
+        input.push_str(r#"{"values":{"answer":"#);
+        input.push_str(&nested);
+        input.push_str("}}");
+        assert!(input.len() < 4096, "regression input must stay bounded");
+        assert!(
+            serde_json::from_str::<AnswerPayload>(&input).is_err(),
+            "nested fake RawValue markers must not bypass the JSON recursion limit"
+        );
+    }
 }

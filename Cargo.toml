@@ -63,7 +63,7 @@ rmcp = { version = "=3.12.1", default-features = false, features = ["client", "t
 same-file = "1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 sse-stream = "0.2"
 semver = "1"
 sha2 = "0.11"
