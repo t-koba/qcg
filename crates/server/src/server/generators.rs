@@ -1,5 +1,5 @@
 use anyhow::Result;
-use api::GeneratorSummary;
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -34,13 +34,27 @@ pub(crate) async fn openapi() -> Json<Value> {
 
 pub(crate) async fn list_generators(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<GeneratorSummary>>, ApiHttpError> {
-    state
+) -> Result<Response, ApiHttpError> {
+    let summaries = state
         .service
         .list_generators()
         .await
-        .map(Json)
-        .map_err(ApiHttpError::from_api)
+        .map_err(ApiHttpError::from_api)?;
+    // Output-bound: count the list JSON without retaining it, then reserve
+    // the exact size from the aggregate response budget. Responses within
+    // the configured `max_artifact_response_bytes` budget keep the normal
+    // 200 JSON body; oversize responses fail 413 before a large body is
+    // retained.
+    let (body, reservation) = super::artifact_response::serialize_json(
+        &summaries,
+        state.artifact_response_budget.limit(),
+        &state.artifact_response_budget,
+    )?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(reservation.into_body(body))
+        .map_err(ApiHttpError::internal)
 }
 
 pub(crate) async fn llm_catalog(
@@ -197,6 +211,118 @@ mod catalog_response_tests {
         // The failed admission must not retain the large body: a 1-byte probe
         // still admits (proving `used` is back at zero), while the full
         // catalog still fails as a single response over the limit.
+        let probe = state
+            .artifact_response_budget
+            .reserve(1)
+            .expect("413 path must not retain body bytes");
+        assert_eq!(
+            state
+                .artifact_response_budget
+                .reserve(full_len)
+                .unwrap_err()
+                .problem
+                .status,
+            413
+        );
+        drop(probe);
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+}
+
+#[cfg(test)]
+mod generators_list_response_tests {
+    use super::*;
+    use axum::extract::State;
+
+    fn test_workspace_root() -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root should exist")
+            .to_path_buf()
+    }
+
+    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
+    }
+
+    #[tokio::test]
+    async fn generators_list_within_budget_serves_json_body() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generators-list-ok");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let expected = service
+            .list_generators()
+            .await
+            .expect("generators should list");
+        let expected_body = serde_json::to_vec(&expected).expect("list should serialize");
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        let response = list_generators(State(state.clone()))
+            .await
+            .expect("within-budget list should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "generators list must keep its JSON content type"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("list body should be readable");
+        assert_eq!(&body[..], &expected_body[..]);
+        let parsed: Vec<api::GeneratorSummary> =
+            serde_json::from_slice(&body).expect("list body must be valid JSON");
+        assert_eq!(parsed.len(), expected.len());
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn generators_list_over_budget_fails_413_without_retaining_body() {
+        let workspace = test_workspace_root();
+        let runs = temp_runs_dir("generators-list-413");
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let listed = service
+            .list_generators()
+            .await
+            .expect("generators should list");
+        let full_len = serde_json::to_vec(&listed)
+            .expect("list should serialize")
+            .len() as u64;
+        assert!(
+            full_len > 1,
+            "generators fixture must serialize to more than one byte, got {full_len}"
+        );
+        let mut state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        ));
+        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(full_len - 1))
+                .unwrap();
+        let error = list_generators(State(state.clone()))
+            .await
+            .expect_err("over-budget list must fail");
+        assert_eq!(
+            error.problem.status, 413,
+            "oversize list must be 413, got {error:?}"
+        );
+        assert_eq!(error.problem.code, "payload_too_large");
+        // The failed admission must not retain the large body: a 1-byte probe
+        // still admits (proving `used` is back at zero), while the full
+        // list still fails as a single response over the limit.
         let probe = state
             .artifact_response_budget
             .reserve(1)

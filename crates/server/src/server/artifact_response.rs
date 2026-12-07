@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Covers four default-sized (16 MiB) artifact, run-view, mutation snapshot, or catalog bodies.
+/// Covers four default-sized (16 MiB) artifact, run-view, mutation snapshot, generator list, or catalog bodies.
 pub(crate) const DEFAULT_MAX_ARTIFACT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
