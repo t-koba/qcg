@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -156,134 +156,211 @@ pub(crate) fn resolve_metrics_policy() -> Result<MetricsPolicy, String> {
 /// Metrics come from state this process maintains as events happen: the
 /// tracked in-memory runs and counters bumped at journal appends. A scrape
 /// reads no run directory, so its cost does not grow with history.
+///
+/// The exposition text is output-bound by the aggregate
+/// `max_artifact_response_bytes` budget: its exact byte length (including
+/// escaped label bytes) is counted without retaining the body, then reserved
+/// before the final body is allocated. Per-response oversize fails 413 and
+/// aggregate exhaustion fails 503; the reservation stays attached to the body
+/// until drop so concurrent retained scrapes share the aggregate bound.
 pub(crate) async fn metrics(State(state): State<Arc<AppState>>) -> Result<Response, ApiHttpError> {
     let (live, preempted) = state.service.live_runs().await;
-    let (admitted, settled) = service::run_counters();
-    let count = |status| live.get(&status).copied().unwrap_or(0);
-    let active = count(api::RunStatus::Queued) + count(api::RunStatus::Running);
-    let generator_count = admitted.len();
-    let generator_runs = select_generator_runs(
-        admitted
-            .into_iter()
-            .map(|(id, runs)| (id, runs as usize))
-            .collect(),
-        &state.metrics_policy,
-    );
-    let mut body = String::from(
-        "# HELP runs_total Runs of this process by state: tracked runs now for live states, runs settled since process start for terminal states.\n# TYPE runs_total gauge\n",
-    );
-    body.push_str("# TYPE otlp_export_failures_total counter\n");
-    body.push_str(&format!(
-        "otlp_export_failures_total {}\n",
-        super::otlp::EXPORT_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
-    ));
-    body.push_str("# TYPE otlp_rejected_spans_total counter\n");
-    body.push_str(&format!(
-        "otlp_rejected_spans_total {}\n",
-        super::otlp::REJECTED_SPANS.load(std::sync::atomic::Ordering::Relaxed)
-    ));
-    let live = live
-        .iter()
-        .map(|(status, runs)| (status.to_string(), *runs as u64));
-    let settled = settled
-        .iter()
-        .map(|(status, runs)| (status.to_string(), *runs));
-    for (status, runs) in live.chain(settled) {
-        body.push_str(&format!("runs_total{{state=\"{status}\"}} {runs}\n"));
-    }
-    body.push_str("# HELP runs_active Number of queued or running runs.\n");
-    body.push_str("# TYPE runs_active gauge\n");
-    body.push_str(&format!("runs_active {active}\n"));
-    body.push_str("# HELP runs_queued Number of queued runs.\n");
-    body.push_str("# TYPE runs_queued gauge\n");
-    body.push_str(&format!("runs_queued {}\n", count(api::RunStatus::Queued)));
-    body.push_str("# HELP runs_waiting Number of runs waiting for interactive input.\n");
-    body.push_str("# TYPE runs_waiting gauge\n");
-    body.push_str(&format!(
-        "runs_waiting {}\n",
-        count(api::RunStatus::Waiting)
-    ));
-    body.push_str("# HELP runs_confirming Number of runs waiting for confirmation.\n");
-    body.push_str("# TYPE runs_confirming gauge\n");
-    body.push_str(&format!(
-        "runs_confirming {}\n",
-        count(api::RunStatus::Confirming)
-    ));
-    // Mechanism fact only; no threshold or alert lives here.
-    body.push_str("# HELP runs_preempted Number of in-memory runs currently marked preempted.\n");
-    body.push_str("# TYPE runs_preempted gauge\n");
-    body.push_str(&format!("runs_preempted {preempted}\n"));
-    body.push_str(
-        "# HELP generators Distinct generators this process admitted runs for since start.\n",
-    );
-    body.push_str("# TYPE generators gauge\n");
-    body.push_str(&format!("generators {generator_count}\n"));
-    body.push_str(
-        "# HELP generator_runs_total Runs this process admitted per generator since start (bounded selection).\n",
-    );
-    body.push_str("# TYPE generator_runs_total gauge\n");
-    for (generator, count) in generator_runs {
-        body.push_str(&format!(
-            "generator_runs_total{{generator=\"{}\"}} {count}\n",
-            escape_prometheus_label(&generator)
-        ));
-    }
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        body,
+    // Keep labels borrowed through counting and rendering: no generator ID
+    // bytes are copied before response admission.
+    let export_failures = super::otlp::EXPORT_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+    let rejected_spans = super::otlp::REJECTED_SPANS.load(std::sync::atomic::Ordering::Relaxed);
+    service::with_selected_generator_counts(
+        state.metrics_policy.generator_limit,
+        &state.metrics_policy.pinned_generators,
+        |selected, generator_count, settled| {
+            metrics_response(
+                &live,
+                preempted,
+                settled,
+                selected,
+                generator_count,
+                export_failures,
+                rejected_spans,
+                &state.artifact_response_budget,
+            )
+        },
     )
-        .into_response())
 }
 
-/// Selects the generator series for one scrape under `policy`.
-/// Pinned generators present in the inventory are emitted first (id
-/// ascending, so the output is deterministic), up to the budget; the
-/// remainder of the budget is filled top by run count (count descending,
-/// ties by id ascending). The output never exceeds the budget, so the
-/// scrape stays bounded no matter how large the generator id space grows.
-fn select_generator_runs(
-    runs: Vec<(String, usize)>,
-    policy: &MetricsPolicy,
-) -> Vec<(String, usize)> {
-    use std::collections::BTreeMap;
-    let counts: BTreeMap<String, usize> = runs.into_iter().collect();
-    let mut selected = Vec::new();
-    for pinned in &policy.pinned_generators {
-        if selected.len() >= policy.generator_limit {
-            break;
-        }
-        if let Some(count) = counts.get(pinned) {
-            selected.push((pinned.clone(), *count));
+/// Builds the bounded `/metrics` response by counting the exact exposition
+/// bytes first, reserving them from the aggregate budget, and then rendering
+/// into the reserved body. The single formatter keeps both passes identical.
+#[allow(clippy::too_many_arguments)]
+fn metrics_response(
+    live: &BTreeMap<api::RunStatus, usize>,
+    preempted: usize,
+    settled: &BTreeMap<&'static str, u64>,
+    selected: &[(&str, u64)],
+    generator_count: usize,
+    export_failures: u64,
+    rejected_spans: u64,
+    budget: &Arc<crate::server::artifact_response::ArtifactResponseBudget>,
+) -> Result<Response, ApiHttpError> {
+    let body_len = metrics_body_len(
+        live,
+        preempted,
+        settled,
+        selected,
+        generator_count,
+        export_failures,
+        rejected_spans,
+    )?;
+    let capacity = usize::try_from(body_len).map_err(ApiHttpError::internal)?;
+    // Reserve before allocating the body: oversize fails 413 and concurrent
+    // aggregate exhaustion fails 503 without retaining response bytes.
+    let reservation = budget.reserve(body_len)?;
+    let mut body = String::with_capacity(capacity);
+    render_metrics_body(
+        &mut body,
+        live,
+        preempted,
+        settled,
+        selected,
+        generator_count,
+        export_failures,
+        rejected_spans,
+    )
+    .map_err(ApiHttpError::internal)?;
+    if body.len() as u64 != body_len {
+        return Err(ApiHttpError::internal(
+            "metrics body length mismatch after reservation",
+        ));
+    }
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(reservation.into_body(body.into_bytes()))
+        .map_err(ApiHttpError::internal)
+}
+
+#[derive(Default)]
+struct CountingWriter(u64);
+
+impl std::fmt::Write for CountingWriter {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        let bytes = u64::try_from(value.len()).map_err(|_| std::fmt::Error)?;
+        self.0 = self.0.checked_add(bytes).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
+fn metrics_body_len(
+    live: &BTreeMap<api::RunStatus, usize>,
+    preempted: usize,
+    settled: &BTreeMap<&'static str, u64>,
+    selected: &[(&str, u64)],
+    generator_count: usize,
+    export_failures: u64,
+    rejected_spans: u64,
+) -> Result<u64, ApiHttpError> {
+    let mut counter = CountingWriter::default();
+    render_metrics_body(
+        &mut counter,
+        live,
+        preempted,
+        settled,
+        selected,
+        generator_count,
+        export_failures,
+        rejected_spans,
+    )
+    .map_err(|_| ApiHttpError::internal("metrics body size overflow"))?;
+    Ok(counter.0)
+}
+
+/// Writes the exact Prometheus exposition to either the counting writer or
+/// the reserved body, including Prometheus label escaping.
+#[allow(clippy::too_many_arguments)]
+fn render_metrics_body(
+    out: &mut impl std::fmt::Write,
+    live: &BTreeMap<api::RunStatus, usize>,
+    preempted: usize,
+    settled: &BTreeMap<&'static str, u64>,
+    selected: &[(&str, u64)],
+    generator_count: usize,
+    export_failures: u64,
+    rejected_spans: u64,
+) -> std::fmt::Result {
+    let count = |status| live.get(&status).copied().unwrap_or(0);
+    let active = count(api::RunStatus::Queued) + count(api::RunStatus::Running);
+    out.write_str(
+        "# HELP runs_total Runs of this process by state: tracked runs now for live states, runs settled since process start for terminal states.\n# TYPE runs_total gauge\n",
+    )?;
+    writeln!(out, "# TYPE otlp_export_failures_total counter")?;
+    writeln!(out, "otlp_export_failures_total {export_failures}")?;
+    writeln!(out, "# TYPE otlp_rejected_spans_total counter")?;
+    writeln!(out, "otlp_rejected_spans_total {rejected_spans}")?;
+    for (status, runs) in live {
+        writeln!(out, "runs_total{{state=\"{status}\"}} {runs}")?;
+    }
+    for (status, runs) in settled {
+        writeln!(out, "runs_total{{state=\"{status}\"}} {runs}")?;
+    }
+    out.write_str("# HELP runs_active Number of queued or running runs.\n")?;
+    writeln!(out, "# TYPE runs_active gauge")?;
+    writeln!(out, "runs_active {active}")?;
+    out.write_str("# HELP runs_queued Number of queued runs.\n")?;
+    writeln!(out, "# TYPE runs_queued gauge")?;
+    writeln!(out, "runs_queued {}", count(api::RunStatus::Queued))?;
+    out.write_str("# HELP runs_waiting Number of runs waiting for interactive input.\n")?;
+    writeln!(out, "# TYPE runs_waiting gauge")?;
+    writeln!(out, "runs_waiting {}", count(api::RunStatus::Waiting))?;
+    out.write_str("# HELP runs_confirming Number of runs waiting for confirmation.\n")?;
+    writeln!(out, "# TYPE runs_confirming gauge")?;
+    writeln!(out, "runs_confirming {}", count(api::RunStatus::Confirming))?;
+    out.write_str("# HELP runs_preempted Number of in-memory runs currently marked preempted.\n")?;
+    writeln!(out, "# TYPE runs_preempted gauge")?;
+    writeln!(out, "runs_preempted {preempted}")?;
+    out.write_str(
+        "# HELP generators Distinct generators this process admitted runs for since start.\n",
+    )?;
+    writeln!(out, "# TYPE generators gauge")?;
+    writeln!(out, "generators {generator_count}")?;
+    out.write_str(
+        "# HELP generator_runs_total Runs this process admitted per generator since start (bounded selection).\n# TYPE generator_runs_total gauge\n",
+    )?;
+    for &(generator, runs) in selected {
+        out.write_str("generator_runs_total{generator=\"")?;
+        write_escaped_label(out, generator)?;
+        writeln!(out, "\"}} {runs}")?;
+    }
+    Ok(())
+}
+
+fn write_escaped_label(out: &mut impl std::fmt::Write, value: &str) -> std::fmt::Result {
+    for character in value.chars() {
+        match character {
+            '\\' => out.write_str("\\\\")?,
+            '"' => out.write_str("\\\"")?,
+            '\n' => out.write_str("\\n")?,
+            _ => out.write_char(character)?,
         }
     }
-    let mut rest: Vec<(String, usize)> = counts
-        .into_iter()
-        .filter(|(id, _)| !selected.iter().any(|(kept, _)| kept == id))
-        .collect();
-    rest.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-    let remaining = policy.generator_limit.saturating_sub(selected.len());
-    rest.truncate(remaining);
-    // Keep pinned-first ordering deterministic: pinned stay id-ascending at
-    // the head, the filled remainder stays count-descending after them.
-    selected.extend(rest);
-    selected
+    Ok(())
+}
+
+#[cfg(test)]
+fn select_generator_runs<'a>(
+    runs: &'a BTreeMap<String, usize>,
+    policy: &MetricsPolicy,
+) -> Vec<(&'a str, usize)> {
+    service::select_series(runs, policy.generator_limit, &policy.pinned_generators)
 }
 
 /// Escapes a Prometheus label value per the text exposition format: only
 /// backslash, double quote, and newline have escape sequences.
+#[cfg(test)]
 fn escape_prometheus_label(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            _ => escaped.push(character),
-        }
-    }
+    let mut escaped = String::new();
+    write_escaped_label(&mut escaped, value).expect("String formatting is infallible");
     escaped
 }
 
@@ -445,6 +522,13 @@ mod tests {
         body.lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
             .unwrap_or(0)
+    }
+
+    fn borrowed_series(series: &[(String, u64)]) -> Vec<(&str, u64)> {
+        series
+            .iter()
+            .map(|(id, count)| (id.as_str(), *count))
+            .collect()
     }
 
     const ASK_MANIFEST: &str = r#"
@@ -659,32 +743,30 @@ options = ["yes"]"#;
             generator_limit: 2,
             pinned_generators: Vec::new(),
         };
-        let mut runs = Vec::new();
-        for index in 0..5 {
-            runs.push((format!("gen-{index:02}"), index));
-        }
-        let selected = select_generator_runs(runs, &policy);
+        let runs: BTreeMap<String, usize> = (0..5)
+            .map(|index| (format!("gen-{index:02}"), index))
+            .collect();
+        let selected = select_generator_runs(&runs, &policy);
         assert_eq!(
             selected,
-            vec![("gen-04".to_string(), 4), ("gen-03".to_string(), 3),],
+            vec![("gen-04", 4), ("gen-03", 3)],
             "a nondefault budget must truncate top by count"
         );
         // Ties order deterministically by generator id.
+        let tied: BTreeMap<String, usize> = [("b".to_string(), 1), ("a".to_string(), 1)]
+            .into_iter()
+            .collect();
         assert_eq!(
-            select_generator_runs(
-                vec![("b".to_string(), 1), ("a".to_string(), 1)],
-                &MetricsPolicy::default(),
-            ),
-            vec![("a".to_string(), 1), ("b".to_string(), 1)]
+            select_generator_runs(&tied, &MetricsPolicy::default(),),
+            vec![("a", 1), ("b", 1)]
         );
         // Default budget still bounds a chaotic id space.
-        let mut many = Vec::new();
-        for index in 0..25 {
-            many.push((format!("gen-{index:02}"), index));
-        }
-        let top = select_generator_runs(many, &MetricsPolicy::default());
+        let many: BTreeMap<String, usize> = (0..25)
+            .map(|index| (format!("gen-{index:02}"), index))
+            .collect();
+        let top = select_generator_runs(&many, &MetricsPolicy::default());
         assert_eq!(top.len(), policy::DEFAULT_METRICS_GENERATOR_LIMIT);
-        assert_eq!(top[0], ("gen-24".to_string(), 24));
+        assert_eq!(top[0], ("gen-24", 24));
     }
 
     #[test]
@@ -695,17 +777,16 @@ options = ["yes"]"#;
             generator_limit: 2,
             pinned_generators: vec!["pinned-low".to_string()],
         };
-        let runs = vec![
+        let runs: BTreeMap<String, usize> = [
             ("gen-high-a".to_string(), 10),
             ("gen-high-b".to_string(), 9),
             ("pinned-low".to_string(), 1),
-        ];
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            select_generator_runs(runs, &policy),
-            vec![
-                ("pinned-low".to_string(), 1),
-                ("gen-high-a".to_string(), 10),
-            ],
+            select_generator_runs(&runs, &policy),
+            vec![("pinned-low", 1), ("gen-high-a", 10),],
             "the pinned low-volume series must survive truncation"
         );
         // Absent pinned ids never fabricate series, and the budget is
@@ -714,21 +795,24 @@ options = ["yes"]"#;
             generator_limit: 1,
             pinned_generators: vec!["a".to_string(), "b".to_string()],
         };
-        let runs = vec![
+        let runs: BTreeMap<String, usize> = [
             ("a".to_string(), 1),
             ("b".to_string(), 2),
             ("c".to_string(), 99),
-        ];
-        let selected = select_generator_runs(runs, &overflow);
+        ]
+        .into_iter()
+        .collect();
+        let selected = select_generator_runs(&runs, &overflow);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].0, "a");
         let missing = MetricsPolicy {
             generator_limit: 1,
             pinned_generators: vec!["absent".to_string()],
         };
+        let single: BTreeMap<String, usize> = [("c".to_string(), 5)].into_iter().collect();
         assert_eq!(
-            select_generator_runs(vec![("c".to_string(), 5)], &missing),
-            vec![("c".to_string(), 5)],
+            select_generator_runs(&single, &missing),
+            vec![("c", 5)],
             "an absent pin must not fabricate a series"
         );
     }
@@ -736,6 +820,135 @@ options = ["yes"]"#;
     #[test]
     fn generator_labels_are_escaped() {
         assert_eq!(escape_prometheus_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[tokio::test]
+    async fn metrics_body_len_matches_rendered_bytes_including_escapes() {
+        use std::collections::BTreeMap;
+        let mut live: BTreeMap<api::RunStatus, usize> = BTreeMap::new();
+        live.insert(api::RunStatus::Queued, 2);
+        live.insert(api::RunStatus::Waiting, 1);
+        let mut settled: BTreeMap<&'static str, u64> = BTreeMap::new();
+        settled.insert("success", 10);
+        settled.insert("failed", 0);
+        let selected = vec![
+            ("plain".to_string(), 3),
+            ("a\"b\\c\ndé".to_string(), 7),
+            ("x".repeat(1024), 1),
+        ];
+        let selected_refs = borrowed_series(&selected);
+        let counted = metrics_body_len(&live, 1, &settled, &selected_refs, 5, 12, 34)
+            .expect("length counting should succeed");
+        let budget =
+            crate::server::artifact_response::ArtifactResponseBudget::new(Some(counted)).unwrap();
+        let response = metrics_response(&live, 1, &settled, &selected_refs, 5, 12, 34, &budget)
+            .expect("within-budget scrape should succeed");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("metrics body should read");
+        assert_eq!(body.len() as u64, counted);
+        let text = String::from_utf8(body.to_vec()).expect("metrics must be UTF-8");
+        let tricky = "a\"b\\c\nd\u{00e9}";
+        let expected_tricky = format!(
+            "generator_runs_total{{generator=\"{}\"}} 7\n",
+            escape_prometheus_label(tricky)
+        );
+        assert_eq!(escape_prometheus_label(tricky), "a\\\"b\\\\c\\nd\u{00e9}");
+        assert!(
+            text.contains(&expected_tricky),
+            "escaped label bytes must round-trip: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "generator_runs_total{{generator=\"{}\"}} 1\n",
+                "x".repeat(1024)
+            )),
+            "long selected label must render fully within budget"
+        );
+        let mut direct = String::new();
+        render_metrics_body(&mut direct, &live, 1, &settled, &selected_refs, 5, 12, 34)
+            .expect("String formatting is infallible");
+        assert_eq!(direct.len() as u64, counted);
+    }
+
+    #[test]
+    fn metrics_response_refuses_oversized_label_before_body_allocation() {
+        let live: BTreeMap<api::RunStatus, usize> = BTreeMap::new();
+        let settled: BTreeMap<&'static str, u64> = BTreeMap::new();
+        // Dynamic oversized label: counting needs no body allocation, and the
+        // 413 reserve happens before the final body is allocated. A later
+        // small scrape on the same budget still succeeds, proving the refusal
+        // retained no reservation.
+        let huge = "g".repeat(128 * 1024);
+        let selected = vec![(huge.as_str(), 1)];
+        let counted =
+            metrics_body_len(&live, 0, &settled, &selected, 1, 0, 0).expect("counting only");
+        let small = vec![("gen-a", 1)];
+        let small_len =
+            metrics_body_len(&live, 0, &settled, &small, 1, 0, 0).expect("counting only");
+        assert!(
+            counted > small_len,
+            "huge label must dominate the scrape size"
+        );
+        let tiny =
+            crate::server::artifact_response::ArtifactResponseBudget::new(Some(small_len)).unwrap();
+        let refused = metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &tiny)
+            .expect_err("oversized scrape must fail before body allocation");
+        assert_eq!(refused.problem.status, 413);
+        assert_eq!(refused.problem.code, "payload_too_large");
+        metrics_response(&live, 0, &settled, &small, 1, 0, 0, &tiny)
+            .expect("refusal must retain no reservation");
+    }
+
+    #[tokio::test]
+    async fn metrics_response_aggregate_exhaustion_is_503_and_releases_on_drop() {
+        let live: BTreeMap<api::RunStatus, usize> = BTreeMap::new();
+        let settled: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let selected = vec![("gen-a", 2)];
+        let counted = metrics_body_len(&live, 0, &settled, &selected, 1, 0, 0)
+            .expect("counting should succeed");
+        let budget =
+            crate::server::artifact_response::ArtifactResponseBudget::new(Some(counted)).unwrap();
+        let first = metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &budget)
+            .expect("first scrape should reserve the whole budget");
+        let exhausted = metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &budget)
+            .expect_err("retained body must exhaust the aggregate budget");
+        assert_eq!(exhausted.problem.status, 503);
+        // Reservation stays attached until the body drops: releasing the
+        // response readmits the next scrape.
+        drop(first);
+        let retried = metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &budget)
+            .expect("dropping the body must release its reservation");
+        let body = axum::body::to_bytes(retried.into_body(), usize::MAX)
+            .await
+            .expect("retried body should read");
+        assert_eq!(body.len() as u64, counted);
+        drop(body);
+        metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &budget)
+            .expect("dropping response bytes must release the reservation");
+    }
+
+    #[test]
+    fn borrowed_selection_never_returns_unselected_oversized_labels() {
+        use std::collections::BTreeMap;
+        let huge = "h".repeat(64 * 1024);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        counts.insert(huge.clone(), 0);
+        counts.insert("kept".to_string(), 5);
+        let policy = MetricsPolicy {
+            generator_limit: 1,
+            pinned_generators: Vec::new(),
+        };
+        let selected = select_generator_runs(&counts, &policy);
+        assert_eq!(selected, vec![("kept", 5)]);
+        // Shared borrowed selector agrees on the same bounded choice.
+        let shared = service::select_series(&counts, 1, &[]);
+        assert_eq!(shared, vec![("kept", 5)]);
     }
 
     #[test]

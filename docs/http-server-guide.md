@@ -612,8 +612,8 @@ observation records, `POST /api/runs`,
 `PUT /api/runs/{id}/questions/{qid}`,
 `PUT /api/runs/{id}/confirmations/{cid}`,
 `POST /api/runs/{id}:cancel`, `GET /api/llm/catalog`, `GET /api/mcp/servers`,
-`POST /api/mcp/servers/{id}/authorization`, and
-`GET /api/mcp/oauth/callback` responses. The budget applies
+`POST /api/mcp/servers/{id}/authorization`,
+`GET /api/mcp/oauth/callback`, and `GET /metrics` responses. The budget applies
 to unkeyed requests and supported in-memory or
 durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
@@ -624,7 +624,9 @@ snapshot, merged journal view, mutation snapshot, catalog, MCP server-list, and
 MCP OAuth-start responses determine the exact body size, enforce the
 per-response limit, and reserve that size before buffering. The MCP OAuth
 callback computes and reserves the exact rendered HTML byte size before body
-allocation and consumes pending state only after admission succeeds. JSON routes
+allocation and consumes pending state only after admission succeeds. `/metrics`
+counts the exact rendered exposition bytes (including escaped label bytes)
+without retaining the body and reserves that size before body allocation. JSON routes
 count serialized bytes without retaining a body;
 journal views merged with an observation stream use a fixed-memory scan of the
 pinned file lengths.

@@ -1260,7 +1260,10 @@ Unattended limits:
   shutdown grace/deadline still bounds in-progress work.
 - `GET /metrics` reports **this process's own activity** and never reads the
   run directory, so a scrape costs the same on an empty store and on years of
-  history, and a corrupt old run cannot break it. Sources:
+  history, and a corrupt old run cannot break it. The exact exposition bytes
+  are reserved against shared `max_artifact_response_bytes` before allocation;
+  an oversized scrape returns 413 and aggregate budget exhaustion returns 503.
+  Sources:
   `runs_total{state}` is the in-memory tracked runs for live states (`queued`,
   `running`, `waiting`, `confirming`, `cancel_requested`) and, for terminal
   states (`success`, `failed`, `canceled`, `interrupted`), the runs this

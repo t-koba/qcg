@@ -6,7 +6,7 @@ pub(crate) mod traces;
 mod types;
 mod writer;
 
-pub use counters::run_counters;
+pub use counters::{run_counters, select_series, with_selected_generator_counts};
 pub use read::*;
 pub use serialize::*;
 #[doc(hidden)] // Service-only bridge; not part of the public continuation API.
