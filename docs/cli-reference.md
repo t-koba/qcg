@@ -681,14 +681,15 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `GET /api/runs/{id}/artifacts/{path...}`, bounded
   `GET /api/runs/{id}/journal` snapshots and merged journal views, `POST /api/runs` /
   `POST /api/runs/{id}/fork` snapshots, `GET /api/llm/catalog`,
-  `GET /api/mcp/servers`, and
-  `POST /api/mcp/servers/{id}/authorization` in `qcg serve`. Supported idempotency replays share
+  `GET /api/mcp/servers`, `POST /api/mcp/servers/{id}/authorization`, and
+  `GET /api/mcp/oauth/callback` in `qcg serve`. Supported idempotency replays share
   the budget, including durable replays after restart. Frozen at
   boot and required to be positive. The default admits four 16 MiB bodies.
   Generator list/detail, paginated run-list, JSON run-view, bounded journal
   snapshots, merged journal views, POST snapshots, catalog, MCP server-list,
   and MCP OAuth-start responses determine and reserve their exact body size
-  before buffering; JSON routes count their serialized size, while journal
+  before buffering; the MCP OAuth callback reserves its exact rendered HTML
+  size before allocation. JSON routes count their serialized size, while journal
   views merged with an observation stream use
   a fixed-memory size scan. The
   run-list, detail, run-view, bounded journal snapshots, and merged journal

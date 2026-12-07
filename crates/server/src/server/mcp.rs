@@ -1,5 +1,4 @@
 use anyhow::Result;
-use axum::body::Body;
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
@@ -18,6 +17,36 @@ fn mcp_json_response(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
+        .body(reservation.into_body(body))
+        .map_err(ApiHttpError::internal)
+}
+
+const MCP_OAUTH_CALLBACK_PREFIX: &str =
+    "<!doctype html><meta charset=\"utf-8\"><title>MCP connected</title><p>MCP server <code>";
+const MCP_OAUTH_CALLBACK_SUFFIX: &str = "</code> is connected. You can close this window.</p>";
+
+fn mcp_oauth_callback_response(
+    server_id: &str,
+    budget: &Arc<super::artifact_response::ArtifactResponseBudget>,
+) -> Result<Response, ApiHttpError> {
+    let body_len = MCP_OAUTH_CALLBACK_PREFIX
+        .len()
+        .checked_add(server_id.len())
+        .and_then(|len| len.checked_add(MCP_OAUTH_CALLBACK_SUFFIX.len()))
+        .ok_or_else(|| ApiHttpError::internal("MCP OAuth callback body size overflow"))?;
+    let reserved_bytes = u64::try_from(body_len).map_err(ApiHttpError::internal)?;
+    let reservation = budget.reserve(reserved_bytes)?;
+
+    let mut body = Vec::with_capacity(body_len);
+    body.extend_from_slice(MCP_OAUTH_CALLBACK_PREFIX.as_bytes());
+    body.extend_from_slice(server_id.as_bytes());
+    body.extend_from_slice(MCP_OAUTH_CALLBACK_SUFFIX.as_bytes());
+    debug_assert_eq!(body.len(), body_len);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(reservation.into_body(body))
         .map_err(ApiHttpError::internal)
 }
@@ -101,14 +130,7 @@ pub(crate) async fn complete_mcp_authorization(
         .complete_mcp_authorization(&callback_url)
         .await
         .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(format!(
-            "<!doctype html><meta charset=\"utf-8\"><title>MCP connected</title><p>MCP server <code>{server_id}</code> is connected. You can close this window.</p>"
-        )))
-        .map_err(ApiHttpError::internal)
+    mcp_oauth_callback_response(&server_id, &state.artifact_response_budget)
 }
 
 #[cfg(test)]
@@ -168,6 +190,50 @@ mod mcp_response_tests {
         .unwrap();
         let oversize = mcp_json_response(&value, &too_small)
             .expect_err("response over its configured limit must fail");
+        assert_eq!(
+            oversize.problem.status,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16()
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_oauth_callback_html_reserves_exact_bytes_and_releases_on_drop() {
+        let server_id = "a".repeat(65_536);
+        let expected = format!("{MCP_OAUTH_CALLBACK_PREFIX}{server_id}{MCP_OAUTH_CALLBACK_SUFFIX}")
+            .into_bytes();
+        let expected_len = expected.len() as u64;
+        let budget =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(expected_len))
+                .unwrap();
+        let response = mcp_oauth_callback_response(&server_id, &budget)
+            .expect("body exactly at the response limit should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+
+        let body = axum::body::to_bytes(response.into_body(), expected.len())
+            .await
+            .expect("callback body should be readable");
+        assert_eq!(&body[..], &expected[..]);
+        let exhausted = mcp_oauth_callback_response(&server_id, &budget)
+            .expect_err("body bytes held by the response must consume the aggregate budget");
+        assert_eq!(
+            exhausted.problem.status,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16()
+        );
+        drop(body);
+        let response = mcp_oauth_callback_response(&server_id, &budget)
+            .expect("dropping response bytes must release the reservation");
+        drop(response);
+
+        let too_small =
+            super::super::artifact_response::ArtifactResponseBudget::new(Some(expected_len - 1))
+                .unwrap();
+        let oversize = mcp_oauth_callback_response(&server_id, &too_small)
+            .expect_err("callback output above the per-response limit should fail");
         assert_eq!(
             oversize.problem.status,
             StatusCode::PAYLOAD_TOO_LARGE.as_u16()
@@ -356,6 +422,7 @@ mod mcp_response_tests {
             refused.problem.status,
             StatusCode::SERVICE_UNAVAILABLE.as_u16()
         );
+        drop(first_body);
 
         let first_state = url::Url::parse(&first_start.authorization_url)
             .unwrap()
@@ -373,7 +440,7 @@ mod mcp_response_tests {
             completed.headers()[header::CONTENT_TYPE],
             "text/html; charset=utf-8"
         );
-        drop(first_body);
+        assert_eq!(completed.headers()[header::CACHE_CONTROL], "no-store");
         state.shutdown.cancel();
         drop(state);
         oauth_server.abort();

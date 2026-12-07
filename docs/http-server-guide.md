@@ -584,10 +584,11 @@ range response.
 of 16 MiB and 1,000 entries.
 These are provisional product-policy defaults, not customer-calibrated values, a p95
 target, or a peak-RSS guarantee. Each route enforces its per-request ceiling.
-Generator list/detail, MCP server-list/OAuth-start JSON, paginated run-list,
-JSON run-view, bounded journal, mutation-snapshot, and single-artifact response
-bodies additionally share the response-byte budget below. The unbounded live
-journal tail served directly, and other streaming routes, have no shared
+Generator list/detail, MCP server-list/OAuth-start JSON and OAuth callback HTML,
+paginated run-list, JSON run-view, bounded journal, mutation-snapshot, and
+single-artifact response bodies additionally share the response-byte budget
+below. The unbounded live journal tail served directly, and other streaming
+routes, have no shared
 response-memory budget. A journal view with an observation stream is merged and
 measured under the budget even when the journal itself is unbounded.
 Direct CLI export (`qcg runs export`) uses the unbounded default and never applies
@@ -611,7 +612,8 @@ observation records, `POST /api/runs`,
 `PUT /api/runs/{id}/questions/{qid}`,
 `PUT /api/runs/{id}/confirmations/{cid}`,
 `POST /api/runs/{id}:cancel`, `GET /api/llm/catalog`, `GET /api/mcp/servers`,
-and `POST /api/mcp/servers/{id}/authorization` responses. The budget applies
+`POST /api/mcp/servers/{id}/authorization`, and
+`GET /api/mcp/oauth/callback` responses. The budget applies
 to unkeyed requests and supported in-memory or
 durable idempotency replays after restart. The default admits four
 current default-sized 16 MiB bodies. The positive byte limit is frozen at server
@@ -620,8 +622,9 @@ boot; zero refuses startup.
 The generator list/detail, paginated run-list, JSON run-view, bounded journal
 snapshot, merged journal view, mutation snapshot, catalog, MCP server-list, and
 MCP OAuth-start responses determine the exact body size, enforce the
-per-response limit, and reserve that size before buffering. JSON routes count
-serialized bytes without retaining a body;
+per-response limit, and reserve that size before buffering. The MCP OAuth
+callback computes and reserves the exact rendered HTML byte size before body
+allocation. JSON routes count serialized bytes without retaining a body;
 journal views merged with an observation stream use a fixed-memory scan of the
 pinned file lengths.
 Small responses reserve only their actual body size, not the per-response
@@ -630,7 +633,8 @@ releases the temporary reservation immediately. The paginated run-list,
 generator detail, JSON run-view, bounded journal snapshots, and merged journal
 views keep their conditional exact-body validators; the generator list, catalog,
 MCP server list, and MCP OAuth-start route keep plain 200 JSON bodies without
-conditional ETag handling or added cache-control headers.
+conditional ETag handling or added cache-control headers. The OAuth callback
+keeps its 200 HTML response and `Cache-Control: no-store` header.
 Single-artifact responses reserve the full manifest artifact size before
 snapshot allocation or body reads, including for a range. Conditional
 single-artifact `304` responses still verify the file but retain no snapshot
@@ -646,11 +650,12 @@ body larger than the budget returns `413`; temporary aggregate exhaustion
 returns `503` before response-body buffering. Single-artifact and generator
 asset bodies are reserved before file reads.
 These limits do not change the existing per-response byte and entry limits.
-A mutation may have committed before response admission fails;
-start/fork/continue errors retain `Location`. Once a keyed mutation commits,
-its Ready record survives response-admission failure. After a temporary `503`, retrying with the
-same idempotency key replays the run snapshot once capacity is available, without
-repeating the mutation.
+A run mutation may have committed before response admission fails;
+start/fork/continue errors retain `Location`. MCP OAuth-start pending-session
+replacement occurs only after response admission succeeds. Once a keyed mutation
+commits, its Ready record survives response-admission failure. After a temporary
+`503`, retrying with the same idempotency key replays the run snapshot once
+capacity is available, without repeating the mutation.
 For `413`, raise the applicable configured byte limit if that response must be
 admitted.
 
