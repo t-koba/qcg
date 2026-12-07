@@ -29,6 +29,9 @@ pub(crate) fn auth_error(error: AuthError) -> McpError {
     // hosts without an unlocked OS keyring.
     match error {
         AuthError::CredentialStoreError(message) => McpError::Authorization(message),
+        AuthError::TokenRefreshRejected(_) => McpError::Authorization(
+            "OAuth refresh token was rejected; disconnect and reconnect this MCP server".into(),
+        ),
         _ => McpError::Authorization("authorization protocol operation failed".into()),
     }
 }
@@ -422,6 +425,29 @@ fn is_json_string(value: &serde_json::value::RawValue) -> bool {
 mod tests {
     use super::*;
     use rmcp::model::{ErrorCode, ErrorData};
+
+    #[cfg(feature = "mcp-oauth")]
+    #[test]
+    fn rejected_refresh_token_has_safe_reauthorization_guidance() {
+        let provider_detail =
+            "private-provider-detail https://auth.example.test/token?secret=canary";
+        let rejected = auth_error(rmcp::transport::auth::AuthError::TokenRefreshRejected(
+            provider_detail.into(),
+        ));
+        assert_eq!(
+            rejected.to_string(),
+            "MCP authorization failed: OAuth refresh token was rejected; disconnect and reconnect this MCP server"
+        );
+        assert!(!rejected.to_string().contains(provider_detail));
+
+        let transient = auth_error(rmcp::transport::auth::AuthError::TokenRefreshFailed(
+            provider_detail.into(),
+        ));
+        assert_eq!(
+            transient.to_string(),
+            "MCP authorization failed: authorization protocol operation failed"
+        );
+    }
 
     #[test]
     fn remote_method_errors_are_typed_without_exposing_remote_messages() {
