@@ -3661,6 +3661,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_journal_stream_preserves_long_unterminated_chunk_boundaries() {
+        use super::super::artifact_response::ArtifactResponseBudget;
+
+        let budget = ArtifactResponseBudget::new(Some(32 * 1024)).unwrap();
+        let prefix = b"{\"seq\":1,\"payload\":\"";
+        let suffix = b"\"}";
+        for record_len in [MERGED_JOURNAL_CHUNK_BYTES, MERGED_JOURNAL_CHUNK_BYTES + 1] {
+            let payload_len = record_len - prefix.len() - suffix.len();
+            let mut record = Vec::with_capacity(record_len);
+            record.extend_from_slice(prefix);
+            record.resize(record.len() + payload_len, b'x');
+            record.extend_from_slice(suffix);
+            assert_eq!(record.len(), record_len);
+
+            let mut expected = record.clone();
+            expected.push(b'\n');
+            let output_len = expected.len() as u64;
+            let reservation = budget.reserve(output_len).unwrap();
+            let response = merged_journal_response(
+                &HeaderMap::new(),
+                record,
+                Vec::new(),
+                output_len,
+                reservation,
+            )
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
+            assert_eq!(
+                response.headers()[header::CONTENT_LENGTH],
+                output_len.to_string().as_str()
+            );
+
+            let mut data = response.into_body().into_data_stream();
+            let mut chunks = Vec::new();
+            while let Some(chunk) = FuturesStreamExt::next(&mut data).await {
+                chunks.push(chunk.unwrap());
+            }
+            assert_eq!(chunks.len(), 2, "record length {record_len}");
+            assert_eq!(chunks[0].len(), MERGED_JOURNAL_CHUNK_BYTES);
+            assert_eq!(chunks[1].len(), expected.len() - MERGED_JOURNAL_CHUNK_BYTES);
+            assert_eq!(chunks[1].last(), Some(&b'\n'));
+            let served: Vec<u8> = chunks
+                .iter()
+                .flat_map(|chunk| chunk.iter().copied())
+                .collect();
+            assert_eq!(served, expected, "record length {record_len}");
+            // The exhausted stream releases the server-side reservation even
+            // while the test still owns the emitted chunks.
+            drop(budget.reserve(output_len).unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         use super::super::artifact_response::ArtifactResponseBudget;
         use std::collections::{BTreeMap, BTreeSet};
