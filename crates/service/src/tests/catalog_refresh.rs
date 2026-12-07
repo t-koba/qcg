@@ -99,7 +99,9 @@ capabilities = {{ tool_use = true }}
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            // Sleeping lets the paused clock advance and the timeout fire if
+            // the initial source error is never published.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
