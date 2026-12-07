@@ -639,10 +639,11 @@ fn owned_group_has_live_member(process_group_id: i32) -> std::io::Result<bool> {
 }
 
 /// Verifies that a `/proc` scan can see exactly the processes in our PID
-/// namespace without `hidepid` filtering. `/proc/self/stat` reports the reader
-/// in the mounted namespace, so its PGID must equal our own `getpgrp()`. A
-/// `hidepid` mount can hide a foreign-UID survivor that survived group
-/// delivery; a mismatched namespace makes numeric PGIDs from the scan unsafe.
+/// namespace without `hidepid` filtering. The `/proc/self/ns/pid` identity must
+/// match `/proc/1/ns/pid`, proving that procfs's PID 1 belongs to the reader's
+/// namespace; PGID equality is retained only as an additional consistency
+/// check. A `hidepid` mount can hide a foreign-UID survivor that survived group
+/// delivery, so an incomplete view fails closed.
 #[cfg(target_os = "linux")]
 fn validate_procfs_coverage() -> std::io::Result<()> {
     let self_stat = std::fs::read_to_string("/proc/self/stat")?;
@@ -651,8 +652,40 @@ fn validate_procfs_coverage() -> std::io::Result<()> {
             "/proc is not mounted in this PID namespace",
         ));
     }
+    let self_pid_namespace = std::fs::read_link("/proc/self/ns/pid")?;
+    let init_pid_namespace = std::fs::read_link("/proc/1/ns/pid")?;
+    validate_procfs_pid_namespace(&self_pid_namespace, &init_pid_namespace)?;
     let mounts = std::io::BufReader::new(std::fs::File::open("/proc/self/mountinfo")?);
     validate_procfs_mountinfo(mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_procfs_pid_namespace(
+    self_namespace: &std::path::Path,
+    init_namespace: &std::path::Path,
+) -> std::io::Result<()> {
+    fn identity(target: &std::path::Path) -> std::io::Result<u64> {
+        let target = target
+            .to_str()
+            .and_then(|target| target.strip_prefix("pid:["))
+            .and_then(|target| target.strip_suffix(']'))
+            .filter(|target| !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| std::io::Error::other("malformed PID namespace identity"))?;
+        let identity = target
+            .parse::<u64>()
+            .map_err(|_| std::io::Error::other("malformed PID namespace identity"))?;
+        if identity == 0 {
+            return Err(std::io::Error::other("malformed PID namespace identity"));
+        }
+        Ok(identity)
+    }
+
+    if identity(self_namespace)? != identity(init_namespace)? {
+        return Err(std::io::Error::other(
+            "/proc is not mounted in this PID namespace",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -978,6 +1011,47 @@ mod tests {
         unsafe { libc::killpg(pgid, libc::SIGKILL) };
         let _ = leader.wait();
         let _ = worker.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_pid_namespace_requires_matching_namespace_identities() {
+        validate_procfs_pid_namespace(
+            std::path::Path::new("pid:[4026531836]"),
+            std::path::Path::new("pid:[4026531836]"),
+        )
+        .expect("matching PID namespace identities should pass");
+        let error = validate_procfs_pid_namespace(
+            std::path::Path::new("pid:[4026531836]"),
+            std::path::Path::new("pid:[4026531837]"),
+        )
+        .expect_err("different PID namespace identities must fail closed");
+        assert_eq!(
+            error.to_string(),
+            "/proc is not mounted in this PID namespace"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_pid_namespace_rejects_malformed_namespace_identities() {
+        for malformed in [
+            "pid:[]",
+            "pid:[0]",
+            "pid:[x]",
+            "pid:[18446744073709551616]",
+            "mnt:[4026531836]",
+            "pid:[4026531836]tail",
+        ] {
+            assert!(
+                validate_procfs_pid_namespace(
+                    std::path::Path::new(malformed),
+                    std::path::Path::new("pid:[4026531836]"),
+                )
+                .is_err(),
+                "malformed namespace identity must fail closed: {malformed}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
