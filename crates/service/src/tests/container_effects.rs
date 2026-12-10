@@ -329,8 +329,11 @@ async fn refusal_is_durable_and_observable_and_stops_retry() {
         let failed = wait_for_snapshot(&service, &id, RunStatus::Failed).await;
         assert_eq!(failed.state, RunStatus::Failed);
         let detail = refusal(&dir);
-        assert!(detail.contains(MARKER), "{detail}");
-        assert!(detail.contains(&effect), "{detail}");
+        assert!(detail.contains(GENERIC_REFUSAL), "{detail}");
+        assert!(
+            !detail.contains(&effect),
+            "effect name leaked in durable refusal: {detail}"
+        );
         assert!(fold_run_state(&dir).unwrap().effects.contains_key(&effect));
         assert!(daemon.instances().contains(&effect));
         assert_no_effect_closure(&dir);

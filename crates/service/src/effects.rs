@@ -384,7 +384,7 @@ mod tests {
             .unwrap();
     }
 
-    fn assert_no_effect_closure(dir: &Utf8Path) {
+    fn assert_no_effect_closure(dir: &Utf8Path, expected_effect: &str) {
         let journal = run_meta_dir(dir).join("journal.jsonl");
         let events = crate::summaries::read_journal_events(dir).unwrap();
         assert!(
@@ -395,7 +395,7 @@ mod tests {
             crate::summaries::fold_run_state(dir)
                 .unwrap()
                 .effects
-                .contains_key("fixture-effect"),
+                .contains_key(expected_effect),
             "the unreadable intent must stay journaled"
         );
     }
@@ -427,7 +427,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_no_effect_closure(dir);
+        assert_no_effect_closure(dir, EFFECT_ID_SENTINEL);
     }
 
     #[tokio::test]
@@ -616,7 +616,7 @@ mod tests {
         peer.merge_effect_candidates(rescanned);
         peer.reconcile_startup_effects().await;
         assert!(pending(&peer).is_empty());
-        assert_no_effect_closure(&dir);
+        assert_no_effect_closure(&dir, EFFECT_ID_SENTINEL);
     }
 
     #[tokio::test]
@@ -648,7 +648,7 @@ mod tests {
         let serialized_terminal = serde_json::to_string(terminal).unwrap();
         assert!(!serialized_terminal.contains(EFFECT_ID_SENTINEL));
         assert!(!serialized_terminal.contains(BACKEND_KEY_SENTINEL));
-        assert_no_effect_closure(&dir);
+        assert_no_effect_closure(&dir, "fixture-effect");
         assert!(pending(&service).is_empty());
         let settled = crate::summaries::read_journal_events(&dir).unwrap();
         assert!(
@@ -788,7 +788,7 @@ mod tests {
         );
         service.reconcile_startup_effects().await;
         assert!(pending(&service).is_empty());
-        assert_no_effect_closure(&dir);
+        assert_no_effect_closure(&dir, EFFECT_ID_SENTINEL);
         // A fresh hint that encounters malformed evidence is no longer allowed
         // to clear merely because that uncertain evidence later disappears.
         std::fs::write(&journal, b"not json\n").unwrap();
@@ -813,7 +813,7 @@ mod tests {
         );
         service.reconcile_startup_effects().await;
         assert!(pending(&service).is_empty());
-        assert_no_effect_closure(&dir);
+        assert_no_effect_closure(&dir, EFFECT_ID_SENTINEL);
         service.merge_effect_candidates([(dir.clone(), EffectProvenance::ScanHint)]);
         std::fs::remove_dir_all(&dir).unwrap();
         service.reconcile_startup_effects().await;
