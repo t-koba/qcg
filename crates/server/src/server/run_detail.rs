@@ -1123,9 +1123,12 @@ async fn count_journal_response_bytes(
 }
 
 /// Reads only nonblank lines from a pinned NDJSON file. Whitespace-only
-/// lines are ignored by the merged view, so do not allocate them; when a
-/// nonblank line has a whitespace prefix, reread that prefix only after its
-/// first content byte proves the line belongs in the output.
+/// lines are ignored by the merged view and never retained; once a line's
+/// first content byte proves it belongs in the output, its withheld
+/// whitespace prefix (reread from the pinned file in bounded pieces when
+/// non-empty) and every subsequent byte are appended directly into the
+/// preallocated, expected-output-bounded buffer, keeping the file cursor at
+/// the current chunk end after prefix rereads.
 async fn read_nonblank_pinned_journal(
     file: &mut tokio::fs::File,
     len: u64,
@@ -1139,13 +1142,13 @@ async fn read_nonblank_pinned_journal(
         .await
         .map_err(ApiHttpError::internal)?;
     let mut output = Vec::with_capacity(expected_output_len);
-    let mut line = Vec::new();
     let mut remaining = len;
     let mut offset = 0_u64;
     let mut line_start = 0_u64;
     let mut line_len = 0_u64;
     let mut line_has_content = false;
     let mut chunk = [0; 8192];
+    let mut prefix_buf = [0; 8192];
 
     while remaining != 0 {
         let chunk_len = remaining.min(chunk.len() as u64) as usize;
@@ -1168,49 +1171,96 @@ async fn read_nonblank_pinned_journal(
                 .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
             if *byte == b'\n' {
                 if line_has_content {
-                    line.push(*byte);
                     let next_len = output
                         .len()
-                        .checked_add(line.len())
+                        .checked_add(1)
                         .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
                     if next_len > expected_output_len {
                         return Err(ApiHttpError::internal("journal changed while filtering"));
                     }
-                    output.extend_from_slice(&line);
-                    line.clear();
+                    output.push(*byte);
                 }
                 line_start = absolute + 1;
                 line_len = 0;
                 line_has_content = false;
             } else if byte.is_ascii_whitespace() {
                 if line_has_content {
-                    line.push(*byte);
+                    let next_len = output
+                        .len()
+                        .checked_add(1)
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    if next_len > expected_output_len {
+                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                    }
+                    output.push(*byte);
                 }
             } else {
                 if line_len > expected_output_len as u64 {
                     return Err(ApiHttpError::internal("journal changed while filtering"));
                 }
                 if !line_has_content {
-                    if line_len == 1 {
-                        line.push(*byte);
-                    } else {
-                        let prefix_len = usize::try_from(line_len).map_err(|_| {
-                            ApiHttpError::internal("journal exceeds addressable memory")
-                        })?;
-                        line.resize(prefix_len, 0);
+                    // The first content byte proves the withheld line is
+                    // nonblank: flush its whitespace prefix and this byte
+                    // directly into the bounded output without a per-record
+                    // buffer.
+                    let total = (output.len() as u64)
+                        .checked_add(line_len)
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    if total > expected_output_len as u64 {
+                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                    }
+                    let mut prefix_remaining = line_len
+                        .checked_sub(1)
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    if prefix_remaining != 0 {
                         file.seek(std::io::SeekFrom::Start(line_start))
                             .await
                             .map_err(ApiHttpError::internal)?;
-                        file.read_exact(&mut line)
-                            .await
-                            .map_err(ApiHttpError::internal)?;
+                        while prefix_remaining != 0 {
+                            let want = prefix_remaining.min(prefix_buf.len() as u64) as usize;
+                            let got = file
+                                .read(&mut prefix_buf[..want])
+                                .await
+                                .map_err(ApiHttpError::internal)?;
+                            if got == 0 {
+                                return Err(ApiHttpError::internal(
+                                    "journal changed while filtering",
+                                ));
+                            }
+                            prefix_remaining -= got as u64;
+                            let next_len = output.len().checked_add(got).ok_or_else(|| {
+                                ApiHttpError::internal("journal response size overflow")
+                            })?;
+                            if next_len > expected_output_len {
+                                return Err(ApiHttpError::internal(
+                                    "journal changed while filtering",
+                                ));
+                            }
+                            output.extend_from_slice(&prefix_buf[..got]);
+                        }
                         file.seek(std::io::SeekFrom::Start(chunk_end))
                             .await
                             .map_err(ApiHttpError::internal)?;
                     }
+                    {
+                        let next_len = output.len().checked_add(1).ok_or_else(|| {
+                            ApiHttpError::internal("journal response size overflow")
+                        })?;
+                        if next_len > expected_output_len {
+                            return Err(ApiHttpError::internal("journal changed while filtering"));
+                        }
+                        output.push(*byte);
+                    }
                     line_has_content = true;
                 } else {
-                    line.push(*byte);
+                    let next_len = output
+                        .len()
+                        .checked_add(1)
+                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    if next_len > expected_output_len {
+                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                    }
+                    output.push(*byte);
                 }
             }
         }
@@ -1218,18 +1268,13 @@ async fn read_nonblank_pinned_journal(
     }
 
     if line_has_content {
-        let final_len = line
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
         let next_len = output
             .len()
-            .checked_add(final_len)
+            .checked_add(1)
             .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
         if next_len > expected_output_len {
             return Err(ApiHttpError::internal("journal changed while filtering"));
         }
-        output.extend_from_slice(&line);
         output.push(b'\n');
     }
     if output.len() != expected_output_len {
@@ -3393,6 +3438,52 @@ mod tests {
             filtered.capacity() < source.len() / 2,
             "the retained buffer must scale with output bytes, not ignored source whitespace"
         );
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[tokio::test]
+    async fn merged_journal_filter_preserves_long_prefixed_records_across_chunks() {
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("journal-long-prefix-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&runs).unwrap();
+        let path = runs.join("journal.jsonl");
+        // Whitespace prefixes around the 8192-byte filter chunk exercise the
+        // direct-to-output prefix reread: the prefix itself spans chunks and
+        // the first content byte lands on either side of a chunk boundary.
+        let mut source = Vec::new();
+        let mut expected = Vec::new();
+        for (index, prefix_len) in [0_usize, 1, 8191, 8192, 9000].iter().enumerate() {
+            let seq = index as u64 + 1;
+            let mut record = vec![b' '; *prefix_len];
+            record.extend_from_slice(format!("{{\"seq\":{seq}}}\n").as_bytes());
+            source.extend_from_slice(&record);
+            expected.extend_from_slice(&record);
+            if index != 4 {
+                source.extend_from_slice(b"   \n");
+            }
+        }
+        let mut long_content = b"{\"seq\":100,\"payload\":\"".to_vec();
+        long_content.resize(long_content.len() + 9000, b'x');
+        long_content.extend_from_slice(b"\"}\n");
+        source.extend_from_slice(&long_content);
+        expected.extend_from_slice(&long_content);
+        let mut trailing = vec![b' '; 8500];
+        trailing.extend_from_slice(b"{\"seq\":101}");
+        source.extend_from_slice(&trailing);
+        expected.extend_from_slice(&trailing);
+        expected.push(b'\n');
+        std::fs::write(&path, &source).unwrap();
+
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let output_len = count_journal_response_bytes(&mut file, source.len() as u64)
+            .await
+            .unwrap();
+        assert_eq!(output_len, expected.len() as u64);
+        let filtered = read_nonblank_pinned_journal(&mut file, source.len() as u64, output_len)
+            .await
+            .unwrap();
+        assert_eq!(filtered, expected);
         let _ = std::fs::remove_dir_all(&runs);
     }
 
