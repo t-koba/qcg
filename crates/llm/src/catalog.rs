@@ -516,9 +516,11 @@ impl CatalogService {
         // Persist before publishing so a crash cannot publish data the
         // cache does not hold; a write failure is reported and keeps
         // the previous snapshot instead of advertising fresh data.
-        if first_error.is_none() && write_cache(&self.config, &merged).is_err() {
-            first_error = Some("catalog cache could not be updated".to_string());
-            statuses.push(cache_status());
+        if first_error.is_none() {
+            if let Err(error) = write_cache(&self.config, &merged) {
+                first_error = Some(error.to_owned());
+                statuses.push(cache_status());
+            }
         }
         {
             let mut snapshot = self
@@ -1141,44 +1143,40 @@ fn cache_path_identity(path: &Path) -> std::io::Result<PathBuf> {
 fn ensure_cache_path_does_not_replace_source(
     config: &CatalogConfig,
     cache: &Path,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     let cache_identity = cache_path_identity(cache)
-        .map_err(|_| "catalog cache path could not be checked for source conflicts".to_owned())?;
+        .map_err(|_| "catalog cache path could not be checked for source conflicts")?;
     for source in &config.source {
         let Some(file) = source.file.as_deref() else {
             continue;
         };
         let source_path = PathBuf::from(expand_home(file));
-        let source_identity = cache_path_identity(&source_path).map_err(|_| {
-            "catalog source path could not be checked for cache conflicts".to_owned()
-        })?;
+        let source_identity = cache_path_identity(&source_path)
+            .map_err(|_| "catalog source path could not be checked for cache conflicts")?;
         if cache_identity == source_identity {
-            return Err("catalog cache path must not replace a configured file source".into());
+            return Err("catalog cache path must not replace a configured file source");
         }
     }
     Ok(())
 }
 
-fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), String> {
+fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), &'static str> {
     let Some(path) = cache_path(config) else {
         return Ok(());
     };
     let Some(parent) = path.parent() else {
-        return Err("catalog cache path has no parent directory".into());
+        return Err("catalog cache path has no parent directory");
     };
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("catalog cache directory could not be created: {error}"))?;
+    std::fs::create_dir_all(parent).map_err(|_| "catalog cache directory could not be created")?;
     ensure_cache_path_does_not_replace_source(config, &path)?;
     let mut cached = catalog.clone();
     if cached.fingerprint.is_none() {
         cached.fingerprint = Some(config_fingerprint(config));
     }
-    let bytes = serde_json::to_vec_pretty(&cached)
-        .map_err(|error| format!("catalog cache is not serializable: {error}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(&cached).map_err(|_| "catalog cache is not serializable")?;
     if bytes.len() > MODELS_DEV_BODY_LIMIT_BYTES {
-        return Err(format!(
-            "catalog cache exceeds {MODELS_DEV_BODY_LIMIT_BYTES} bytes"
-        ));
+        return Err("catalog cache exceeds the configured size limit");
     }
     // Unique temp name (F09-03): concurrent refreshes must not share one
     // fixed `.tmp` path and clobber each other's publish. The temp is
@@ -1216,9 +1214,7 @@ fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), 
                 attempt += 1;
                 continue;
             }
-            Err(error) => {
-                return Err(format!("catalog cache could not be written: {error}"));
-            }
+            Err(_) => return Err("catalog cache could not be written"),
         };
         let mut guard = OwnedTemp {
             path: tmp.clone(),
@@ -1227,16 +1223,16 @@ fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), 
         {
             use std::io::Write as _;
             let mut file = file;
-            if let Err(error) = file.write_all(&bytes) {
-                return Err(format!("catalog cache could not be written: {error}"));
+            if file.write_all(&bytes).is_err() {
+                return Err("catalog cache could not be written");
             }
             #[cfg(unix)]
             {
                 let _ = file.sync_all();
             }
         }
-        if let Err(error) = std::fs::rename(&tmp, &path) {
-            return Err(format!("catalog cache could not be published: {error}"));
+        if std::fs::rename(&tmp, &path).is_err() {
+            return Err("catalog cache could not be published");
         }
         guard.published = true;
         #[cfg(unix)]
