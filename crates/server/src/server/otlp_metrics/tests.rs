@@ -670,7 +670,9 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
     else {
         panic!("a non-plain audit journal must fail the metrics read");
     };
-    assert!(raw_error.to_string().contains(audit.as_str()));
+    let raw_error = raw_error.to_string().replace('\\', "/");
+    let audit_path = audit.as_str().replace('\\', "/");
+    assert!(raw_error.contains(audit_path.as_str()));
 
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = std::sync::Arc::clone(&output);
