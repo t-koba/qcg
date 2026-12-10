@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 /// Liveness detector only: no semantic timing assertion depends on it.
 const TEST_LIVENESS_GUARD: Duration = Duration::from_secs(60);
 const UNRESOLVED_EFFECT: &str = "qcg has not proved that the effect stopped";
+const RUN_REENTRY_REFUSAL: &str = "run ownership re-entry refused; journal retained";
 // Fixed, redacted HTTP refusal categories. Continue's detail is redacted in
 // the response; delete's Started-gate detail is carried verbatim, so the
 // assertion below names the real unresolved-operation gate, not an
@@ -228,12 +229,10 @@ fn client_and_base() -> (reqwest::Client, String, u16) {
     )
 }
 
-/// The diagnostic alone can persist after a refusal path finished or
-/// discarded the launch evidence. Check the operation id against the
-/// authoritative `operation_started`/`operation_finished` journal events too.
-/// `expected` is the operation id captured from the live journal before the
-/// crash: the recovery diagnostic must name that same original operation, so
-/// a rewrite to a different Started operation cannot silently pass.
+/// The refusal is public, so its error must stay static. Independently check
+/// the operation id against the authoritative `operation_started` and
+/// `operation_finished` journal events to prove recovery retained the original
+/// launch evidence without exposing that identity in the refusal.
 fn assert_unresolved_effect(journal: &str, expected: &str) {
     let events: Vec<Value> = journal
         .lines()
@@ -241,37 +240,21 @@ fn assert_unresolved_effect(journal: &str, expected: &str) {
         .collect();
     let refusal = events
         .iter()
-        .find(|event| {
-            event["t"] == "run_error"
-                && event["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains(UNRESOLVED_EFFECT))
-        })
-        .unwrap_or_else(|| panic!("run_error must name the unresolved effect: {journal}"));
-    let detail = refusal["error"].as_str().unwrap();
-    // The single operator-facing diagnostic assertion.
-    assert!(detail.contains("remains Started"), "{refusal}");
-    let operation_id = detail
-        .split_once("unresolved external operation `")
-        .and_then(|(_, rest)| rest.split_once("` remains Started"))
-        .map(|(id, _)| id)
-        .unwrap_or_else(|| panic!("unresolved diagnostic must name its operation: {refusal}"));
-    assert_eq!(
-        operation_id, expected,
-        "refusal must name the original pre-kill operation `{expected}`, not `{operation_id}`: {refusal}"
-    );
+        .find(|event| event["t"] == "run_error" && event["error"] == RUN_REENTRY_REFUSAL)
+        .unwrap_or_else(|| panic!("run_error must use the static re-entry refusal: {journal}"));
+    assert_eq!(refusal["error"], RUN_REENTRY_REFUSAL);
     let has_record = |kind: &str| {
         events
             .iter()
-            .any(|event| event["t"] == kind && event["operation_id"].as_str() == Some(operation_id))
+            .any(|event| event["t"] == kind && event["operation_id"].as_str() == Some(expected))
     };
     assert!(
         has_record("operation_started"),
-        "operation `{operation_id}` must still have a Started journal record: {journal}"
+        "operation `{expected}` must still have a Started journal record: {journal}"
     );
     assert!(
         !has_record("operation_finished"),
-        "operation `{operation_id}` must have no Finished journal record: {journal}"
+        "operation `{expected}` must have no Finished journal record: {journal}"
     );
 }
 
