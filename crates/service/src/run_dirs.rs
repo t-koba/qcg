@@ -2952,7 +2952,7 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
         let sync = control_fd.sync_all();
         #[cfg(not(unix))]
         let sync = sync_dir_entry(&dir);
-        if let Err(error) = sync {
+        if sync.is_err() {
             tracing::warn!(
                 diagnostic_code = "cancel_control_consume_sync_failed",
                 "consumed cancel control but directory sync failed"

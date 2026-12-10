@@ -310,11 +310,13 @@ fn rehydrate_run(
     if !state.effects.is_empty() {
         effects.insert(run_dir.to_owned(), EffectProvenance::ConfirmedEffects);
     }
-    if let Err(error) = engine::JournalWriter::reconcile_mcp_url_pending(
+    if engine::JournalWriter::reconcile_mcp_url_pending(
         &run_meta_dir(run_dir).join("journal.jsonl"),
         &state,
         engine::JournalLimits::default(),
-    ) {
+    )
+    .is_err()
+    {
         tracing::warn!(
             diagnostic_code = "private_mcp_url_metadata_reconciliation_failed",
             "could not reconcile private MCP URL metadata"
