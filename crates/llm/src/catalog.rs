@@ -470,6 +470,15 @@ impl CatalogService {
     /// are also recorded per source in the catalog view. Cache persistence
     /// failures are reported (F09-03), never silently ignored.
     pub async fn refresh(&self) -> Result<(), String> {
+        self.refresh_with_sync(sync_temp_file, sync_parent_dir)
+            .await
+    }
+
+    async fn refresh_with_sync(
+        &self,
+        sync_file: fn(&std::fs::File) -> std::io::Result<()>,
+        sync_parent: fn(&Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         if self.config.source.is_empty() {
             return Ok(());
         }
@@ -517,7 +526,7 @@ impl CatalogService {
         // cache does not hold; a write failure is reported and keeps
         // the previous snapshot instead of advertising fresh data.
         if first_error.is_none()
-            && let Err(error) = write_cache(&self.config, &merged)
+            && let Err(error) = write_cache(&self.config, &merged, sync_file, sync_parent)
         {
             first_error = Some(error.to_owned());
             statuses.push(cache_status());
@@ -1160,7 +1169,45 @@ fn ensure_cache_path_does_not_replace_source(
     Ok(())
 }
 
-fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), &'static str> {
+/// Durability sync for the temp cache file before it is renamed over the
+/// cache. Unix only; other platforms have no `sync_all` step.
+fn sync_temp_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+/// Durability sync for the cache parent directory after the atomic rename.
+/// Opening or syncing the directory can fail (for example, permission or
+/// I/O errors); the caller maps any failure to a static durability error.
+fn sync_parent_dir(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
+}
+
+/// Atomic cache publish with durability syncs. `sync_file` runs before the
+/// rename and `sync_parent` runs after it; production callers pass
+/// [`sync_temp_file`] and [`sync_parent_dir`], while tests inject failures at
+/// each point deterministically.
+fn write_cache(
+    config: &CatalogConfig,
+    catalog: &ExternalCatalog,
+    sync_file: fn(&std::fs::File) -> std::io::Result<()>,
+    sync_parent: fn(&Path) -> std::io::Result<()>,
+) -> Result<(), &'static str> {
     let Some(path) = cache_path(config) else {
         return Ok(());
     };
@@ -1226,20 +1273,23 @@ fn write_cache(config: &CatalogConfig, catalog: &ExternalCatalog) -> Result<(), 
             if file.write_all(&bytes).is_err() {
                 return Err("catalog cache could not be written");
             }
-            #[cfg(unix)]
-            {
-                let _ = file.sync_all();
+            // A failed file sync must stop before the rename so the previous
+            // cache stays in place; the error is static to avoid leaking
+            // OS details into the catalog view.
+            if sync_file(&file).is_err() {
+                return Err("catalog cache could not be written");
             }
         }
         if std::fs::rename(&tmp, &path).is_err() {
             return Err("catalog cache could not be published");
         }
         guard.published = true;
-        #[cfg(unix)]
-        {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        // The rename already published the complete new cache, so a parent
+        // directory sync failure must not roll the file back and must not
+        // claim the previous file remained. Report a static durability error;
+        // `refresh` keeps its previous in-memory snapshot on any such error.
+        if sync_parent(parent).is_err() {
+            return Err("catalog cache could not be made durable");
         }
         return Ok(());
     }
@@ -3506,7 +3556,8 @@ base_url = "https://example.test/v1"
             fetched_at: Some(chrono::Utc::now().to_rfc3339()),
             ..ExternalCatalog::default()
         };
-        write_cache(&config, &catalog).expect("publish should succeed");
+        write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
+            .expect("publish should succeed");
         assert!(cache.is_file(), "the cache file must exist after publish");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .expect("parent must list")
@@ -3552,7 +3603,8 @@ base_url = "https://example.test/v1"
             fetched_at: Some(chrono::Utc::now().to_rfc3339()),
             ..ExternalCatalog::default()
         };
-        let error = write_cache(&config, &catalog).expect_err("rename must fail");
+        let error = write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
+            .expect_err("rename must fail");
         assert!(error.contains("cache"), "{error}");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .expect("parent must list")
@@ -3570,6 +3622,175 @@ base_url = "https://example.test/v1"
             "the owned temp must be removed after publish failure: {leftovers:?}"
         );
         assert!(target.is_dir(), "the cache target directory must remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn leftover_temps(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("parent must list")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".llm-catalog-"))
+                    && path.extension().is_some_and(|ext| ext == "tmp")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn file_sync_failure_stops_before_rename_with_static_write_error() {
+        // File `sync_all` failure must stop before the rename: the previous
+        // cache stays in place, the error is a static write error without
+        // OS details, and the owned temp is removed.
+        fn fail_file_sync(_: &std::fs::File) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected file sync failure"))
+        }
+        let dir = temp_catalog_dir("file-sync-fail");
+        let cache = dir.join("cache.json");
+        let config = CatalogConfig {
+            cache: Some(cache.to_string_lossy().into_owned()),
+            refresh_seconds: 60,
+            source: Vec::new(),
+        };
+        let mut old_providers = BTreeMap::new();
+        old_providers.insert(
+            "old-model".to_string(),
+            ModelSpec {
+                id: "old-model".to_string(),
+                ..ModelSpec::default()
+            },
+        );
+        let old = ExternalCatalog {
+            fetched_at: Some("2026-01-01T00:00:00Z".to_string()),
+            fingerprint: None,
+            providers: BTreeMap::from([("openai".to_string(), old_providers)]),
+            ..ExternalCatalog::default()
+        };
+        write_cache(&config, &old, sync_temp_file, sync_parent_dir)
+            .expect("old cache must publish");
+        let before = std::fs::read(&cache).expect("old cache must read");
+        let mut new_providers = BTreeMap::new();
+        new_providers.insert(
+            "new-model".to_string(),
+            ModelSpec {
+                id: "new-model".to_string(),
+                ..ModelSpec::default()
+            },
+        );
+        let new = ExternalCatalog {
+            fetched_at: Some("2026-02-01T00:00:00Z".to_string()),
+            fingerprint: None,
+            providers: BTreeMap::from([("openai".to_string(), new_providers)]),
+            ..ExternalCatalog::default()
+        };
+        let error = write_cache(&config, &new, fail_file_sync, sync_parent_dir)
+            .expect_err("file sync failure must fail");
+        assert_eq!(error, "catalog cache could not be written");
+        assert!(
+            !error.contains("injected"),
+            "dynamic sync details must not leak: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&cache).expect("cache must remain"),
+            before,
+            "the previous cache must stay in place when file sync fails"
+        );
+        let (loaded, load_error) = load_cached_external(&config);
+        assert!(load_error.is_none(), "old cache must still reload");
+        assert!(
+            loaded.providers["openai"].contains_key("old-model"),
+            "old data must be preserved"
+        );
+        assert!(
+            !loaded.providers["openai"].contains_key("new-model"),
+            "new data must not be published"
+        );
+        assert!(
+            leftover_temps(&dir).is_empty(),
+            "the owned temp must be removed after file sync failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dir_sync_failure_reports_durability_error_and_retains_snapshot() {
+        // After the atomic rename the complete new cache is on disk, so a
+        // parent-directory open/sync failure must not roll it back and must
+        // not claim the previous file remained. The error is a static
+        // durability error and `refresh` keeps its previous in-memory
+        // snapshot instead of advertising data it could not make durable.
+        fn fail_parent_sync(_: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected parent sync failure"))
+        }
+        let dir = temp_catalog_dir("dir-sync-fail");
+        let source = dir.join("api.json");
+        write_models_dev(&source, "gpt-old");
+        let cache = dir.join("cache.json");
+        let config = file_source_config(&cache, &source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+        service
+            .refresh()
+            .await
+            .expect("initial refresh should succeed");
+        assert!(
+            service
+                .read_snapshot()
+                .external
+                .providers
+                .get("openai")
+                .is_some_and(|models| models.contains_key("gpt-old")),
+            "old snapshot must publish"
+        );
+        write_models_dev(&source, "gpt-new");
+        let error = service
+            .refresh_with_sync(sync_temp_file, fail_parent_sync)
+            .await
+            .expect_err("parent sync failure must fail refresh");
+        assert_eq!(error, "catalog cache could not be made durable");
+        assert!(
+            !error.contains("injected"),
+            "dynamic sync details must not leak: {error}"
+        );
+        {
+            let snapshot = service.read_snapshot();
+            assert!(
+                snapshot
+                    .external
+                    .providers
+                    .get("openai")
+                    .is_some_and(|models| models.contains_key("gpt-old")),
+                "refresh must retain its previous snapshot on durability failure"
+            );
+            assert!(
+                !snapshot
+                    .external
+                    .providers
+                    .get("openai")
+                    .is_some_and(|models| models.contains_key("gpt-new")),
+                "un-durable data must not publish in memory"
+            );
+            assert!(
+                snapshot
+                    .sources
+                    .iter()
+                    .any(|status| status.kind == "cache" && status.error.is_some()),
+                "the durability failure must stay visible per source"
+            );
+        }
+        // The rename already published the complete new cache; it is kept on
+        // disk (not rolled back) even though the in-memory snapshot stayed old.
+        let bytes = std::fs::read(&cache).expect("new cache must remain on disk");
+        let stored: ExternalCatalog =
+            serde_json::from_slice(&bytes).expect("new cache must be complete JSON");
+        assert!(
+            stored.providers["openai"].contains_key("gpt-new"),
+            "the complete new cache must remain after parent sync failure"
+        );
+        assert!(
+            leftover_temps(&dir).is_empty(),
+            "no temp must remain after parent sync failure"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
