@@ -44,7 +44,9 @@ test("v4 profile budgets only Linux exact-cache-hit rustc-1.100.0 invocations", 
   assert.equal(budgetFor("MCP no-default"), "19");
   assert.equal(budgetFor("MCP no-default build"), "");
   assert.equal(budgetFor("server no-default"), "17");
+  assert.equal(budgetFor("MCP live server build"), "");
   assert.equal(budgetFor("MCP live server"), "32");
+  assert.equal(budgetFor("MCP no-default live server build"), "");
   assert.equal(budgetFor("MCP no-default live server"), "30");
   assert.equal(budgetFor("server no-default build"), "");
   assert.equal(budgetFor("unknown invocation"), "");
@@ -140,6 +142,15 @@ test("every timing ceiling follows its recorded exact-hit evidence", () => {
         'qcg_test_time "server no-default" env CARGO_BUILD_WARNINGS=deny cargo test -p server --no-default-features --locked\n',
     ),
     "warn-denying build must precede the unchanged feature-off test command",
+  );
+  assert.ok(
+    policy.includes(
+      '  qcg_test_time "MCP live server build" cargo test -p mcp --features mcp-test-server --locked --no-run\n' +
+        '  qcg_test_time "MCP live server" cargo test -p mcp --features mcp-test-server --locked\n' +
+        '  qcg_test_time "MCP no-default live server build" cargo test -p mcp --no-default-features --features mcp-test-server --locked --no-run\n' +
+        '  qcg_test_time "MCP no-default live server" cargo test -p mcp --no-default-features --features mcp-test-server --locked\n',
+    ),
+    "both live-server feature builds must precede their timed post-build test commands",
   );
 
   for (const [, label, mean, sd, max, ceiling] of lines) {
@@ -300,6 +311,10 @@ qcg_test_time "MCP no-default build" true
 qcg_test_time "MCP no-default" true
 qcg_test_time "server no-default build" true
 qcg_test_time "server no-default" true
+qcg_test_time "MCP live server build" true
+qcg_test_time "MCP live server" true
+qcg_test_time "MCP no-default live server build" true
+qcg_test_time "MCP no-default live server" true
 fake_over_budget() { SECONDS=$((start + 176)); }
 qcg_test_time "default workspace" fake_over_budget
 echo "rc=$?"`,
@@ -332,8 +347,13 @@ echo "rc=$?"`,
     assert.match(text, /server no-default measures the post-build Cargo test invocation/);
     assert.match(text, /server no-default build is a separate visible, unbudgeted diagnostic/);
     assert.match(text, /MCP no-default also measures the post-build Cargo test invocation/);
+    assert.match(text, /Both MCP live-server variants likewise separate their unbudgeted build rows from post-build timed test invocations/);
     assert.match(text, /\| server no-default build \| passed \| \d+ \| none \| none \|/);
     assert.match(text, /\| server no-default \| passed \| \d+ \| 17 \| within \|/);
+    assert.match(text, /\| MCP live server build \| passed \| \d+ \| none \| none \|/);
+    assert.match(text, /\| MCP live server \| passed \| \d+ \| 32 \| within \|/);
+    assert.match(text, /\| MCP no-default live server build \| passed \| \d+ \| none \| none \|/);
+    assert.match(text, /\| MCP no-default live server \| passed \| \d+ \| 30 \| within \|/);
     assert.match(text, /\*\*qcg-test-time-budget exceeded\*\*/);
     const artifactText = readFileSync(artifact, "utf8");
     assert.match(artifactText, /timing_budget_policy=v4/);
