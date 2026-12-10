@@ -872,7 +872,9 @@ impl LocalService {
         let recheck_registry = registry;
         let recheck_fingerprint = fingerprint;
         let recheck_limits = limits;
-        self.fork_run_prepared(
+        // Keep the prepared fork's large async state machine off the small
+        // default Tokio/test stack when composing the continuation handler.
+        Box::pin(self.fork_run_prepared(
             source_id,
             ForkRun {
                 at_seq,
@@ -894,7 +896,7 @@ impl LocalService {
                 }
                 Ok(())
             },
-        )
+        ))
         .await
         .map_err(|_| ContinuationRefusal::Admission)
     }
