@@ -516,11 +516,11 @@ impl CatalogService {
         // Persist before publishing so a crash cannot publish data the
         // cache does not hold; a write failure is reported and keeps
         // the previous snapshot instead of advertising fresh data.
-        if first_error.is_none() {
-            if let Err(error) = write_cache(&self.config, &merged) {
-                first_error = Some(error.to_owned());
-                statuses.push(cache_status());
-            }
+        if first_error.is_none()
+            && let Err(error) = write_cache(&self.config, &merged)
+        {
+            first_error = Some(error.to_owned());
+            statuses.push(cache_status());
         }
         {
             let mut snapshot = self
