@@ -1317,6 +1317,147 @@ struct MergedJournalRecord {
     terminated: bool,
 }
 
+/// Low-allocation top-level `seq` extractor: validates the full line as JSON
+/// (including trailing input via `from_slice`'s end check) while retaining
+/// only the last top-level `seq` number. Both keys and values are borrowed as
+/// `&RawValue`, so large string/array/object payloads — including escaped
+/// strings in unrelated keys and in `seq` itself — are validated without
+/// materializing their unescaped contents; only the small raw `seq` slice is
+/// parsed via `serde_json::Number::as_u64`. Only a top-level object whose
+/// final `seq` is a `u64` succeeds; anything else (missing, non-`u64`,
+/// malformed, or non-object) fails closed. Neither keys nor values are
+/// retained in owned body-sized form.
+struct JournalSeq {
+    seq: Option<u64>,
+}
+
+/// Decodes one hex digit without allocating.
+fn journal_hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Reads one validated four-digit Unicode escape from `bytes`.
+fn journal_unicode_unit(bytes: &[u8], start: usize) -> Option<u16> {
+    let digits = bytes.get(start..start.checked_add(4)?)?;
+    let mut value = 0_u16;
+    for digit in digits {
+        value = (value << 4) | u16::from(journal_hex_val(*digit)?);
+    }
+    Some(value)
+}
+
+/// `RawValue` validates JSON syntax without decoding escaped strings. Preserve
+/// `Value`'s stricter Unicode behavior by checking surrogate pairs in-place,
+/// only when a raw value contains a Unicode escape; no string is materialized.
+fn raw_strings_have_valid_surrogate_pairs(raw: &str) -> bool {
+    if !raw.contains("\\u") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index] != b'"' {
+            if bytes[index] != b'\\' {
+                index += 1;
+                continue;
+            }
+            let Some(&escape) = bytes.get(index + 1) else {
+                return false;
+            };
+            if escape != b'u' {
+                index += 2;
+                continue;
+            }
+            let Some(first) = journal_unicode_unit(bytes, index + 2) else {
+                return false;
+            };
+            if (0xdc00..0xe000).contains(&first) {
+                return false;
+            }
+            if (0xd800..0xdc00).contains(&first) {
+                let Some(low_start) = index.checked_add(8) else {
+                    return false;
+                };
+                if bytes.get(index + 6..index + 8) != Some(b"\\u") {
+                    return false;
+                }
+                let Some(second) = journal_unicode_unit(bytes, low_start) else {
+                    return false;
+                };
+                if !(0xdc00..0xe000).contains(&second) {
+                    return false;
+                }
+                index += 12;
+            } else {
+                index += 6;
+            }
+        }
+        if index >= bytes.len() {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Matches a borrowed raw JSON spelling of `seq` without allocating for
+/// ordinary or long keys. Escaped spellings are decoded only when the raw
+/// string can fit the JSON maximum for three `\uXXXX` characters (20 bytes
+/// including quotes), so even a hostile key cannot create body-sized scratch.
+fn raw_key_is_seq(raw: &str) -> bool {
+    const MAX_SEQ_KEY_BYTES: usize = 2 + 3 * 6;
+    raw == "\"seq\""
+        || (raw.len() <= MAX_SEQ_KEY_BYTES
+            && raw.as_bytes().contains(&b'\\')
+            && serde_json::from_str::<String>(raw).is_ok_and(|key| key == "seq"))
+}
+
+struct JournalSeqVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JournalSeqVisitor {
+    type Value = JournalSeq;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object with a u64 seq field")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seq = None;
+        while let Some(key) = map.next_key::<&serde_json::value::RawValue>()? {
+            if !raw_strings_have_valid_surrogate_pairs(key.get()) {
+                return Err(serde::de::Error::custom("invalid journal key Unicode"));
+            }
+            let is_seq = raw_key_is_seq(key.get());
+            let raw: &serde_json::value::RawValue = map.next_value()?;
+            if !raw_strings_have_valid_surrogate_pairs(raw.get()) {
+                return Err(serde::de::Error::custom("invalid journal value Unicode"));
+            }
+            if is_seq {
+                seq = serde_json::from_str::<serde_json::Number>(raw.get())
+                    .ok()
+                    .and_then(|number| number.as_u64());
+            }
+        }
+        Ok(JournalSeq { seq })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JournalSeq {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(JournalSeqVisitor)
+    }
+}
+
 /// Decodes the `seq` order of one filtered source buffer. A line that does
 /// not parse or carries no seq fails the request instead of being dropped
 /// silently: the journal view must never hide corruption.
@@ -1330,9 +1471,9 @@ fn decode_journal_records(
         let len = line.len();
         let terminated = line.ends_with(b"\n");
         if !line.iter().all(u8::is_ascii_whitespace) {
-            let seq = serde_json::from_slice::<serde_json::Value>(line)
+            let seq = serde_json::from_slice::<JournalSeq>(line)
                 .ok()
-                .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64))
+                .and_then(|record| record.seq)
                 .ok_or_else(|| ApiHttpError::internal("journal line carries no seq"))?;
             decoded.push(MergedJournalRecord {
                 seq,
@@ -3797,6 +3938,225 @@ mod tests {
             // The exhausted stream releases the server-side reservation even
             // while the test still owns the emitted chunks.
             drop(budget.reserve(output_len).unwrap());
+        }
+    }
+
+    #[test]
+    fn journal_seq_skips_large_plain_payloads() {
+        let mut line = b"{\"seq\":7,\"payload\":\"".to_vec();
+        line.resize(line.len() + 512 * 1024, b'x');
+        line.extend_from_slice(b"\",\"arr\":[");
+        for index in 0..5_000_u32 {
+            if index > 0 {
+                line.push(b',');
+            }
+            line.extend_from_slice(index.to_string().as_bytes());
+        }
+        line.extend_from_slice(b"],\"obj\":{\"nested\":\"");
+        line.resize(line.len() + 256 * 1024, b'y');
+        line.extend_from_slice(b"\"}}\n");
+        let records = decode_journal_records(&line, 0).expect("large plain payloads must decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 7);
+        assert!(records[0].terminated);
+    }
+
+    #[test]
+    fn journal_seq_skips_large_escaped_payload() {
+        let mut line = b"{\"seq\":8,\"payload\":\"".to_vec();
+        for _ in 0..100_000 {
+            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+        }
+        line.extend_from_slice(b"\"}\n");
+        let records = decode_journal_records(&line, 0).expect("large escaped payload must decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 8);
+        // An escaped non-`seq` key validates without affecting the result.
+        let escaped_key = b"{\"seq\":9,\"a\\\"b\":\"x\"}\n".as_slice();
+        let records = decode_journal_records(escaped_key, 0).expect("escaped keys must decode");
+        assert_eq!(records[0].seq, 9);
+    }
+
+    #[test]
+    fn journal_seq_decodes_escaped_seq_key() {
+        for (line, expected) in [
+            (b"{\"\\u0073eq\":11}\n".as_slice(), 11),
+            (b"{\"s\\u0065q\":12}\n".as_slice(), 12),
+            (b"{\"se\\u0071\":13}\n".as_slice(), 13),
+            (b"{\"\\u0073\\u0065\\u0071\":14}\n".as_slice(), 14),
+        ] {
+            let records = decode_journal_records(line, 0).expect("escaped seq key must decode");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].seq,
+                expected,
+                "escaped seq key must decode: {}",
+                String::from_utf8_lossy(line)
+            );
+            assert!(records[0].terminated);
+        }
+        // Escaped duplicates obey last-wins, including mixed plain/escaped spellings.
+        let records = decode_journal_records(b"{\"seq\":1,\"\\u0073eq\":2}\n", 0)
+            .expect("plain-then-escaped duplicate");
+        assert_eq!(records[0].seq, 2);
+        let records = decode_journal_records(b"{\"\\u0073eq\":1,\"seq\":2}\n", 0)
+            .expect("escaped-then-plain duplicate");
+        assert_eq!(records[0].seq, 2);
+        let records = decode_journal_records(b"{\"\\u0073eq\":1,\"\\u0073eq\":3}\n", 0)
+            .expect("escaped duplicate");
+        assert_eq!(records[0].seq, 3);
+        // Uppercase `S` is not `seq`, so the line carries no usable seq.
+        assert!(
+            decode_journal_records(b"{\"\\u0053eq\":1}\n", 0).is_err(),
+            "uppercase escaped key must not match seq"
+        );
+    }
+
+    #[test]
+    fn journal_seq_skips_large_escaped_key() {
+        // A single very long escaped key stays borrowed as `RawValue`: it is
+        // compared to `seq` without unescaping into an owned buffer.
+        let mut line = b"{\"".to_vec();
+        for _ in 0..100_000 {
+            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+        }
+        line.extend_from_slice(b"\":1,\"seq\":10}\n");
+        let records = decode_journal_records(&line, 0).expect("large escaped key must decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 10);
+        assert!(records[0].terminated);
+        // The large escaped key after `seq` validates the same way.
+        let mut line = b"{\"seq\":10,\"".to_vec();
+        for _ in 0..100_000 {
+            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+        }
+        line.extend_from_slice(b"\":1}\n");
+        let records =
+            decode_journal_records(&line, 0).expect("large trailing escaped key must decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 10);
+        assert!(records[0].terminated);
+    }
+
+    #[test]
+    fn journal_seq_last_duplicate_wins() {
+        let records = decode_journal_records(b"{\"seq\":1,\"seq\":2}\n", 0).expect("duplicate seq");
+        assert_eq!(records[0].seq, 2);
+        let records = decode_journal_records(b"{\"seq\":\"bad\",\"seq\":3}\n", 0)
+            .expect("invalid-then-valid duplicate must use the last seq");
+        assert_eq!(records[0].seq, 3);
+        let records = decode_journal_records(b"{\"seq\":[],\"seq\":4}\n", 0)
+            .expect("array-then-valid duplicate must use the last seq");
+        assert_eq!(records[0].seq, 4);
+        assert!(
+            decode_journal_records(b"{\"seq\":3,\"seq\":\"bad\"}\n", 0).is_err(),
+            "valid-then-invalid duplicate must fail closed"
+        );
+        assert!(
+            decode_journal_records(b"{\"seq\":3,\"seq\":null}\n", 0).is_err(),
+            "valid-then-null duplicate must fail closed"
+        );
+    }
+
+    #[test]
+    fn journal_seq_large_escaped_invalid_seq_then_valid_wins() {
+        // A huge escaped string in `seq` stays borrowed as `RawValue`: the
+        // invalid first `seq` records `None` without unescaping, so the later
+        // valid duplicate still wins. The mirror order must fail closed.
+        let mut line = b"{\"seq\":\"".to_vec();
+        for _ in 0..100_000 {
+            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+        }
+        line.extend_from_slice(b"\",\"seq\":9}\n");
+        let records = decode_journal_records(&line, 0)
+            .expect("large escaped invalid seq then valid must decode");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 9);
+        assert!(records[0].terminated);
+        let mut line = b"{\"seq\":9,\"seq\":\"".to_vec();
+        for _ in 0..100_000 {
+            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+        }
+        line.extend_from_slice(b"\"}\n");
+        assert!(
+            decode_journal_records(&line, 0).is_err(),
+            "valid-then-large-escaped-invalid duplicate must fail closed"
+        );
+    }
+
+    #[test]
+    fn journal_seq_rejects_invalid_seq() {
+        for line in [
+            b"{}\n".as_slice(),
+            b"{\"a\":1}\n".as_slice(),
+            b"{\"seq\":\"1\"}\n".as_slice(),
+            b"{\"seq\":1.0}\n".as_slice(),
+            b"{\"seq\":1e3}\n".as_slice(),
+            b"{\"seq\":-1}\n".as_slice(),
+            b"{\"seq\":null}\n".as_slice(),
+            b"{\"seq\":true}\n".as_slice(),
+            b"{\"seq\":[]}\n".as_slice(),
+            b"{\"seq\":{\"n\":1}}\n".as_slice(),
+            b"{\"seq\":18446744073709551616}\n".as_slice(),
+        ] {
+            assert!(
+                decode_journal_records(line, 0).is_err(),
+                "invalid seq must fail closed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn journal_seq_rejects_malformed_and_trailing_input() {
+        for line in [
+            b"{\"seq\":1".as_slice(),
+            b"{\"seq\":1,}\n".as_slice(),
+            b"{\"seq\":}\n".as_slice(),
+            b"not json\n".as_slice(),
+            b"{\"seq\":1} trailing\n".as_slice(),
+            b"{\"seq\":1} {\"seq\":2}\n".as_slice(),
+            b"{\"seq\":\"\\ud800\"}\n".as_slice(),
+        ] {
+            assert!(
+                decode_journal_records(line, 0).is_err(),
+                "malformed/trailing input must fail closed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn journal_seq_validates_surrogate_pairs_in_all_strings() {
+        for line in [
+            b"{\"seq\":1,\"payload\":\"\\ud800\"}\n".as_slice(),
+            b"{\"seq\":1,\"payload\":\"\\udc00\"}\n".as_slice(),
+            b"{\"\\ud800\":0,\"seq\":1}\n".as_slice(),
+        ] {
+            assert!(
+                decode_journal_records(line, 0).is_err(),
+                "unpaired surrogate must fail closed: {}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        let valid_pair = b"{\"seq\":1,\"payload\":\"\\ud83d\\ude00\"}\n";
+        assert!(decode_journal_records(valid_pair, 0).is_ok());
+    }
+
+    #[test]
+    fn journal_seq_rejects_non_object_roots() {
+        for line in [
+            b"[]\n".as_slice(),
+            b"\"seq\"\n".as_slice(),
+            b"1\n".as_slice(),
+            b"null\n".as_slice(),
+            b"true\n".as_slice(),
+        ] {
+            assert!(
+                decode_journal_records(line, 0).is_err(),
+                "non-object root must fail closed: {}",
+                String::from_utf8_lossy(line)
+            );
         }
     }
 
