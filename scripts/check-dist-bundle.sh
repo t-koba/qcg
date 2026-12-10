@@ -48,14 +48,30 @@ case "$archive" in
     if command -v unzip >/dev/null 2>&1; then
       unzip -q "$archive" -d "$tmp_root"
     else
-      # Windows runners provide Python but not necessarily unzip. Keep the
-      # generated bundle smoke self-contained with the standard library.
+      # This mode accepts existing archives, which need not have been created
+      # by the Windows packager that requires 7z. Python is already required
+      # below to validate the bundle's SPDX document.
       python3 - "$archive" "$tmp_root" <<'PYZIP'
+import os
+import stat
 import sys
 import zipfile
 
 with zipfile.ZipFile(sys.argv[1]) as archive_file:
-    archive_file.extractall(sys.argv[2])
+    for entry in archive_file.infolist():
+        extracted = archive_file.extract(entry, sys.argv[2])
+        unix_mode = entry.external_attr >> 16
+        file_type = stat.S_IFMT(unix_mode)
+        # zipfile does not apply Unix permission metadata during extraction.
+        if (
+            os.name == "posix"
+            and entry.create_system == 3
+            and not entry.is_dir()
+            and file_type in (0, stat.S_IFREG)
+        ):
+            permissions = unix_mode & 0o777
+            if permissions:
+                os.chmod(extracted, permissions)
 PYZIP
     fi
     ;;

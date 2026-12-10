@@ -84,6 +84,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check POSIX ZIP fallback permissions
+        if: runner.os != 'Windows'
+        shell: bash
+        run: python3 scripts/check-dist-bundle-zip-fallback.py
+
       - name: Install pinned SPDX validator
         run: python -m pip install -r scripts/requirements-spdx.txt
 

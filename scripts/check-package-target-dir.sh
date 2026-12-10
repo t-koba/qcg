@@ -92,7 +92,14 @@ check_case() {
 
   case "$archive" in
     *.tar.gz) tar -C "$case_extract" -xzf "$archive" ;;
-    *.zip) unzip -q "$archive" -d "$case_extract" ;;
+    *.zip)
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archive" -d "$case_extract"
+      else
+        # Windows packaging already requires 7z; Git Bash does not ship unzip.
+        7z x "$archive" "-o$case_extract" -y >/dev/null
+      fi
+      ;;
     *) echo "unsupported archive: $archive" >&2; exit 1 ;;
   esac
 
