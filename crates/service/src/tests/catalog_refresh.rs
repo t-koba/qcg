@@ -22,7 +22,7 @@ async fn read_request(stream: &mut TcpStream) {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn periodic_catalog_refresh_is_canceled_by_shutdown() {
     let dir = temp_run_dir("catalog-refresh-shutdown");
     let _cleanup = TempGuard(dir.clone());
@@ -100,25 +100,23 @@ capabilities = {{ tool_use = true }}
             {
                 break;
             }
-            // Sleeping lets the paused clock advance and the timeout fire if
-            // the initial source error is never published.
+            // This real-time timeout bounds the initial network wait without
+            // advancing virtual time ahead of socket readiness.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("initial failure remains visible and leaves the cache stale");
 
-    // Wait until the periodic ticker is established before advancing paused
-    // time. Wall-clock channel bounds keep real TCP readiness independent of
-    // Tokio's virtual timeout auto-advance.
+    // Wait until the periodic ticker's next deadline is established while
+    // the clock is running. Advance only that armed interval, then resume
+    // before awaiting real TCP readiness so virtual time cannot race the I/O.
     tokio::task::spawn_blocking(move || retry_armed_rx.recv_timeout(Duration::from_secs(2)))
         .await
         .expect("retry timer signal task does not panic")
         .expect("periodic refresh timer is armed");
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(60)).await;
-    // Resume the clock before waiting on the real socket: with a paused
-    // clock Tokio may auto-advance through the catalog fetch timeout while
-    // the TCP request is still pending.
     tokio::time::resume();
     tokio::task::spawn_blocking(move || second_request_rx.recv_timeout(Duration::from_secs(2)))
         .await
