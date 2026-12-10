@@ -277,8 +277,11 @@ impl LocalService {
             {
                 Ok(true) => self.converge_settled_effect_run(&run_dir).await,
                 Ok(false) => retry.push((run_dir, provenance)),
-                Err(error) => {
-                    tracing::error!(%run_dir, %error, "container effect discovery/reconciliation incomplete");
+                Err(_) => {
+                    tracing::error!(
+                        diagnostic_code = "container_effect_reconciliation_incomplete",
+                        "container effect discovery/reconciliation incomplete"
+                    );
                     retry.push((run_dir, provenance.max(EffectProvenance::PreserveEvidence)));
                 }
             }
