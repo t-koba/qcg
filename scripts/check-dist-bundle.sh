@@ -45,7 +45,19 @@ case "$archive" in
     tar -C "$tmp_root" -xzf "$archive"
     ;;
   *.zip)
-    unzip -q "$archive" -d "$tmp_root"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$archive" -d "$tmp_root"
+    else
+      # Windows runners provide Python but not necessarily unzip. Keep the
+      # generated bundle smoke self-contained with the standard library.
+      python3 - "$archive" "$tmp_root" <<'PYZIP'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive_file:
+    archive_file.extractall(sys.argv[2])
+PYZIP
+    fi
     ;;
   *)
     echo "unsupported archive: $archive" >&2
