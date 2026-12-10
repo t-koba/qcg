@@ -421,12 +421,12 @@ pub struct LlmCatalogResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LlmCatalogSource {
     pub kind: String,
-    /// Source identifier; URL user-info, query, and fragment are omitted.
-    /// Local file paths are returned as configured.
+    /// Safe source label; remote URLs show only their origin, while local
+    /// catalog and cache paths are replaced with generic labels.
     pub location: String,
     #[serde(default)]
     pub fetched_at: Option<String>,
-    /// Diagnostic text does not include URL credentials.
+    /// Static failure category; filesystem, parser, and source text is omitted.
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -440,6 +440,7 @@ pub struct LlmCatalogProvider {
     pub available: bool,
     /// Whether live `/v1/models` discovery is enabled for this provider.
     pub discovery: bool,
+    /// Static discovery failure category; credential paths, URLs, and response text are omitted.
     #[serde(default)]
     pub error: Option<String>,
     pub models: Vec<LlmCatalogModel>,

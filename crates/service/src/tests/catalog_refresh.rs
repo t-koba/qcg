@@ -23,6 +23,75 @@ async fn read_request(stream: &mut TcpStream) {
 }
 
 #[tokio::test]
+async fn public_catalog_diagnostics_redact_local_paths_and_errors() {
+    let dir = temp_run_dir("catalog-diagnostic-redaction");
+    let _cleanup = TempGuard(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("private-cache-path-sentinel.json");
+    let source = dir.join("private-source-path-sentinel.json");
+    let providers = dir.join("providers.toml");
+    std::fs::write(&cache, b"private-cache-content-sentinel").unwrap();
+    std::fs::write(
+        &providers,
+        format!(
+            r#"
+[catalog]
+cache = {:?}
+refresh_seconds = 3600
+
+[[catalog.source]]
+kind = "models_dev"
+file = {:?}
+
+[[provider]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://example.test/v1"
+"#,
+            cache.as_str(),
+            source.as_str()
+        ),
+    )
+    .unwrap();
+    let service = LocalService::with_generator_roots_policy_and_store_mode(
+        Vec::<Utf8PathBuf>::new(),
+        dir.join("runs"),
+        Some(providers),
+        1,
+        1,
+        RunStoreMode::Exclusive,
+        ServiceDeploymentPolicy::default(),
+    )
+    .unwrap();
+
+    let cache_response = service.llm_catalog(false).await.unwrap();
+    assert_eq!(cache_response.sources[0].location, "<catalog cache>");
+    assert_eq!(
+        cache_response.sources[0].error.as_deref(),
+        Some("catalog cache unavailable or invalid")
+    );
+    let cache_json = serde_json::to_string(&cache_response).unwrap();
+    assert!(
+        !cache_json.contains("private-cache-path-sentinel")
+            && !cache_json.contains("private-cache-content-sentinel"),
+        "public cache status leaked a path or cache content: {cache_json}"
+    );
+
+    let source_response = service.llm_catalog(true).await.unwrap();
+    assert_eq!(source_response.sources[0].location, "<local file>");
+    assert_eq!(
+        source_response.sources[0].error.as_deref(),
+        Some("catalog source unavailable or invalid")
+    );
+    let source_json = serde_json::to_string(&source_response).unwrap();
+    assert!(
+        !source_json.contains("private-source-path-sentinel")
+            && !source_json.contains("could not be read"),
+        "public source status leaked a path or dynamic error: {source_json}"
+    );
+}
+
+#[tokio::test]
 async fn periodic_catalog_refresh_is_canceled_by_shutdown() {
     let dir = temp_run_dir("catalog-refresh-shutdown");
     let _cleanup = TempGuard(dir.clone());

@@ -2109,6 +2109,7 @@
           },
           "error": {
             "default": null,
+            "description": "Static discovery failure category; credential paths, URLs, and response text are omitted.",
             "type": [
               "string",
               "null"
@@ -2182,7 +2183,7 @@
         "properties": {
           "error": {
             "default": null,
-            "description": "Diagnostic text does not include URL credentials.",
+            "description": "Static failure category; filesystem, parser, and source text is omitted.",
             "type": [
               "string",
               "null"
@@ -2199,7 +2200,7 @@
             "type": "string"
           },
           "location": {
-            "description": "Source identifier; URL user-info, query, and fragment are omitted.\nLocal file paths are returned as configured.",
+            "description": "Safe source label; remote URLs show only their origin, while local\ncatalog and cache paths are replaced with generic labels.",
             "type": "string"
           }
         },

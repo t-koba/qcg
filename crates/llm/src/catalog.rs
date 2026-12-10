@@ -25,7 +25,7 @@ const DISCOVERY_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 const MODELS_DEV_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// `[catalog]` section of the provider registry.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogConfig {
     /// Cache path for fetched external catalogs. Defaults to
@@ -36,6 +36,17 @@ pub struct CatalogConfig {
     pub refresh_seconds: u64,
     #[serde(default)]
     pub source: Vec<CatalogSourceSpec>,
+}
+
+impl std::fmt::Debug for CatalogConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CatalogConfig")
+            .field("cache", &self.cache.as_ref().map(|_| "<configured>"))
+            .field("refresh_seconds", &self.refresh_seconds)
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 fn default_refresh_seconds() -> u64 {
@@ -78,7 +89,7 @@ impl std::fmt::Debug for CatalogSourceSpec {
             .debug_struct("CatalogSourceSpec")
             .field("kind", &self.kind)
             .field("url", &url)
-            .field("file", &self.file)
+            .field("file", &self.file.as_ref().map(|_| "<local file>"))
             .field("sha256", &self.sha256)
             .finish()
     }
@@ -87,7 +98,7 @@ impl std::fmt::Debug for CatalogSourceSpec {
 impl CatalogSourceSpec {
     /// Returns the configured URL or file path without redaction. URL
     /// credentials may be present; do not use this value in diagnostics.
-    pub fn location(&self) -> &str {
+    fn location(&self) -> &str {
         self.url
             .as_deref()
             .unwrap_or(self.file.as_deref().unwrap_or("<unset>"))
@@ -97,7 +108,13 @@ impl CatalogSourceSpec {
         self.url
             .as_deref()
             .map(redact_catalog_url)
-            .unwrap_or_else(|| self.location().to_string())
+            .unwrap_or_else(|| {
+                if self.file.is_some() {
+                    "<local file>".to_string()
+                } else {
+                    "<unset>".to_string()
+                }
+            })
     }
 
     pub fn kind_name(&self) -> &'static str {
@@ -335,8 +352,8 @@ impl CatalogService {
             .map_err(|error| format!("model catalog HTTP client failed: {error}"))?;
         let (external, cache_error) = load_cached_external(&config);
         let mut sources = Vec::new();
-        if let Some(error) = cache_error {
-            sources.push(cache_status(&config, error));
+        if cache_error.is_some() {
+            sources.push(cache_status());
         }
         let service = Self {
             specs: specs
@@ -464,7 +481,10 @@ impl CatalogService {
             let (fetched_at, error) = match self.fetch_source(source).await {
                 Ok(catalog) => {
                     for (provider, errors) in catalog.model_errors {
-                        tracing::warn!(provider = %provider, model_errors = ?errors, "unusable tier");
+                        tracing::warn!(
+                            diagnostic_code = "catalog_model_metadata_unusable",
+                            "external catalog model metadata is unusable"
+                        );
                         let entry = merged.model_errors.entry(provider).or_default();
                         for (model, warnings) in errors {
                             entry.entry(model).or_default().extend(warnings);
@@ -478,9 +498,10 @@ impl CatalogService {
                     }
                     (catalog.fetched_at, None)
                 }
-                Err(error) => {
-                    first_error.get_or_insert_with(|| error.clone());
-                    (None, Some(error))
+                Err(_) => {
+                    let message = "catalog source unavailable or invalid".to_string();
+                    first_error.get_or_insert_with(|| message.clone());
+                    (None, Some(message))
                 }
             };
             statuses.push(CatalogSourceStatus {
@@ -495,11 +516,9 @@ impl CatalogService {
         // Persist before publishing so a crash cannot publish data the
         // cache does not hold; a write failure is reported and keeps
         // the previous snapshot instead of advertising fresh data.
-        if first_error.is_none()
-            && let Err(error) = write_cache(&self.config, &merged)
-        {
-            first_error = Some(error.clone());
-            statuses.push(cache_status(&self.config, error));
+        if first_error.is_none() && write_cache(&self.config, &merged).is_err() {
+            first_error = Some("catalog cache could not be updated".to_string());
+            statuses.push(cache_status());
         }
         {
             let mut snapshot = self
@@ -524,7 +543,7 @@ impl CatalogService {
         let bytes = match (&source.url, &source.file) {
             (Some(url), None) => self.fetch_url(url).await?,
             (None, Some(file)) => read_catalog_file(Path::new(&expand_home(file)))
-                .map_err(|error| format!("catalog file `{file}` could not be read: {error}"))?,
+                .map_err(|_| "catalog file could not be read".to_string())?,
             _ => return Err("[catalog.source] must declare exactly one of url or file".into()),
         };
         if let Some(expected) = source.sha256.as_deref() {
@@ -640,7 +659,7 @@ impl CatalogService {
                                 });
                         }
                     }
-                    Err(reason) => error = Some(reason),
+                    Err(_) => error = Some("model discovery failed".to_string()),
                 }
             }
             for (id, warnings) in external.model_errors.get(catalog_id).into_iter().flatten() {
@@ -991,14 +1010,12 @@ fn snapshot_stale_at(
     age > ttl
 }
 
-fn cache_status(config: &CatalogConfig, error: String) -> CatalogSourceStatus {
+fn cache_status() -> CatalogSourceStatus {
     CatalogSourceStatus {
         kind: "cache".to_string(),
-        location: cache_path(config)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        location: "<catalog cache>".to_string(),
         fetched_at: None,
-        error: Some(error),
+        error: Some("catalog cache unavailable or invalid".to_string()),
     }
 }
 
@@ -2050,10 +2067,53 @@ models_discovery = "openai"
             .into_iter()
             .find(|provider| provider.id == "openai")
             .expect("provider view");
-        assert!(
-            provider.error.is_some(),
-            "the genuine discovery failure must remain visible"
+        assert_eq!(
+            provider.error.as_deref(),
+            Some("model discovery failed"),
+            "the discovery failure remains visible without its internal detail"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_hides_credential_file_path() {
+        use crate::provider::ProvidersFile;
+        let dir = temp_catalog_dir("discovery-credential-path");
+        let credential_path = dir.join("private-credential-path-sentinel");
+        let env_name = format!("QCG_TEST_CATALOG_CREDENTIAL_FILE_{}", std::process::id());
+        // SAFETY: this test uses a process-unique environment name.
+        unsafe {
+            std::env::set_var(&env_name, &credential_path);
+        }
+        let file = ProvidersFile::parse(&format!(
+            r#"
+[[provider]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://example.test/v1"
+api_key_file_env = "{env_name}"
+models_discovery = "openai"
+"#
+        ))
+        .expect("registry must parse");
+        let service = CatalogService::new(file.provider, None).expect("catalog service");
+        let view = service.view(false).await;
+        let provider = view
+            .providers
+            .into_iter()
+            .find(|provider| provider.id == "openai")
+            .expect("provider view");
+        assert_eq!(provider.error.as_deref(), Some("model discovery failed"));
+        let output = serde_json::to_string(&provider).expect("provider serializes");
+        assert!(
+            !output.contains("private-credential-path-sentinel")
+                && !output.contains("No such file"),
+            "discovery error leaked a credential path or OS detail: {output}"
+        );
+        // SAFETY: restore only the unique test variable.
+        unsafe {
+            std::env::remove_var(&env_name);
+        }
+        std::fs::remove_dir_all(dir).expect("test directory cleans");
     }
 
     #[tokio::test]
@@ -2078,7 +2138,7 @@ models_discovery = "openai"
             .find(|provider| provider.id == "local")
             .expect("provider view");
         let error = provider.error.expect("transport failure remains visible");
-        assert!(error.contains("model discovery failed"), "{error}");
+        assert_eq!(error, "model discovery failed");
         assert!(
             !error.contains("sentinel-private-path"),
             "the configured URL path must not be exposed: {error}"
@@ -2677,12 +2737,9 @@ base_url = "https://example.test/v1"
         let view = service.view(true).await;
         assert!(view.stale);
         assert_eq!(view.sources.len(), 1);
-        assert!(
-            view.sources[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("could not be read")
+        assert_eq!(
+            view.sources[0].error.as_deref(),
+            Some("catalog source unavailable or invalid")
         );
         let provider = view.providers.iter().find(|p| p.id == "custom").unwrap();
         assert!(provider.error.is_none());
@@ -3002,7 +3059,8 @@ base_url = "https://example.test/v1"
             .fetch_source(&config.source[0])
             .await
             .expect_err("oversized source must fail");
-        assert!(error.contains("exceeds"), "{error}");
+        assert_eq!(error, "catalog file could not be read");
+        assert!(!error.contains(path.to_string_lossy().as_ref()));
         let (cached, error) = load_cached_external(&config);
         assert!(cached.providers.is_empty());
         assert!(
@@ -3059,6 +3117,59 @@ base_url = "https://example.test/v1"
         service.refresh().await.expect("re-refresh should succeed");
         assert!(!service.is_stale(), "re-refresh clears staleness again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_catalog_paths_and_errors_are_redacted_from_statuses() {
+        let dir = temp_catalog_dir("local-status-redaction");
+        let source_path = dir.join("private-source-sentinel.json");
+        let cache_path = dir.join("private-cache-sentinel.json");
+        std::fs::write(&cache_path, b"invalid-cache-secret").expect("cache fixture writes");
+        let config = CatalogConfig {
+            cache: Some(cache_path.to_string_lossy().into_owned()),
+            refresh_seconds: 3600,
+            source: vec![CatalogSourceSpec {
+                kind: CatalogSourceKind::ModelsDev,
+                url: None,
+                file: Some(source_path.to_string_lossy().into_owned()),
+                sha256: None,
+            }],
+        };
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("private-source-sentinel") && !debug.contains("private-cache-sentinel"),
+            "catalog config Debug leaked a filesystem path: {debug}"
+        );
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("catalog service");
+
+        let cache_view = service.view(false).await;
+        assert_eq!(cache_view.sources[0].kind, "cache");
+        assert_eq!(cache_view.sources[0].location, "<catalog cache>");
+        assert_eq!(
+            cache_view.sources[0].error.as_deref(),
+            Some("catalog cache unavailable or invalid")
+        );
+        let cache_output = serde_json::to_string(&cache_view).expect("cache view serializes");
+        assert!(
+            !cache_output.contains("private-cache-sentinel")
+                && !cache_output.contains("invalid-cache-secret"),
+            "cache status leaked its path or contents: {cache_output}"
+        );
+
+        let source_view = service.view(true).await;
+        assert_eq!(source_view.sources[0].kind, "models_dev");
+        assert_eq!(source_view.sources[0].location, "<local file>");
+        assert_eq!(
+            source_view.sources[0].error.as_deref(),
+            Some("catalog source unavailable or invalid")
+        );
+        let source_output = serde_json::to_string(&source_view).expect("source view serializes");
+        assert!(
+            !source_output.contains("private-source-sentinel")
+                && !source_output.contains("could not be read"),
+            "source status leaked its path or dynamic failure details: {source_output}"
+        );
+        std::fs::remove_dir_all(dir).expect("test directory cleans");
     }
 
     #[test]
