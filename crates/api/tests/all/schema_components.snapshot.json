@@ -120,6 +120,8 @@
   "RunListResponse",
   "RunMetrics",
   "RunNodeFailureEventData",
+  "RunReferenceContext",
+  "RunReferenceSelectorKind",
   "RunResumedEventData",
   "RunSnapshot",
   "RunStartedEventData",

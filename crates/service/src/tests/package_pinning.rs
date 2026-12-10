@@ -488,16 +488,20 @@ async fn queued_package_failure_journals_stable_error_without_manifest_details()
             "stable run_error must not contain {leaked:?}: {error:?}"
         );
     }
+    // Package verification never carries a source-selection context; the
+    // parser sentinel must not appear anywhere in the journaled refusal.
+    assert!(
+        refusal.get("run_reference").is_none(),
+        "package failures must omit run_reference: {refusal:?}"
+    );
+    let serialized = serde_json::to_string(refusal).expect("refusal should serialize");
+    assert!(
+        !serialized.contains(sentinel),
+        "stable journal must not contain parser text: {serialized:?}"
+    );
 }
 
-#[tokio::test]
-async fn queued_run_ref_failure_journals_stable_error_without_source_details() {
-    let root = temp_run_dir("queued-runref-stable-error");
-    let _guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    let source_sentinel = "sentinel-source-run-9f27c1e4b7a4";
-    let artifact_sentinel = "sentinel-artifact-7c1e4b7a4d6f.txt";
+fn run_ref_package(generators: &Utf8Path, selector_toml: &str, artifact: &str) {
     let dir = generators.join("runref-consumer");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -530,15 +534,17 @@ enabled = false
 [resources.prev]
 type = "run_ref"
 [resources.prev.params]
-selector = {{ run_id = "{source_sentinel}" }}
-artifact = "{artifact_sentinel}"
+selector = {{ {selector_toml} }}
+artifact = {artifact:?}
 max_bytes = 1024
 "#
         ),
     )
     .unwrap();
     std::fs::write(dir.join("body.j2"), "admitted bytes").unwrap();
-    let service = test_service(vec![generators], runs.clone());
+}
+
+async fn queued_run_ref_error(service: &LocalService, runs: &Utf8Path) -> serde_json::Value {
     let id = service
         .start_run(StartRun {
             generator_id: "runref-consumer".into(),
@@ -547,23 +553,83 @@ max_bytes = 1024
         .await
         .unwrap();
     assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
+        wait_for_terminal_snapshot(service, &id).await.state,
         RunStatus::Failed
     );
     let events = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();
-    assert!(!events.iter().any(|e| e["t"] == "run_started"));
-    let refusal = events
-        .iter()
-        .find(|e| e["t"] == "run_error")
-        .expect("run-ref refusal must journal run_error before marking failed");
-    let error = refusal["error"]
-        .as_str()
-        .expect("run_error carries error text");
+    assert!(!events.iter().any(|event| event["t"] == "run_started"));
+    events
+        .into_iter()
+        .find(|event| event["t"] == "run_error")
+        .expect("run-ref refusal must journal run_error before marking failed")
+}
+
+#[tokio::test]
+async fn queued_run_ref_failure_keeps_generic_error_and_safe_context() {
+    let root = temp_run_dir("queued-runref-stable-error");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let runs = root.join("runs");
+    let source_sentinel = "sentinel-source-run-9f27c1e4b7a4";
+    let artifact_sentinel = "sentinel-artifact-7c1e4b7a4d6f.txt";
+    run_ref_package(
+        &generators,
+        &format!("run_id = {source_sentinel:?}"),
+        artifact_sentinel,
+    );
+    let service = test_service(vec![generators], runs.clone());
+    let refusal = queued_run_ref_error(&service, &runs).await;
+    let error = refusal["error"].as_str().expect("run_error carries text");
     assert_eq!(error, "run reference resolution failed; refusing execution");
-    for leaked in [source_sentinel, artifact_sentinel, id.as_str()] {
-        assert!(
-            !error.contains(leaked),
-            "stable run_error must not contain {leaked:?}: {error:?}"
+    assert!(!error.contains(source_sentinel));
+    assert!(!error.contains(artifact_sentinel));
+    assert_eq!(
+        refusal["run_reference"],
+        json!({
+            "resource": "prev",
+            "selector_kind": "run_id",
+            "selector_value": source_sentinel,
+        })
+    );
+    let serialized = serde_json::to_string(&refusal).unwrap();
+    assert!(serialized.contains(source_sentinel));
+    assert!(!serialized.contains(artifact_sentinel));
+}
+
+#[tokio::test]
+async fn queued_run_ref_failure_omits_context_for_unsafe_selectors() {
+    let oversized = "a".repeat(200);
+    for (case, selector, leaked_value, artifact) in [
+        (
+            "unsafe",
+            r#"run_id = "bad/selector value!""#.to_string(),
+            "bad/selector value!".to_string(),
+            "artifact-unsafe-sentinel.txt".to_string(),
+        ),
+        (
+            "oversize",
+            format!("run_id = {oversized:?}"),
+            oversized,
+            "result.txt".to_string(),
+        ),
+    ] {
+        let root = temp_run_dir(&format!("queued-runref-{case}-selector"));
+        let _guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        run_ref_package(&generators, &selector, &artifact);
+        let service = test_service(vec![generators], runs.clone());
+        let refusal = queued_run_ref_error(&service, &runs).await;
+        assert_eq!(
+            refusal["error"],
+            "run reference resolution failed; refusing execution"
         );
+        assert!(
+            refusal.get("run_reference").is_none(),
+            "unsafe selector must omit structured context: {refusal:?}"
+        );
+        let serialized = serde_json::to_string(&refusal).unwrap();
+        assert!(!serialized.contains(&leaked_value));
+        assert!(!serialized.contains(&artifact));
     }
 }

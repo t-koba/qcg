@@ -1162,7 +1162,12 @@ mod tests {
             let mut value = json!({
                 "t":"run_error", "seq":1, "ts":"2026-01-01T00:00:00Z",
                 "run_id":"elapsed", "trace_id":"trace", "span_id":"span",
-                "error":"elapsed budget expired", "reason": {
+                "error":"elapsed budget expired",
+                "run_reference": {
+                    "resource":"prev", "selector_kind":"latest_success",
+                    "selector_value":"no-such-generator"
+                },
+                "reason": {
                     "code":"elapsed_exceeded", "message":"elapsed budget expired",
                     "exhaustion":{"resource":"elapsed_seconds", "used":125, "allowed":60}
                 }
@@ -1176,6 +1181,7 @@ mod tests {
                 encoded["data"]["reason"]["exhaustion"],
                 value["reason"]["exhaustion"]
             );
+            assert_eq!(encoded["data"]["run_reference"], value["run_reference"]);
         }
     }
 

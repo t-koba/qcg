@@ -1863,18 +1863,30 @@ impl LocalService {
                     &run_meta_dir(&run_dir),
                 ) {
                     Ok(run_refs) => run_refs,
-                    Err(_) => {
+                    Err(resolve_error) => {
                         tracing::error!(run_id = %run_id, "run reference resolution failed; marking the run failed instead of starting execution");
                         // The failure precedes the engine, so journal the
                         // terminal record here; a silent pre-engine failure
-                        // would leave the run with no durable cause.
+                        // would leave the run with no durable cause. The
+                        // payload keeps the generic error and, for validated
+                        // source-selection failures only, the bounded
+                        // `run_reference` context; dynamic error text,
+                        // filesystem paths, parser text, artifact text, and
+                        // raw manifest/source text never enter the payload or
+                        // the log.
+                        let mut payload = serde_json::json!({
+                            "error": "run reference resolution failed; refusing execution",
+                        });
+                        if let Some(context) = resolve_error.context.as_ref()
+                            && let Ok(reference) = serde_json::to_value(context)
+                        {
+                            payload["run_reference"] = reference;
+                        }
                         if engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
-                            serde_json::json!({
-                                "error": "run reference resolution failed; refusing execution",
-                            }),
+                            payload,
                             engine::JournalLimits::default(),
                             None,
                         )
@@ -2071,11 +2083,15 @@ impl LocalService {
             .await
             .map_err(api_internal)?;
         drop(admission);
+        // Direct runs preserve the underlying API error (including dynamic
+        // detail) for the caller; the bounded `run_reference` context is only
+        // journaled on the queued path and never alters direct-run behavior.
         let run_refs = crate::run_refs::load_or_resolve_run_refs(
             &self.inner.runs_dir,
             &contract,
             &metadata_dir,
-        )?;
+        )
+        .map_err(|resolve_error| resolve_error.error)?;
         warn_if_shared_runs_dir_owned(&run.output_dir, &self.inner.runs_dir);
         // Ephemeral direct records share API queue order: priority 0, FIFO.
         let (events, mut receiver) = self.new_live_event_channel();

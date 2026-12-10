@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use api::ApiError;
+use api::{ApiError, RunReferenceContext};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::{Contract, ResourceKind};
 use engine::RunRefMaterial;
@@ -30,14 +30,54 @@ struct PersistedRunRef {
 const RUN_REF_INDEX: &str = "run-refs.json";
 const RUN_REF_DIR: &str = "run-refs";
 
+/// Failure from [`load_or_resolve_run_refs`]: the underlying [`ApiError`]
+/// for direct-run propagation plus an optional bounded [`RunReferenceContext`]
+/// for queued journaling. Only source-selection failures carry a context,
+/// and only when both the resource token and the selector value are
+/// conservative identifiers; every other failure omits it.
+#[derive(Debug)]
+pub(crate) struct RunRefResolveError {
+    pub error: ApiError,
+    pub context: Option<RunReferenceContext>,
+}
+
+impl RunRefResolveError {
+    fn without_context(error: ApiError) -> Self {
+        Self {
+            error,
+            context: None,
+        }
+    }
+}
+
+/// Builds the bounded journal context for a source-selection failure, or
+/// `None` when the resource token, selector kind, or selector value is not
+/// a conservative identifier (ASCII letters/digits plus `._-`, max 128
+/// bytes). Artifact names, digests, paths, and underlying error text never
+/// enter the context.
+fn run_reference_context(
+    resource: &str,
+    selector: &Option<(&'static str, &str)>,
+) -> Option<RunReferenceContext> {
+    let (kind, value) = (*selector)?;
+    let selector_kind = RunReferenceContext::selector_kind_from_str(kind)?;
+    RunReferenceContext::new(resource, selector_kind, value)
+}
+
 /// Loads persisted run references for this run, or resolves and persists
 /// them on first execution. An unresolved reference fails explicitly; there
 /// is no fallback to a different run or artifact.
+///
+/// The error carries the underlying [`ApiError`] for direct-run callers and,
+/// for source-selection failures with validated tokens, the bounded
+/// [`RunReferenceContext`] queued lifecycle journals alongside its generic
+/// `run_error.error`. Package, index, artifact, and persistence failures
+/// never carry a context.
 pub(crate) fn load_or_resolve_run_refs(
     runs_dir: &Utf8Path,
     contract: &Contract,
     metadata_dir: &Utf8Path,
-) -> Result<BTreeMap<String, RunRefMaterial>, ApiError> {
+) -> Result<BTreeMap<String, RunRefMaterial>, RunRefResolveError> {
     let referenced: Vec<(&str, &contract::ResourceDef)> = contract
         .manifest
         .resources
@@ -48,18 +88,40 @@ pub(crate) fn load_or_resolve_run_refs(
     if referenced.is_empty() {
         return Ok(BTreeMap::new());
     }
-    if let Some(persisted) = load_persisted(metadata_dir, &referenced)? {
-        return Ok(persisted);
+    match load_persisted(metadata_dir, &referenced) {
+        Ok(Some(persisted)) => return Ok(persisted),
+        Ok(None) => {}
+        Err(error) => return Err(RunRefResolveError::without_context(error)),
     }
     let mut resolved = BTreeMap::new();
     for (name, resource) in &referenced {
-        let params = resource
-            .run_ref_params(name)
-            .map_err(|error| ApiError::internal(error.to_string()))?;
-        let source = resolve_source_run(runs_dir, &params.selector.single())
-            .map_err(|reason| ApiError::invalid_field(*name, reason))?;
-        let artifact = read_source_artifact(&source, &params)
-            .map_err(|reason| ApiError::invalid_field(*name, reason))?;
+        let params = match resource.run_ref_params(name) {
+            Ok(params) => params,
+            Err(error) => {
+                return Err(RunRefResolveError::without_context(ApiError::internal(
+                    error.to_string(),
+                )));
+            }
+        };
+        let selector = params.selector.single();
+        let source = match resolve_source_run(runs_dir, &selector) {
+            Ok(source) => source,
+            Err(reason) => {
+                let context = run_reference_context(name, &selector);
+                return Err(RunRefResolveError {
+                    error: ApiError::invalid_field(*name, reason),
+                    context,
+                });
+            }
+        };
+        let artifact = match read_source_artifact(&source, &params) {
+            Ok(artifact) => artifact,
+            Err(reason) => {
+                return Err(RunRefResolveError::without_context(
+                    ApiError::invalid_field(*name, reason),
+                ));
+            }
+        };
         resolved.insert(
             (*name).to_string(),
             RunRefMaterial {
@@ -70,9 +132,11 @@ pub(crate) fn load_or_resolve_run_refs(
             },
         );
     }
-    persist(metadata_dir, &resolved).map_err(|error| {
-        ApiError::internal(format!("failed to persist run references: {error}"))
-    })?;
+    if let Err(error) = persist(metadata_dir, &resolved) {
+        return Err(RunRefResolveError::without_context(ApiError::internal(
+            format!("failed to persist run references: {error}"),
+        )));
+    }
     Ok(resolved)
 }
 
@@ -671,5 +735,30 @@ mod tests {
             .unwrap()
             .expect("consumer copy should survive source-run removal");
         assert_eq!(loaded["source"].bytes, b"saved");
+    }
+
+    #[test]
+    fn run_reference_context_keeps_only_bounded_selector_tokens() {
+        let context = run_reference_context("prev", &Some(("latest_success", "no-such-generator")))
+            .expect("safe selector context should be available");
+        assert_eq!(context.resource, "prev");
+        assert_eq!(
+            context.selector_kind,
+            api::RunReferenceSelectorKind::LatestSuccess
+        );
+        assert_eq!(context.selector_value, "no-such-generator");
+
+        for (resource, selector) in [
+            ("bad/resource", "safe"),
+            ("prev", "bad/selector value!"),
+            ("prev", &"a".repeat(129)),
+        ] {
+            assert!(
+                run_reference_context(resource, &Some(("run_id", selector))).is_none(),
+                "unsafe context must be omitted: {resource:?}, {selector:?}"
+            );
+        }
+        assert!(run_reference_context("prev", &Some(("unknown", "safe"))).is_none());
+        assert!(run_reference_context("prev", &None).is_none());
     }
 }

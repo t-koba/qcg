@@ -840,11 +840,50 @@ max_bytes = 4096
     let missing = start("run-ref-missing").await;
     let missing_snapshot = wait_terminal(missing.clone()).await;
     assert_eq!(missing_snapshot.state, api::RunStatus::Failed);
-    let journal = std::fs::read_to_string(runs.join(&missing).join("meta/journal.jsonl"))
-        .expect("missing journal");
+    let missing_events =
+        read_events_with_audit(&runs.join(&missing)).expect("missing journal should read");
+    let refusal = missing_events
+        .iter()
+        .find(|event| event.get("t").and_then(Value::as_str) == Some("run_error"))
+        .expect("unresolvable selector must journal run_error");
+    // The public error stays generic; the missing selector is identified only
+    // through the bounded structured context, never dynamic error text.
+    assert_eq!(
+        refusal.get("error").and_then(Value::as_str),
+        Some("run reference resolution failed; refusing execution"),
+        "run_error.error must stay generic: {refusal:#?}"
+    );
     assert!(
-        journal.contains("no-such-generator"),
-        "the failure names the missing source: {journal}"
+        !refusal
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("no-such-generator"),
+        "generic error must not name the selector: {refusal:#?}"
+    );
+    assert_eq!(
+        refusal
+            .get("run_reference")
+            .and_then(|reference| reference.get("resource"))
+            .and_then(Value::as_str),
+        Some("prev"),
+        "structured context must carry the resource token: {refusal:#?}"
+    );
+    assert_eq!(
+        refusal
+            .get("run_reference")
+            .and_then(|reference| reference.get("selector_kind"))
+            .and_then(Value::as_str),
+        Some("latest_success"),
+        "structured context must carry the selector kind: {refusal:#?}"
+    );
+    assert_eq!(
+        refusal
+            .get("run_reference")
+            .and_then(|reference| reference.get("selector_value"))
+            .and_then(Value::as_str),
+        Some("no-such-generator"),
+        "structured context must name the missing source: {refusal:#?}"
     );
     std::fs::remove_dir_all(&root).ok();
 }

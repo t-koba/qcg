@@ -3293,6 +3293,17 @@
             ],
             "default": null,
             "description": "Structured failure detail carrying the dedicated code (for example\nan elapsed-deadline stop), when the writer attached one."
+          },
+          "run_reference": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunReferenceContext"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Bounded source-selection context for a `run_ref` failure. Present\nonly when a source selector (`run_id`, `latest_success`, or\n`latest_terminal`) failed to resolve and both the resource token and\nthe selector value are conservative identifiers; otherwise absent.\nNever carries filesystem paths, parser text, artifact bytes, or raw\nmanifest/source text."
           }
         },
         "required": [
@@ -3842,6 +3853,44 @@
           "failure"
         ],
         "type": "object"
+      },
+      "RunReferenceContext": {
+        "additionalProperties": false,
+        "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1–128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
+        "properties": {
+          "resource": {
+            "description": "Validated resource token: 1–128 ASCII letters/digits or `._-`.",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$",
+            "type": "string"
+          },
+          "selector_kind": {
+            "$ref": "#/components/schemas/RunReferenceSelectorKind"
+          },
+          "selector_value": {
+            "description": "Validated selector value, restricted to the same bounded token syntax.",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "selector_kind",
+          "selector_value"
+        ],
+        "type": "object"
+      },
+      "RunReferenceSelectorKind": {
+        "description": "Selector kinds admitted in a `run_ref` source-selection context.",
+        "enum": [
+          "run_id",
+          "latest_success",
+          "latest_terminal"
+        ],
+        "type": "string"
       },
       "RunResumedEventData": {
         "additionalProperties": false,
