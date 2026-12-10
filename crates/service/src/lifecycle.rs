@@ -1590,21 +1590,38 @@ impl LocalService {
                     service.mark_spawn_failed(&run_id).await;
                     return;
                 }
-                if let Err(error) = state.ensure_resumable_operations(&run_meta_dir(&run_dir)) {
+                const OWNERSHIP_REENTRY_REFUSAL: &str =
+                    "run ownership re-entry refused; journal retained";
+                if state
+                    .ensure_resumable_operations(&run_meta_dir(&run_dir))
+                    .is_err()
+                {
+                    // The detailed refusal can contain journal-controlled
+                    // operation IDs or effect names. Keep it internal: the
+                    // durable event and protected logs use static diagnostics.
                     if state.terminal.is_none()
-                        && let Err(append_error) = engine::JournalWriter::append_single_event(
+                        && engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
-                            serde_json::json!({"error": &error}),
+                            serde_json::json!({"error": OWNERSHIP_REENTRY_REFUSAL}),
                             engine::JournalLimits::default(),
                             Some(events.clone()),
                         )
+                        .is_err()
                     {
-                        tracing::error!(run_id = %run_id, %error, %append_error, "refusal record failed; retaining run");
+                        tracing::error!(
+                            run_id = %run_id,
+                            diagnostic_category = "run_ownership_reentry_refusal_record_failed",
+                            "refusal record failed; retaining run"
+                        );
                         return;
                     }
-                    tracing::error!(run_id = %run_id, %error, "refusing run ownership re-entry; journal retained");
+                    tracing::error!(
+                        run_id = %run_id,
+                        diagnostic_category = "run_ownership_reentry_refused",
+                        "refusing run ownership re-entry; journal retained"
+                    );
                     service.mark_spawn_failed(&run_id).await;
                     return;
                 }

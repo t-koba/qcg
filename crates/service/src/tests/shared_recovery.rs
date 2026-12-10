@@ -325,8 +325,9 @@ async fn unresolved_operation_journals_ownership_refusal_without_replay() {
     crate::tests::support::wait_for_run_execution_lease(&runs.join(&id)).await;
     let journal_path = runs.join(&id).join("meta/journal.jsonl");
     let writer = engine::JournalWriter::create(&journal_path, &id, false, None).unwrap();
+    let sentinel = "SENTINEL_UNTRUSTED_OPERATION_ID_7f3a9c";
     writer.event("operation_started", serde_json::json!({
-        "operation_id": "unresolved-fixture", "operation_digest": "digest",
+        "operation_id": sentinel, "operation_digest": "digest",
         "invocation_id": "invocation", "node": "external", "kind": "command", "target": "fixture",
     })).unwrap();
     drop(writer);
@@ -355,32 +356,33 @@ async fn unresolved_operation_journals_ownership_refusal_without_replay() {
     assert_eq!(visible[0].kind, "run_error");
     let state = crate::summaries::fold_run_state(&runs.join(&id)).unwrap();
     assert_eq!(
-        state.operation_records["unresolved-fixture"].status,
+        state.operation_records[sentinel].status,
         engine::OperationStatus::Started
     );
     // Legacy Started without a policy field folds fail-closed.
     assert_eq!(
-        state.operation_records["unresolved-fixture"].on_indeterminate,
+        state.operation_records[sentinel].on_indeterminate,
         contract::RetryOnIndeterminate::Fail
     );
     assert!(state.ensure_no_inflight_operations().is_err());
+    let detailed_refusal = state
+        .ensure_no_fail_closed_inflight_operations()
+        .unwrap_err();
+    assert!(detailed_refusal.contains(sentinel));
     assert_eq!(
         refusal["error"],
-        state
-            .ensure_no_fail_closed_inflight_operations()
-            .unwrap_err()
+        "run ownership re-entry refused; journal retained"
     );
+    let serialized_refusal = serde_json::to_string(refusal).unwrap();
     assert!(
-        !refusal["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("fixture-command-payload")
+        !serialized_refusal.contains(sentinel),
+        "journal-derived operation identifiers must not be exposed: {serialized_refusal}"
     );
     restarted.resume_recovered_runs().await;
     let error = restarted.delete_run(&id).await.unwrap_err().to_string();
     assert!(
-        error.contains("unresolved-fixture") && error.contains("remains Started"),
-        "{error}"
+        error.contains(sentinel) && error.contains("remains Started"),
+        "direct delete refusal behavior must remain detailed: {error}"
     );
     let healthy = waiting_run(&restarted).await;
     assert_ne!(healthy, id);
