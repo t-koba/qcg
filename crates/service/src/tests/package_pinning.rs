@@ -424,3 +424,146 @@ fn checkpoint_failure_cleans_only_its_fresh_target() {
         "pre-existing"
     );
 }
+
+#[tokio::test]
+async fn queued_package_failure_journals_stable_error_without_manifest_details() {
+    let root = temp_run_dir("queued-package-stable-error");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let runs = root.join("runs");
+    package(&generators, false);
+    let service = test_service(vec![generators.clone()], runs.clone());
+    let permits = (0..policy::DEFAULT_MAX_ACTIVE_RUNS)
+        .map(|_| {
+            crate::queue::PriorityPermits::try_take(
+                &service.inner.execution_permits,
+                service.inner.queue_notify.clone(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let id = start(&service).await;
+    // Sentinel manifest/parser text plus the snapshot path itself must never
+    // reach the public `run_error` payload; the pre-fix branch interpolated
+    // the underlying verification error verbatim.
+    let sentinel = "SENTINEL_PACKAGE_PARSER_9f27c1e4b7a4d6f8a1c3e5d7";
+    let snapshot_manifest = runs
+        .join(&id)
+        .join("generator-package")
+        .join(contract::MANIFEST_FILE);
+    std::fs::write(
+        &snapshot_manifest,
+        format!("not valid toml [[[ {sentinel}\n"),
+    )
+    .unwrap();
+    drop(permits);
+    assert_eq!(
+        wait_for_terminal_snapshot(&service, &id).await.state,
+        RunStatus::Failed
+    );
+    let events = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();
+    assert!(!events.iter().any(|e| e["t"] == "run_started"));
+    let refusal = events
+        .iter()
+        .find(|e| e["t"] == "run_error")
+        .expect("package refusal must journal run_error before marking failed");
+    let error = refusal["error"]
+        .as_str()
+        .expect("run_error carries error text");
+    assert_eq!(
+        error,
+        "pinned generator verification failed; refusing execution"
+    );
+    for leaked in [
+        sentinel,
+        id.as_str(),
+        "generator-package",
+        contract::MANIFEST_FILE,
+        "mismatch",
+        "No such file",
+        "os error",
+    ] {
+        assert!(
+            !error.contains(leaked),
+            "stable run_error must not contain {leaked:?}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_run_ref_failure_journals_stable_error_without_source_details() {
+    let root = temp_run_dir("queued-runref-stable-error");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let runs = root.join("runs");
+    let source_sentinel = "sentinel-source-run-9f27c1e4b7a4";
+    let artifact_sentinel = "sentinel-artifact-7c1e4b7a4d6f.txt";
+    let dir = generators.join("runref-consumer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "runref-consumer"
+name = "Runref Consumer"
+version = "0.1.0"
+
+[[flow]]
+id = "render"
+type = "render"
+artifact = {{ label = "Result", required = true }}
+[flow.params]
+template = "body.j2"
+output_file = "result.txt"
+
+[permissions]
+fs_read = []
+fs_write = ["workspace"]
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+[permissions.containers]
+enabled = false
+
+[resources.prev]
+type = "run_ref"
+[resources.prev.params]
+selector = {{ run_id = "{source_sentinel}" }}
+artifact = "{artifact_sentinel}"
+max_bytes = 1024
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("body.j2"), "admitted bytes").unwrap();
+    let service = test_service(vec![generators], runs.clone());
+    let id = service
+        .start_run(StartRun {
+            generator_id: "runref-consumer".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_terminal_snapshot(&service, &id).await.state,
+        RunStatus::Failed
+    );
+    let events = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();
+    assert!(!events.iter().any(|e| e["t"] == "run_started"));
+    let refusal = events
+        .iter()
+        .find(|e| e["t"] == "run_error")
+        .expect("run-ref refusal must journal run_error before marking failed");
+    let error = refusal["error"]
+        .as_str()
+        .expect("run_error carries error text");
+    assert_eq!(error, "run reference resolution failed; refusing execution");
+    for leaked in [source_sentinel, artifact_sentinel, id.as_str()] {
+        assert!(
+            !error.contains(leaked),
+            "stable run_error must not contain {leaked:?}: {error:?}"
+        );
+    }
+}

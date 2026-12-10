@@ -1805,17 +1805,19 @@ impl LocalService {
                     });
                 let mut contract = match pinned {
                     Ok(pinned) => pinned,
-                    Err(error) => {
-                        tracing::error!(%error, run_id = %run_id, "pinned generator verification failed; refusing execution");
-                        if let Err(journal_error) = engine::JournalWriter::append_single_event(
+                    Err(_) => {
+                        tracing::error!(run_id = %run_id, "pinned generator verification failed; refusing execution");
+                        if engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
-                            serde_json::json!({"error": format!("pinned generator verification failed: {error}")}),
+                            serde_json::json!({"error": "pinned generator verification failed; refusing execution"}),
                             engine::JournalLimits::default(),
                             None,
-                        ) {
-                            tracing::error!(%journal_error, run_id = %run_id, "failed to journal package verification failure");
+                        )
+                        .is_err()
+                        {
+                            tracing::error!(run_id = %run_id, "failed to journal package verification failure");
                         }
                         service.mark_spawn_failed(&run_id).await;
                         return;
@@ -1861,22 +1863,24 @@ impl LocalService {
                     &run_meta_dir(&run_dir),
                 ) {
                     Ok(run_refs) => run_refs,
-                    Err(error) => {
-                        tracing::error!(%error, run_id = %run_id, "run reference resolution failed; marking the run failed instead of starting execution");
+                    Err(_) => {
+                        tracing::error!(run_id = %run_id, "run reference resolution failed; marking the run failed instead of starting execution");
                         // The failure precedes the engine, so journal the
                         // terminal record here; a silent pre-engine failure
                         // would leave the run with no durable cause.
-                        if let Err(journal_error) = engine::JournalWriter::append_single_event(
+                        if engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
                             serde_json::json!({
-                                "error": format!("run reference resolution failed: {error}"),
+                                "error": "run reference resolution failed; refusing execution",
                             }),
                             engine::JournalLimits::default(),
                             None,
-                        ) {
-                            tracing::error!(%journal_error, run_id = %run_id, "failed to journal the run reference failure");
+                        )
+                        .is_err()
+                        {
+                            tracing::error!(run_id = %run_id, "failed to journal the run reference failure");
                         }
                         service.mark_spawn_failed(&run_id).await;
                         return;
