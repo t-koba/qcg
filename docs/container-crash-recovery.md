@@ -8,12 +8,12 @@ stops and deletes that session and journals `effect_closed`.
 
 After the creator dies, qcg does **not** reclaim name-keyed effects: it does
 not delete by name and does not certify absence. Recovery makes one bounded
-presence probe, records what was observed in the refusal detail, and retains
-the intent whichever way the probe went: qcg has not proved that the effect
-stopped. The refusal is written as a durable failed run result, so run failure
-detail surfaces it rather than leaving it only in server logs. Replay,
-including a direct `qcg run`, is refused while any intent is open, as are run
-deletion and retention GC; the external outcome must be reconciled manually.
+presence probe and retains the intent whichever way it went: qcg has not
+proved that the effect stopped. Durable failure detail records only that static
+uncertainty and the need for manual reconciliation; effect names, probe output,
+and backend errors are not persisted or logged. Replay, including a direct
+`qcg run`, is refused while any intent is open, as are run deletion and
+retention GC; the external outcome must be reconciled manually.
 
 Decision: operator end state's "stops, or reports" has two realizations. For
 name-keyed container effects there is no safe stop under the current backend
@@ -24,9 +24,9 @@ different: recovery actually stops them by writing `cgroup.kill` and confirming
 `populated 0` (see [host process recovery](host-process-crash-recovery.md)).
 When a run already has a terminal outcome, that event and its reason are
 preserved unchanged; the unresolved container effect is surfaced as a
-state-free `effect_unresolved` journal event whose `detail` carries the exact
-marker `qcg has not proved that the effect stopped`. Operators discover this on
-an already-terminal run through `qcg runs show` (a short warning in text output,
+state-free `effect_unresolved` journal event whose `detail` carries the same
+generic marker without effect names or probe/backend text. Operators discover
+this on an already-terminal run through `qcg runs show` (a short warning in text output,
 `unresolved_effect: true` in show JSON) and through `--diagnose`, which lists the
 `effect_unresolved` event as a cause; the HTTP run detail (`GET /api/runs/{id}`)
 exposes the same `unresolved_effect: true` on `RunSnapshot`. All are folded from

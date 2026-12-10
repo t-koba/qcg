@@ -1547,17 +1547,23 @@ impl LocalService {
                 .await
                 {
                     Ok(state) => state,
-                    Err(error) => {
-                        tracing::error!(run_id = %run_id, %error, "container effect reconciliation refused re-entry; journal retained");
+                    Err(_) => {
+                        tracing::error!(
+                            run_id = %run_id,
+                            diagnostic_category = "container_effect_reentry_refused",
+                            "container effect reconciliation refused re-entry; journal retained"
+                        );
                         // Journal the refusal for terminal runs too: the
                         // settlement helper preserves the existing outcome and
-                        // appends a state-free diagnostic. In-memory failure and
+                        // appends a static diagnostic. In-memory failure and
                         // wake-up stay limited to nonterminal runs, so startup
                         // convergence of a terminal run is untouched.
-                        if let Err(append_error) =
-                            crate::run_dirs::settle_unresolved_effect(&run_dir, &error.to_string())
-                        {
-                            tracing::error!(run_id = %run_id, %append_error, "unresolved-effect refusal record failed; retaining run");
+                        if crate::run_dirs::settle_unresolved_effect(&run_dir).is_err() {
+                            tracing::error!(
+                                run_id = %run_id,
+                                diagnostic_category = "container_effect_refusal_record_failed",
+                                "unresolved-effect refusal record failed; retaining run"
+                            );
                             return;
                         }
                         if nonterminal {

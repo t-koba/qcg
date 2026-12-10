@@ -116,13 +116,12 @@ async fn reconcile_effect_candidate(
     // Execution ownership protects the validated run through the bounded
     // presence probe; unrelated IDs need not wait on this shard.
     drop(admission);
-    if let Err(error) = reconcile_effects(run_id, timeouts, &state).await {
+    if reconcile_effects(run_id, timeouts, &state).await.is_err() {
         // A name-keyed refusal is permanent, not a transient probe failure:
-        // record it durably for every run and stop retrying the candidate.
-        // The settlement helper writes a failed terminal result only when the
-        // run has none yet; an already-terminal run keeps its outcome and gets
-        // a state-free `effect_unresolved` detail instead.
-        crate::run_dirs::settle_unresolved_effect(run_dir, &error.to_string())?;
+        // record a generic diagnostic and stop retrying the candidate. The
+        // settlement helper preserves terminal outcomes and never exposes
+        // backend or journal-controlled detail.
+        crate::run_dirs::settle_unresolved_effect(run_dir)?;
         return Ok(true);
     }
     Ok(true)
@@ -298,6 +297,9 @@ mod tests {
     use crate::tests::support::{TempGuard, temp_run_dir};
 
     const MARKER: &str = "qcg has not proved that the effect stopped";
+    const EFFECT_ID_SENTINEL: &str = "SENTINEL_EFFECT_ID_f2a79c";
+    const BACKEND_KEY_SENTINEL: &str = "SENTINEL_BACKEND_FIELD_b40d13";
+    const GENERIC_REFUSAL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
 
     fn service(runs: &Utf8Path) -> LocalService {
         LocalService::with_generator_roots_policy_and_store_mode(
@@ -343,7 +345,10 @@ mod tests {
         journal
             .event(
                 "effect_intent",
-                json!({"effect": "fixture-effect", "backend": {"unknown": true}}),
+                json!({
+                    "effect": EFFECT_ID_SENTINEL,
+                    "backend": {BACKEND_KEY_SENTINEL: true},
+                }),
             )
             .unwrap();
         journal
@@ -639,19 +644,10 @@ mod tests {
         assert_eq!(terminal["status"], "failed");
         assert_eq!(terminal["metrics"], json!({}));
         assert_eq!(terminal["reason"]["code"], "execution_failed");
-        assert!(
-            terminal["reason"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("qcg has not proved that the effect stopped"),
-            "{terminal}"
-        );
-        assert!(
-            terminal["reason"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("unreadable backend")
-        );
+        assert_eq!(terminal["reason"]["message"], GENERIC_REFUSAL);
+        let serialized_terminal = serde_json::to_string(terminal).unwrap();
+        assert!(!serialized_terminal.contains(EFFECT_ID_SENTINEL));
+        assert!(!serialized_terminal.contains(BACKEND_KEY_SENTINEL));
         assert_no_effect_closure(&dir);
         assert!(pending(&service).is_empty());
         let settled = crate::summaries::read_journal_events(&dir).unwrap();
@@ -672,12 +668,10 @@ mod tests {
         );
         assert_eq!(after_retry.len(), settled.len() + 1, "one diagnostic");
         assert_eq!(after_retry.last().unwrap()["t"], "effect_unresolved");
-        assert!(
-            after_retry.last().unwrap()["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains(MARKER)),
-            "{after_retry:?}"
-        );
+        assert_eq!(after_retry.last().unwrap()["detail"], GENERIC_REFUSAL);
+        let serialized_diagnostic = serde_json::to_string(after_retry.last().unwrap()).unwrap();
+        assert!(!serialized_diagnostic.contains(EFFECT_ID_SENTINEL));
+        assert!(!serialized_diagnostic.contains(BACKEND_KEY_SENTINEL));
         assert_eq!(
             after_retry
                 .iter()

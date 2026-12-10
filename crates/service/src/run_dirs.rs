@@ -194,16 +194,15 @@ pub(crate) fn try_interrupt_admission(
     Ok(true)
 }
 
+const UNRESOLVED_EFFECT_DETAIL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
+
 /// Record a permanent fail-closed refusal for an unresolved container effect.
 /// The caller holds the execution lease. A nonterminal run is settled with a
 /// failed `run_finished`; a run that already has a terminal outcome keeps that
 /// result byte-for-byte and gets a state-free `effect_unresolved` diagnostic.
 /// The batch is selected under the journal lock so a terminal event is never
-/// overwritten or duplicated.
-pub(crate) fn settle_unresolved_effect(
-    run_dir: &Utf8Path,
-    message: &str,
-) -> Result<(), ServiceError> {
+/// overwritten or duplicated. Only a static detail is written to the journal.
+pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
@@ -217,7 +216,7 @@ pub(crate) fn settle_unresolved_effect(
                     "metrics": {},
                     "reason": model::FailureDetail::new(
                         model::FailureCode::ExecutionFailed,
-                        message,
+                        UNRESOLVED_EFFECT_DETAIL,
                     ),
                 }),
             )]
@@ -228,9 +227,12 @@ pub(crate) fn settle_unresolved_effect(
             // growth and repeated O(n) refolds.
             Vec::new()
         } else {
-            // The existing terminal result stays authoritative: this is a
-            // diagnostic only, with the same detail the failed result carries.
-            vec![("effect_unresolved", json!({ "detail": message }))]
+            // The existing terminal result stays authoritative; expose only
+            // the same static diagnostic used for nonterminal refusal.
+            vec![(
+                "effect_unresolved",
+                json!({ "detail": UNRESOLVED_EFFECT_DETAIL }),
+            )]
         })
     })
     .map_err(ServiceError::invalid)?;
@@ -4116,7 +4118,7 @@ mod tests {
         let root = temp_root("unresolved-effect-nonterminal");
         let _guard = TempGuard(root.clone());
         let run_dir = effect_run_journal(&root, false);
-        settle_unresolved_effect(&run_dir, "effect detail").unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
         let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
         assert_eq!(events.len(), 3);
         let terminal = &events[2];
@@ -4124,15 +4126,15 @@ mod tests {
         assert_eq!(terminal["status"], "failed");
         assert_eq!(terminal["metrics"], json!({}));
         assert_eq!(terminal["reason"]["code"], "execution_failed");
-        assert_eq!(terminal["reason"]["message"], "effect detail");
+        assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
         // A retry observes the new terminal state: it appends a state-free
         // diagnostic but must never rewrite or duplicate the terminal result.
-        settle_unresolved_effect(&run_dir, "later detail").unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
         let after = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
         assert_eq!(&after[..events.len()], events, "no terminal rewrite");
         assert_eq!(after.len(), events.len() + 1, "one diagnostic");
         assert_eq!(after.last().unwrap()["t"], "effect_unresolved");
-        assert_eq!(after.last().unwrap()["detail"], "later detail");
+        assert_eq!(after.last().unwrap()["detail"], UNRESOLVED_EFFECT_DETAIL);
         assert_eq!(
             after
                 .iter()
@@ -4151,7 +4153,7 @@ mod tests {
         let journal = run_meta_dir(&run_dir).join("journal.jsonl");
         let original_bytes = std::fs::read(&journal).unwrap();
         let original = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
-        settle_unresolved_effect(&run_dir, "effect detail").unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
         let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
         assert!(
             std::fs::read(&journal)
@@ -4162,14 +4164,14 @@ mod tests {
         assert_eq!(events.len(), original.len() + 1);
         let diagnostic = events.last().unwrap();
         assert_eq!(diagnostic["t"], "effect_unresolved");
-        assert_eq!(diagnostic["detail"], "effect detail");
+        assert_eq!(diagnostic["detail"], UNRESOLVED_EFFECT_DETAIL);
         assert_eq!(diagnostic["reason"], Value::Null);
         // Repeated rescorings of the still-open intent are no-ops: one durable
         // diagnostic is enough, and the terminal event, its reason, and the
         // open intent stay untouched. Without the fold-only marker a 5s rescan
         // would append another event forever.
-        settle_unresolved_effect(&run_dir, "later detail").unwrap();
-        settle_unresolved_effect(&run_dir, "third detail").unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
         let after_retry = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
         assert_eq!(after_retry, events, "no second diagnostic on any rescan");
         assert_eq!(

@@ -15,6 +15,7 @@ use super::execution::daemon_policy_test_support::Daemon;
 
 const T: &str = "tests::container_effects::";
 const MARKER: &str = "qcg has not proved that the effect stopped";
+const GENERIC_REFUSAL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
 
 fn timeouts() -> policy::ContainerTimeouts {
     policy::ContainerTimeouts::from_seconds([1; 5]).unwrap()
@@ -63,9 +64,7 @@ fn refusal(dir: &Utf8PathBuf) -> String {
         .find(|event| {
             event["t"] == "run_finished"
                 && event["status"] == "failed"
-                && event["reason"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains(MARKER))
+                && event["reason"]["message"] == GENERIC_REFUSAL
         })
         .expect("the refusal must be a durable terminal failure detail")
         .to_string()
@@ -161,14 +160,16 @@ async fn crash_after_create_never_deletes_by_name_and_refuses_replay_and_deletio
     assert!(state.ensure_no_fail_closed_inflight_operations().is_err());
     assert!(state.ensure_no_inflight_operations().is_err());
 
-    // The refusal itself is persisted only by the callers under the lease;
-    // when it is, the durable detail carries the same marker and is not
-    // overwritten by a second settlement.
-    crate::run_dirs::settle_unresolved_effect(&dir, &error.to_string()).unwrap();
-    crate::run_dirs::settle_unresolved_effect(&dir, "must not overwrite").unwrap();
+    // The refusal is durable but generic: journal-controlled effect names
+    // and backend diagnostics stay internal and a retry cannot replace it.
+    crate::run_dirs::settle_unresolved_effect(&dir).unwrap();
+    crate::run_dirs::settle_unresolved_effect(&dir).unwrap();
     let detail = refusal(&dir);
-    assert!(detail.contains(MARKER), "{detail}");
-    assert!(!detail.contains("must not overwrite"), "{detail}");
+    assert!(detail.contains(GENERIC_REFUSAL), "{detail}");
+    assert!(
+        !detail.contains(&ours),
+        "effect name leaked in refusal: {detail}"
+    );
     assert_eq!(
         events(&dir)
             .iter()
