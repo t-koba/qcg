@@ -56,8 +56,10 @@ interval). Each process
 carries an owner id; answers, approvals, and cancel requests are journaled
 durably (`user_answered`, `user_confirmed`, `user_cancel_requested`) so the
 owner merges peer progress on refresh and resumes answered prompts. Cancel
-from a non-owner is observed within one rescan interval (5 seconds by
-default).
+from a non-owner is normally observed on the next successful shared-store
+rescan (5 seconds by default), not within a hard time bound: per-run read
+failures retry on later scans, while full refresh failures back off to 2,
+4, up to 64 rescan intervals.
 
 The server default is eight concurrently executing API runs. Set
 `--max-active-runs` or `MAX_ACTIVE_RUNS` to change the process-local limit.
