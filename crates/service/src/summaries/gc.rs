@@ -69,9 +69,12 @@ fn sweep(
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) => {
+            Err(_) => {
                 crate::run_dirs::bump_scan_count(&mut scanned, max_scan_entries)?;
-                tracing::warn!(%error, "skipping unreadable runs-directory entry during retention GC");
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_directory_entry_unreadable",
+                    "skipping unreadable runs-directory entry during retention GC"
+                );
                 continue;
             }
         };
@@ -81,15 +84,21 @@ fn sweep(
         crate::run_dirs::bump_scan_count(&mut scanned, max_scan_entries)?;
         let path = match Utf8PathBuf::from_path_buf(entry.path()) {
             Ok(path) => path,
-            Err(path) => {
-                tracing::warn!(path = %path.display(), "skipping run with non-UTF-8 path during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_non_utf8_run_path",
+                    "skipping run with non-UTF-8 path during retention GC"
+                );
                 continue;
             }
         };
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) => {
-                tracing::warn!(run_path = %path, %error, "skipping unreadable run candidate during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_run_candidate_unreadable",
+                    "skipping unreadable run candidate during retention GC"
+                );
                 continue;
             }
         };
@@ -100,8 +109,11 @@ fn sweep(
         let journal_metadata = match std::fs::metadata(&journal_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                tracing::warn!(run_path = %path, %error, "skipping run with unreadable journal during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_journal_unreadable",
+                    "skipping run with unreadable journal during retention GC"
+                );
                 continue;
             }
         };
@@ -110,8 +122,11 @@ fn sweep(
         }
         let (summary, _) = match run_summary_core_with_state(&path) {
             Ok(summary) => summary,
-            Err(error) => {
-                tracing::warn!(run_path = %path, %error, "skipping run with unreadable or corrupt journal during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_journal_invalid",
+                    "skipping run with unreadable or corrupt journal during retention GC"
+                );
                 continue;
             }
         };
@@ -123,8 +138,11 @@ fn sweep(
         }
         let started_at = match chrono::DateTime::parse_from_rfc3339(&summary.started_at) {
             Ok(started_at) => started_at.with_timezone(&chrono::Utc),
-            Err(error) => {
-                tracing::warn!(run_path = %path, %error, "skipping run with invalid started_at during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_started_at_invalid",
+                    "skipping run with invalid started_at during retention GC"
+                );
                 continue;
             }
         };
@@ -173,8 +191,11 @@ fn sweep(
         let (_admission, _handoff, _execution, summary) = match protection {
             Ok(Some(protection)) => protection,
             Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(run_path = %path, %error, "skipping unprotected or changed run during retention GC");
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "retention_gc_run_changed",
+                    "skipping unprotected or changed run during retention GC"
+                );
                 continue;
             }
         };

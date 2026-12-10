@@ -440,7 +440,10 @@ fn stage_file_path(
             .map_err(ServiceError::Io)?
             .permissions();
         if mode & 0o111 != 0 {
-            tracing::warn!(path = %staging, mode = format!("{mode:o}"), "non-Unix staging cannot preserve POSIX executability; degrading to the read-only flag");
+            tracing::warn!(
+                diagnostic_code = "package_staging_mode_degraded",
+                "non-Unix staging cannot preserve POSIX executability; degrading to the read-only flag"
+            );
         }
         permissions.set_readonly(mode & 0o222 == 0);
         std::fs::set_permissions(&staging, permissions).map_err(ServiceError::Io)?;
@@ -914,7 +917,10 @@ fn sanitize_restored_mode(mode: u32) -> u32 {
 fn apply_restored_mode(path: &Utf8Path, mode: u32) -> Result<(), ServiceError> {
     let mode = sanitize_restored_mode(mode);
     if mode & 0o111 != 0 {
-        tracing::warn!(path = %path, mode = format!("{mode:o}"), "non-Unix restore cannot preserve POSIX executability; degrading to the read-only flag");
+        tracing::warn!(
+            diagnostic_code = "package_restore_mode_degraded",
+            "non-Unix restore cannot preserve POSIX executability; degrading to the read-only flag"
+        );
     }
     let mut permissions = std::fs::metadata(path)?.permissions();
     permissions.set_readonly(mode & 0o222 == 0);

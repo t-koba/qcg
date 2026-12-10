@@ -111,12 +111,9 @@ impl RunContext {
             .metadata
             .join("pending-payloads")
             .join(pending_payload_name(operation_id));
-        if let Err(error) = files::remove_reporting(&path) {
+        if files::remove_reporting(&path).is_err() {
             tracing::warn!(
-                run_id = %self.run_id,
-                operation_id = %operation_id,
-                path = %path,
-                %error,
+                diagnostic_code = "pending_payload_cleanup_failed",
                 "pending payload cleanup failed"
             );
         }
@@ -127,12 +124,18 @@ pub(crate) fn prune_pending_payloads(metadata: &camino::Utf8Path) {
     let dir = metadata.join("pending-payloads");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {
-            if let Err(error) = crate::journal::sync_parent_dir(&dir) {
-                tracing::warn!(path = %dir, %error, "pending payload directory sync failed");
+            if crate::journal::sync_parent_dir(&dir).is_err() {
+                tracing::warn!(
+                    diagnostic_code = "pending_payload_directory_sync_failed",
+                    "pending payload directory sync failed"
+                );
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(path = %dir, %error, "pending payload cleanup failed"),
+        Err(_) => tracing::warn!(
+            diagnostic_code = "pending_payload_cleanup_failed",
+            "pending payload cleanup failed"
+        ),
     }
 }
 

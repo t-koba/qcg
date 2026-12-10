@@ -418,13 +418,18 @@ impl LocalService {
     /// reported as refused (E05). Best-effort: a contended lease means a
     /// peer owns execution and settles it.
     fn settle_refused_admission(run_dir: &Utf8Path) {
-        if let Err(error) = crate::run_dirs::try_interrupt_admission(
+        if crate::run_dirs::try_interrupt_admission(
             run_dir,
             model::FailureCode::Interrupted,
             "service shutdown before admission completed",
             None,
-        ) {
-            tracing::warn!(run_dir = %run_dir, %error, "refused admission settlement failed");
+        )
+        .is_err()
+        {
+            tracing::warn!(
+                diagnostic_code = "refused_admission_settlement_failed",
+                "refused admission settlement failed"
+            );
         }
     }
 

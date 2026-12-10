@@ -29,8 +29,11 @@ pub(crate) fn read_last_queued_at(run_dir: &Utf8Path) -> Option<chrono::DateTime
         // Callers treat absence as "no recorded instant" with a memory
         // fallback; an unreadable journal is therefore logged, never
         // silently equated with absence.
-        Err(error) => {
-            tracing::warn!(run_dir = %run_dir, %error, "queued-at scan failed; no durable instant");
+        Err(_) => {
+            tracing::warn!(
+                diagnostic_code = "queued_at_scan_failed",
+                "queued-at scan failed; no durable instant"
+            );
             None
         }
     }
@@ -272,10 +275,12 @@ fn scan_runs(
                 records.insert(run_id, record);
             }
             Ok(None) => {}
-            Err(error) if tolerate_entry_errors => {
+            Err(_) if tolerate_entry_errors => {
                 failures += 1;
-                tracing::warn!(run_id = %entry.file_name().to_string_lossy(), %error,
-                    "shared recovery skipped unreadable run; keeping any tracked state");
+                tracing::warn!(
+                    diagnostic_code = "shared_recovery_run_unreadable",
+                    "shared recovery skipped unreadable run; keeping any tracked state"
+                );
             }
             Err(error) => return Err(error),
         }
@@ -310,7 +315,10 @@ fn rehydrate_run(
         &state,
         engine::JournalLimits::default(),
     ) {
-        tracing::warn!(%run_id, %error, "could not reconcile private MCP URL metadata");
+        tracing::warn!(
+            diagnostic_code = "private_mcp_url_metadata_reconciliation_failed",
+            "could not reconcile private MCP URL metadata"
+        );
     }
     if state.terminal.is_some() {
         return Ok(None);

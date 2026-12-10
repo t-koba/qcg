@@ -561,8 +561,11 @@ impl LocalService {
             let (position, quality) = match self.queued_position_for_snapshot(&id, disk_state).await
             {
                 Ok(position) => position,
-                Err(error) => {
-                    tracing::warn!(run_id = %id, %error, "queue position is unavailable");
+                Err(_) => {
+                    tracing::warn!(
+                        diagnostic_code = "queue_position_unavailable",
+                        "queue position is unavailable"
+                    );
                     (None, api::QueuePositionQuality::Unavailable)
                 }
             };
@@ -804,9 +807,12 @@ impl LocalService {
             let symlink_meta = match std::fs::symlink_metadata(&journal_path) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
+                Err(_) => {
                     truncated = true;
-                    tracing::warn!(run_dir = %run_dir, %error, "skipping uninspectable peer journal in queue scan");
+                    tracing::warn!(
+                        diagnostic_code = "queue_scan_peer_journal_uninspectable",
+                        "skipping uninspectable peer journal in queue scan"
+                    );
                     continue;
                 }
             };
@@ -815,9 +821,12 @@ impl LocalService {
             }
             let view = match store.read(&run_dir) {
                 Ok(view) => view,
-                Err(error) => {
+                Err(_) => {
                     truncated = true;
-                    tracing::warn!(run_dir = %run_dir, %error, "skipping unreadable peer journal in queue scan");
+                    tracing::warn!(
+                        diagnostic_code = "queue_scan_peer_journal_unreadable",
+                        "skipping unreadable peer journal in queue scan"
+                    );
                     continue;
                 }
             };
@@ -847,9 +856,7 @@ impl LocalService {
             // The API marks this position estimated; operators also receive
             // the scan diagnostics.
             tracing::warn!(
-                runs_dir = %runs_dir,
-                scanned,
-                included = entries.len(),
+                diagnostic_code = "queue_scan_incomplete",
                 "queue scan is incomplete; snapshot positions are estimates"
             );
         }
