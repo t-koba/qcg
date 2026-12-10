@@ -682,6 +682,9 @@ type QcgModel68 = {
      * Whether live `/v1/models` discovery is enabled for this provider.
      */
     discovery: boolean;
+    /**
+     * Static discovery failure category; credential paths, URLs, and response text are omitted.
+     */
     error: string | null;
     id: string;
     label: string | null;
@@ -712,14 +715,14 @@ type QcgModel69 = {
  */
 type QcgModel70 = {
     /**
-     * Diagnostic text does not include URL credentials.
+     * Static failure category; filesystem, parser, and source text is omitted.
      */
     error: string | null;
     fetched_at: string | null;
     kind: string;
     /**
-     * Source identifier; URL user-info, query, and fragment are omitted.
-     * Local file paths are returned as configured.
+     * Safe source label; remote URLs show only their origin, while local
+     * catalog and cache paths are replaced with generic labels.
      */
     location: string;
 };
