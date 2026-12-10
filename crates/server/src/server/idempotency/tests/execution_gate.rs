@@ -1632,7 +1632,7 @@ async fn interaction_process_crash_with_lease(
 
 #[tokio::test]
 async fn start_process_crash_before_admission_retries_reserved_run_to_ready() {
-    creation_process_crash("start_run").await;
+    Box::pin(creation_process_crash("start_run")).await;
 }
 
 #[tokio::test]
