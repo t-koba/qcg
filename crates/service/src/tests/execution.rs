@@ -1995,7 +1995,29 @@ command_timeout_seconds = 300"#,
         1,
         "the interrupted command must not be replayed"
     );
-    assert!(journal.contains("remains Started"), "{journal}");
+    let refusal = journal_events
+        .iter()
+        .find(|event| event["t"] == "run_error")
+        .expect("re-entry refusal must be journaled");
+    assert_eq!(
+        refusal["error"],
+        "run ownership re-entry refused; journal retained"
+    );
+    assert_eq!(
+        journal_events
+            .iter()
+            .filter(|event| event["t"] == "operation_finished")
+            .count(),
+        0,
+        "the interrupted operation must remain unresolved"
+    );
+    assert!(
+        engine::RunState::fold_values(&journal_events)
+            .unwrap()
+            .ensure_no_inflight_operations()
+            .is_err(),
+        "the Started operation must continue blocking replay"
+    );
     let seqs: Vec<u64> = journal
         .lines()
         .map(|line| {
@@ -2040,9 +2062,25 @@ command_timeout_seconds = 300"#,
             .state,
         RunStatus::Failed
     );
-    assert!(
-        journal.contains("remains Started"),
+    let final_events: Vec<Value> = read_journal_string(&service, running.clone())
+        .await
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal event should be JSON"))
+        .collect();
+    assert_eq!(
+        final_events
+            .iter()
+            .filter(|event| event["t"] == "operation_started")
+            .count(),
+        1,
         "an external command must never be blindly replayed after preemption"
+    );
+    assert!(
+        engine::RunState::fold_values(&final_events)
+            .unwrap()
+            .ensure_no_inflight_operations()
+            .is_err(),
+        "the external command must remain unresolved after preemption"
     );
     drop(service);
     let _ = std::fs::remove_dir_all(&root);

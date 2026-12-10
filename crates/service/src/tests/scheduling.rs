@@ -394,11 +394,18 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
             } else {
                 assert_eq!(victim_state, RunStatus::Failed);
                 let journal = read_journal_string(&service, victim.clone()).await;
-                assert!(journal.contains("remains Started"), "{journal}");
                 let events: Vec<serde_json::Value> = journal
                     .lines()
                     .map(|line| serde_json::from_str(line).unwrap())
                     .collect();
+                let refusal = events
+                    .iter()
+                    .find(|event| event["t"] == "run_error")
+                    .expect("re-entry refusal must be journaled");
+                assert_eq!(
+                    refusal["error"],
+                    "run ownership re-entry refused; journal retained"
+                );
                 assert_eq!(
                     events
                         .iter()
@@ -406,6 +413,13 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
                         .count(),
                     1,
                     "an interrupted fail-closed command is not replayed"
+                );
+                assert!(
+                    engine::RunState::fold_values(&events)
+                        .unwrap()
+                        .ensure_no_inflight_operations()
+                        .is_err(),
+                    "the Started operation must continue blocking replay"
                 );
             }
             let values =
