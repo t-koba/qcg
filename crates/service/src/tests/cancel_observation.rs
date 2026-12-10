@@ -270,7 +270,10 @@ struct ObservationDiagnostics(std::sync::Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for ObservationDiagnostics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::ERROR
+        matches!(
+            *metadata.level(),
+            tracing::Level::WARN | tracing::Level::ERROR
+        )
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -292,19 +295,26 @@ impl tracing::Subscriber for ObservationDiagnostics {
 }
 
 impl ObservationDiagnostics {
-    fn assert_cause(&self, id: &str, cause: &str, attempts: usize) {
+    fn assert_redacted(&self, id: &str, detail: &str, directory: &Utf8Path, attempts: usize) {
         let events = self.0.lock().unwrap();
+        let recovery_events: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                (event.contains("pre_execution_journal_read_failed")
+                    || event.contains("pre_execution_journal_observation_failed"))
+                    && event.contains(id)
+            })
+            .collect();
         assert_eq!(
-            events
-                .iter()
-                .filter(|event| {
-                    event.contains("pre_execution_journal")
-                        && event.contains(id)
-                        && event.contains(cause)
-                })
-                .count(),
+            recovery_events.len(),
             attempts,
-            "full phase-specific cause must be retained: {events:?}"
+            "each failed observation should produce one static recovery diagnostic: {events:?}"
+        );
+        assert!(
+            recovery_events
+                .iter()
+                .all(|event| !event.contains(detail) && !event.contains(directory.as_str())),
+            "journal or path detail leaked into recovery logs: {recovery_events:?}"
         );
     }
 }
@@ -332,6 +342,41 @@ async fn queued_resumer_attempt(service: &LocalService, id: &str) {
     shutdown.cancel();
     resumer.await.unwrap().unwrap();
     join_run_task(service, id).await;
+}
+
+#[tokio::test]
+async fn queued_lease_contention_diagnostic_omits_run_path() {
+    let (_guard, service, id, directory) = waiting_run().await;
+    age_queue(&service, &id).await;
+    let diagnostics = ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+    let _lease = crate::run_dirs::try_lock_run_execution(&directory)
+        .unwrap()
+        .expect("test owns the execution lease");
+    let record = service.inner.runs.read().await[&id].clone();
+    service
+        .clone()
+        .spawn_engine_run(crate::lifecycle::SpawnRun::from_record(id.clone(), &record))
+        .await;
+
+    let events = diagnostics.0.lock().unwrap();
+    let contention: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("run_execution_lease_held"))
+        .collect();
+    assert_eq!(
+        contention.len(),
+        1,
+        "one static lease diagnostic: {events:?}"
+    );
+    assert!(
+        !contention[0].contains(directory.as_str()),
+        "run-directory path leaked into the lease diagnostic: {contention:?}"
+    );
+    assert_eq!(
+        service.inner.runs.read().await[&id].state,
+        RunStatus::Queued
+    );
 }
 
 async fn retained_state(service: &LocalService, id: &str) -> serde_json::Value {
@@ -381,7 +426,7 @@ async fn pre_execution_observation_one_shot_io_recovers_in_same_service() {
 
         queued_resumer_attempt(&service, &id).await;
         assert_fault_consumed(&directory, "pre_state");
-        diagnostics.assert_cause(&id, "one-shot pre_state observation failure", 1);
+        diagnostics.assert_redacted(&id, "one-shot pre_state observation failure", &directory, 1);
         assert_eq!(retained_state(&service, &id).await, before);
         assert_eq!(std::fs::read(&path).unwrap(), journal);
         let folded = fold_run_state(&directory).unwrap();
@@ -435,7 +480,7 @@ async fn pre_execution_observation_semantic_corruption_remains_retryable() {
         );
         for attempt in 1..=2 {
             queued_resumer_attempt(&service, &id).await;
-            diagnostics.assert_cause(&id, &cause, attempt);
+            diagnostics.assert_redacted(&id, &cause, &directory, attempt);
             assert_eq!(retained_state(&service, &id).await, before);
             // Exact equality includes all accounting records and excludes any
             // fabricated run_failed, run_canceled, or run_interrupted event.
