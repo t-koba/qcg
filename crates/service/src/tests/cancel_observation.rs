@@ -359,6 +359,8 @@ async fn queued_lease_contention_diagnostic_omits_run_path() {
         .spawn_engine_run(crate::lifecycle::SpawnRun::from_record(id.clone(), &record))
         .await;
 
+    let state = service.inner.runs.read().await[&id].state;
+    assert_eq!(state, RunStatus::Queued);
     let events = diagnostics.0.lock().unwrap();
     let contention: Vec<_> = events
         .iter()
@@ -372,10 +374,6 @@ async fn queued_lease_contention_diagnostic_omits_run_path() {
     assert!(
         !contention[0].contains(directory.as_str()),
         "run-directory path leaked into the lease diagnostic: {contention:?}"
-    );
-    assert_eq!(
-        service.inner.runs.read().await[&id].state,
-        RunStatus::Queued
     );
 }
 
