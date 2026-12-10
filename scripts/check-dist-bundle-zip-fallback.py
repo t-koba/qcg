@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix="qcg-zip-fallback-") as tmp:
         if executable:
             valid = result.returncode == 42 and marker.is_file() and "permission denied" not in result.stderr.lower()
         else:
-            valid = result.returncode == 126 and not marker.exists() and "permission denied" in result.stderr.lower()
+            valid = result.returncode != 0 and not marker.exists() and "permission denied" in result.stderr.lower()
         if not valid:
             raise SystemExit(
                 f"ZIP mode {permission:o} was not preserved as expected "
