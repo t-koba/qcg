@@ -545,13 +545,34 @@ impl McpRuntime {
         callback_url: &str,
     ) -> Result<String, McpError> {
         let csrf = oauth_callback_state(callback_url)?;
-        self.inner
-            .pending
-            .lock()
-            .await
-            .get(&csrf)
-            .map(|authorization| authorization.server_id.clone())
-            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))
+        let mut pending = self.inner.pending.lock().await;
+        let now = Instant::now();
+        match pending.get(&csrf) {
+            Some(authorization) if authorization.expires_at > now => {
+                Ok(authorization.server_id.clone())
+            }
+            Some(_) => {
+                pending.remove(&csrf);
+                Err(McpError::Authorization("OAuth state expired".into()))
+            }
+            None => Err(McpError::Authorization(
+                "OAuth state is unknown or expired".into(),
+            )),
+        }
+    }
+
+    #[cfg(all(feature = "mcp-oauth", feature = "test-probe"))]
+    pub async fn expire_pending_authorization_for_test(
+        &self,
+        callback_url: &str,
+    ) -> Result<(), McpError> {
+        let csrf = oauth_callback_state(callback_url)?;
+        let mut pending = self.inner.pending.lock().await;
+        let authorization = pending
+            .get_mut(&csrf)
+            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+        authorization.expires_at = Instant::now() - Duration::from_secs(1);
+        Ok(())
     }
 
     #[cfg(not(feature = "mcp-oauth"))]

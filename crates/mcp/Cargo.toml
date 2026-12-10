@@ -15,7 +15,7 @@ required-features = ["mcp-test-server"]
 
 [features]
 default = ["mcp-oauth"]
-# Test-only owned-session close probe; never enabled by production dependencies.
+# Test-only runtime probes; never enabled by production dependencies.
 test-probe = []
 mcp-oauth = ["dep:async-trait", "dep:keyring-store", "dep:oauth2", "rmcp/auth"]
 mcp-test-server = [

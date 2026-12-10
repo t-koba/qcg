@@ -9,7 +9,7 @@ readme.workspace = true
 publish.workspace = true
 
 [features]
-test-hooks = []
+test-hooks = ["llm/test-probe"]
 # Test-only continuation probe registration for CLI integration tests.
 test-probe = ["steps/test-probe"]
 

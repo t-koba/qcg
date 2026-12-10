@@ -439,13 +439,39 @@ mod mcp_response_tests {
             .query_pairs()
             .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
             .unwrap();
+        state
+            .service
+            .expire_pending_mcp_authorization_for_test(&callback_uri(&first_state).to_string())
+            .await
+            .expect("test hook should expire only this pending callback state");
+        let expired = complete_mcp_authorization(
+            State(state.clone()),
+            axum::extract::OriginalUri(callback_uri(&first_state)),
+        )
+        .await
+        .expect_err("expiry must be checked before the saturated response budget");
+        assert_eq!(expired.problem.status, StatusCode::BAD_REQUEST.as_u16());
+
+        let live_start = state
+            .service
+            .prepare_mcp_authorization("oauth-transaction-test", &callback_url)
+            .await
+            .expect("a live flow can be prepared after expiry cleanup")
+            .commit_with(|authorization| Ok::<_, std::convert::Infallible>(authorization.clone()))
+            .await
+            .expect("the live test flow should commit");
+        let live_state = url::Url::parse(&live_start.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+            .unwrap();
         let callback_bytes = (MCP_OAUTH_CALLBACK_PREFIX.len()
             + "oauth-transaction-test".len()
             + MCP_OAUTH_CALLBACK_SUFFIX.len()) as u64;
         assert!(callback_bytes < response_bytes);
         let exhausted = complete_mcp_authorization(
             State(state.clone()),
-            axum::extract::OriginalUri(callback_uri(&first_state)),
+            axum::extract::OriginalUri(callback_uri(&live_state)),
         )
         .await
         .expect_err("callback must not consume state when aggregate admission is exhausted");
@@ -460,7 +486,7 @@ mod mcp_response_tests {
                 .unwrap();
         let oversize = complete_mcp_authorization(
             State(state.clone()),
-            axum::extract::OriginalUri(callback_uri(&first_state)),
+            axum::extract::OriginalUri(callback_uri(&live_state)),
         )
         .await
         .expect_err("callback must not consume state when its body exceeds the per-response limit");
@@ -473,7 +499,7 @@ mod mcp_response_tests {
                 .unwrap();
         let completed = complete_mcp_authorization(
             State(state.clone()),
-            axum::extract::OriginalUri(callback_uri(&first_state)),
+            axum::extract::OriginalUri(callback_uri(&live_state)),
         )
         .await
         .expect("the flow whose response was delivered must remain usable after refusal");

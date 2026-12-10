@@ -1198,6 +1198,19 @@ impl LocalService {
             .map_err(ServiceError::invalid)
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub async fn expire_pending_mcp_authorization_for_test(
+        &self,
+        callback_url: &str,
+    ) -> Result<(), ServiceError> {
+        self.inner
+            .llm_runtime
+            .mcp
+            .expire_pending_authorization_for_test(callback_url)
+            .await
+            .map_err(ServiceError::invalid)
+    }
+
     pub async fn complete_mcp_authorization(
         &self,
         callback_url: &str,

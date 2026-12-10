@@ -8,6 +8,9 @@ repository.workspace = true
 readme.workspace = true
 publish.workspace = true
 
+[features]
+test-probe = ["mcp/test-probe"]
+
 [dependencies]
 async-trait.workspace = true
 camino.workspace = true
