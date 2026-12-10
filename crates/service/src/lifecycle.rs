@@ -2602,10 +2602,14 @@ impl LocalService {
                     state.confirmations.contains_key(&confirm.id)
                 }
             },
-            Err(error) => {
+            Err(_) => {
                 // No evidence to requeue: preserve the suspension. A question's
                 // conditional append below rechecks under the journal lock.
-                tracing::warn!(%run_id, %error, "suspend race check failed; keeping suspension");
+                tracing::warn!(
+                    run_id = %run_id,
+                    diagnostic_category = "suspension_race_state_observation_failed",
+                    "suspend race check failed; keeping suspension"
+                );
                 false
             }
         };
@@ -2637,8 +2641,12 @@ impl LocalService {
             let run_dir = record.run_dir.clone();
             drop(runs);
             self.requeue_answered_suspension(run_id, &run_dir).await;
-        } else if let Err(error) = publication {
-            tracing::error!(%run_id, %error, "suspension publication failed; memory stays unadvanced");
+        } else if publication.is_err() {
+            tracing::error!(
+                run_id = %run_id,
+                diagnostic_category = "suspension_event_publication_failed",
+                "suspension publication failed; memory stays unadvanced"
+            );
         } else {
             (record.state, record.question, record.confirm) = match interaction {
                 Interaction::Question { question } => (
@@ -2667,8 +2675,12 @@ impl LocalService {
         }
         let (answers, confirmations) = match self.authoritative_state(run_dir).await {
             Ok(state) => (state.answers, state.confirmations),
-            Err(error) => {
-                tracing::error!(run_id = %run_id, %error, "early answer requeue failed to fold HITL maps");
+            Err(_) => {
+                tracing::error!(
+                    run_id = %run_id,
+                    diagnostic_category = "early_answer_state_observation_failed",
+                    "early answer requeue failed to fold HITL maps"
+                );
                 return false;
             }
         };
@@ -2747,8 +2759,12 @@ impl LocalService {
                 Progress::Failed(error) => {
                     let terminal = match self.authoritative_state(&record.run_dir).await {
                         Ok(state) => state.terminal,
-                        Err(error) => {
-                            tracing::error!(%error, %run_id, "failed to read journal before failure settlement");
+                        Err(_) => {
+                            tracing::error!(
+                                run_id = %run_id,
+                                diagnostic_category = "run_failure_state_observation_failed",
+                                "failed to read journal before failure settlement"
+                            );
                             return;
                         }
                     };
@@ -2778,20 +2794,28 @@ impl LocalService {
                     *kind,
                     "run_finished" | "run_error" | "run_canceled" | "run_interrupted"
                 )
-            }) && let Err(error) = crate::run_dirs::settle_active_elapsed(&record)
+            }) && crate::run_dirs::settle_active_elapsed(&record).is_err()
             {
-                tracing::error!(%error, %run_id, "active elapsed settlement failed before terminal event");
+                tracing::error!(
+                    run_id = %run_id,
+                    diagnostic_category = "run_elapsed_settlement_failed",
+                    "active elapsed settlement failed before terminal event"
+                );
                 return;
             }
             for (kind, payload) in &transition.writes {
-                if let Err(error) = write_run_event(&record, kind, payload.clone()) {
+                if write_run_event(&record, kind, payload.clone()).is_err() {
                     // Journal failure with a finished engine: memory must NOT
                     // advance ahead of the journal. Reporting a terminal
                     // outcome that is not durable would let a restart
                     // re-execute after clients observed success (E03).
                     // The run stays in its pre-finish state so the resumer
                     // and restart replay retry settlement.
-                    tracing::error!(%error, %run_id, "failed to record run progress event; memory stays unadvanced for retry");
+                    tracing::error!(
+                        run_id = %run_id,
+                        diagnostic_category = "run_progress_event_write_failed",
+                        "failed to record run progress event; memory stays unadvanced for retry"
+                    );
                     {
                         let runs = self.inner.runs.read().await;
                         if runs.get(&run_id).is_some() {
@@ -2833,20 +2857,24 @@ impl LocalService {
         // `has_pending_cancel_control` never clears (A02). Against an
         // already-terminal journal the drain only consumes. This task holds
         // the execution lease, so no other owner appends concurrently.
-        if let Err(error) = self.drain_cancel_controls(run_id, &record.run_dir).await {
+        if self
+            .drain_cancel_controls(run_id, &record.run_dir)
+            .await
+            .is_err()
+        {
             tracing::warn!(
-                %error,
-                %run_id,
+                run_id = %run_id,
+                diagnostic_category = "cancel_settlement_control_drain_failed",
                 "cancel drain failed during cancellation settlement; mailbox retained"
             );
             return;
         }
         let terminal = match self.authoritative_state(&record.run_dir).await {
             Ok(state) => state.terminal,
-            Err(error) => {
+            Err(_) => {
                 tracing::error!(
-                    %error,
-                    %run_id,
+                    run_id = %run_id,
+                    diagnostic_category = "cancel_settlement_state_observation_failed",
                     "failed to read run state after cancellation"
                 );
                 None
@@ -2860,10 +2888,10 @@ impl LocalService {
                     Progress::Done(outputs) => Some(outputs.clone()),
                     _ => match read_optional_output_manifest(&record.run_dir) {
                         Ok(artifacts) => artifacts,
-                        Err(error) => {
+                        Err(_) => {
                             tracing::error!(
-                                %error,
-                                %run_id,
+                                run_id = %run_id,
+                                diagnostic_category = "cancel_settlement_output_manifest_read_failed",
                                 "failed to read completed artifacts after cancellation race"
                             );
                             None
@@ -2915,22 +2943,26 @@ impl LocalService {
                 *kind,
                 "run_finished" | "run_error" | "run_canceled" | "run_interrupted"
             )
-        }) && let Err(error) = crate::run_dirs::settle_active_elapsed(record)
+        }) && crate::run_dirs::settle_active_elapsed(record).is_err()
         {
-            tracing::error!(%error, %run_id, "active elapsed settlement failed before cancellation terminal event");
+            tracing::error!(
+                run_id = %run_id,
+                diagnostic_category = "cancel_elapsed_settlement_failed",
+                "active elapsed settlement failed before cancellation terminal event"
+            );
             self.inner.queue_notify.notify_waiters();
             return;
         }
         for (kind, payload) in &transition.writes {
-            if let Err(error) = write_run_event(record, kind, payload.clone()) {
+            if write_run_event(record, kind, payload.clone()).is_err() {
                 // Journal failure must not advance memory ahead of the
                 // journal (same rule as the progress path above): a
                 // reported terminal state that is not durable would let a
                 // restart re-execute after clients observed settlement
                 // (E05). Stay in the pre-finish state for retry.
                 tracing::error!(
-                    %error,
-                    %run_id,
+                    run_id = %run_id,
+                    diagnostic_category = "cancel_terminal_event_write_failed",
                     "failed to record terminal cancellation event; memory stays unadvanced for retry"
                 );
                 self.inner.queue_notify.notify_waiters();
@@ -3003,3 +3035,107 @@ impl SpawnRun {
 #[cfg(test)]
 #[path = "tests/shared_recovery.rs"]
 mod shared_recovery_tests;
+
+#[cfg(test)]
+mod settlement_log_tests {
+    use super::*;
+    use crate::tests::cancel_observation::{ObservationDiagnostics, fail_once, waiting_run};
+
+    #[tokio::test]
+    async fn settlement_logs_hide_untrusted_path_and_error_details() {
+        let (_guard, service, id, directory) = waiting_run().await;
+        let original_journal =
+            std::fs::read(run_meta_dir(&directory).join("journal.jsonl")).unwrap();
+        let sentinel_path = directory
+            .parent()
+            .unwrap()
+            .join("SENTINEL_UNTRUSTED_SETTLEMENT_PATH_51ab");
+        std::fs::create_dir_all(run_meta_dir(&sentinel_path)).unwrap();
+        let mut corrupt_events = crate::summaries::read_journal_events(&directory).unwrap();
+        corrupt_events.last_mut().unwrap()["run_id"] = serde_json::json!(sentinel_path.as_str());
+        let corrupt_journal = corrupt_events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>();
+        std::fs::write(
+            run_meta_dir(&sentinel_path).join("journal.jsonl"),
+            corrupt_journal,
+        )
+        .unwrap();
+        let question = service.inner.runs.read().await[&id]
+            .question
+            .clone()
+            .expect("waiting run has a question");
+        {
+            let mut runs = service.inner.runs.write().await;
+            runs.get_mut(&id).unwrap().run_dir = sentinel_path.clone();
+        }
+
+        let diagnostics = ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+
+        // Exercise failures at the suspension observation/publication edge,
+        // early-answer fold, failed-run state observation, and cancel drain.
+        fail_once(&sentinel_path, "fold", 0);
+        assert!(
+            service
+                .finish_suspension(&id, &Interaction::Question { question })
+                .await
+        );
+        assert!(
+            !service
+                .requeue_answered_suspension(&id, &sentinel_path)
+                .await
+        );
+        let error_detail = "SENTINEL_UNTRUSTED_SETTLEMENT_FAILURE_DETAIL_9c24";
+        service
+            .finish_run(
+                id.clone(),
+                Progress::Failed(engine::RunFailure {
+                    kind: RunFailureKind::Execution,
+                    detail: FailureDetail::new(FailureCode::ExecutionFailed, error_detail),
+                }),
+            )
+            .await;
+        let mut canceled_record = service.inner.runs.read().await[&id].clone();
+        canceled_record.state = RunStatus::CancelRequested;
+        fail_once(&sentinel_path, "drain", 0);
+        service
+            .finish_canceled_run(&id, &canceled_record, &Progress::Advanced)
+            .await;
+
+        assert_eq!(
+            service.inner.runs.read().await[&id].state,
+            RunStatus::Waiting
+        );
+        assert_eq!(
+            std::fs::read(run_meta_dir(&directory).join("journal.jsonl")).unwrap(),
+            original_journal,
+            "failed settlement observations must not change the durable journal"
+        );
+        let events = diagnostics.0.lock().unwrap();
+        let rendered = events.join("\n");
+        for untrusted in [
+            sentinel_path.as_str(),
+            "SENTINEL_UNTRUSTED_SETTLEMENT_ERROR",
+            error_detail,
+        ] {
+            assert!(
+                !rendered.contains(untrusted),
+                "untrusted settlement detail leaked into logs: {events:?}"
+            );
+        }
+        for category in [
+            "suspension_race_state_observation_failed",
+            "suspension_event_publication_failed",
+            "early_answer_state_observation_failed",
+            "run_failure_state_observation_failed",
+            "cancel_settlement_control_drain_failed",
+        ] {
+            assert!(
+                rendered.contains(category),
+                "expected static settlement diagnostic {category:?}: {events:?}"
+            );
+        }
+    }
+}

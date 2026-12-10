@@ -21,7 +21,7 @@ pub(crate) fn fail_observation(
         if *skip == 0 {
             failures.remove(&key);
             return Err(ServiceError::Io(std::io::Error::other(format!(
-                "one-shot {point} observation failure"
+                "one-shot {point} observation failure: SENTINEL_UNTRUSTED_SETTLEMENT_ERROR at {directory}"
             ))));
         }
         *skip -= 1;
@@ -29,7 +29,7 @@ pub(crate) fn fail_observation(
     Ok(())
 }
 
-fn fail_once(directory: &Utf8Path, point: &'static str, skip: usize) {
+pub(crate) fn fail_once(directory: &Utf8Path, point: &'static str, skip: usize) {
     assert!(
         READ_FAILURES
             .lock()
@@ -61,7 +61,7 @@ async fn join_run_task(service: &LocalService, id: &str) {
     }
 }
 
-async fn waiting_run() -> (TempGuard, LocalService, String, Utf8PathBuf) {
+pub(crate) async fn waiting_run() -> (TempGuard, LocalService, String, Utf8PathBuf) {
     suspended_run("ask-user", RunStatus::Waiting).await
 }
 
@@ -266,7 +266,7 @@ async fn cancel_observation_known_terminal_converges_without_another_terminal() 
 // These tests use Tokio's current-thread runtime, so a thread-local subscriber
 // captures spawned-task diagnostics without changing the process-wide logger.
 #[derive(Clone, Default)]
-struct ObservationDiagnostics(std::sync::Arc<Mutex<Vec<String>>>);
+pub(crate) struct ObservationDiagnostics(pub(crate) std::sync::Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for ObservationDiagnostics {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
