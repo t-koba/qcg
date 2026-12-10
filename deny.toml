@@ -1,14 +1,11 @@
 [advisories]
 version = 2
 yanked = "deny"
-# These are maintenance-only notices, not vulnerability advisories. They come
-# from the Linux Secret Service backend in keyring 4.2.0, whose current upstream
-# release still uses the zbus 5 crate family. No zbus-6-compatible keyring or
-# backend release is published yet; remove these exceptions when it migrates.
+# keyring 4.2.0's Linux Secret Service backend still uses the zbus 5 crate
+# family. RustSec classifies zbus_names/zvariant/zvariant_derive as
+# unmaintained, and cargo-deny does not match these informational notices under
+# the current policy; revisit migration when keyring supports zbus 6.
 ignore = [
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 is required by keyring 4.2.0's Linux Secret Service backend; maintenance-only notice, no compatible upstream migration release yet." },
-  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 is required by keyring 4.2.0's Linux Secret Service backend; maintenance-only notice, no compatible upstream migration release yet." },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 is required by keyring 4.2.0's Linux Secret Service backend; maintenance-only notice, no compatible upstream migration release yet." },
   # These are use-site exceptions, not patched crates. The CLI's only RSA/EC
   # use is public ID-token verification through openidconnect. In
   # crates/cli/src/cli/auth/oauth.rs, clients have no secret and token
