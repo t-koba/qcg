@@ -1152,7 +1152,15 @@ async fn explicit_providers_path_is_authoritative() {
     )
     .await
     .expect_err("an explicit missing path must not fall back to another registry");
-    assert!(error.to_string().contains(missing.as_str()));
+    let message = error.to_string();
+    assert!(
+        message.contains("invalid providers registry"),
+        "explicit registry refusal must keep its safe category"
+    );
+    assert!(
+        !message.contains(missing.as_str()),
+        "explicit registry refusal must not disclose the supplied path"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
