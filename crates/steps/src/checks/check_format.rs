@@ -64,12 +64,15 @@ impl StepExecutor for CheckFormatStep {
         let source = ctx
             .render_inline(node, &params.source)
             .inspect_err(|_| reads.unsupported())?;
-        let text = (|| {
+        // Gateway failures are sanitized through `from_gateway` inside
+        // the closure; the outer layer only marks evidence unsupported and
+        // preserves the typed error (cancellation stays `Cancelled`).
+        let text: String = (|| -> Result<String, StepError> {
             let source_path = ctx
                 .run
                 .fs
                 .resolve_read(&source)
-                .map_err(|error| format!("source path is not in workspace: {error}"))?;
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             // Bind the evidence to the rendered path, not only its resolved
             // target. A symlink alias can be retargeted while the canonical
             // target we recorded remains unchanged.
@@ -88,11 +91,11 @@ impl StepExecutor for CheckFormatStep {
                 &source_path,
                 ctx.run.contract.manifest.runtime.file_input_limit_bytes,
                 Some(&reads),
+                &node.id,
             )
         })()
-        .map_err(|error| {
+        .inspect_err(|_| {
             reads.unsupported();
-            StepError::failed(&node.id, error)
         })?;
         let format = params.content.as_str();
         let result = match format {
@@ -282,6 +285,34 @@ mod tests {
             StepOutcome::Success { .. }
         ));
         assert!(!ctx.vars.read_trace().complete_for(&owner));
+    }
+
+    #[tokio::test]
+    async fn source_resolve_sanitizes_gateway_path_and_marks_unsupported() {
+        let mut h = Harness::new("format-sanitize");
+        let sentinel = "SENTINEL_FORMAT_8d1f22";
+        let node = node(&format!("../{sentinel}.json"));
+        let mut ctx = h.context();
+        let error = CheckFormatStep.execute(&mut ctx, &node).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "format resolve leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("path is outside the allowed workspace"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+        assert!(
+            !ctx.vars
+                .read_trace()
+                .complete_for(&contract::ReadOwner::Node(node.id.clone())),
+            "failed resolve must mark evidence unsupported"
+        );
+        // Cancellation through the same typed path stays `Cancelled`.
+        let cancelled = engine::StepError::from_gateway("format", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
     }
 
     #[cfg(unix)]

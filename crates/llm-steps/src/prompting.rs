@@ -213,12 +213,7 @@ pub(crate) fn read_repair_source(
         .run
         .fs
         .open_read_resolved(&source_path)
-        .map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("repair source `{source}` could not be opened: {error}"),
-            )
-        })?;
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     let source_limit = prompt_source_byte_limit(&ctx.run.contract);
     let source_bytes = read_bytes_bounded(source_file, source_limit).map_err(|error| {
         StepError::failed(
@@ -271,7 +266,11 @@ pub(crate) fn resolve_workspace_read(
     node: &NodeDef,
     path: &str,
 ) -> Result<camino::Utf8PathBuf, StepError> {
-    let full_path = ctx.run.fs.resolve_read(path).step_err(&node.id)?;
+    let full_path = ctx
+        .run
+        .fs
+        .resolve_read(path)
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     // Verify through a handle-relative open instead of a pathname check so
     // a parent swapped after resolution cannot redirect the later read
     // (E13).
@@ -279,7 +278,7 @@ pub(crate) fn resolve_workspace_read(
         .run
         .fs
         .open_read_resolved(&full_path)
-        .step_err(&node.id)?;
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     if !opened
         .metadata()
         .map(|metadata| metadata.is_file())

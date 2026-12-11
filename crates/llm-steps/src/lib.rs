@@ -6,6 +6,8 @@ mod choose;
 mod completion;
 mod context;
 mod decide;
+#[cfg(test)]
+mod gateway_sanitize;
 mod generate;
 mod guardrail;
 mod mcp_forms;

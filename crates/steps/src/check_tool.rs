@@ -80,20 +80,19 @@ impl StepExecutor for CheckToolStep {
         // swappable workspace (E13).
         let (effective_input, _snapshot_cleanup) = if !matches!(tool.workspace, ToolWorkspace::None)
         {
-            let input_path = ctx.run.fs.resolve_read(&input).map_err(|error| {
-                StepError::failed(
-                    &node.id,
-                    format!("tool input path is not readable in workspace: {error}"),
-                )
-            })?;
+            let input_path = ctx
+                .run
+                .fs
+                .resolve_read(&input)
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             let limits = ctx.collection_limits(node)?;
             ensure_bounded_file_tree(
                 &ctx.run.fs,
                 &input_path,
                 ctx.run.contract.manifest.runtime.file_input_limit_bytes,
                 limits.file_count_limit,
-            )
-            .map_err(|error| StepError::failed(&node.id, error))?;
+                &node.id,
+            )?;
             let snapshot_root = ctx
                 .run
                 .metadata
@@ -107,7 +106,7 @@ impl StepExecutor for CheckToolStep {
                     ctx.run.contract.manifest.runtime.file_input_limit_bytes,
                     limits.file_count_limit,
                 )
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             (
                 snapshot_dest.as_str().to_string(),
                 SnapshotCleanup {

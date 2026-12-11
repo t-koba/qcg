@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use contract::{Contract, NodeDef};
-use engine::{ResultExt, StepContext, StepError, StepExecutor, StepOutcome};
+use engine::{StepContext, StepError, StepExecutor, StepOutcome};
 use llm::LlmRuntime;
 use policy::{params_schema, string_schema};
 use serde_json::{Value, json};
@@ -135,7 +135,11 @@ impl LlmRepairStep {
         let output_path = params.target.as_ref().or(params.output_file.as_ref());
         if let Some(output_path) = output_path {
             let output_path = ctx.render_inline(node, output_path)?;
-            let target = ctx.run.fs.resolve_write(&output_path).step_err(&node.id)?;
+            let target = ctx
+                .run
+                .fs
+                .resolve_write(&output_path)
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             // Self-repair writes back the file the model was shown. Verify
             // the snapshot is still current before replacing it: a parallel
             // `foreach` iteration or any other writer racing this node must
@@ -211,14 +215,22 @@ impl LlmRepairStep {
                 )
             })?;
         let output_path = ctx.render_inline(node, output_path)?;
-        let target = ctx.run.fs.resolve_write(&output_path).step_err(&node.id)?;
+        let target = ctx
+            .run
+            .fs
+            .resolve_write(&output_path)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         // Re-read the source and bind the apply to the shown base: drift
         // between prompt and apply fails closed instead of patching a
         // file the model never saw. The re-read, apply, and commit hold
         // the process-wide per-file exclusion over source and target, so
         // an in-process writer racing this node can only surface as an
         // explicit base mismatch, never as a silent overwrite.
-        let source_target = ctx.run.fs.resolve_read(&snapshot.path).step_err(&node.id)?;
+        let source_target = ctx
+            .run
+            .fs
+            .resolve_read(&snapshot.path)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let target_before = ctx
             .run
             .fs

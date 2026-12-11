@@ -257,18 +257,16 @@ impl StepExecutor for HttpStep {
                 let file = ctx.render_inline(node, file)?;
                 let (path, opened) = match params.body_file_scope {
                     HttpBodyFileScope::Workspace => {
-                        let path = ctx.run.fs.resolve_read(&file).map_err(|error| {
-                            StepError::failed(
-                                &node.id,
-                                format!("http body_file is not readable: {error}"),
-                            )
-                        })?;
-                        let opened = ctx.run.fs.open_read_resolved(&path).map_err(|error| {
-                            StepError::failed(
-                                &node.id,
-                                format!("http body_file is not readable: {error}"),
-                            )
-                        })?;
+                        let path = ctx
+                            .run
+                            .fs
+                            .resolve_read(&file)
+                            .map_err(|error| StepError::from_gateway(&node.id, error))?;
+                        let opened = ctx
+                            .run
+                            .fs
+                            .open_read_resolved(&path)
+                            .map_err(|error| StepError::from_gateway(&node.id, error))?;
                         (path, Some(opened))
                     }
                     HttpBodyFileScope::Package => (
@@ -504,8 +502,8 @@ impl StepExecutor for HttpStep {
                     .run
                     .fs
                     .resolve_write(&output_file)
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-                write_atomic(&ctx.run.fs, &path, &response.body, None).await?;
+                    .map_err(|error| StepError::from_gateway(&node.id, error))?;
+                write_atomic(&ctx.run.fs, &node.id, &path, &response.body, None).await?;
                 files.push(path);
                 json!({
                     "path": output_file,

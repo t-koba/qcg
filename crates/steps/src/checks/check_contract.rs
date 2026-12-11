@@ -40,12 +40,11 @@ impl StepExecutor for CheckContractStep {
     ) -> Result<StepOutcome, StepError> {
         let params = check_contract_params(node)?;
         let source = ctx.render_inline(node, &params.source)?;
-        let generator_dir = ctx.run.fs.resolve_read(&source).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("source path is not in workspace: {error}"),
-            )
-        })?;
+        let generator_dir = ctx
+            .run
+            .fs
+            .resolve_read(&source)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         // Load from a private handle-relative snapshot instead of the live
         // workspace tree: a parent swapped after resolution cannot redirect
         // the parse, and the snapshot enforces the input limits itself (E13).
@@ -65,7 +64,7 @@ impl StepExecutor for CheckContractStep {
                 ctx.run.contract.manifest.runtime.file_input_limit_bytes,
                 limits.file_count_limit,
             )
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))
+            .map_err(|error| StepError::from_gateway(&node.id, error))
             .and_then(|()| {
                 Contract::load(&snapshot)
                     .map_err(|error| StepError::failed(&node.id, error.to_string()))

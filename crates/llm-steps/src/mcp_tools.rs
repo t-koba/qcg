@@ -276,6 +276,31 @@ async fn close_and_settle_sessions(
     }
 }
 
+/// Safe decider-failure mapping for [`McpAgentTools::authorize_destinations`].
+/// Cancellation stays `Cancelled`; every other gateway failure stays
+/// `Refused` with alias/server context but without untrusted
+/// `GatewayError` text. The embedded diagnostic is the sanitized message
+/// from `StepError::from_gateway` (category only, never paths, commands,
+/// URLs, or backend internals), re-wrapped as `Refused` to preserve the
+/// gate's denial classification.
+fn decider_failure_refused(
+    node: &NodeDef,
+    alias: &str,
+    server: &str,
+    error: engine::GatewayError,
+) -> StepError {
+    match StepError::from_gateway(node.id.clone(), error) {
+        StepError::Cancelled => StepError::Cancelled,
+        StepError::Failed { message, .. } => StepError::Refused {
+            node: node.id.clone(),
+            message: format!(
+                "MCP tool `{alias}` destination decider for server `{server}` failed ({message}); refusing the fetch"
+            ),
+        },
+        other => other,
+    }
+}
+
 impl McpAgentTools {
     /// Declared binding for an alias, independent of the current catalog.
     /// Survives `refresh` removals so a durable task started under the old
@@ -931,12 +956,7 @@ impl McpAgentTools {
             Err(engine::GatewayError::Canceled) => Err(StepError::Cancelled),
             Err(error) => {
                 record_decision(false)?;
-                Err(StepError::Refused {
-                    node: node.id.clone(),
-                    message: format!(
-                        "MCP tool `{alias}` destination decider for server `{server}` failed ({error}); refusing the fetch"
-                    ),
-                })
+                Err(decider_failure_refused(node, alias, server, error))
             }
             Ok(allow) => {
                 record_decision(allow)?;
@@ -1667,6 +1687,46 @@ mod tests {
                 .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
                 .is_err(),
             "unset decider keeps the static ceiling exactly"
+        );
+    }
+
+    #[test]
+    fn decider_gateway_io_failure_stays_refused_without_raw_detail() {
+        // Raw `GatewayError::Io` text (paths, OS detail) must never reach
+        // the public `Refused` diagnostic: only the sanitized category is
+        // embedded, with alias/server context preserved.
+        let node = node();
+        let sentinel = "SENTINEL_IO_EXFIL_9f3a1c";
+        let io = std::io::Error::other(sentinel);
+        let error = super::decider_failure_refused(
+            &node,
+            "fetch",
+            "exa-public",
+            engine::GatewayError::Io(io),
+        );
+        match &error {
+            StepError::Refused { message, .. } => {
+                assert!(
+                    !message.contains(sentinel),
+                    "raw gateway I/O text must not leak: {error}"
+                );
+                assert!(
+                    message.contains("fetch") && message.contains("exa-public"),
+                    "refusal keeps alias/server context: {error}"
+                );
+            }
+            other => panic!("decider I/O failure must stay Refused, got: {other}"),
+        }
+        // Cancellation still maps to `Cancelled`, never `Refused`.
+        let cancelled = super::decider_failure_refused(
+            &node,
+            "fetch",
+            "exa-public",
+            engine::GatewayError::Canceled,
+        );
+        assert!(
+            matches!(cancelled, StepError::Cancelled),
+            "cancellation must stay Cancelled: {cancelled}"
         );
     }
 

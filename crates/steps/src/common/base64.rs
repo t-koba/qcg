@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use engine::StepError;
 
 /// Decodes canonical padded base64 through the single shared decoder in
 /// `model`, so an HTTP body and a `FileValue` cannot disagree about which
@@ -18,10 +19,11 @@ pub(crate) async fn decode_base64_file_atomic(
     target_path: &camino::Utf8Path,
     input_limit: Option<usize>,
     unix_mode: Option<u32>,
-) -> Result<usize, String> {
+    node_id: &str,
+) -> Result<usize, StepError> {
     let mut source = fs
         .open_read_resolved(source_path)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| StepError::from_gateway(node_id, error))?;
     let output_bytes = fs
         .write_file_atomic_stream(
             target_path,
@@ -29,7 +31,7 @@ pub(crate) async fn decode_base64_file_atomic(
             move |output| decode_base64_stream(&mut source, output, input_limit),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| map_base64_stream_error(node_id, error))?;
     Ok(output_bytes)
 }
 
@@ -80,8 +82,26 @@ pub(crate) fn base64_value(byte: u8) -> Result<u8, String> {
 /// chunk can carry padding.
 const BASE64_STREAM_CHUNK: usize = 3 * 16 * 1024;
 
-fn invalid_data(message: String) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+/// Typed marker for safe base64 content diagnostics produced by the
+/// parser, limits, or byte-count overflow below. Only errors carrying
+/// this marker keep their message in `map_base64_stream_error`; every
+/// other `GatewayError::Io` (source/output I/O, staging, backend
+/// failures) is sanitized via `StepError::from_gateway`. The marker
+/// holds only static vocabulary plus numeric budgets, never raw
+/// source/output I/O text or paths.
+#[derive(Debug)]
+struct Base64ContentError(String);
+
+impl std::fmt::Display for Base64ContentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Base64ContentError {}
+
+fn content_error(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, Base64ContentError(message))
 }
 
 /// Decodes padded base64 from any reader into any writer. Reads are
@@ -108,32 +128,36 @@ fn decode_base64_stream(
             if let Some(limit) = input_limit
                 && encoded_bytes > limit
             {
-                return Err(invalid_data(format!("base64 source exceeds {limit} bytes")));
+                return Err(content_error(format!(
+                    "base64 source exceeds {limit} bytes"
+                )));
             }
         }
         if filled == 0 {
             break;
         }
         if filled != quartet.len() {
-            return Err(invalid_data(
+            return Err(content_error(
                 "base64 input length must be a multiple of four".into(),
             ));
         }
         if finished {
-            return Err(invalid_data(
+            return Err(content_error(
                 "base64 data appeared after terminal padding".into(),
             ));
         }
         let (decoded, decoded_len, terminal) =
-            decode_base64_quartet(&quartet).map_err(invalid_data)?;
+            decode_base64_quartet(&quartet).map_err(content_error)?;
         output.write_all(&decoded[..decoded_len])?;
-        output_bytes = output_bytes
-            .checked_add(decoded_len)
-            .ok_or_else(|| std::io::Error::other("base64 output byte count overflowed"))?;
+        output_bytes = output_bytes.checked_add(decoded_len).ok_or_else(|| {
+            std::io::Error::other(Base64ContentError(
+                "base64 output byte count overflowed".into(),
+            ))
+        })?;
         if let Some(limit) = input_limit
             && output_bytes > limit
         {
-            return Err(invalid_data(format!(
+            return Err(content_error(format!(
                 "base64 decoded output exceeds {limit} bytes"
             )));
         }
@@ -158,13 +182,15 @@ fn encode_base64_stream(
         if read == 0 {
             break;
         }
-        total = total
-            .checked_add(read)
-            .ok_or_else(|| std::io::Error::other("base64 source size overflowed"))?;
+        total = total.checked_add(read).ok_or_else(|| {
+            std::io::Error::other(Base64ContentError("base64 source size overflowed".into()))
+        })?;
         if let Some(limit) = input_limit
             && total > limit
         {
-            return Err(invalid_data(format!("base64 source exceeds {limit} bytes")));
+            return Err(content_error(format!(
+                "base64 source exceeds {limit} bytes"
+            )));
         }
         pending.extend_from_slice(&buffer[..read]);
         while pending.len() >= BASE64_STREAM_CHUNK {
@@ -189,17 +215,35 @@ pub(crate) async fn encode_base64_file_atomic(
     source_path: &camino::Utf8Path,
     target_path: &camino::Utf8Path,
     input_limit: Option<usize>,
-) -> Result<usize, String> {
+    node_id: &str,
+) -> Result<usize, StepError> {
     let mut source = fs
         .open_read_resolved(source_path)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| StepError::from_gateway(node_id, error))?;
     let source_bytes = fs
         .write_file_atomic_stream(target_path, None, move |output| {
             encode_base64_stream(&mut source, output, input_limit)
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| map_base64_stream_error(node_id, error))?;
     Ok(source_bytes)
+}
+
+/// Maps a base64 streaming write failure: only I/O errors carrying the
+/// private `Base64ContentError` marker (parser, limit, overflow) keep
+/// their message. Everything else — staging/backend failures, raw
+/// source/output I/O, or a foreign `GatewayError::Io` whose text merely
+/// resembles a base64 diagnostic — is sanitized via `from_gateway`
+/// (cancellation maps to `Cancelled`).
+fn map_base64_stream_error(node_id: &str, error: engine::GatewayError) -> StepError {
+    if let engine::GatewayError::Io(inner) = &error
+        && let Some(marker) = inner
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<Base64ContentError>())
+    {
+        return StepError::failed(node_id, marker.0.clone());
+    }
+    StepError::from_gateway(node_id, error)
 }
 
 #[cfg(test)]
@@ -275,6 +319,122 @@ mod tests {
         )
         .expect_err("a trailing partial quartet must fail");
         assert!(error.to_string().contains("multiple of four"));
+    }
+
+    #[tokio::test]
+    async fn file_helpers_sanitize_gateway_open_and_preserve_content_errors() {
+        use crate::common::json_test_helpers::Harness;
+        let harness = Harness::new("base64-sanitize");
+        let sentinel = "SENTINEL_B64_d4e5f6";
+        // Gateway open: an outside source sanitizes the path.
+        let outside = camino::Utf8PathBuf::from(format!("/tmp/{sentinel}_src"));
+        let target = harness.run.fs.resolve_write("out.bin").unwrap();
+        let error = decode_base64_file_atomic(
+            &harness.run.fs,
+            &outside,
+            &target,
+            Some(1024),
+            None,
+            "base64",
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().contains(sentinel));
+        assert!(!error.is_cancelled());
+        let error =
+            encode_base64_file_atomic(&harness.run.fs, &outside, &target, Some(1024), "base64")
+                .await
+                .unwrap_err();
+        assert!(!error.to_string().contains(sentinel));
+        assert!(!error.is_cancelled());
+        // Content errors from the streaming closure keep their safe message.
+        std::fs::write(harness.run.workspace.join("bad.b64"), b"!!!").unwrap();
+        let source = harness.run.fs.resolve_read("bad.b64").unwrap();
+        let target = harness.run.fs.resolve_write("bad.bin").unwrap();
+        let error = decode_base64_file_atomic(
+            &harness.run.fs,
+            &source,
+            &target,
+            Some(1024),
+            None,
+            "base64",
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("non-alphabet") || message.contains("multiple of four"),
+            "content error must be preserved: {message}"
+        );
+        assert!(!error.is_cancelled());
+        // Cancellation still maps to `Cancelled`.
+        let cancelled = engine::StepError::from_gateway("base64", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
+    }
+
+    #[test]
+    fn spoofed_base64_io_text_is_sanitized_while_marker_content_is_kept() {
+        // An arbitrary `GatewayError::Io` whose text resembles a base64
+        // diagnostic must not inherit the content-error path: without the
+        // private marker it sanitizes to the generic I/O summary.
+        let sentinel = "SENTINEL_B64_spoof_9f8e7d";
+        for spoof in [
+            format!("base64 /tmp/{sentinel}"),
+            format!("non-canonical base64 padding {sentinel}"),
+            format!("base64 input length must be a multiple of four {sentinel}"),
+            format!("base64 data appeared after terminal padding {sentinel}"),
+            format!("base64 contains a non-alphabet character {sentinel}"),
+            format!("base64 source exceeds 10 bytes {sentinel}"),
+        ] {
+            let gateway = engine::GatewayError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                spoof,
+            ));
+            let error = map_base64_stream_error("base64", gateway);
+            assert!(
+                !error.to_string().contains(sentinel),
+                "spoofed Io text must be sanitized: {error}"
+            );
+            assert!(!error.is_cancelled());
+        }
+        // Raw source I/O failures carry no marker, so they sanitize too.
+        let gateway = engine::GatewayError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            format!("base64 /tmp/{sentinel}: broken pipe"),
+        ));
+        let error = map_base64_stream_error("base64", gateway);
+        assert!(!error.to_string().contains(sentinel));
+        // A backend failure naming the sentinel sanitizes as well.
+        let gateway = engine::GatewayError::PathDenied {
+            path: camino::Utf8PathBuf::from(format!("/tmp/{sentinel}")),
+            workspace: camino::Utf8PathBuf::from("/workspace"),
+        };
+        let error = map_base64_stream_error("base64", gateway);
+        assert!(!error.to_string().contains(sentinel));
+        // Errors carrying the private marker keep their safe message.
+        for message in [
+            "base64 input length must be a multiple of four",
+            "base64 source exceeds 10 bytes",
+            "base64 output byte count overflowed",
+            "base64 source size overflowed",
+            "non-canonical base64 padding",
+            "base64 contains a non-alphabet character",
+            "base64 data appeared after terminal padding",
+            "base64 decoded output exceeds 10 bytes",
+        ] {
+            let gateway = engine::GatewayError::Io(content_error(message.to_owned()));
+            let error = map_base64_stream_error("base64", gateway);
+            assert!(
+                error.to_string().contains(message),
+                "marker content must be preserved: {error}"
+            );
+            assert!(!error.is_cancelled());
+        }
+        let gateway = engine::GatewayError::Io(std::io::Error::other(Base64ContentError(
+            "base64 source size overflowed".into(),
+        )));
+        let error = map_base64_stream_error("base64", gateway);
+        assert!(error.to_string().contains("base64 source size overflowed"));
     }
 
     #[test]

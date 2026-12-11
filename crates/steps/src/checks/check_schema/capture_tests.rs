@@ -161,7 +161,9 @@ async fn aliases_preserve_execution_but_never_claim_complete_evidence() {
         // opened-handle readers must still refuse a swapped terminal symlink.
         assert!(matches!(result.unwrap(), StepOutcome::Success { .. }));
         if !schema_alias {
-            assert!(captured_transform_text(&ctx.run.fs, &path, Some(1024), None).is_err());
+            assert!(
+                captured_transform_text(&ctx.run.fs, &path, Some(1024), None, "schema").is_err()
+            );
         }
         assert!(
             !ctx.vars

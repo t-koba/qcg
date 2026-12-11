@@ -66,8 +66,12 @@ impl StepExecutor for RenderStep {
             )
         })?;
         let rendered = ctx.render_inline(node, &source)?;
-        let path = ctx.run.fs.resolve_write(&output_file).step_err(&node.id)?;
-        write_atomic(&ctx.run.fs, &path, rendered.as_bytes(), None).await?;
+        let path = ctx
+            .run
+            .fs
+            .resolve_write(&output_file)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
+        write_atomic(&ctx.run.fs, &node.id, &path, rendered.as_bytes(), None).await?;
         Ok(StepOutcome::Success {
             output: Some(json!({ "file": output_file })),
             files: vec![path],
@@ -123,7 +127,11 @@ impl StepExecutor for WriteStep {
     ) -> Result<StepOutcome, StepError> {
         let params = write_params(node)?;
         let output_file = ctx.render_inline(node, &params.output_file)?;
-        let path = ctx.run.fs.resolve_write(&output_file).step_err(&node.id)?;
+        let path = ctx
+            .run
+            .fs
+            .resolve_write(&output_file)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let content = ctx.render_inline(node, &params.content)?;
         let unix_mode = params
             .unix_mode
@@ -131,7 +139,7 @@ impl StepExecutor for WriteStep {
             .map(|mode| ctx.render_inline(node, mode))
             .transpose()?;
         let unix_mode = parse_unix_mode(node, unix_mode.as_deref())?;
-        write_atomic(&ctx.run.fs, &path, content.as_bytes(), unix_mode).await?;
+        write_atomic(&ctx.run.fs, &node.id, &path, content.as_bytes(), unix_mode).await?;
         Ok(StepOutcome::Success {
             output: Some(json!({ "file": output_file })),
             files: vec![path],
@@ -185,7 +193,11 @@ impl StepExecutor for CopyStep {
         let params = copy_params(node)?;
         let source = package_file(&ctx.run.contract, node, &params.source, "copy source")?;
         let target_name = ctx.render_inline(node, &params.target)?;
-        let target = ctx.run.fs.resolve_write(&target_name).step_err(&node.id)?;
+        let target = ctx
+            .run
+            .fs
+            .resolve_write(&target_name)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let input_limit = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
         // Package sources are service-trusted generator content; the
         // target below is written through the gateway (E13).
@@ -193,7 +205,7 @@ impl StepExecutor for CopyStep {
         let bytes = read_opened_bounded(source_file, input_limit, "copy source")
             .map_err(|error| StepError::failed(&node.id, error))?;
         let source_mode = source_unix_mode(&source).step_err(&node.id)?;
-        write_atomic(&ctx.run.fs, &target, &bytes, source_mode).await?;
+        write_atomic(&ctx.run.fs, &node.id, &target, &bytes, source_mode).await?;
         Ok(StepOutcome::Success {
             output: Some(json!({ "file": target_name })),
             files: vec![target],
@@ -261,5 +273,57 @@ output_file = "{{ inputs.file }}""#,
                 && r.path == ["inputs", field]
                 && r.identity == ReadIdentity::of(Some(&json!(value)))));
         }
+    }
+
+    #[tokio::test]
+    async fn write_and_snapshot_path_denied_do_not_leak_paths() {
+        let mut harness = Harness::new("path-denied-sanitized");
+        let sentinel = "SENTINEL_PATH_DENIED_9f3a7c";
+        // Public step path: an escaping write must sanitize the gateway
+        // `PathDenied` instead of echoing the denied path/workspace.
+        let node = package_node(
+            "write",
+            "write",
+            &format!("output_file = \"../{sentinel}\"\ncontent = \"hi\""),
+        );
+        let error = WriteStep
+            .execute(&mut harness.context(), &node)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "public step path leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("path is outside the allowed workspace"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+        // Snapshot path: an already-resolved outside target carries the
+        // same sentinel in `GatewayError::PathDenied` and must sanitize
+        // through the same public constructor.
+        let outside = camino::Utf8PathBuf::from(format!("/tmp/{sentinel}_snapshot"));
+        let gateway = harness
+            .run
+            .fs
+            .snapshot_tree_to(
+                &outside,
+                &harness.run.metadata.join("snapshot-dest"),
+                Some(1024),
+                Some(10),
+            )
+            .unwrap_err();
+        let step_error = engine::StepError::from_gateway("write", gateway);
+        let snapshot_message = step_error.to_string();
+        assert!(
+            !snapshot_message.contains(sentinel),
+            "snapshot path leaked sentinel: {snapshot_message}"
+        );
+        assert!(
+            snapshot_message.contains("path is outside the allowed workspace")
+                || snapshot_message.contains("I/O operation failed"),
+            "unexpected snapshot message: {snapshot_message}"
+        );
     }
 }

@@ -231,13 +231,14 @@ output_file = "out.txt"
         let decoded = root.join("decoded.bin");
         let original = b"binary\0payload\xff";
         std::fs::write(&source, original).expect("source should be written");
-        let source_bytes = encode_base64_file_atomic(&fs, &source, &encoded, Some(1024))
+        let source_bytes = encode_base64_file_atomic(&fs, &source, &encoded, Some(1024), "test")
             .await
             .expect("base64 encoding should succeed");
         assert_eq!(source_bytes, original.len());
-        let decoded_bytes = decode_base64_file_atomic(&fs, &encoded, &decoded, Some(1024), None)
-            .await
-            .expect("base64 decoding should succeed");
+        let decoded_bytes =
+            decode_base64_file_atomic(&fs, &encoded, &decoded, Some(1024), None, "test")
+                .await
+                .expect("base64 decoding should succeed");
         assert_eq!(decoded_bytes, original.len());
         assert_eq!(
             std::fs::read(&decoded).expect("decoded file should be readable"),
@@ -246,10 +247,10 @@ output_file = "out.txt"
 
         std::fs::write(&encoded, "not canonical*").expect("invalid source should be written");
         std::fs::write(&decoded, b"previous output").expect("existing target should be written");
-        let error = decode_base64_file_atomic(&fs, &encoded, &decoded, Some(1024), None)
+        let error = decode_base64_file_atomic(&fs, &encoded, &decoded, Some(1024), None, "test")
             .await
             .expect_err("invalid base64 must fail");
-        assert!(error.contains("base64"));
+        assert!(error.to_string().contains("base64"));
         assert_eq!(
             std::fs::read(&decoded).expect("existing target should remain readable"),
             b"previous output"
@@ -265,14 +266,14 @@ output_file = "out.txt"
         let inplace = root.join("inplace");
         std::fs::write(&inplace, BASE64.encode(original))
             .expect("in-place source should be written");
-        decode_base64_file_atomic(&fs, &inplace, &inplace, Some(1024), None)
+        decode_base64_file_atomic(&fs, &inplace, &inplace, Some(1024), None, "test")
             .await
             .expect("in-place base64 decode should succeed");
         assert_eq!(
             std::fs::read(&inplace).expect("in-place output should be readable"),
             original
         );
-        encode_base64_file_atomic(&fs, &inplace, &inplace, Some(1024))
+        encode_base64_file_atomic(&fs, &inplace, &inplace, Some(1024), "test")
             .await
             .expect("in-place base64 encode should succeed");
         assert_eq!(
@@ -297,7 +298,7 @@ output_file = "out.txt"
         let source = root.join("source.txt");
         let target = root.join("script");
         std::fs::write(&source, "c2V0IC1l").expect("source should be written");
-        decode_base64_file_atomic(&fs, &source, &target, Some(1024), Some(0o750))
+        decode_base64_file_atomic(&fs, &source, &target, Some(1024), Some(0o750), "test")
             .await
             .expect("base64 decoding should succeed");
         assert_eq!(

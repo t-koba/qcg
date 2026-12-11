@@ -84,12 +84,11 @@ pub(crate) fn build_user_message(
     for media in params.media {
         validate_media_input(node, &media)?;
         let path = resolve_workspace_read(ctx, node, &media.path)?;
-        let file = ctx.run.fs.open_read_resolved(&path).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("media input `{}` could not be opened: {error}", media.path),
-            )
-        })?;
+        let file = ctx
+            .run
+            .fs
+            .open_read_resolved(&path)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let remaining = limit.saturating_sub(total);
         let bytes = read_bytes_bounded(file, remaining).map_err(|error| {
             StepError::failed(

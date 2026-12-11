@@ -77,10 +77,7 @@ impl StepExecutor for CheckSchemaStep {
             .inspect_err(|_| reads.unsupported())?;
         let source_path = ctx.run.fs.resolve_read(&source).map_err(|error| {
             reads.unsupported();
-            StepError::failed(
-                &node.id,
-                format!("source path is not in workspace: {error}"),
-            )
+            StepError::from_gateway(&node.id, error)
         })?;
         // Workspace resolution can canonicalize an in-workspace alias too.
         // Keep that execution behavior, but a changed alias target is not
@@ -100,8 +97,8 @@ impl StepExecutor for CheckSchemaStep {
             &source_path,
             ctx.run.contract.manifest.runtime.file_input_limit_bytes,
             Some(&reads),
-        )
-        .map_err(|error| StepError::failed(&node.id, error))?;
+            &node.id,
+        )?;
         let value: Value = parse_json(value_source.as_bytes()).map_err(|error| {
             reads.unsupported();
             StepError::failed(&node.id, format!("invalid JSON: {error}"))
@@ -323,6 +320,44 @@ mod tests {
         else {
             panic!("in-range mismatch should check-fail");
         };
+    }
+
+    #[tokio::test]
+    async fn source_resolve_sanitizes_gateway_path_and_marks_unsupported() {
+        let mut harness = Harness::new("check-schema-sanitize");
+        let sentinel = "SENTINEL_SCHEMA_4b2e11";
+        std::fs::write(
+            harness.run.contract.root.join("schema.json"),
+            r#"{"type":"object"}"#,
+        )
+        .unwrap();
+        let node = package_node(
+            "check-schema",
+            "check.schema",
+            &format!("source = \"../{sentinel}.json\"\nschema = \"schema.json\""),
+        );
+        let mut ctx = harness.context();
+        let error = CheckSchemaStep.execute(&mut ctx, &node).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "schema resolve leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("path is outside the allowed workspace"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+        assert!(
+            !ctx.vars
+                .read_trace()
+                .complete_for(&contract::ReadOwner::Node(node.id.clone())),
+            "failed resolve must mark evidence unsupported"
+        );
+        // Cancellation stays `Cancelled` through the same constructor.
+        let cancelled =
+            engine::StepError::from_gateway("check-schema", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
     }
 }
 

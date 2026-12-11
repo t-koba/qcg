@@ -135,7 +135,7 @@ fn agent_output_file_key(
     ctx.run
         .fs
         .workspace_relative_key(resolved)
-        .map_err(|error| StepError::failed(&node.id, format!("cannot key `{resolved}`: {error}")))
+        .map_err(|error| StepError::from_gateway(&node.id, error))
 }
 
 pub(crate) struct AgentToolInvocation<'a> {
@@ -846,7 +846,11 @@ fn record_replayed_write(
     path: &str,
     writes: &mut AgentWrites,
 ) -> Result<(), StepError> {
-    let target = ctx.run.fs.resolve_write(path).step_err(&node.id)?;
+    let target = ctx
+        .run
+        .fs
+        .resolve_write(path)
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     let file_key = agent_output_file_key(ctx, node, &target)?;
     writes.record_replay(&file_key, target);
     Ok(())
@@ -860,7 +864,11 @@ pub(crate) async fn execute_agent_fs_write(
     operation_id: &str,
     writes: &mut AgentWrites,
 ) -> Result<AgentToolOutcome, StepError> {
-    let target = ctx.run.fs.resolve_write(path).step_err(&node.id)?;
+    let target = ctx
+        .run
+        .fs
+        .resolve_write(path)
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     let file_key = agent_output_file_key(ctx, node, &target)?;
     ctx.run
         .fs
@@ -888,7 +896,11 @@ pub(crate) async fn execute_agent_fs_patch(
     operation_id: &str,
     writes: &mut AgentWrites,
 ) -> Result<AgentToolOutcome, StepError> {
-    let target = ctx.run.fs.resolve_write(path).step_err(&node.id)?;
+    let target = ctx
+        .run
+        .fs
+        .resolve_write(path)
+        .map_err(|error| StepError::from_gateway(&node.id, error))?;
     let file_key = agent_output_file_key(ctx, node, &target)?;
     match ctx
         .run
@@ -1371,7 +1383,10 @@ pub(crate) async fn execute_agent_tool(
                         return Ok(AgentToolOutcome::Result(result));
                     }
                 };
-                ctx.run.fs.resolve_write(path).step_err(&node.id)?;
+                ctx.run
+                    .fs
+                    .resolve_write(path)
+                    .map_err(|error| StepError::from_gateway(&node.id, error))?;
                 return execute_agent_fs_write(ctx, node, path, content, &operation_id, writes)
                     .await;
             }
@@ -1397,7 +1412,11 @@ pub(crate) async fn execute_agent_tool(
                     ),
                 ));
             }
-            let target = ctx.run.fs.resolve_read(path).step_err(&node.id)?;
+            let target = ctx
+                .run
+                .fs
+                .resolve_read(path)
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             let max_bytes = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
             let snapshot = ctx
                 .run

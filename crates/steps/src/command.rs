@@ -213,7 +213,7 @@ impl StepExecutor for CommandStep {
             .run
             .cmd
             .command_plan(&command)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         // Compute stdin before approval and guarding so the exact bytes are
         // part of the content digest: a changed input must never reuse an
         // approval or resend-cache entry for different content (E09).
@@ -496,18 +496,16 @@ async fn command_input(
     let input_file = ctx.render_inline(node, input_file)?;
     let (path, opened) = match params.input_file_scope {
         CommandInputFileScope::Workspace => {
-            let path = ctx.run.fs.resolve_read(&input_file).map_err(|error| {
-                StepError::failed(
-                    &node.id,
-                    format!("command workspace input file is not readable: {error}"),
-                )
-            })?;
-            let opened = ctx.run.fs.open_read_resolved(&path).map_err(|error| {
-                StepError::failed(
-                    &node.id,
-                    format!("command workspace input file is not readable: {error}"),
-                )
-            })?;
+            let path = ctx
+                .run
+                .fs
+                .resolve_read(&input_file)
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
+            let opened = ctx
+                .run
+                .fs
+                .open_read_resolved(&path)
+                .map_err(|error| StepError::from_gateway(&node.id, error))?;
             (path, Some(opened))
         }
         CommandInputFileScope::Package => (
@@ -593,21 +591,19 @@ fn resolve_command_result_files(
         .step_err(&node.id)?;
     let mut resolved = Vec::with_capacity(files.len());
     for file in files {
-        let path = ctx.run.fs.resolve_read(file).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("structured returned an unreadable file `{file}`: {error}"),
-            )
-        })?;
+        let path = ctx
+            .run
+            .fs
+            .resolve_read(file)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         // Open handle-relative and verify the handle is a file: a pathname
         // `is_file` check alone leaves a swap window before the later hash
         // (E13).
-        let opened = ctx.run.fs.open_read_resolved(&path).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("structured returned an unreadable file `{file}`: {error}"),
-            )
-        })?;
+        let opened = ctx
+            .run
+            .fs
+            .open_read_resolved(&path)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         if !opened
             .metadata()
             .map(|metadata| metadata.is_file())
@@ -667,6 +663,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_input_and_structured_output_sanitize_gateway_paths() {
+        let mut harness = Harness::new("command-gateway-sanitize");
+        let sentinel = "SENTINEL_CMD_7f3a9c";
+        // Workspace input: an escaping read must sanitize `PathDenied`.
+        let node = package_node(
+            "command",
+            "command",
+            &format!("input_file = \"../{sentinel}.json\""),
+        );
+        let params: CommandParams = engine::step_params(&node, "command").unwrap();
+        let ctx = harness.context();
+        let error = command_input(&ctx, &node, &params).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "workspace input leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("path is outside the allowed workspace"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+        // Structured output: an escaping file must sanitize the same way.
+        let ctx = harness.context();
+        let error = resolve_command_result_files(&ctx, &node, &[format!("../{sentinel}_out.txt")])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "structured output leaked sentinel: {message}"
+        );
+        // `..` is rejected by the path-tree gate before the gateway; both
+        // gates sanitize without echoing the file name.
+        assert!(
+            message.contains("path is outside the allowed workspace")
+                || message.contains("unsafe or colliding path set"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+    }
+
+    #[test]
+    fn gateway_cancellation_and_classification_are_preserved() {
+        let cancelled = engine::StepError::from_gateway("command", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
+        assert!(matches!(cancelled, engine::StepError::Cancelled));
+        let denied = engine::StepError::from_gateway(
+            "command",
+            engine::GatewayError::PathDenied {
+                path: camino::Utf8PathBuf::from("/tmp/SENTINEL_CMD_7f3a9c"),
+                workspace: camino::Utf8PathBuf::from("/tmp/workspace"),
+            },
+        );
+        assert!(!denied.is_cancelled());
+        assert!(matches!(denied, engine::StepError::Failed { .. }));
+        assert!(!denied.to_string().contains("SENTINEL_CMD_7f3a9c"));
     }
 
     #[tokio::test]

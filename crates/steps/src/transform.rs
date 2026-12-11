@@ -122,26 +122,25 @@ impl StepExecutor for TransformStep {
             .as_deref()
             .map(|mode| ctx.render_inline(node, mode))
             .transpose()?;
-        let source_path = ctx.run.fs.resolve_read(&source).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                format!("source path is not in workspace: {error}"),
-            )
-        })?;
+        let source_path = ctx
+            .run
+            .fs
+            .resolve_read(&source)
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let target_path = ctx
             .run
             .fs
             .resolve_write(&target)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let transform_limit = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
         let limits = ctx.collection_limits(node)?;
         let output_limit = limits.output_file_limit_bytes;
         let mut value_output = None;
         match transform {
             "inject_secrets" => {
-                let text = bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                let text =
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let injected = ctx
                     .run
                     .secrets
@@ -150,27 +149,27 @@ impl StepExecutor for TransformStep {
                 write_output(ctx, node, &target_path, injected.as_bytes(), output_limit).await?;
             }
             "json_pretty" => {
-                let text = bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                let text =
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let value: Value = parse_json(text.as_bytes())?;
                 let rendered = serde_json::to_string_pretty(&value)? + "\n";
                 write_output(ctx, node, &target_path, rendered.as_bytes(), output_limit).await?;
                 value_output = Some(value);
             }
             "json_compact" => {
-                let text = bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                let text =
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let value: Value = parse_json(text.as_bytes())?;
                 let rendered = serde_json::to_string(&value)? + "\n";
                 write_output(ctx, node, &target_path, rendered.as_bytes(), output_limit).await?;
                 value_output = Some(value);
             }
             "toml_to_json" => {
-                let text = bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                let text =
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let value: toml::Value = toml::from_str(&text).map_err(|error| {
                     StepError::failed(&node.id, format!("invalid TOML: {error}"))
                 })?;
@@ -187,19 +186,13 @@ impl StepExecutor for TransformStep {
                         ctx.render_inline(node, params.with.as_deref().expect("validated"))?
                             .as_str(),
                     )
-                    .map_err(|error| {
-                        StepError::failed(
-                            &node.id,
-                            format!("merge base is not in workspace: {error}"),
-                        )
-                    })?;
-                let base_text = bounded_transform_text(&ctx.run.fs, &with_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                    .map_err(|error| StepError::from_gateway(&node.id, error))?;
+                let base_text =
+                    bounded_transform_text(&ctx.run.fs, &with_path, transform_limit, &node.id)
+                        .await?;
                 let overlay_text =
-                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                        .await
-                        .map_err(|error| StepError::failed(&node.id, error))?;
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let overlay: Value = parse_json(overlay_text.as_bytes())?;
                 let mut base: Value = parse_json(base_text.as_bytes())?;
                 merge_json_objects(&mut base, &overlay);
@@ -209,9 +202,9 @@ impl StepExecutor for TransformStep {
                 value_output = Some(base);
             }
             "json_to_toml" => {
-                let text = bounded_transform_text(&ctx.run.fs, &source_path, transform_limit)
-                    .await
-                    .map_err(|error| StepError::failed(&node.id, error))?;
+                let text =
+                    bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
+                        .await?;
                 let mut value: Value = parse_json(text.as_bytes())?;
                 strip_null_values(&mut value);
                 let value: toml::Value = toml::Value::try_from(value).map_err(|error| {
@@ -236,15 +229,15 @@ impl StepExecutor for TransformStep {
                     &target_path,
                     transform_limit,
                     unix_mode,
+                    &node.id,
                 )
-                .await
-                .map_err(|error| StepError::failed(&node.id, error))?;
+                .await?;
                 if params.remove_source {
                     ctx.run
                         .fs
                         .remove_file_resolved(&source_path)
                         .await
-                        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                        .map_err(|error| StepError::from_gateway(&node.id, error))?;
                 }
                 value_output = Some(json!({ "bytes": decoded_bytes, "encoding": "binary" }));
             }
@@ -254,9 +247,9 @@ impl StepExecutor for TransformStep {
                     &source_path,
                     &target_path,
                     transform_limit,
+                    &node.id,
                 )
-                .await
-                .map_err(|error| StepError::failed(&node.id, error))?;
+                .await?;
                 value_output = Some(json!({ "bytes": source_bytes, "encoding": "base64" }));
             }
             "zip" => {
@@ -364,6 +357,39 @@ mod tests {
                 assert!(!harness.run.workspace.join("target").exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn escaping_source_sanitizes_gateway_path() {
+        use super::*;
+        use crate::common::{json_test_helpers::Harness, test_helpers::package_node};
+        let mut harness = Harness::new("transform-sanitize");
+        let sentinel = "SENTINEL_TRANSFORM_9e8f77";
+        let node = package_node(
+            "transform",
+            "transform",
+            &format!(
+                "transform = \"json_pretty\"\nsource = \"../{sentinel}.json\"\ntarget = \"out\""
+            ),
+        );
+        let error = TransformStep
+            .execute(&mut harness.context(), &node)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "transform resolve leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("path is outside the allowed workspace"),
+            "unexpected sanitized message: {message}"
+        );
+        assert!(!error.is_cancelled());
+        // Cancellation through the same constructor stays `Cancelled`.
+        let cancelled =
+            engine::StepError::from_gateway("transform", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
     }
 
     #[test]

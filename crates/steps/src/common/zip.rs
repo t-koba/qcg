@@ -17,7 +17,7 @@ pub(crate) async fn write_zip_atomic(
     // prefix is the single unified temp prefix swept at startup.
     let snapshot = metadata.join(format!(".part-{}", uuid::Uuid::now_v7()));
     fs.snapshot_tree_to(source_path, &snapshot, input_limit, count_limit)
-        .step_err(node_id)?;
+        .map_err(|error| StepError::from_gateway(node_id, error))?;
     // Preserve the original skip: a previous output inside the source tree
     // must not be archived (the snapshot may hold an earlier revision).
     let snapshot_target = target_path
@@ -46,7 +46,7 @@ pub(crate) async fn write_zip_atomic(
     // Temp cleanup failures propagate fail-closed (E13-9): a leftover
     // snapshot must surface instead of silently accumulating, and the
     // uniquely named directory cannot collide with a later run.
-    streamed.step_err(node_id)?;
+    streamed.map_err(|error| StepError::from_gateway(node_id, error))?;
     std::fs::remove_dir_all(&snapshot).step_err(node_id)?;
     Ok(())
 }

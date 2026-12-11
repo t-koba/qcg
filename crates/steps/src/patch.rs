@@ -63,7 +63,7 @@ impl StepExecutor for ReadAnchoredStep {
             .run
             .fs
             .resolve_read(&path)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let offset = params.offset.unwrap_or(1).max(1) as usize;
         let limit = params.limit.unwrap_or(200) as usize;
         if limit == 0 || limit > policy::MAX_ANCHORED_READ_LINES {
@@ -234,7 +234,7 @@ impl StepExecutor for PatchStep {
             .run
             .fs
             .resolve_write(&target_name)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|error| StepError::from_gateway(&node.id, error))?;
         match ctx
             .run
             .fs

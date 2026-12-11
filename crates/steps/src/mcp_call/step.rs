@@ -315,12 +315,7 @@ async fn authorize_direct_destinations(
         Err(engine::GatewayError::Canceled) => Err(engine::StepError::Cancelled),
         Err(error) => {
             record_decision(false)?;
-            Err(engine::StepError::Refused {
-                node: node.id.clone(),
-                message: format!(
-                    "MCP tool `{server}/{tool}` destination decider for server `{server}` failed ({error}); refusing the fetch"
-                ),
-            })
+            Err(decider_refused(node, server, tool, error))
         }
         Ok(allow) => {
             record_decision(allow)?;
@@ -338,6 +333,34 @@ async fn authorize_direct_destinations(
         }
     }
 }
+/// Sanitized refusal for a destination-decider gateway failure.
+///
+/// The decider runs an operator command, so its `GatewayError` display can
+/// carry bins, args, hosts, URLs and backend detail. Only the safe category
+/// from `StepError::from_gateway` is surfaced; cancellation is handled by
+/// the caller and control flow/settlement are unchanged.
+fn decider_refused(
+    node: &NodeDef,
+    server: &str,
+    tool: &str,
+    error: engine::GatewayError,
+) -> engine::StepError {
+    debug_assert!(!matches!(error, engine::GatewayError::Canceled));
+    let category = match engine::StepError::from_gateway(&node.id, error) {
+        engine::StepError::Failed { message, .. } => message,
+        // `from_gateway` only returns `Failed` or `Cancelled`; the latter
+        // is unreachable here (handled by the caller), so fall back to the
+        // static category instead of leaking the gateway display.
+        _ => "destination decider failed".to_owned(),
+    };
+    engine::StepError::Refused {
+        node: node.id.clone(),
+        message: format!(
+            "MCP tool `{server}/{tool}` destination decider for server `{server}` failed ({category}); refusing the fetch"
+        ),
+    }
+}
+
 fn check_direct_destinations(
     node: &NodeDef,
     server: &str,
@@ -1047,5 +1070,35 @@ while True:
             false,
         )
         .expect("wildcard must allow any destination");
+    }
+
+    #[test]
+    fn decider_refusal_sanitizes_gateway_detail_and_stays_refused() {
+        let node = node();
+        let sentinel = "SENTINEL_DECIDER_c3d4e5";
+        // A gateway failure carrying workspace/command detail must surface
+        // only the safe category, never the raw path or bin.
+        let gateway = engine::GatewayError::CommandDenied {
+            bin: format!("sh-{sentinel}"),
+            allowed: vec![],
+        };
+        let error = decider_refused(&node, "exa", "fetch", gateway);
+        assert!(
+            matches!(error, engine::StepError::Refused { .. }),
+            "decider failures stay Refused: {error}"
+        );
+        let message = error.to_string();
+        assert!(
+            !message.contains(sentinel),
+            "decider refusal leaked sentinel: {message}"
+        );
+        assert!(
+            message.contains("refusing the fetch"),
+            "refusal must keep its control-flow wording: {message}"
+        );
+        // Cancellation through the shared constructor stays `Cancelled`.
+        let cancelled = engine::StepError::from_gateway("mcp-call", engine::GatewayError::Canceled);
+        assert!(cancelled.is_cancelled());
+        assert!(matches!(cancelled, engine::StepError::Cancelled));
     }
 }
