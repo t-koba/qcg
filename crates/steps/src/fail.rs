@@ -9,8 +9,10 @@ pub(crate) struct FailStep;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FailParams {
-    #[serde(default)]
-    content: Option<String>,
+    // Keep accepting the optional field, but never echo generator-controlled
+    // text into failure events, errors, or logs.
+    #[serde(default, rename = "content")]
+    _content: Option<String>,
 }
 
 #[async_trait]
@@ -26,11 +28,8 @@ impl StepExecutor for FailStep {
         _ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        let params = fail_params(node)?;
-        Err(StepError::failed(
-            &node.id,
-            params.content.as_deref().unwrap_or("fail step reached"),
-        ))
+        let _params = fail_params(node)?;
+        Err(StepError::failed(&node.id, "fail step reached"))
     }
 }
 

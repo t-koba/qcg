@@ -188,8 +188,8 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     let root = temp_run_dir("diagnostics-redaction");
     let _guard = TempGuard(root.clone());
     let generators = root.join("generators");
-    // The sentinel rides the fail content through the engine failure
-    // message; the diagnostics endpoint must never repeat it.
+    // Failure content is generator-controlled and must not be echoed into
+    // durable events or the operator diagnostics response.
     let sentinel = format!("diag-secret-{}-token", uuid::Uuid::now_v7().simple());
     write_fail_generator(&generators, "diag-fail", &sentinel);
     let service = test_service(vec![generators], root.join("runs"));
@@ -215,6 +215,14 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     // durable event source), the snapshot, and the subscribed event stream
     // carry no diagnostic categories.
     let journal = read_journal_string(&service, id.clone()).await;
+    assert!(
+        !journal.contains(&sentinel),
+        "journal must not echo generator-controlled failure content: {journal}"
+    );
+    assert!(
+        journal.contains("fail step reached"),
+        "the failure event keeps its static diagnostic: {journal}"
+    );
     for cause in [
         "engine_failed",
         "engine_step",
@@ -236,6 +244,7 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
         "journal: {journal}"
     );
     let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
+    assert!(!snapshot_json.contains(&sentinel));
     for cause in [
         "engine_failed",
         "engine_step",
@@ -269,6 +278,10 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     }
     assert!(!frames.is_empty(), "a failed run must have events");
     let events = frames.join("\n");
+    assert!(
+        !events.contains(&sentinel),
+        "event stream must not echo generator-controlled failure content: {events}"
+    );
     for cause in [
         "engine_failed",
         "engine_step",

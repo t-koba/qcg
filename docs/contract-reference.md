@@ -822,6 +822,11 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 `copy`
 : Copy workspace/package content from `source` to `target`.
 
+`fail`
+: Terminate the run with a failed status. The optional `content` field is
+  accepted, but generator-controlled text is not included in failure events;
+  those use the static message `fail step reached`.
+
 `read_anchored`
 : Read a workspace file window with hash-anchored lines. Params are `path`
   plus optional `offset` (1-indexed, default `1`) and `limit` (default `200`,
