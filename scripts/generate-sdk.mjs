@@ -58,6 +58,13 @@ const OPERATION_NAMES = {
 
 const METHODS = ["get", "post", "put", "delete"];
 
+// Internal markers keep generated model names out of the collision-safe
+// builtin import rewrite until its alias has been selected.
+const PY_BUILTINS_TOKEN = "\u0001qcg_sdk_builtins\u0001";
+const PY_BUILTINS_IMPORT_TOKEN = "\u0001qcg_sdk_builtins_import\u0001";
+const PY_MODEL_TYPES_TOKEN = "\u0001qcg_sdk_model_types\u0001";
+const PY_OPERATIONS_TOKEN = "\u0001qcg_sdk_operations\u0001";
+
 function operations() {
   const found = [];
   for (const [path, entry] of Object.entries(spec.paths)) {
@@ -355,12 +362,11 @@ function pyReachableModels() {
   return [...names].sort();
 }
 
-// Builtin generics/types emit as `builtins.*` (`builtins.list`,
-// `builtins.dict`, `builtins.str`, ...) so a component named `list` (or
-// `dict`/`str`/...) cannot shadow them in later annotations: component
-// references stay bare (`fail_closed_list: list`) while builtin uses stay
-// qualified. `from __future__ import annotations` keeps runtime behavior
-// unchanged.
+// Builtin generics/types use a module alias selected after model emission
+// (normally `builtins`, or a collision-free `_qcg_sdk_builtins*` name).
+// This keeps a component named `builtins` from replacing the module used by
+// generated aliases, annotations, and client methods. `from __future__ import
+// annotations` keeps runtime behavior unchanged.
 //
 function pyRejectCombinators(schema, label) {
   if (["allOf", "not", "if", "then", "else"].some((key) => schema[key] !== undefined)) {
@@ -415,17 +421,17 @@ function pyTypeOf(schema, owner, field, synths, refs = null) {
   }
   switch (schema.type) {
     case "string":
-      return "builtins.str";
+      return `${PY_BUILTINS_TOKEN}.str`;
     case "integer":
-      return "builtins.int";
+      return `${PY_BUILTINS_TOKEN}.int`;
     case "number":
-      return "builtins.float";
+      return `${PY_BUILTINS_TOKEN}.float`;
     case "boolean":
-      return "builtins.bool";
+      return `${PY_BUILTINS_TOKEN}.bool`;
     case "null":
       return "None";
     case "array":
-      return `builtins.list[${pyTypeOf(schema.items ?? {}, owner, field, synths, refs)}]`;
+      return `${PY_BUILTINS_TOKEN}.list[${pyTypeOf(schema.items ?? {}, owner, field, synths, refs)}]`;
     case "object":
       break;
     case undefined:
@@ -445,7 +451,7 @@ function pyTypeOf(schema, owner, field, synths, refs = null) {
         schema.additionalProperties === undefined || schema.additionalProperties === true
           ? "Any"
           : pyTypeOf(schema.additionalProperties, owner, `${field}Value`, synths, refs);
-      return `builtins.dict[builtins.str, ${valueType}]`;
+      return `${PY_BUILTINS_TOKEN}.dict[${PY_BUILTINS_TOKEN}.str, ${valueType}]`;
     }
     if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
       throw new Error(`unsupported mixed object with properties and additionalProperties for ${label}`);
@@ -455,17 +461,17 @@ function pyTypeOf(schema, owner, field, synths, refs = null) {
     return name;
   }
   const ap = schema.additionalProperties;
-  if (ap === undefined || ap === true) return "builtins.dict[builtins.str, Any]";
+  if (ap === undefined || ap === true) return `${PY_BUILTINS_TOKEN}.dict[${PY_BUILTINS_TOKEN}.str, Any]`;
   if (ap === false) throw new Error(`unsupported closed empty object for ${label}`);
-  return `builtins.dict[builtins.str, ${pyTypeOf(ap, owner, field, synths, refs)}]`;
+  return `${PY_BUILTINS_TOKEN}.dict[${PY_BUILTINS_TOKEN}.str, ${pyTypeOf(ap, owner, field, synths, refs)}]`;
 }
 
 // Deterministic dependency order for union/array/map aliases: an alias
-// assignment (`Alpha = builtins.list[Zeta]`) executes at import time, so each
+// assignment (`Alpha = <builtins-module>.list[Zeta]`) executes at import time, so each
 // dependency must be defined first. Alphabetical emission put `Alpha`
 // before `Zeta` and raised `NameError` at import. Dependencies are the
 // `$ref` edges that occur in each generated alias RHS (for example
-// `Alpha = builtins.list[Zeta]` records `Alpha -> Zeta` because its items hold a
+// `Alpha = <builtins-module>.list[Zeta]` records `Alpha -> Zeta` because its items hold a
 // `$ref` to `Zeta`), not raw identifier tokens: builtin constructors such
 // as `builtins.list`/`builtins.str`/`builtins.dict` in `builtins.list[builtins.str]` never form an edge, a value like
 // `Literal["Zeta"]` holds no `$ref` and so does not count as a reference
@@ -542,7 +548,7 @@ function pyModelTypes() {
           schema.additionalProperties === undefined || schema.additionalProperties === true
             ? "Any"
             : pyTypeOf(schema.additionalProperties, name, "value", synths, emptyRefs);
-        unions.set(name, `builtins.dict[builtins.str, ${valueType}]`);
+        unions.set(name, `${PY_BUILTINS_TOKEN}.dict[${PY_BUILTINS_TOKEN}.str, ${valueType}]`);
       } else {
         if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
           throw new Error(`unsupported mixed object with properties and additionalProperties: ${name}`);
@@ -560,7 +566,7 @@ function pyModelTypes() {
     if (schema.type === "array") {
       const refs = aliasRefs.get(name) ?? new Set();
       aliasRefs.set(name, refs);
-      unions.set(name, `builtins.list[${pyTypeOf(schema.items ?? {}, name, "item", synths, refs)}]`);
+      unions.set(name, `${PY_BUILTINS_TOKEN}.list[${pyTypeOf(schema.items ?? {}, name, "item", synths, refs)}]`);
     }
   }
   // Object-union branches with properties become named variant TypedDicts;
@@ -662,12 +668,45 @@ function pyModelTypes() {
   for (const name of pyOrderUnionAliases(unions, aliasRefs)) {
     lines.push(`${name} = ${unions.get(name)}`);
   }
-  return lines.join("\n\n\n");
+  const declarationNames = new Set([
+    ...literals.keys(),
+    ...objects.keys(),
+    ...synths.keys(),
+    ...unions.keys(),
+    "Any",
+    "Iterator",
+    "Literal",
+    "TypedDict",
+    "QcgError",
+    "QcgClientOptions",
+    "RequestOptions",
+    "QcgClient",
+    "codecs",
+    "contextlib",
+    "json",
+    "urllib",
+    "quote",
+    "urlencode",
+  ]);
+  for (const [name, entry] of computed) {
+    if (entry.req.length > 0 && entry.opt.length > 0) declarationNames.add(`_${name}Required`);
+  }
+  let builtinsAlias = "builtins";
+  if (declarationNames.has(builtinsAlias)) {
+    builtinsAlias = "_qcg_sdk_builtins";
+    for (let suffix = 2; declarationNames.has(builtinsAlias); suffix++) {
+      builtinsAlias = `_qcg_sdk_builtins_${suffix}`;
+    }
+  }
+  return {
+    code: lines.join("\n\n\n").replaceAll(PY_BUILTINS_TOKEN, builtinsAlias),
+    builtinsAlias,
+  };
 }
 
 // Inline JSON return type for an operation: a named model, a list of one,
 // or Any for genuinely open (schemaless) bodies such as /healthz.
-function pyJsonReturnType(entry) {
+function pyJsonReturnType(entry, builtinsAlias) {
   const responses = entry.operation.responses ?? {};
   const codes = Object.keys(responses)
     .filter((code) => /^2\d\d$/.test(code))
@@ -679,7 +718,7 @@ function pyJsonReturnType(entry) {
       if (!schema || Object.keys(schema).length === 0) return "Any";
       if (typeof schema.$ref === "string") return pyRefName(schema.$ref);
       if (schema.type === "array" && schema.items && typeof schema.items.$ref === "string") {
-        return `builtins.list[${pyRefName(schema.items.$ref)}]`;
+        return `${builtinsAlias}.list[${pyRefName(schema.items.$ref)}]`;
       }
       throw new Error(`unsupported JSON response schema for ${entry.method.toUpperCase()} ${entry.path}`);
     }
@@ -687,7 +726,7 @@ function pyJsonReturnType(entry) {
   return "Any";
 }
 
-function pyOperation(entry) {
+function pyOperation(entry, builtinsAlias) {
   const params = pathParams(entry.path);
   const args = params.map((name) => snakeCase(name));
   const hasQuery = Boolean(entry.operation.parameters?.some((parameter) => parameter.in === "query"));
@@ -722,13 +761,13 @@ function pyOperation(entry) {
   const signature = ["self", ...args].join(", ");
   const annotation =
     kind === "json"
-      ? ` -> ${pyJsonReturnType(entry)} | None`
+      ? ` -> ${pyJsonReturnType(entry, builtinsAlias)} | None`
       : kind === "ndjson"
-        ? " -> builtins.list[Any] | None"
+        ? ` -> ${builtinsAlias}.list[Any] | None`
         : kind === "text"
-          ? " -> builtins.str | None"
+          ? ` -> ${builtinsAlias}.str | None`
           : kind === "bytes"
-            ? " -> builtins.bytes | None"
+            ? ` -> ${builtinsAlias}.bytes | None`
             : " -> None";
   return `    def ${snakeCase(entry.name)}(${signature})${annotation}:\n        return ${reader}("${entry.method.toUpperCase()}", ${path}${call.length ? ", " + call.join(", ") : ""})`;
 }
@@ -1082,11 +1121,13 @@ ${pinned.map(tsOperation).join("\n\n")}
 ${readFileSync(resolve(root, "frontend/generator/src/api/sse.ts"), "utf8")}
 `;
 
-const py = `"""Generated by scripts/generate-sdk.mjs from docs/openapi.json; do not edit."""
+const pyModels = pyModelTypes();
+const pyOperations = pinned.map((entry) => pyOperation(entry, pyModels.builtinsAlias)).join("\n\n");
+const pyTemplate = `"""Generated by scripts/generate-sdk.mjs from docs/openapi.json; do not edit."""
 
 from __future__ import annotations
 
-import builtins
+${PY_BUILTINS_IMPORT_TOKEN}
 import codecs
 import contextlib
 import json
@@ -1097,7 +1138,7 @@ from typing import Any, Iterator, Literal, TypedDict
 from urllib.parse import quote, urlencode
 
 
-${pyModelTypes()}
+${PY_MODEL_TYPES_TOKEN}
 
 
 class QcgError(Exception):
@@ -1469,8 +1510,18 @@ class QcgClient:
                 except Exception:
                     pass
 
-${pinned.map(pyOperation).join("\n\n")}
+${PY_OPERATIONS_TOKEN}
 `;
+const py = pyTemplate
+  .replace(/\bbuiltins\b/g, pyModels.builtinsAlias)
+  .replace(
+    PY_BUILTINS_IMPORT_TOKEN,
+    pyModels.builtinsAlias === "builtins"
+      ? "import builtins"
+      : `import builtins as ${pyModels.builtinsAlias}`,
+  )
+  .replace(PY_MODEL_TYPES_TOKEN, pyModels.code)
+  .replace(PY_OPERATIONS_TOKEN, pyOperations);
 
 mkdirSync(resolve(outRoot, "ts"), { recursive: true });
 mkdirSync(resolve(outRoot, "python"), { recursive: true });

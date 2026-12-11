@@ -108,7 +108,7 @@ function expectImportable(name, mutate, wantPython, wantOrder) {
     "python3",
     [
       "-c",
-      `import sys, typing; sys.path.insert(0, ${JSON.stringify(join(outDir, "python"))}); import qcg_client; [typing.get_type_hints(value) for value in vars(qcg_client).values() if isinstance(value, type) and typing.is_typeddict(value)]`,
+      `import sys, typing; sys.path.insert(0, ${JSON.stringify(join(outDir, "python"))}); import qcg_client; [typing.get_type_hints(value) for value in vars(qcg_client).values() if isinstance(value, type) and typing.is_typeddict(value)]; [typing.get_type_hints(value) for value in vars(qcg_client.QcgClient).values() if callable(value)]; typing.get_type_hints(qcg_client.QcgClient.list_generators); assert qcg_client.QcgClient()._headers() == {}`,
     ],
     { encoding: "utf8" },
   );
@@ -422,6 +422,33 @@ expectImportable(
   rmSync(dir, { recursive: true, force: true });
   console.log(`check-sdk-fail-closed: ok (imports): ${name}`);
 })();
+
+// A reachable component named `builtins` must not replace the module alias
+// used by generated annotations and client methods. A second component takes
+// the first fallback alias, proving the selected module name avoids all
+// emitted type names while preserving both public model names.
+expectImportable(
+  "builtin-module-name-collision",
+  (spec) => {
+    spec.components.schemas.builtins = { type: "array", items: { type: "string" } };
+    spec.components.schemas._qcg_sdk_builtins = { type: "array", items: { type: "string" } };
+    spec.components.schemas.GeneratorMeta.properties.fail_closed_builtins = {
+      $ref: "#/components/schemas/builtins",
+    };
+    spec.components.schemas.GeneratorMeta.properties.fail_closed_builtin_alias = {
+      $ref: "#/components/schemas/_qcg_sdk_builtins",
+    };
+  },
+  [
+    "import builtins as _qcg_sdk_builtins_2",
+    "builtins = _qcg_sdk_builtins_2.list[_qcg_sdk_builtins_2.str]",
+    "_qcg_sdk_builtins = _qcg_sdk_builtins_2.list[_qcg_sdk_builtins_2.str]",
+    "fail_closed_builtins: builtins",
+    "fail_closed_builtin_alias: _qcg_sdk_builtins",
+    "def list_generators(self) -> _qcg_sdk_builtins_2.list[GeneratorSummary] | None:",
+  ],
+  null,
+);
 
 // Circular aliases have no safe emission order and must fail generation
 // instead of emitting a module that cannot import.
