@@ -885,13 +885,10 @@ impl LocalService {
         // contract reports totals as potentially understated instead of
         // failing metrics the journal already supports.
         let priced = !state.budget.unresolved_search_cost
-            && match self.pricing_covered(journal_events, &run_dir).await {
-                Ok(priced) => priced,
-                Err(error) => {
-                    tracing::warn!(run_id = %id, %error, "pricing coverage check failed; reporting unpriced");
-                    false
-                }
-            };
+            && pricing_coverage_or_unpriced(
+                &id,
+                self.pricing_covered(journal_events, &run_dir).await,
+            );
         Ok(RunCostMetrics {
             run_id: id,
             state: state
@@ -960,10 +957,74 @@ impl LocalService {
     }
 }
 
+fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, ApiError>) -> bool {
+    match coverage {
+        Ok(priced) => priced,
+        Err(_error) => {
+            tracing::warn!(
+                run_id = %run_id,
+                diagnostic_category = "pricing_coverage_failed",
+                "pricing coverage check failed; reporting unpriced"
+            );
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pricing_coverage_fallback_logs_no_contract_error_details() {
+        let temp = crate::tests::support::TempGuard(crate::tests::support::temp_run_dir(
+            "pricing-coverage-log",
+        ));
+        let root = &temp.0;
+        std::fs::create_dir_all(root).unwrap();
+        let manifest = root.join(contract::MANIFEST_FILE);
+        std::fs::write(&manifest, "SENTINEL_PARSER_DETAIL = [\n").unwrap();
+        let detail = contract::Contract::load(root)
+            .expect_err("fixture manifest should fail to parse")
+            .to_string();
+        assert!(detail.contains(manifest.as_str()), "{detail}");
+        assert!(detail.contains("SENTINEL_PARSER_DETAIL"), "{detail}");
+
+        let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let subscriber = tracing::subscriber::set_default(diagnostics.clone());
+        let priced = super::pricing_coverage_or_unpriced(
+            "pricing-run",
+            Err(api::ApiError::internal(detail)),
+        );
+        drop(subscriber);
+
+        assert!(
+            !priced,
+            "a coverage error must retain the unpriced fallback"
+        );
+        let events = diagnostics.0.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "fallback warning should be captured: {events:?}"
+        );
+        let warning = &events[0];
+        assert!(warning.contains("pricing_coverage_failed"), "{warning}");
+        assert!(
+            warning.contains("pricing-run"),
+            "run context missing: {warning}"
+        );
+        assert!(warning.contains("reporting unpriced"), "{warning}");
+        assert!(
+            !warning.contains(manifest.as_str()),
+            "manifest path leaked: {warning}"
+        );
+        assert!(
+            !warning.contains("SENTINEL_PARSER_DETAIL"),
+            "parser error leaked: {warning}"
+        );
+    }
 
     #[test]
     fn step_summaries_project_folded_outcomes_and_canonical_paths() {
