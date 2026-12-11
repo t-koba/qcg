@@ -834,18 +834,25 @@ impl ResidentTasks {
                         // retains its service clone/run-store lock after grace
                         // (F01); blocking work may outlive the wrapper.
                         let _ = handle.await;
-                        tracing::warn!("resident task exceeded the shutdown grace period; aborted");
+                        tracing::warn!(
+                            diagnostic_code = "resident_task_grace_exceeded",
+                            "resident task exceeded the shutdown grace period; aborted"
+                        );
                         Err("resident task exceeded the shutdown grace period".to_string())
                     }
-                    Ok(Err(join_error)) => {
-                        tracing::warn!(%join_error, "resident task failed during shutdown");
-                        Err(format!(
-                            "resident task failed during shutdown: {join_error}"
-                        ))
+                    Ok(Err(_join_error)) => {
+                        tracing::warn!(
+                            diagnostic_code = "resident_task_join_failed",
+                            "resident task failed during shutdown"
+                        );
+                        Err("resident task failed during shutdown".to_string())
                     }
-                    Ok(Ok(Err(task_error))) => {
-                        tracing::warn!(%task_error, "resident task ended with an error");
-                        Err(format!("resident task ended with an error: {task_error}"))
+                    Ok(Ok(Err(_task_error))) => {
+                        tracing::warn!(
+                            diagnostic_code = "resident_task_failed",
+                            "resident task ended with an error"
+                        );
+                        Err("resident task ended with an error".to_string())
                     }
                     Ok(Ok(Ok(()))) => Ok(()),
                 }
@@ -857,14 +864,19 @@ impl ResidentTasks {
                     Err(_) => {
                         otlp.abort();
                         let _ = otlp.await;
-                        tracing::warn!("OTLP exporter exceeded the shutdown grace period; aborted");
+                        tracing::warn!(
+                            diagnostic_code = "otlp_exporter_grace_exceeded",
+                            "OTLP exporter exceeded the shutdown grace period; aborted"
+                        );
                         Err("OTLP exporter exceeded the shutdown grace period".to_string())
                     }
                     Ok(Err(join_error)) if !join_error.is_cancelled() => {
-                        tracing::warn!(%join_error, "OTLP exporter failed during shutdown");
-                        Err(format!(
-                            "OTLP exporter failed during shutdown: {join_error}"
-                        ))
+                        tracing::warn!(
+                            diagnostic_code = "otlp_exporter_join_failed",
+                            "OTLP exporter failed during shutdown"
+                        );
+                        let _ = join_error;
+                        Err("OTLP exporter failed during shutdown".to_string())
                     }
                     _ => Ok(()),
                 }
@@ -877,11 +889,12 @@ impl ResidentTasks {
                 Ok(Err(detail)) => {
                     failures.push(detail);
                 }
-                Err(join_error) => {
-                    tracing::warn!(%join_error, "resident task waiter failed during shutdown");
-                    failures.push(format!(
-                        "resident task waiter failed during shutdown: {join_error}"
-                    ));
+                Err(_join_error) => {
+                    tracing::warn!(
+                        diagnostic_code = "resident_task_waiter_failed",
+                        "resident task waiter failed during shutdown"
+                    );
+                    failures.push("resident task waiter failed during shutdown".to_string());
                 }
             }
         }
@@ -1640,6 +1653,127 @@ mod tests {
         assert!(
             error.to_string().contains("resident task failed"),
             "the panic must propagate: {error}"
+        );
+    }
+
+    #[derive(Clone)]
+    struct ShutdownCapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for ShutdownCapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ShutdownCapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
+        // Outer shutdown boundary: a path-bearing retention-GC failure must
+        // not leak through protected logs or returned shutdown diagnostics,
+        // while still failing shutdown with a static category. Drives the
+        // production shutdown helper with auto-GC enabled and a sentinel GC
+        // error so the real `ResidentTasks::shutdown` boundary is exercised.
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("gc-shutdown-redact-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let service = single_run_service(&generators, &runs);
+        let shutdown = CancellationToken::new();
+        // Auto-GC enabled: the real resident set (queued resumer plus
+        // retention GC) starts here; the sentinel below rides the same
+        // shutdown join as a stand-in for an exhausted path-bearing GC pass.
+        let mut tasks = ResidentTasks::start(&service, &shutdown, true);
+        assert!(
+            tasks.handles.len() >= 2,
+            "auto-GC must start resident tasks: {}",
+            tasks.handles.len()
+        );
+        let sentinel = "SENTINEL_UNTRUSTED_GC_PATH_9f3a";
+        let detail = format!(
+            "cannot scan {}/{sentinel}: permission denied",
+            runs.as_str()
+        );
+        let detail_for_task = detail.clone();
+        let sentinel_handle = tokio::spawn(async move {
+            Err::<(), service::ServiceError>(service::ServiceError::Invalid(detail_for_task))
+        });
+        tasks.abort_handles.push(sentinel_handle.abort_handle());
+        tasks.handles.push(sentinel_handle);
+        // Converge like production: the shared token is already cancelled
+        // before the resident join, so healthy residents (including the real
+        // GC sweep) exit cleanly and only the sentinel fails.
+        shutdown.cancel();
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(ShutdownCapturedLogs(std::sync::Arc::clone(&buffer)))
+            .finish();
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let outcome = settle_shutdown_with_deadline(
+            tasks,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
+            async { Ok::<(), anyhow::Error>(()) },
+        )
+        .await;
+        drop(_subscriber_guard);
+        tracing::callsite::rebuild_interest_cache();
+        let logs = String::from_utf8(
+            buffer
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .clone(),
+        )
+        .expect("log output should be UTF-8");
+        let error = outcome.expect_err("a GC task failure must still fail shutdown");
+        let rendered = error.to_string();
+        // Failure detection with a useful static category.
+        assert!(
+            rendered.contains("resident task ended with an error"),
+            "shutdown must keep the static failure category: {rendered}"
+        );
+        assert!(
+            logs.contains("resident_task_failed")
+                && logs.contains("resident task ended with an error"),
+            "shutdown logs must keep the static category: {logs}"
+        );
+        // The path-bearing detail must appear in neither surface.
+        assert!(
+            !rendered.contains(sentinel),
+            "path-bearing GC error leaked into shutdown error: {rendered}"
+        );
+        assert!(
+            !rendered.contains(runs.as_str()),
+            "private runs path leaked into shutdown error: {rendered}"
+        );
+        assert!(
+            !logs.contains(sentinel),
+            "path-bearing GC error leaked into shutdown logs: {logs}"
+        );
+        assert!(
+            !logs.contains(runs.as_str()),
+            "private runs path leaked into shutdown logs: {logs}"
         );
     }
 
