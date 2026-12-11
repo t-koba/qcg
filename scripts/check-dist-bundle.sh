@@ -70,7 +70,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive_file:
             and file_type in (0, stat.S_IFREG)
         ):
             permissions = unix_mode & 0o777
-            if permissions:
+            if permissions or file_type == stat.S_IFREG:
                 os.chmod(extracted, permissions)
 PYZIP
     fi
