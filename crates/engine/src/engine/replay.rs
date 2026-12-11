@@ -1517,6 +1517,53 @@ mod tests {
             !logs.contains(&secret_component),
             "raw credential segment must be sanitized: {logs}"
         );
+
+        // A free-text redactor stops at whitespace. For path values, the
+        // entire suffix after a credential assignment must be hidden so the
+        // second token and later path components cannot leak.
+        let assignment_component = format!("token=abc {secret_value}");
+        let assignment_rel =
+            Utf8PathBuf::from(format!("out-{safe_tag}/{assignment_component}/file.txt"));
+        let assignment_candidate = workspace.join(&assignment_rel);
+        std::fs::create_dir_all(
+            assignment_candidate
+                .parent()
+                .expect("assignment candidate parent")
+                .as_std_path(),
+        )
+        .expect("assignment candidate parent dir");
+        std::fs::write(assignment_candidate.as_std_path(), b"mismatched")
+            .expect("assignment candidate bytes");
+        let assignment_logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &assignment_rel, &assignment_candidate);
+        });
+        assert!(
+            assignment_candidate.as_std_path().exists(),
+            "sanitized warning must leave the mismatched file in place"
+        );
+        for needle in [
+            "workspace_quarantine_parent_create_failed",
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "operation",
+            "candidate",
+            &safe_tag,
+            "[REDACTED]",
+        ] {
+            assert!(
+                assignment_logs.contains(needle),
+                "log must carry {needle}: {assignment_logs}"
+            );
+        }
+        assert!(
+            !assignment_logs.contains(&secret_value),
+            "assignment suffix must not reach the log: {assignment_logs}"
+        );
+        assert!(
+            !assignment_logs.contains("SENTINEL_SECRET"),
+            "no credential suffix may reach the log: {assignment_logs}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

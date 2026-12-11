@@ -586,9 +586,13 @@ fn wipe_warn_sanitizes_credential_like_path_segment() {
         !events.contains(&secret_component),
         "raw credential segment must be sanitized: {events:?}"
     );
-    // Token assignment in a cleanup path keeps the key while hiding the value.
+    // Assignment values may contain spaces and path separators. Hide the
+    // complete suffix rather than logging the free-text redactor's first
+    // token and leaking the remainder.
     let token_secret = format!("SENTINEL_TOKEN_{secret_tag}");
-    let token_path = run_dir.join(format!("token={token_secret}"));
+    let token_path = run_dir
+        .join(format!("token=abc {token_secret} SENTINEL_SUFFIX"))
+        .join("file");
     inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::PermissionDenied);
     let _ = try_remove_empty_dir(&token_path, true, &run_dir);
     let events = collected.0.lock().unwrap().join("\n");
@@ -597,8 +601,12 @@ fn wipe_warn_sanitizes_credential_like_path_segment() {
         "assignment value must never reach the log: {events:?}"
     );
     assert!(
-        events.contains("token="),
-        "assignment key must stay diagnosable: {events:?}"
+        !events.contains("SENTINEL_SUFFIX"),
+        "assignment suffix must never reach the log: {events:?}"
+    );
+    assert!(
+        events.contains("[REDACTED]"),
+        "sensitive path must remain visibly redacted: {events:?}"
     );
 }
 

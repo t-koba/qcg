@@ -512,77 +512,38 @@ pub fn credential_like_name(name: &str) -> bool {
 
 /// Sanitizes a diagnostic path or identifier value for local operator logs.
 ///
-/// Applies the credential-assignment and URL userinfo/query redactors, then
-/// replaces any `/`- or `\`-delimited component that still contains a
-/// credential-like name with `[REDACTED]`, preserving safe path context.
-/// Credential assignments are redacted before splitting because their values
-/// may themselves contain separators; in that case the remainder is
-/// conservatively hidden rather than risk leaking a token fragment.
-/// Safe path parents, run context, operation labels, and typed causes stay
-/// visible; URL values, assignment values, and credential-like filename
-/// components do not.
-///
-/// Redacted assignment keys (for example `token=[REDACTED]`) remain visible,
-/// but a separate credential-like component is still masked even if it also
-/// contains a redaction marker.
+/// URL userinfo and query values are redacted first. Any remaining
+/// slash/backslash-delimited component with a credential-like name becomes
+/// `[REDACTED]`. If that component also contains `=` or `:`, the rest of the
+/// path is hidden too: a credential assignment can contain spaces or path
+/// separators, so free-text value boundaries are not safe here. Ordinary
+/// credential-like components preserve their safe parent and sibling context.
 pub fn sanitize_diagnostic_value(value: &str) -> String {
-    let assigned = redact_credential_assignments_in_text(value);
-    let url_redacted = redact_urls_in_text(&assigned);
-    let mut out = String::with_capacity(url_redacted.len());
+    let redacted = redact_urls_in_text(value);
+    let mut out = String::with_capacity(redacted.len());
     let mut component_start = 0;
-    for (index, ch) in url_redacted.char_indices() {
+    for (index, ch) in redacted.char_indices() {
         if ch == '/' || ch == '\\' {
-            out.push_str(&sanitize_diagnostic_component(
-                &url_redacted[component_start..index],
-            ));
+            let component = &redacted[component_start..index];
+            if credential_like_name(component) {
+                out.push_str("[REDACTED]");
+                if component.contains(['=', ':']) {
+                    return out;
+                }
+            } else {
+                out.push_str(component);
+            }
             out.push(ch);
             component_start = index + ch.len_utf8();
         }
     }
-    out.push_str(&sanitize_diagnostic_component(
-        &url_redacted[component_start..],
-    ));
-    out
-}
-
-fn sanitize_diagnostic_component(component: &str) -> String {
-    if has_unredacted_credential_name(component) {
-        "[REDACTED]".to_string()
+    let component = &redacted[component_start..];
+    if credential_like_name(component) {
+        out.push_str("[REDACTED]");
     } else {
-        component.to_string()
+        out.push_str(component);
     }
-}
-
-/// Redacted credential assignments are safe to retain for context, but a
-/// credential-like filename component (including one with an unrelated
-/// `[REDACTED]` substring) is not. Check each textual segment independently
-/// so URL query keys do not hide a sensitive path component before them.
-fn has_unredacted_credential_name(component: &str) -> bool {
-    component
-        .split(['?', '&', ';', ',', ' ', '\t'])
-        .filter(|part| !part.is_empty())
-        .any(|part| {
-            if let Some((key, value)) = part.split_once(['=', ':']) {
-                let key = key.trim_matches(['"', '\'', '`']);
-                let value = value.trim_matches(['"', '\'', '`']);
-                if value == "[REDACTED]" && is_canonical_credential_key(key) {
-                    return false;
-                }
-            }
-            credential_like_name(part)
-        })
-}
-
-/// Existing key detection accepts composite names such as `my_api_key`.
-/// Only normalized conventional keys may remain visible beside an already
-/// redacted value; a compound key that itself contains user text is masked.
-fn is_canonical_credential_key(key: &str) -> bool {
-    let normalized = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect::<String>();
-    credential_like_name(&normalized)
+    out
 }
 
 #[cfg(test)]
@@ -631,62 +592,46 @@ mod tests {
         assert!(sanitized_win.contains("[REDACTED]"), "{sanitized_win}");
         assert!(sanitized_win.contains("C:"), "{sanitized_win}");
         assert!(sanitized_win.contains("meta"), "{sanitized_win}");
-        // A credential assignment can contain separators, so the
-        // conservative redactor hides the complete value suffix rather than
-        // guessing whether a later path component is still secret material.
-        let assigned = format!("/tmp/token={secret}/file.txt");
+        // Path assignment values can include spaces or separators. Hide the
+        // whole suffix, not just the first free-text token.
+        let assigned = format!("/tmp/token=abc {secret}/file.txt");
         let sanitized_assigned = sanitize_diagnostic_value(&assigned);
+        assert_eq!(sanitized_assigned, "/tmp/[REDACTED]");
         assert!(!sanitized_assigned.contains(secret), "{sanitized_assigned}");
-        assert!(
-            sanitized_assigned.contains("token="),
-            "{sanitized_assigned}"
-        );
-        assert!(
-            sanitized_assigned.contains("[REDACTED]"),
-            "{sanitized_assigned}"
-        );
-        // Bare assignment without slashes keeps the key.
+        // Identifiers containing a credential-like assignment are masked as
+        // a component rather than treated as arbitrary free text.
         let bare = format!("token={secret}");
-        let sanitized_bare = sanitize_diagnostic_value(&bare);
-        assert!(!sanitized_bare.contains(secret), "{sanitized_bare}");
-        assert!(sanitized_bare.contains("token="), "{sanitized_bare}");
-        // URL userinfo and query values never survive; host and keys stay.
-        let query_component = "path?token=[REDACTED]";
-        assert!(
-            !has_unredacted_credential_name(query_component),
-            "redacted query key should be safe: {:?}",
-            redact_credential_assignments_in_text(query_component)
-        );
-        assert_eq!(
-            redact_urls_in_text("https://example.test/path?token=value"),
-            "https://example.test/path?token=[REDACTED]"
-        );
+        assert_eq!(sanitize_diagnostic_value(&bare), "[REDACTED]");
+        // URL userinfo is stripped and query values are redacted before the
+        // credential-like key masks only its own path suffix.
         let url = format!("https://user:{secret}@example.test/path?token={secret}");
-        let assigned_url = redact_credential_assignments_in_text(&url);
-        let redacted_url = redact_urls_in_text(&assigned_url);
-        assert!(
-            redacted_url.contains("example.test/path"),
-            "assigned={assigned_url:?}, url={redacted_url:?}"
-        );
         let sanitized_url = sanitize_diagnostic_value(&url);
         assert!(!sanitized_url.contains(secret), "{sanitized_url}");
         assert!(!sanitized_url.contains("user@"), "{sanitized_url}");
         assert!(
-            sanitized_url.contains("example.test/path"),
-            "{sanitized_url}"
+            sanitized_url.starts_with("https://example.test/"),
+            "safe URL host stays: {sanitized_url}"
         );
-        assert!(sanitized_url.contains("token="), "{sanitized_url}");
-        // A redaction marker must not make an otherwise sensitive component
-        // trusted; only the separate redacted assignment is preserved.
+        assert!(sanitized_url.ends_with("[REDACTED]"), "{sanitized_url}");
+        // A caller-supplied redaction marker does not make a
+        // credential-bearing component safe.
         let mixed = "credential-SENTINEL_SECRET_[REDACTED]";
         assert_eq!(sanitize_diagnostic_value(mixed), "[REDACTED]");
         let url_path = format!("https://example.test/file.txt?token={secret}");
         let sanitized_url_path = sanitize_diagnostic_value(&url_path);
         assert!(
-            sanitized_url_path.contains("example.test/file.txt?token=[REDACTED]"),
-            "safe URL path and redacted query key stay visible: {sanitized_url_path}"
+            sanitized_url_path.starts_with("https://example.test/"),
+            "safe host stays: {sanitized_url_path}"
+        );
+        assert!(
+            sanitized_url_path.ends_with("[REDACTED]"),
+            "{sanitized_url_path}"
         );
         assert!(!sanitized_url_path.contains(secret), "{sanitized_url_path}");
+        let spaced_assignment =
+            sanitize_diagnostic_value("/tmp/run/token=abc SENTINEL_SECRET/file.txt");
+        assert_eq!(spaced_assignment, "/tmp/run/[REDACTED]");
+        assert!(!spaced_assignment.contains("SENTINEL_SECRET"));
         // Safe identifiers and paths pass through untouched.
         assert_eq!(
             sanitize_diagnostic_value("/tmp/run-abc123/out-abc/file.txt"),
