@@ -1,8 +1,7 @@
 use async_trait::async_trait;
 use contract::{Contract, NodeDef};
 use engine::{
-    ContinuationReadCoverage, ContinuationSafety, StepContext, StepError, StepExecutor,
-    StepOutcome, validate_json_schema_step,
+    ContinuationReadCoverage, ContinuationSafety, StepContext, StepError, StepExecutor, StepOutcome,
 };
 use llm::LlmRuntime;
 use policy::{params_schema, string_schema};
@@ -16,7 +15,7 @@ use crate::completion::{
 use crate::context::{record_llm_validation_failure, retry_prompt};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
 use crate::output::write_output_file;
-use crate::prompting::{load_schema, parse_llm_json, render_prompt};
+use crate::prompting::{load_schema, parse_llm_json, render_prompt, safe_schema_validation_error};
 use crate::request_policy::{llm_params, require_prompt};
 use crate::schemas::llm_common_properties;
 use crate::validation::validate_llm_node;
@@ -162,9 +161,8 @@ impl StepExecutor for LlmFillStep {
                 }
             };
             if let Some(schema) = &schema
-                && validate_json_schema_step(&node.id, schema, &value, "LLM response").is_err()
+                && let Some(message) = safe_schema_validation_error(schema, &value, "LLM response")
             {
-                let message = "LLM response did not satisfy its output schema".to_string();
                 record_llm_validation_failure(ctx, node, attempt, &message)?;
                 last_error = Some(message);
                 continue;

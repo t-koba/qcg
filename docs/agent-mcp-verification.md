@@ -9,7 +9,7 @@ layer below must pass independently before the feature is considered working.
 | Area | Required behavior | Verification |
 |---|---|---|
 | Final response | Plain text is accepted only without a schema. Schema-bound output must parse as JSON and pass local JSON Schema validation. | `agent_final_schema_is_locally_enforced_after_robust_json_parsing` |
-| Validation retry | Invalid final output is journaled, returned to the model as explicit correction feedback, and checkpointed before the next bounded turn. Exhaustion reports the validation error. | `parse_agent_final`, agent checkpoint tests, package validation |
+| Validation retry | Invalid agent final output is journaled, returned to the model as explicit correction feedback with bounded schema-owned paths and violation categories, and checkpointed before the next bounded turn; schema-bound `llm.fill` retries use the same safe feedback. Exhaustion errors report a safe validation summary. Neither feedback nor errors echo response values or raw validator text. | `parse_agent_final`, agent checkpoint tests, package validation |
 | Stop reason | `end_turn` requires no tool calls; `tool_use` requires tool calls. Token exhaustion and refusal fail explicitly. | `agent_stop_reason_must_match_the_response_shape` |
 | Turn and token budgets | Parent and specialist agents have independent positive iteration and aggregate-token limits. | manifest validation and agent execution tests |
 | Tool-call budgets | An aggregate limit and every declared per-tool limit are charged before execution. | `agent_tool_budgets_apply_total_and_per_tool_limits` |

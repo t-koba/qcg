@@ -5,6 +5,7 @@ use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage,
 };
 use model::{BudgetExhaustion, FailureCode, NodePath};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct FillProvider(AtomicUsize);
@@ -25,6 +26,43 @@ impl LlmProvider for FillProvider {
                     "not json"
                 } else {
                     "{\"ok\":true}"
+                }
+                .into(),
+            )],
+            usage: TokenUsage {
+                input: 3,
+                output: 2,
+                ..Default::default()
+            },
+            stop: StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
+struct SchemaRetryProvider {
+    calls: AtomicUsize,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+#[async_trait]
+impl LlmProvider for SchemaRetryProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(request);
+        Ok(ChatResponse {
+            content: vec![ChatContent::Text(
+                if attempt == 0 {
+                    r#"{"ok":"SENTINEL_FILL_RESPONSE"}"#
+                } else {
+                    r#"{"ok":true}"#
                 }
                 .into(),
             )],
@@ -239,4 +277,118 @@ output_file = "out.json"
         api::RunEvent::from_flat(finished).unwrap();
         api::RunEvent::from_flat(terminal).unwrap();
     }
+}
+
+#[tokio::test]
+async fn fill_schema_retry_feedback_is_actionable_and_redacted() {
+    let fixture = Fixture(
+        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+            "qcg-fill-schema-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+        .unwrap(),
+    );
+    let root = &fixture.0;
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
+    std::fs::write(
+        root.join("schema.json"),
+        r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "fill-schema-retry"
+name = "Fill schema retry"
+version = "0.1.0"
+[llm]
+model = { provider = "fake", model = "test" }
+max_tokens = 8
+[audit]
+level = "standard"
+[budget]
+max_tokens = 1000000
+[permissions]
+fs_write = ["workspace"]
+fs_read = ["workspace"]
+network = []
+commands = []
+containers = { enabled = false, images = [], on_missing = "error" }
+side_effects = "none"
+[[flow]]
+id = "fill"
+type = "llm.fill"
+[flow.retry]
+max_attempts = 1
+backoff_ms = 0
+on_indeterminate = "fail"
+[flow.params]
+prompt = "prompt.txt"
+schema = "schema.json"
+max_iterations = 2
+max_tokens_total = 100
+output_file = "out.json"
+"#,
+    )
+    .unwrap();
+    let contract = Contract::load(root.clone()).unwrap();
+    let runtime = Arc::new(LlmRuntime::builtins());
+    let mut registry = StepRegistry::new();
+    registry.register(crate::generate::LlmFillStep { runtime });
+    let provider = Arc::new(SchemaRetryProvider {
+        calls: AtomicUsize::new(0),
+        requests: Mutex::new(Vec::new()),
+    });
+    let options = RunOptions {
+        elapsed_budget_mode: Default::default(),
+        output_dir: root.join("workspace"),
+        json_events: false,
+        event_sender: None,
+        interactive: false,
+        answers: BTreeMap::new(),
+        confirmations: BTreeMap::new(),
+        max_total_steps: 100,
+        max_parallel_steps: 1,
+        parallel_compatibility: Default::default(),
+        llm_provider: Some(provider.clone()),
+        llm_seed_override: None,
+        run_refs: BTreeMap::new(),
+        reuse: None,
+        cancellation: Default::default(),
+        shutdown: None,
+        scheduler_yield: Default::default(),
+    };
+    let progress = Engine::new(registry)
+        .advance_with_id(
+            "fill-schema-retry".into(),
+            root.join("meta"),
+            contract,
+            BTreeMap::new(),
+            options,
+        )
+        .await;
+    assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_to_string(root.join("workspace/out.json")).unwrap(),
+        "{\"ok\":true}"
+    );
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let retry = requests[1]
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(retry.contains("schema path /properties/ok/type"), "{retry}");
+    assert!(retry.contains("wrong type"), "{retry}");
+    assert!(!retry.contains("SENTINEL_FILL_RESPONSE"), "{retry}");
 }

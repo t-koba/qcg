@@ -2,9 +2,8 @@ use contract::{
     ContextOverflowPolicy, ContextRef, Contract, NodeDef, ResourceContextRef,
     validate_json_number_tokens,
 };
-use engine::{
-    ResourceSelector, ResultExt, StepContext, StepError, select_resource, validate_json_schema_step,
-};
+use engine::{ResourceSelector, ResultExt, StepContext, StepError, select_resource};
+use jsonschema::error::ValidationErrorKind;
 use llm::{ChatContent, ChatMessage, StopReason};
 use policy::{MAX_JSON_SCHEMA_BYTES, validate_bounded_json_schema};
 use serde::Serialize;
@@ -689,8 +688,94 @@ pub(crate) fn validate_agent_stop(
     }
 }
 
+const MAX_SAFE_SCHEMA_VIOLATIONS: usize = 8;
+const MAX_SAFE_SCHEMA_PATH_BYTES: usize = 128;
+
+pub(crate) fn safe_schema_validation_error(
+    schema: &Value,
+    value: &Value,
+    label: &str,
+) -> Option<String> {
+    let validator = match policy::compile_bounded_validator(schema) {
+        Ok(validator) => validator,
+        Err(_) => return Some(format!("{label} did not satisfy its output schema")),
+    };
+    let mut details = Vec::new();
+    let mut omitted = false;
+    for error in validator
+        .iter_errors(value)
+        .take(MAX_SAFE_SCHEMA_VIOLATIONS + 1)
+    {
+        if details.len() == MAX_SAFE_SCHEMA_VIOLATIONS {
+            omitted = true;
+            break;
+        }
+        details.push(safe_schema_violation(&error));
+    }
+    if details.is_empty() {
+        return None;
+    }
+    if omitted {
+        details.push("additional schema violations omitted".into());
+    }
+    Some(format!(
+        "{label} did not satisfy its output schema: {}",
+        details.join("; ")
+    ))
+}
+
+fn safe_schema_violation(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = safe_schema_path(error.schema_path().as_str());
+    let path = if path.is_empty() { "/" } else { &path };
+    let detail = match error.kind() {
+        ValidationErrorKind::Required { property } => property
+            .as_str()
+            .map(safe_schema_component)
+            .map(|property| format!("missing required property `{property}`"))
+            .unwrap_or_else(|| "missing a required property".into()),
+        ValidationErrorKind::Type { .. } => "value has the wrong type".into(),
+        ValidationErrorKind::AdditionalProperties { .. }
+        | ValidationErrorKind::UnevaluatedProperties { .. } => {
+            "contains properties not declared by the schema".into()
+        }
+        _ => "does not meet a schema constraint".into(),
+    };
+    format!("schema path {path}: {detail}")
+}
+
+fn safe_schema_path(path: &str) -> String {
+    safe_schema_text(path, true)
+}
+
+fn safe_schema_component(component: &str) -> String {
+    safe_schema_text(component, false)
+}
+
+fn safe_schema_text(text: &str, path: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut output = String::new();
+    for byte in text.bytes() {
+        let safe = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b'.' | b'~')
+            || (path && byte == b'/');
+        let width = if safe { 1 } else { 3 };
+        if output.len().saturating_add(width) > MAX_SAFE_SCHEMA_PATH_BYTES {
+            output.push('…');
+            break;
+        }
+        if safe {
+            output.push(byte as char);
+        } else {
+            output.push('%');
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    output
+}
+
 pub(crate) fn parse_agent_final(
-    node_id: &str,
+    _node_id: &str,
     text: &str,
     schema: Option<&Value>,
 ) -> Result<Value, String> {
@@ -705,10 +790,11 @@ pub(crate) fn parse_agent_final(
         }
         (Err(_), None) => json!({ "text": text }),
     };
-    if let Some(schema) = schema {
-        validate_json_schema_step(node_id, schema, &value, "LLM agent final response").map_err(
-            |_| "LLM agent final response did not satisfy its output schema".to_string(),
-        )?;
+    if let Some(schema) = schema
+        && let Some(error) =
+            safe_schema_validation_error(schema, &value, "LLM agent final response")
+    {
+        return Err(error);
     }
     Ok(value)
 }

@@ -762,22 +762,73 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
         Some(&schema),
     )
     .expect_err("missing required output must fail");
-    assert!(error.contains("output schema"), "{error}");
-    assert!(!error.contains("sources"), "schema detail leaked: {error}");
-    let sentinel = "SENTINEL_PROVIDER_RESPONSE_SECRET";
-    let error = parse_agent_final("research", sentinel, Some(&schema))
-        .expect_err("plain text must fail when a schema is required");
-    assert!(!error.contains(sentinel), "provider output leaked: {error}");
+    assert!(error.contains("schema path /required"), "{error}");
+    assert!(
+        error.contains("missing required property `sources`"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("missing sources"),
+        "response value leaked: {error}"
+    );
+
+    let secret = "SENTINEL_PROVIDER_RESPONSE_SECRET";
+    let response = json!({"summary": secret, "sources": secret});
+    let response_text = serde_json::to_string(&response).unwrap();
+    let error = parse_agent_final("research", &response_text, Some(&schema))
+        .expect_err("invalid field type must fail");
+    assert!(
+        error.contains("schema path /properties/sources/type"),
+        "{error}"
+    );
+    assert!(error.contains("wrong type"), "{error}");
+    assert!(!error.contains(secret), "provider output leaked: {error}");
+
+    let mut messages = Vec::new();
+    append_agent_validation_retry("research", &mut messages, None, &response_text, &error).unwrap();
+    let feedback = &messages.last().unwrap().content;
+    assert!(
+        feedback.contains("schema path /properties/sources/type"),
+        "{feedback}"
+    );
+    assert!(
+        !feedback.contains(secret),
+        "retry feedback leaked provider output: {feedback}"
+    );
+
+    let unknown_field = "SENTINEL_UNTRUSTED_FIELD";
     let error = parse_agent_final(
         "research",
-        r#"{"SENTINEL_UNTRUSTED_FIELD":"value"}"#,
+        &format!(r#"{{"summary":"{secret}","sources":[],"{unknown_field}":"{secret}"}}"#),
         Some(&schema),
     )
-    .expect_err("schema violations must fail");
+    .expect_err("additional fields must fail");
     assert!(
-        !error.contains("SENTINEL_UNTRUSTED_FIELD"),
-        "field leaked: {error}"
+        error.contains("properties not declared by the schema"),
+        "{error}"
     );
+    for sentinel in [secret, unknown_field] {
+        assert!(
+            !error.contains(sentinel),
+            "untrusted value `{sentinel}` leaked: {error}"
+        );
+    }
+
+    let fill_error = safe_schema_validation_error(
+        &schema,
+        &json!({"summary":"ok", "sources":42}),
+        "LLM response",
+    )
+    .expect("fill output type error must produce feedback");
+    assert!(fill_error.contains("LLM response did not satisfy its output schema"));
+    assert!(
+        fill_error.contains("schema path /properties/sources/type"),
+        "{fill_error}"
+    );
+
+    let error = parse_agent_final("research", secret, Some(&schema))
+        .expect_err("plain text must fail when a schema is required");
+    assert!(!error.contains(secret), "provider output leaked: {error}");
     assert!(parse_agent_final("research", "plain text", None).is_ok());
 }
 

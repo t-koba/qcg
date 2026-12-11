@@ -2067,7 +2067,7 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
         assert_eq!((*used, *allowed), (max_turns, max_turns));
         assert_eq!(
             validation,
-            "LLM agent final response did not satisfy its output schema"
+            "LLM agent final response did not satisfy its output schema: schema path /required: missing required property `answer`"
         );
         assert!(error.to_string().contains(&format!(
             "failed final response validation after {max_turns} iterations: {validation}"
@@ -2169,7 +2169,7 @@ async fn specialist_iteration_exhaustion_keeps_validation_and_typed_facts() {
     };
     assert_eq!(
         validation,
-        "LLM agent final response did not satisfy its output schema"
+        "LLM agent final response did not satisfy its output schema: schema path /required: missing required property `answer`"
     );
     assert_eq!(
         error.to_string(),
