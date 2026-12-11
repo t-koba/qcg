@@ -65,20 +65,20 @@ reconnection cursor; use the last actual run-event sequence.
 Python response typing: every operation helper carries a return annotation
 derived from `docs/openapi.json` (stdlib `TypedDict`/`Literal` only, no new
 dependencies). JSON operations return `Model | None` (`None` on 204/304 or
-empty bodies); the generator list returns `list[GeneratorSummary] | None`;
+empty bodies); the generator list returns `builtins.list[GeneratorSummary] | None`;
 schemaless JSON bodies (`health`, `openapi`) return `Any | None`. Text
-operations return `str | None`, byte operations `bytes | None`, empty (204)
-operations `None`, and the NDJSON journal `list[Any] | None`. Object
+operations return `builtins.str | None`, byte operations `builtins.bytes | None`, empty (204)
+operations `None`, and the NDJSON journal `builtins.list[Any] | None`. Object
 schemas become `TypedDict`s split into required (`_NameRequired`) and
 optional halves; Python `Literal`-compatible enums, consts, and oneOf/anyOf
 scalar unions become `Literal` aliases (strings, integers, booleans and
 null map to `Literal[...]` with `True`/`False`/`None`); oneOf/anyOf
 object unions become named variant `TypedDict`s plus a union alias.
-`dict[str, X]`
+`builtins.dict[builtins.str, X]`
 follows schema-directed `additionalProperties` (`labels` is
-`dict[str, str]`, `step_summaries` is `dict[str, StepSummary]`);
+`builtins.dict[builtins.str, builtins.str]`, `step_summaries` is `builtins.dict[builtins.str, StepSummary]`);
 free-form maps and opaque fields (`AssetSpec.meta`, `InputField.ui`,
-`ConfirmSpec.details`) stay `dict[str, Any]`/`Any`. `RunSnapshot` and
+`ConfirmSpec.details`) stay `builtins.dict[builtins.str, Any]`/`Any`. `RunSnapshot` and
 `StepSummary` keep their existing names and required/optional split. Mixed
 objects (properties plus a map `additionalProperties`) and enum/const
 values without a Python `Literal` form (objects, arrays, floats and unsafe

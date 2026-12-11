@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import codecs
 import contextlib
 import json
@@ -46,40 +47,40 @@ StepSummaryStatus = Literal["success", "failed", "skipped"]
 
 
 class AssetSpec(TypedDict, total=False):
-    dirs: list[str]
-    files: list[str]
-    meta: dict[str, Any]
+    dirs: builtins.list[builtins.str]
+    files: builtins.list[builtins.str]
+    meta: builtins.dict[builtins.str, Any]
 
 
 class _BudgetExhaustionRequired(TypedDict):
-    allowed: int
-    resource: str
-    used: int
+    allowed: builtins.int
+    resource: builtins.str
+    used: builtins.int
 
 
 class BudgetExhaustion(_BudgetExhaustionRequired, total=False):
-    used_subsec_nanoseconds: int | None
+    used_subsec_nanoseconds: builtins.int | None
 
 
 class _CommandPermissionRequired(TypedDict):
-    bin: str
+    bin: builtins.str
 
 
 class CommandPermission(_CommandPermissionRequired, total=False):
-    args: list[str]
-    image: str | None
+    args: builtins.list[builtins.str]
+    image: builtins.str | None
     isolation: CommandIsolation | None
-    purpose: str
+    purpose: builtins.str
 
 
 class _ConfirmSpecRequired(TypedDict):
-    dry_run: bool
-    id: str
-    kind: str
-    operation_digest: str
+    dry_run: builtins.bool
+    id: builtins.str
+    kind: builtins.str
+    operation_digest: builtins.str
     scope: SideEffectScope
-    target: str
-    title: str
+    target: builtins.str
+    title: builtins.str
 
 
 class ConfirmSpec(_ConfirmSpecRequired, total=False):
@@ -87,7 +88,7 @@ class ConfirmSpec(_ConfirmSpecRequired, total=False):
 
 
 class ContainerNetworkDestination(TypedDict):
-    host: str
+    host: builtins.str
     mode: Literal["destination"]
 
 
@@ -96,333 +97,333 @@ class ContainerNetworkNone(TypedDict):
 
 
 class ContainerPermission(TypedDict, total=False):
-    enabled: bool
-    images: list[str]
+    enabled: builtins.bool
+    images: builtins.list[builtins.str]
     network: ContainerNetwork
-    on_missing: str | None
+    on_missing: builtins.str | None
     resources: ContainerResources
     runtime: ContainerRuntime | None
 
 
 class ContainerResources(TypedDict, total=False):
-    cpu_limit: str | None
-    memory_limit: str | None
-    pids_limit: int
-    tmpfs_size: str
+    cpu_limit: builtins.str | None
+    memory_limit: builtins.str | None
+    pids_limit: builtins.int
+    tmpfs_size: builtins.str
 
 
 class DependencyFailure(TypedDict):
-    message: str
-    path: str
+    message: builtins.str
+    path: builtins.str
     status: DependencyStatus
 
 
 class _FailureDetailRequired(TypedDict):
     code: FailureCode
-    message: str
+    message: builtins.str
 
 
 class FailureDetail(_FailureDetailRequired, total=False):
-    dependencies: list[DependencyFailure]
+    dependencies: builtins.list[DependencyFailure]
     exhaustion: BudgetExhaustion | None
 
 
 class _FormSpecRequired(TypedDict):
-    fields: list[InputField]
-    id: str
-    title: str
+    fields: builtins.list[InputField]
+    id: builtins.str
+    title: builtins.str
 
 
 class FormSpec(_FormSpecRequired, total=False):
-    mcp_urls: list[McpUrlRequest] | None
-    title_i18n: dict[str, str]
+    mcp_urls: builtins.list[McpUrlRequest] | None
+    title_i18n: builtins.dict[builtins.str, builtins.str]
 
 
 class GeneratorDetail(TypedDict):
     assets: AssetSpec
     generator: GeneratorMeta
     inputs: InputSpec
-    package_sha256: str
+    package_sha256: builtins.str
     permissions: Permissions
 
 
 class _GeneratorMetaRequired(TypedDict):
-    id: str
-    version: str
+    id: builtins.str
+    version: builtins.str
 
 
 class GeneratorMeta(_GeneratorMetaRequired, total=False):
-    authors: list[str]
-    description: str
-    name: str
+    authors: builtins.list[builtins.str]
+    description: builtins.str
+    name: builtins.str
 
 
 class GeneratorSummary(TypedDict):
-    description: str
-    id: str
-    name: str
-    version: str
+    description: builtins.str
+    id: builtins.str
+    name: builtins.str
+    version: builtins.str
 
 
 class _InputFieldRequired(TypedDict):
-    id: str
-    type: str
+    id: builtins.str
+    type: builtins.str
 
 
 class InputField(_InputFieldRequired, total=False):
     default: Any
-    description: str | None
-    description_i18n: dict[str, str]
-    item_type: str | None
-    label: str | None
-    label_i18n: dict[str, str]
-    min_items: int | None
-    option_labels_i18n: dict[str, dict[str, str]]
-    options: list[str]
-    options_from: str | None
-    pattern: str | None
-    placeholder: str | None
-    placeholder_i18n: dict[str, str]
-    required: bool
+    description: builtins.str | None
+    description_i18n: builtins.dict[builtins.str, builtins.str]
+    item_type: builtins.str | None
+    label: builtins.str | None
+    label_i18n: builtins.dict[builtins.str, builtins.str]
+    min_items: builtins.int | None
+    option_labels_i18n: builtins.dict[builtins.str, builtins.dict[builtins.str, builtins.str]]
+    options: builtins.list[builtins.str]
+    options_from: builtins.str | None
+    pattern: builtins.str | None
+    placeholder: builtins.str | None
+    placeholder_i18n: builtins.dict[builtins.str, builtins.str]
+    required: builtins.bool
     schema: Any
-    ui: dict[str, Any]
+    ui: builtins.dict[builtins.str, Any]
 
 
 class InputSpec(TypedDict, total=False):
-    stages: list[InputStage]
+    stages: builtins.list[InputStage]
 
 
 class _InputStageRequired(TypedDict):
-    id: str
+    id: builtins.str
 
 
 class InputStage(_InputStageRequired, total=False):
-    fields: list[InputField]
-    when: str | None
+    fields: builtins.list[InputField]
+    when: builtins.str | None
 
 
 class LlmCatalogCapabilities(TypedDict):
-    audio_input: bool
-    file_input: bool
-    image_input: bool
-    json_schema: bool
-    parallel_tool_calls: bool
-    seed: bool
-    stop_sequences: bool
-    streaming: bool
-    structured_output_with_tools: bool
-    temperature: bool
-    tool_choice: bool
-    tool_use: bool
-    top_p: bool
-    verbosity: bool
+    audio_input: builtins.bool
+    file_input: builtins.bool
+    image_input: builtins.bool
+    json_schema: builtins.bool
+    parallel_tool_calls: builtins.bool
+    seed: builtins.bool
+    stop_sequences: builtins.bool
+    streaming: builtins.bool
+    structured_output_with_tools: builtins.bool
+    temperature: builtins.bool
+    tool_choice: builtins.bool
+    tool_use: builtins.bool
+    top_p: builtins.bool
+    verbosity: builtins.bool
 
 
 class _LlmCatalogCostTierRequired(TypedDict):
-    threshold_tokens: int
+    threshold_tokens: builtins.int
 
 
 class LlmCatalogCostTier(_LlmCatalogCostTierRequired, total=False):
-    cache_creation_input_cost_per_million_usd: float | None
-    cache_read_input_cost_per_million_usd: float | None
-    input_cost_per_million_usd: float | None
-    output_cost_per_million_usd: float | None
+    cache_creation_input_cost_per_million_usd: builtins.float | None
+    cache_read_input_cost_per_million_usd: builtins.float | None
+    input_cost_per_million_usd: builtins.float | None
+    output_cost_per_million_usd: builtins.float | None
 
 
 class _LlmCatalogModelRequired(TypedDict):
     capabilities: LlmCatalogCapabilities
-    enabled: bool
-    id: str
-    source: str
+    enabled: builtins.bool
+    id: builtins.str
+    source: builtins.str
 
 
 class LlmCatalogModel(_LlmCatalogModelRequired, total=False):
-    cache_creation_input_cost_per_million_usd: float | None
-    cache_read_input_cost_per_million_usd: float | None
-    context_tokens: int | None
-    cost_tiers: list[LlmCatalogCostTier]
-    input_cost_per_million_usd: float | None
-    label: str | None
-    max_output_tokens: int | None
-    output_cost_per_million_usd: float | None
-    reasoning_effort: list[str]
-    warning: str | None
+    cache_creation_input_cost_per_million_usd: builtins.float | None
+    cache_read_input_cost_per_million_usd: builtins.float | None
+    context_tokens: builtins.int | None
+    cost_tiers: builtins.list[LlmCatalogCostTier]
+    input_cost_per_million_usd: builtins.float | None
+    label: builtins.str | None
+    max_output_tokens: builtins.int | None
+    output_cost_per_million_usd: builtins.float | None
+    reasoning_effort: builtins.list[builtins.str]
+    warning: builtins.str | None
 
 
 class _LlmCatalogProviderRequired(TypedDict):
-    available: bool
-    discovery: bool
-    id: str
-    models: list[LlmCatalogModel]
+    available: builtins.bool
+    discovery: builtins.bool
+    id: builtins.str
+    models: builtins.list[LlmCatalogModel]
 
 
 class LlmCatalogProvider(_LlmCatalogProviderRequired, total=False):
-    error: str | None
-    label: str | None
+    error: builtins.str | None
+    label: builtins.str | None
 
 
 class _LlmCatalogResponseRequired(TypedDict):
-    providers: list[LlmCatalogProvider]
+    providers: builtins.list[LlmCatalogProvider]
 
 
 class LlmCatalogResponse(_LlmCatalogResponseRequired, total=False):
-    fetched_at: str | None
-    sources: list[LlmCatalogSource]
-    stale: bool
+    fetched_at: builtins.str | None
+    sources: builtins.list[LlmCatalogSource]
+    stale: builtins.bool
 
 
 class _LlmCatalogSourceRequired(TypedDict):
-    kind: str
-    location: str
+    kind: builtins.str
+    location: builtins.str
 
 
 class LlmCatalogSource(_LlmCatalogSourceRequired, total=False):
-    error: str | None
-    fetched_at: str | None
+    error: builtins.str | None
+    fetched_at: builtins.str | None
 
 
 class McpAuthorizationStart(TypedDict):
-    authorization_url: str
+    authorization_url: builtins.str
 
 
 class McpServerList(TypedDict):
-    items: list[McpServerSummary]
+    items: builtins.list[McpServerSummary]
 
 
 class McpServerSummary(TypedDict):
-    auth: str
-    authorized: bool
-    id: str
-    transport: str
+    auth: builtins.str
+    authorized: builtins.bool
+    id: builtins.str
+    transport: builtins.str
 
 
 class McpUrlRequest(TypedDict):
-    host: str
-    id: str
-    message: str
-    requester: str
-    url: str
+    host: builtins.str
+    id: builtins.str
+    message: builtins.str
+    requester: builtins.str
+    url: builtins.str
 
 
 class _OutputArtifactRequired(TypedDict):
-    bytes: int
-    label: str
-    path: str
-    required: bool
-    sha256: str
+    bytes: builtins.int
+    label: builtins.str
+    path: builtins.str
+    required: builtins.bool
+    sha256: builtins.str
 
 
 class OutputArtifact(_OutputArtifactRequired, total=False):
-    description: str
-    mime: str | None
+    description: builtins.str
+    mime: builtins.str | None
     preview: ArtifactPreview
 
 
 class OutputManifest(TypedDict):
-    artifacts: list[OutputArtifact]
+    artifacts: builtins.list[OutputArtifact]
 
 
 class _PermissionsRequired(TypedDict):
-    commands: list[CommandPermission]
+    commands: builtins.list[CommandPermission]
     containers: ContainerPermission
-    fs_read: list[str]
-    fs_write: list[str]
-    network: list[str]
+    fs_read: builtins.list[builtins.str]
+    fs_write: builtins.list[builtins.str]
+    network: builtins.list[builtins.str]
     side_effects: SideEffects
 
 
 class Permissions(_PermissionsRequired, total=False):
-    network_deny_private_ips: bool
+    network_deny_private_ips: builtins.bool
     side_effects_scope: SideEffectScope
 
 
 class _RunCostMetricsRequired(TypedDict):
-    priced: bool
-    run_id: str
+    priced: builtins.bool
+    run_id: builtins.str
     state: RunStatus
 
 
 class RunCostMetrics(_RunCostMetricsRequired, total=False):
-    cost_usd: float | None
+    cost_usd: builtins.float | None
     metrics: RunMetrics | None
 
 
 class _RunDiagnosticsRequired(TypedDict):
-    run_id: str
+    run_id: builtins.str
 
 
 class RunDiagnostics(_RunDiagnosticsRequired, total=False):
-    causes: list[RunDiagnosticCause]
+    causes: builtins.list[RunDiagnosticCause]
 
 
 class RunInvalidation(TypedDict):
-    actor_label: str
-    invalidated_at: str
-    reason: str
-    run_id: str
+    actor_label: builtins.str
+    invalidated_at: builtins.str
+    reason: builtins.str
+    run_id: builtins.str
 
 
 class _RunListItemRequired(TypedDict):
-    generator_id: str
-    run_id: str
-    started_at: str
+    generator_id: builtins.str
+    run_id: builtins.str
+    started_at: builtins.str
     state: RunStatus
 
 
 class RunListItem(_RunListItemRequired, total=False):
     invalidation: RunInvalidation | None
-    seq: int
+    seq: builtins.int
 
 
 class _RunListResponseRequired(TypedDict):
-    items: list[RunListItem]
+    items: builtins.list[RunListItem]
 
 
 class RunListResponse(_RunListResponseRequired, total=False):
-    next_cursor: str | None
+    next_cursor: builtins.str | None
 
 
 class RunMetrics(TypedDict, total=False):
-    budget_charged: int
-    cost_microusd: int
-    duration_ms: int
-    llm_calls: int
-    regenerate_attempts: int
-    repair_attempts: int
-    steps_executed: int
-    steps_failed: int
-    steps_skipped: int
-    steps_succeeded: int
-    steps_total: int
-    tokens_cache_creation_input: int
-    tokens_cached_input: int
-    tokens_input: int
-    tokens_output: int
-    tokens_total: int
+    budget_charged: builtins.int
+    cost_microusd: builtins.int
+    duration_ms: builtins.int
+    llm_calls: builtins.int
+    regenerate_attempts: builtins.int
+    repair_attempts: builtins.int
+    steps_executed: builtins.int
+    steps_failed: builtins.int
+    steps_skipped: builtins.int
+    steps_succeeded: builtins.int
+    steps_total: builtins.int
+    tokens_cache_creation_input: builtins.int
+    tokens_cached_input: builtins.int
+    tokens_input: builtins.int
+    tokens_output: builtins.int
+    tokens_total: builtins.int
 
 
 class _RunSnapshotRequired(TypedDict):
-    generator_id: str
-    run_id: str
+    generator_id: builtins.str
+    run_id: builtins.str
     state: RunStatus
-    step_summaries: dict[str, StepSummary]
+    step_summaries: builtins.dict[builtins.str, StepSummary]
 
 
 class RunSnapshot(_RunSnapshotRequired, total=False):
     artifacts: OutputManifest | None
     confirm: ConfirmSpec | None
-    contract_sha256: str | None
+    contract_sha256: builtins.str | None
     invalidation: RunInvalidation | None
-    labels: dict[str, str]
+    labels: builtins.dict[builtins.str, builtins.str]
     metrics: RunMetrics | None
-    parent_run_id: str | None
-    priority: int
+    parent_run_id: builtins.str | None
+    priority: builtins.int
     question: FormSpec | None
-    queue_position: int | None
+    queue_position: builtins.int | None
     queue_position_quality: QueuePositionQuality
-    queued_at: str | None
-    seq: int
-    unresolved_effect: bool
+    queued_at: builtins.str | None
+    seq: builtins.int
+    unresolved_effect: builtins.bool
 
 
 class _StepSummaryRequired(TypedDict):
@@ -439,30 +440,30 @@ ContainerNetwork = ContainerNetworkNone | ContainerNetworkDestination
 class QcgError(Exception):
     """Raised for non-2xx responses; carries the status and problem body."""
 
-    def __init__(self, status: int, problem: Any, message: str) -> None:
+    def __init__(self, status: builtins.int, problem: Any, message: builtins.str) -> None:
         super().__init__(message)
         self.status = status
         self.problem = problem
 
 
-def _encode_segment(value: Any) -> str:
+def _encode_segment(value: Any) -> builtins.str:
     """Encodes one path segment (no slashes survive)."""
-    return quote(str(value), safe="")
+    return quote(builtins.str(value), safe="")
 
 
-def _encode_path(value: Any) -> str:
+def _encode_path(value: Any) -> builtins.str:
     """Encodes a multi-segment wildcard path, preserving slashes."""
-    return "/".join(quote(segment, safe="") for segment in str(value).split("/"))
+    return "/".join(quote(segment, safe="") for segment in builtins.str(value).split("/"))
 
 
-def _normalize_query(query: dict[str, Any] | None) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
+def _normalize_query(query: builtins.dict[builtins.str, Any] | None) -> builtins.dict[builtins.str, Any]:
+    cleaned: builtins.dict[builtins.str, Any] = {}
     for key, value in (query or {}).items():
         if value is None:
             continue
-        if isinstance(value, bool):
+        if isinstance(value, builtins.bool):
             cleaned[key] = "true" if value else "false"
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, (builtins.list, builtins.tuple)):
             cleaned[key] = [
                 "true" if item is True else "false" if item is False else item
                 for item in value
@@ -472,7 +473,7 @@ def _normalize_query(query: dict[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
-def _sse_frame_data(frame: str) -> str | None:
+def _sse_frame_data(frame: builtins.str) -> builtins.str | None:
     """Raw WHATWG data for one blank-line-terminated SSE frame.
 
     Returns None when the frame carries no data field, otherwise the
@@ -480,7 +481,7 @@ def _sse_frame_data(frame: str) -> str | None:
     `stream_run_events` parses only non-empty data strings as JSON,
     so an empty string never yields; raw conformance still dispatches it.
     """
-    data_lines: list[str] | None = None
+    data_lines: builtins.list[builtins.str] | None = None
     for line in frame.split("\n"):
         if not line or line.startswith(":"):
             continue
@@ -503,7 +504,7 @@ def _sse_frame_data(frame: str) -> str | None:
 class _NoCrossOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strips Authorization on cross-origin redirects and downgrades (F04)."""
 
-    def _strip_if_needed(self, req: urllib.request.Request, location: str) -> None:
+    def _strip_if_needed(self, req: urllib.request.Request, location: builtins.str) -> None:
         if req.get_header("Authorization") is None and req.get_header("authorization") is None:
             return
         try:
@@ -543,15 +544,15 @@ class QcgClient:
     incrementally from the response body.
     """
 
-    def __init__(self, base_url: str = "", token: str | None = None) -> None:
+    def __init__(self, base_url: builtins.str = "", token: builtins.str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
 
-    def set_token(self, token: str | None) -> None:
+    def set_token(self, token: builtins.str | None) -> None:
         self.token = token
 
-    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers = dict(extra or {})
+    def _headers(self, extra: builtins.dict[builtins.str, builtins.str] | None = None) -> builtins.dict[builtins.str, builtins.str]:
+        headers = builtins.dict(extra or {})
         if self.token:
             headers = {
                 key: value
@@ -563,16 +564,16 @@ class QcgClient:
 
     def _merge_headers(
         self,
-        headers: dict[str, str] | None,
-        idempotency_key: str | None,
-    ) -> dict[str, str] | None:
+        headers: builtins.dict[builtins.str, builtins.str] | None,
+        idempotency_key: builtins.str | None,
+    ) -> builtins.dict[builtins.str, builtins.str] | None:
         if idempotency_key is None:
             return headers
-        merged = dict(headers or {})
+        merged = builtins.dict(headers or {})
         merged["idempotency-key"] = idempotency_key
         return merged
 
-    def _url(self, path: str, query: dict[str, Any] | None = None) -> str:
+    def _url(self, path: builtins.str, query: builtins.dict[builtins.str, Any] | None = None) -> builtins.str:
         cleaned = _normalize_query(query)
         if not cleaned:
             return f"{self.base_url}{path}"
@@ -581,7 +582,7 @@ class QcgClient:
     def _open(self, request: urllib.request.Request):
         return _opener().open(request)
 
-    def _problem_from_error(self, error: urllib.error.HTTPError) -> tuple[Any, str]:
+    def _problem_from_error(self, error: urllib.error.HTTPError) -> builtins.tuple[Any, builtins.str]:
         if error.code == 304:
             return None, ""
         try:
@@ -592,19 +593,19 @@ class QcgClient:
             problem = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
             problem = {"detail": raw}
-        detail = problem.get("detail") if isinstance(problem, dict) else None
-        return problem, detail or error.reason or str(error.code)
+        detail = problem.get("detail") if isinstance(problem, builtins.dict) else None
+        return problem, detail or error.reason or builtins.str(error.code)
 
     def _request_bytes_raw(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-    ) -> tuple[int, dict[str, str], bytes]:
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.tuple[builtins.int, builtins.dict[builtins.str, builtins.str], builtins.bytes]:
         data = None if body is None else json.dumps(body).encode("utf-8")
-        extra = dict(headers or {})
+        extra = builtins.dict(headers or {})
         if body is not None:
             extra["content-type"] = "application/json"
         request = urllib.request.Request(
@@ -623,12 +624,12 @@ class QcgClient:
 
     def _request_json(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-        idempotency_key: str | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+        idempotency_key: builtins.str | None = None,
     ) -> Any:
         headers = self._merge_headers(headers, idempotency_key)
         status, _, payload = self._request_bytes_raw(method, path, query, body, headers)
@@ -638,11 +639,11 @@ class QcgClient:
 
     def _request_text(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> str | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.str | None:
         status, _, payload = self._request_bytes_raw(method, path, query, None, headers)
         if status == 304:
             return None
@@ -650,11 +651,11 @@ class QcgClient:
 
     def _request_bytes(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> bytes | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.bytes | None:
         status, _, payload = self._request_bytes_raw(method, path, query, None, headers)
         if status == 304:
             return None
@@ -662,15 +663,15 @@ class QcgClient:
 
     def _request_ndjson(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> list[Any] | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.list[Any] | None:
         text = self._request_text(method, path, query, headers)
         if text is None:
             return None
-        events: list[Any] = []
+        events: builtins.list[Any] = []
         for line in text.split("\n"):
             line = line.strip()
             if line:
@@ -679,22 +680,22 @@ class QcgClient:
 
     def _request_empty(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-        idempotency_key: str | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+        idempotency_key: builtins.str | None = None,
     ) -> None:
         headers = self._merge_headers(headers, idempotency_key)
         self._request_bytes_raw(method, path, query, body, headers)
         return None
 
-    def stream_run_events(self, run_id: str, last_event_id: int | None = None) -> Iterator[Any]:
+    def stream_run_events(self, run_id: builtins.str, last_event_id: builtins.int | None = None) -> Iterator[Any]:
         """Yields parsed SSE event payloads until the stream ends."""
         headers = self._headers()
         if last_event_id is not None:
-            headers["last-event-id"] = str(last_event_id)
+            headers["last-event-id"] = builtins.str(last_event_id)
         request = urllib.request.Request(
             self._url(f"/api/runs/{_encode_segment(run_id)}/events"), headers=headers
         )
@@ -805,19 +806,19 @@ class QcgClient:
                 except Exception:
                     pass
 
-    def list_generators(self) -> list[GeneratorSummary] | None:
+    def list_generators(self) -> builtins.list[GeneratorSummary] | None:
         return self._request_json("GET", "/api/generators")
 
     def get_generator(self, id, headers=None) -> GeneratorDetail | None:
         return self._request_json("GET", f"/api/generators/{_encode_segment(id)}", headers=headers)
 
-    def read_generator_asset(self, id, path) -> bytes | None:
+    def read_generator_asset(self, id, path) -> builtins.bytes | None:
         return self._request_bytes("GET", f"/api/generators/{_encode_segment(id)}/assets/{_encode_path(path)}")
 
     def llm_catalog(self, query=None) -> LlmCatalogResponse | None:
         return self._request_json("GET", "/api/llm/catalog", query=query)
 
-    def complete_mcp_authorization(self, query=None) -> str | None:
+    def complete_mcp_authorization(self, query=None) -> builtins.str | None:
         return self._request_text("GET", "/api/mcp/oauth/callback", query=query)
 
     def list_mcp_servers(self) -> McpServerList | None:
@@ -850,13 +851,13 @@ class QcgClient:
     def list_artifacts(self, id, headers=None) -> OutputManifest | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/artifacts", headers=headers)
 
-    def download_artifacts_zip(self, id) -> bytes | None:
+    def download_artifacts_zip(self, id) -> builtins.bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/artifacts.zip")
 
-    def read_artifact(self, id, path, headers=None) -> bytes | None:
+    def read_artifact(self, id, path, headers=None) -> builtins.bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/artifacts/{_encode_path(path)}", headers=headers)
 
-    def download_run_bundle(self, id) -> bytes | None:
+    def download_run_bundle(self, id) -> builtins.bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/bundle")
 
     def confirm_run(self, id, cid, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
@@ -868,7 +869,7 @@ class QcgClient:
     def read_run_diagnostics(self, id) -> RunDiagnostics | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/diagnostics")
 
-    def run_events(self, id, headers=None) -> str | None:
+    def run_events(self, id, headers=None) -> builtins.str | None:
         return self._request_text("GET", f"/api/runs/{_encode_segment(id)}/events", headers=headers)
 
     def fork_run(self, id, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
@@ -877,7 +878,7 @@ class QcgClient:
     def invalidate_run(self, id, body=None) -> RunInvalidation | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}/invalidation", body=body)
 
-    def read_run_journal(self, id) -> list[Any] | None:
+    def read_run_journal(self, id) -> builtins.list[Any] | None:
         return self._request_ndjson("GET", f"/api/runs/{_encode_segment(id)}/journal")
 
     def read_run_metrics(self, id) -> RunCostMetrics | None:
@@ -892,5 +893,5 @@ class QcgClient:
     def health(self) -> Any | None:
         return self._request_json("GET", "/healthz")
 
-    def metrics(self) -> str | None:
+    def metrics(self) -> builtins.str | None:
         return self._request_text("GET", "/metrics")

@@ -34,7 +34,7 @@ READERS = {
     "empty": "_request_empty",
 }
 
-BUILTINS = {"list", "dict", "str", "int", "float", "bool", "bytes", "None", "Any", "Literal"}
+BUILTINS = {"list", "dict", "str", "int", "float", "bool", "bytes", "None", "Any", "Literal", "builtins"}
 
 # Bare `Any` fields that are genuinely open (opaque/free-form) by schema.
 OPEN_ANY_FIELDS = {
@@ -42,7 +42,7 @@ OPEN_ANY_FIELDS = {
     "InputField.default",
     "InputField.schema",
 }
-# `dict[str, Any]` fields directed by schema `additionalProperties: true`.
+# `builtins.dict[builtins.str, Any]` fields directed by schema `additionalProperties: true`.
 OPEN_DICT_FIELDS = {
     "AssetSpec.meta",
     "InputField.ui",
@@ -101,7 +101,7 @@ def json_return(operation: dict, label: str) -> str:
                 return str(schema["$ref"]).split("/")[-1]
             items = schema.get("items") if schema.get("type") == "array" else None
             if isinstance(items, dict) and "$ref" in items:
-                return f"list[{str(items['$ref']).split('/')[-1]}]"
+                return f"builtins.list[{str(items['$ref']).split('/')[-1]}]"
             fail(f"{label}: unsupported JSON response schema: {json.dumps(schema)[:160]}")
     fail(f"{label}: no application/json success content")
     raise AssertionError("unreachable")
@@ -111,11 +111,11 @@ def expected_return(kind: str, operation: dict, label: str) -> str:
     if kind == "json":
         return f"{json_return(operation, label)} | None"
     if kind == "ndjson":
-        return "list[Any] | None"
+        return "builtins.list[Any] | None"
     if kind == "text":
-        return "str | None"
+        return "builtins.str | None"
     if kind == "bytes":
-        return "bytes | None"
+        return "builtins.bytes | None"
     return "None"
 
 
@@ -207,16 +207,16 @@ def main() -> None:
         raise AssertionError("unreachable")
 
     spot = {
-        ("_RunSnapshotRequired", "step_summaries"): "dict[str,StepSummary]",
-        ("RunSnapshot", "labels"): "dict[str,str]",
+        ("_RunSnapshotRequired", "step_summaries"): "builtins.dict[builtins.str,StepSummary]",
+        ("RunSnapshot", "labels"): "builtins.dict[builtins.str,builtins.str]",
         ("RunSnapshot", "artifacts"): "OutputManifest|None",
         ("RunSnapshot", "queue_position_quality"): "QueuePositionQuality",
         ("_StepSummaryRequired", "status"): "StepSummaryStatus",
         ("StepSummary", "reason"): "FailureDetail|None",
-        ("RunListResponse", "next_cursor"): "str|None",
-        ("InputField", "option_labels_i18n"): "dict[str,dict[str,str]]",
+        ("RunListResponse", "next_cursor"): "builtins.str|None",
+        ("InputField", "option_labels_i18n"): "builtins.dict[builtins.str,builtins.dict[builtins.str,builtins.str]]",
         ("ConfirmSpec", "details"): "Any",
-        ("AssetSpec", "meta"): "dict[str,Any]",
+        ("AssetSpec", "meta"): "builtins.dict[builtins.str,Any]",
     }
     for (cls_name, field), want in spot.items():
         if field_type(cls_name, field) != norm(want):
@@ -227,7 +227,7 @@ def main() -> None:
         func = methods[snake(name)]
         assert isinstance(func, ast.FunctionDef) and func.returns is not None
         text = ast.unparse(func.returns)
-        if "Any" in text and norm(text) not in {"Any|None", "list[Any]|None"}:
+        if "Any" in text and norm(text) not in {"Any|None", "builtins.list[Any]|None"}:
             fail(f"{func.name}: unexpected `Any` in return `{text}`")
     # Fields use it only where the schema is genuinely open.
     for cls_name, cls in classes.items():
@@ -243,9 +243,9 @@ def main() -> None:
             if norm(text) == "Any":
                 if key not in OPEN_ANY_FIELDS:
                     fail(f"{key}: bare `Any` is not an approved open schema")
-            elif norm(text) == "dict[str,Any]":
+            elif norm(text) == "builtins.dict[builtins.str,Any]":
                 if key not in OPEN_DICT_FIELDS:
-                    fail(f"{key}: `dict[str, Any]` is not schema-directed")
+                    fail(f"{key}: `builtins.dict[builtins.str, Any]` is not schema-directed")
             else:
                 fail(f"{key}: unexpected `Any` in `{text}`")
 

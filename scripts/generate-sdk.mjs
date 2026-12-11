@@ -355,27 +355,36 @@ function pyReachableModels() {
   return [...names].sort();
 }
 
+// Builtin generics/types emit as `builtins.*` (`builtins.list`,
+// `builtins.dict`, `builtins.str`, ...) so a component named `list` (or
+// `dict`/`str`/...) cannot shadow them in later annotations: component
+// references stay bare (`fail_closed_list: list`) while builtin uses stay
+// qualified. `from __future__ import annotations` keeps runtime behavior
+// unchanged.
+//
+function pyRejectCombinators(schema, label) {
+  if (["allOf", "not", "if", "then", "else"].some((key) => schema[key] !== undefined)) {
+    throw new Error(`unsupported schema combinator for ${label}`);
+  }
+}
+
 // Inline type expression for fields and branches. `owner`/`field` name
 // synthetic `TypedDict`s for inline objects with properties; every
 // synthesized definition is recorded in `synths` for emission. Fail-closed:
 // shapes without a faithful stdlib form (mixed objects,
 // literals without a Python-`Literal` form/empty literals, closed empty objects, unknown types, unmodelled
 // combinators) throw instead of widening to `Any`/`dict[str, Any]`/primitives.
-function pyTypeOf(schema, owner, field, synths) {
+function pyTypeOf(schema, owner, field, synths, refs = null) {
   const label = `${owner}.${field}`;
   if (schema === true) return "Any";
   if (schema === false) throw new Error(`unsupported false schema for ${label}`);
   if (schema === null || schema === undefined) return "Any";
   if (typeof schema !== "object") throw new Error(`unsupported schema shape for ${label}`);
-  if (typeof schema.$ref === "string") return pyRefName(schema.$ref);
-  if (
-    schema.allOf !== undefined ||
-    schema.not !== undefined ||
-    schema.if !== undefined ||
-    schema.then !== undefined ||
-    schema.else !== undefined
-  ) {
-    throw new Error(`unsupported schema combinator for ${label}`);
+  pyRejectCombinators(schema, label);
+  if (typeof schema.$ref === "string") {
+    const name = pyRefName(schema.$ref);
+    if (refs) refs.add(name);
+    return name;
   }
   if (Array.isArray(schema.enum) && schema.enum.length === 0) {
     throw new Error(`unsupported empty enum for ${label}`);
@@ -389,7 +398,7 @@ function pyTypeOf(schema, owner, field, synths) {
   for (const key of ["oneOf", "anyOf"]) {
     if (Array.isArray(schema[key])) {
       if (schema[key].length === 0) throw new Error(`unsupported empty ${key} for ${label}`);
-      const parts = [...new Set(schema[key].map((branch) => pyTypeOf(branch, owner, field, synths)))];
+      const parts = [...new Set(schema[key].map((branch) => pyTypeOf(branch, owner, field, synths, refs)))];
       return parts.join(" | ");
     }
   }
@@ -398,7 +407,7 @@ function pyTypeOf(schema, owner, field, synths) {
     const parts = [
       ...new Set(
         schema.type.map((name) =>
-          pyTypeOf({ ...schema, type: name, oneOf: undefined, anyOf: undefined }, owner, field, synths),
+          pyTypeOf({ ...schema, type: name, oneOf: undefined, anyOf: undefined }, owner, field, synths, refs),
         ),
       ),
     ];
@@ -406,17 +415,17 @@ function pyTypeOf(schema, owner, field, synths) {
   }
   switch (schema.type) {
     case "string":
-      return "str";
+      return "builtins.str";
     case "integer":
-      return "int";
+      return "builtins.int";
     case "number":
-      return "float";
+      return "builtins.float";
     case "boolean":
-      return "bool";
+      return "builtins.bool";
     case "null":
       return "None";
     case "array":
-      return `list[${pyTypeOf(schema.items ?? {}, owner, field, synths)}]`;
+      return `builtins.list[${pyTypeOf(schema.items ?? {}, owner, field, synths, refs)}]`;
     case "object":
       break;
     case undefined:
@@ -435,8 +444,8 @@ function pyTypeOf(schema, owner, field, synths) {
       const valueType =
         schema.additionalProperties === undefined || schema.additionalProperties === true
           ? "Any"
-          : pyTypeOf(schema.additionalProperties, owner, `${field}Value`, synths);
-      return `dict[str, ${valueType}]`;
+          : pyTypeOf(schema.additionalProperties, owner, `${field}Value`, synths, refs);
+      return `builtins.dict[builtins.str, ${valueType}]`;
     }
     if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
       throw new Error(`unsupported mixed object with properties and additionalProperties for ${label}`);
@@ -446,29 +455,33 @@ function pyTypeOf(schema, owner, field, synths) {
     return name;
   }
   const ap = schema.additionalProperties;
-  if (ap === undefined || ap === true) return "dict[str, Any]";
+  if (ap === undefined || ap === true) return "builtins.dict[builtins.str, Any]";
   if (ap === false) throw new Error(`unsupported closed empty object for ${label}`);
-  return `dict[str, ${pyTypeOf(ap, owner, field, synths)}]`;
+  return `builtins.dict[builtins.str, ${pyTypeOf(ap, owner, field, synths, refs)}]`;
 }
 
 // Deterministic dependency order for union/array/map aliases: an alias
-// assignment (`Alpha = list[Zeta]`) executes at import time, so each
+// assignment (`Alpha = builtins.list[Zeta]`) executes at import time, so each
 // dependency must be defined first. Alphabetical emission put `Alpha`
 // before `Zeta` and raised `NameError` at import. Dependencies are the
-// alias names referenced as whole words outside string literals, so a value
-// like `Literal["Zeta"]` does not count as a reference to `Zeta`;
-// self-references count too, so `Alpha = list[Alpha]` fails as circular.
+// `$ref` edges that occur in each generated alias RHS (for example
+// `Alpha = builtins.list[Zeta]` records `Alpha -> Zeta` because its items hold a
+// `$ref` to `Zeta`), not raw identifier tokens: builtin constructors such
+// as `builtins.list`/`builtins.str`/`builtins.dict` in `builtins.list[builtins.str]` never form an edge, a value like
+// `Literal["Zeta"]` holds no `$ref` and so does not count as a reference
+// to `Zeta`, and `$ref`s nested inside already-emitted `TypedDict` field
+// annotations (synthetic inline objects) are not part of the RHS.
+// Self-references count too, so `Alpha = builtins.list[Alpha]` fails as circular.
 // `Literal` aliases and `TypedDict`s are already emitted before aliases, so
 // only alias-to-alias edges constrain the order. Cycles (for example
 // mutually recursive arrays) have no safe order and fail generation instead
 // of emitting a module that cannot import.
-function pyOrderUnionAliases(unions) {
-  const stripStrings = (text) => text.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, '""');
+function pyOrderUnionAliases(unions, aliasRefs) {
   const names = new Set(unions.keys());
   const deps = new Map();
-  for (const [name, expr] of unions) {
-    const tokens = stripStrings(expr).match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [];
-    deps.set(name, new Set(tokens.filter((token) => names.has(token))));
+  for (const name of unions.keys()) {
+    const refs = aliasRefs.get(name) ?? new Set();
+    deps.set(name, new Set([...refs].filter((ref) => names.has(ref))));
   }
   const ordered = [];
   const remaining = new Map(deps);
@@ -492,20 +505,13 @@ function pyModelTypes() {
   const schemas = spec.components.schemas;
   const literals = new Map();
   const unions = new Map();
+  const aliasRefs = new Map();
   const objects = new Map();
   const synths = new Map();
   for (const name of pyReachableModels()) {
     const schema = schemas[name];
     if (!schema || typeof schema !== "object") throw new Error(`unresolved response schema: ${name}`);
-    if (
-      schema.allOf !== undefined ||
-      schema.not !== undefined ||
-      schema.if !== undefined ||
-      schema.then !== undefined ||
-      schema.else !== undefined
-    ) {
-      throw new Error(`unsupported schema combinator for ${name}`);
-    }
+    pyRejectCombinators(schema, name);
     if (Array.isArray(schema.enum) && schema.enum.length === 0) {
       throw new Error(`unsupported empty enum: ${name}`);
     }
@@ -520,19 +526,23 @@ function pyModelTypes() {
       literals.set(name, literal);
     } else if (Array.isArray(schema.oneOf) || Array.isArray(schema.anyOf)) {
       unions.set(name, schema);
+      aliasRefs.set(name, new Set());
     } else if (Array.isArray(schema.type)) {
       unions.set(name, schema);
+      aliasRefs.set(name, new Set());
     } else if (schema.properties || schema.type === "object") {
       const propertyCount = Object.keys(schema.properties ?? {}).length;
       if (propertyCount === 0) {
         if (schema.additionalProperties === false) {
           throw new Error(`unsupported closed empty object: ${name}`);
         }
+        const emptyRefs = new Set();
+        aliasRefs.set(name, emptyRefs);
         const valueType =
           schema.additionalProperties === undefined || schema.additionalProperties === true
             ? "Any"
-            : pyTypeOf(schema.additionalProperties, name, "value", synths);
-        unions.set(name, `dict[str, ${valueType}]`);
+            : pyTypeOf(schema.additionalProperties, name, "value", synths, emptyRefs);
+        unions.set(name, `builtins.dict[builtins.str, ${valueType}]`);
       } else {
         if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
           throw new Error(`unsupported mixed object with properties and additionalProperties: ${name}`);
@@ -541,13 +551,16 @@ function pyModelTypes() {
       }
     } else if (schema.type === "array") {
       unions.set(name, schema);
+      aliasRefs.set(name, new Set());
     } else {
       throw new Error(`unsupported response schema shape: ${name}`);
     }
   }
   for (const [name, schema] of [...unions]) {
     if (schema.type === "array") {
-      unions.set(name, `list[${pyTypeOf(schema.items ?? {}, name, "item", synths)}]`);
+      const refs = aliasRefs.get(name) ?? new Set();
+      aliasRefs.set(name, refs);
+      unions.set(name, `builtins.list[${pyTypeOf(schema.items ?? {}, name, "item", synths, refs)}]`);
     }
   }
   // Object-union branches with properties become named variant TypedDicts;
@@ -557,10 +570,14 @@ function pyModelTypes() {
   for (const [name, schema] of [...unions]) {
     if (typeof schema === "string") continue;
     if (Array.isArray(schema.type)) {
-      unions.set(name, pyTypeOf(schema, name, "value", synths));
+      const refs = aliasRefs.get(name) ?? new Set();
+      aliasRefs.set(name, refs);
+      unions.set(name, pyTypeOf(schema, name, "value", synths, refs));
       continue;
     }
     const key = Array.isArray(schema.oneOf) ? "oneOf" : "anyOf";
+    const refs = aliasRefs.get(name) ?? new Set();
+    aliasRefs.set(name, refs);
     const parts = schema[key].map((branch, index) => {
       if (branch && typeof branch === "object" && !branch.$ref && branch.properties) {
         if (branch.additionalProperties !== undefined && branch.additionalProperties !== false) {
@@ -580,12 +597,16 @@ function pyModelTypes() {
         if (!synths.has(variant)) synths.set(variant, branch);
         return variant;
       }
-      return pyTypeOf(branch, name, `variant${index}`, synths);
+      return pyTypeOf(branch, name, `variant${index}`, synths, refs);
     });
     unions.set(name, [...new Set(parts)].join(" | "));
   }
   const computed = new Map();
   const computeFields = (typeName, modelSchema) => {
+    pyRejectCombinators(modelSchema, typeName);
+    if (Array.isArray(modelSchema.type) || (modelSchema.type !== undefined && modelSchema.type !== "object")) {
+      throw new Error(`unsupported schema type for ${typeName}`);
+    }
     if (
       modelSchema.properties &&
       modelSchema.additionalProperties !== undefined &&
@@ -638,7 +659,7 @@ function pyModelTypes() {
       lines.push(`class ${typeName}(TypedDict, total=False):\n    pass`);
     }
   }
-  for (const name of pyOrderUnionAliases(unions)) {
+  for (const name of pyOrderUnionAliases(unions, aliasRefs)) {
     lines.push(`${name} = ${unions.get(name)}`);
   }
   return lines.join("\n\n\n");
@@ -658,7 +679,7 @@ function pyJsonReturnType(entry) {
       if (!schema || Object.keys(schema).length === 0) return "Any";
       if (typeof schema.$ref === "string") return pyRefName(schema.$ref);
       if (schema.type === "array" && schema.items && typeof schema.items.$ref === "string") {
-        return `list[${pyRefName(schema.items.$ref)}]`;
+        return `builtins.list[${pyRefName(schema.items.$ref)}]`;
       }
       throw new Error(`unsupported JSON response schema for ${entry.method.toUpperCase()} ${entry.path}`);
     }
@@ -703,11 +724,11 @@ function pyOperation(entry) {
     kind === "json"
       ? ` -> ${pyJsonReturnType(entry)} | None`
       : kind === "ndjson"
-        ? " -> list[Any] | None"
+        ? " -> builtins.list[Any] | None"
         : kind === "text"
-          ? " -> str | None"
+          ? " -> builtins.str | None"
           : kind === "bytes"
-            ? " -> bytes | None"
+            ? " -> builtins.bytes | None"
             : " -> None";
   return `    def ${snakeCase(entry.name)}(${signature})${annotation}:\n        return ${reader}("${entry.method.toUpperCase()}", ${path}${call.length ? ", " + call.join(", ") : ""})`;
 }
@@ -1065,6 +1086,7 @@ const py = `"""Generated by scripts/generate-sdk.mjs from docs/openapi.json; do 
 
 from __future__ import annotations
 
+import builtins
 import codecs
 import contextlib
 import json
@@ -1081,30 +1103,30 @@ ${pyModelTypes()}
 class QcgError(Exception):
     """Raised for non-2xx responses; carries the status and problem body."""
 
-    def __init__(self, status: int, problem: Any, message: str) -> None:
+    def __init__(self, status: builtins.int, problem: Any, message: builtins.str) -> None:
         super().__init__(message)
         self.status = status
         self.problem = problem
 
 
-def _encode_segment(value: Any) -> str:
+def _encode_segment(value: Any) -> builtins.str:
     """Encodes one path segment (no slashes survive)."""
-    return quote(str(value), safe="")
+    return quote(builtins.str(value), safe="")
 
 
-def _encode_path(value: Any) -> str:
+def _encode_path(value: Any) -> builtins.str:
     """Encodes a multi-segment wildcard path, preserving slashes."""
-    return "/".join(quote(segment, safe="") for segment in str(value).split("/"))
+    return "/".join(quote(segment, safe="") for segment in builtins.str(value).split("/"))
 
 
-def _normalize_query(query: dict[str, Any] | None) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
+def _normalize_query(query: builtins.dict[builtins.str, Any] | None) -> builtins.dict[builtins.str, Any]:
+    cleaned: builtins.dict[builtins.str, Any] = {}
     for key, value in (query or {}).items():
         if value is None:
             continue
-        if isinstance(value, bool):
+        if isinstance(value, builtins.bool):
             cleaned[key] = "true" if value else "false"
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, (builtins.list, builtins.tuple)):
             cleaned[key] = [
                 "true" if item is True else "false" if item is False else item
                 for item in value
@@ -1114,7 +1136,7 @@ def _normalize_query(query: dict[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
-def _sse_frame_data(frame: str) -> str | None:
+def _sse_frame_data(frame: builtins.str) -> builtins.str | None:
     """Raw WHATWG data for one blank-line-terminated SSE frame.
 
     Returns None when the frame carries no data field, otherwise the
@@ -1122,7 +1144,7 @@ def _sse_frame_data(frame: str) -> str | None:
     \`stream_run_events\` parses only non-empty data strings as JSON,
     so an empty string never yields; raw conformance still dispatches it.
     """
-    data_lines: list[str] | None = None
+    data_lines: builtins.list[builtins.str] | None = None
     for line in frame.split("\\n"):
         if not line or line.startswith(":"):
             continue
@@ -1145,7 +1167,7 @@ def _sse_frame_data(frame: str) -> str | None:
 class _NoCrossOriginAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strips Authorization on cross-origin redirects and downgrades (F04)."""
 
-    def _strip_if_needed(self, req: urllib.request.Request, location: str) -> None:
+    def _strip_if_needed(self, req: urllib.request.Request, location: builtins.str) -> None:
         if req.get_header("Authorization") is None and req.get_header("authorization") is None:
             return
         try:
@@ -1185,15 +1207,15 @@ class QcgClient:
     incrementally from the response body.
     """
 
-    def __init__(self, base_url: str = "", token: str | None = None) -> None:
+    def __init__(self, base_url: builtins.str = "", token: builtins.str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
 
-    def set_token(self, token: str | None) -> None:
+    def set_token(self, token: builtins.str | None) -> None:
         self.token = token
 
-    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers = dict(extra or {})
+    def _headers(self, extra: builtins.dict[builtins.str, builtins.str] | None = None) -> builtins.dict[builtins.str, builtins.str]:
+        headers = builtins.dict(extra or {})
         if self.token:
             headers = {
                 key: value
@@ -1205,16 +1227,16 @@ class QcgClient:
 
     def _merge_headers(
         self,
-        headers: dict[str, str] | None,
-        idempotency_key: str | None,
-    ) -> dict[str, str] | None:
+        headers: builtins.dict[builtins.str, builtins.str] | None,
+        idempotency_key: builtins.str | None,
+    ) -> builtins.dict[builtins.str, builtins.str] | None:
         if idempotency_key is None:
             return headers
-        merged = dict(headers or {})
+        merged = builtins.dict(headers or {})
         merged["idempotency-key"] = idempotency_key
         return merged
 
-    def _url(self, path: str, query: dict[str, Any] | None = None) -> str:
+    def _url(self, path: builtins.str, query: builtins.dict[builtins.str, Any] | None = None) -> builtins.str:
         cleaned = _normalize_query(query)
         if not cleaned:
             return f"{self.base_url}{path}"
@@ -1223,7 +1245,7 @@ class QcgClient:
     def _open(self, request: urllib.request.Request):
         return _opener().open(request)
 
-    def _problem_from_error(self, error: urllib.error.HTTPError) -> tuple[Any, str]:
+    def _problem_from_error(self, error: urllib.error.HTTPError) -> builtins.tuple[Any, builtins.str]:
         if error.code == 304:
             return None, ""
         try:
@@ -1234,19 +1256,19 @@ class QcgClient:
             problem = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
             problem = {"detail": raw}
-        detail = problem.get("detail") if isinstance(problem, dict) else None
-        return problem, detail or error.reason or str(error.code)
+        detail = problem.get("detail") if isinstance(problem, builtins.dict) else None
+        return problem, detail or error.reason or builtins.str(error.code)
 
     def _request_bytes_raw(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-    ) -> tuple[int, dict[str, str], bytes]:
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.tuple[builtins.int, builtins.dict[builtins.str, builtins.str], builtins.bytes]:
         data = None if body is None else json.dumps(body).encode("utf-8")
-        extra = dict(headers or {})
+        extra = builtins.dict(headers or {})
         if body is not None:
             extra["content-type"] = "application/json"
         request = urllib.request.Request(
@@ -1265,12 +1287,12 @@ class QcgClient:
 
     def _request_json(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-        idempotency_key: str | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+        idempotency_key: builtins.str | None = None,
     ) -> Any:
         headers = self._merge_headers(headers, idempotency_key)
         status, _, payload = self._request_bytes_raw(method, path, query, body, headers)
@@ -1280,11 +1302,11 @@ class QcgClient:
 
     def _request_text(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> str | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.str | None:
         status, _, payload = self._request_bytes_raw(method, path, query, None, headers)
         if status == 304:
             return None
@@ -1292,11 +1314,11 @@ class QcgClient:
 
     def _request_bytes(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> bytes | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.bytes | None:
         status, _, payload = self._request_bytes_raw(method, path, query, None, headers)
         if status == 304:
             return None
@@ -1304,15 +1326,15 @@ class QcgClient:
 
     def _request_ndjson(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> list[Any] | None:
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+    ) -> builtins.list[Any] | None:
         text = self._request_text(method, path, query, headers)
         if text is None:
             return None
-        events: list[Any] = []
+        events: builtins.list[Any] = []
         for line in text.split("\\n"):
             line = line.strip()
             if line:
@@ -1321,22 +1343,22 @@ class QcgClient:
 
     def _request_empty(
         self,
-        method: str,
-        path: str,
-        query: dict[str, Any] | None = None,
+        method: builtins.str,
+        path: builtins.str,
+        query: builtins.dict[builtins.str, Any] | None = None,
         body: Any = None,
-        headers: dict[str, str] | None = None,
-        idempotency_key: str | None = None,
+        headers: builtins.dict[builtins.str, builtins.str] | None = None,
+        idempotency_key: builtins.str | None = None,
     ) -> None:
         headers = self._merge_headers(headers, idempotency_key)
         self._request_bytes_raw(method, path, query, body, headers)
         return None
 
-    def stream_run_events(self, run_id: str, last_event_id: int | None = None) -> Iterator[Any]:
+    def stream_run_events(self, run_id: builtins.str, last_event_id: builtins.int | None = None) -> Iterator[Any]:
         """Yields parsed SSE event payloads until the stream ends."""
         headers = self._headers()
         if last_event_id is not None:
-            headers["last-event-id"] = str(last_event_id)
+            headers["last-event-id"] = builtins.str(last_event_id)
         request = urllib.request.Request(
             self._url(f"/api/runs/{_encode_segment(run_id)}/events"), headers=headers
         )
@@ -1524,20 +1546,20 @@ reconnection cursor; use the last actual run-event sequence.
 Python response typing: every operation helper carries a return annotation
 derived from \`docs/openapi.json\` (stdlib \`TypedDict\`/\`Literal\` only, no new
 dependencies). JSON operations return \`Model | None\` (\`None\` on 204/304 or
-empty bodies); the generator list returns \`list[GeneratorSummary] | None\`;
+empty bodies); the generator list returns \`builtins.list[GeneratorSummary] | None\`;
 schemaless JSON bodies (\`health\`, \`openapi\`) return \`Any | None\`. Text
-operations return \`str | None\`, byte operations \`bytes | None\`, empty (204)
-operations \`None\`, and the NDJSON journal \`list[Any] | None\`. Object
+operations return \`builtins.str | None\`, byte operations \`builtins.bytes | None\`, empty (204)
+operations \`None\`, and the NDJSON journal \`builtins.list[Any] | None\`. Object
 schemas become \`TypedDict\`s split into required (\`_NameRequired\`) and
 optional halves; Python \`Literal\`-compatible enums, consts, and oneOf/anyOf
 scalar unions become \`Literal\` aliases (strings, integers, booleans and
 null map to \`Literal[...]\` with \`True\`/\`False\`/\`None\`); oneOf/anyOf
 object unions become named variant \`TypedDict\`s plus a union alias.
-\`dict[str, X]\`
+\`builtins.dict[builtins.str, X]\`
 follows schema-directed \`additionalProperties\` (\`labels\` is
-\`dict[str, str]\`, \`step_summaries\` is \`dict[str, StepSummary]\`);
+\`builtins.dict[builtins.str, builtins.str]\`, \`step_summaries\` is \`builtins.dict[builtins.str, StepSummary]\`);
 free-form maps and opaque fields (\`AssetSpec.meta\`, \`InputField.ui\`,
-\`ConfirmSpec.details\`) stay \`dict[str, Any]\`/\`Any\`. \`RunSnapshot\` and
+\`ConfirmSpec.details\`) stay \`builtins.dict[builtins.str, Any]\`/\`Any\`. \`RunSnapshot\` and
 \`StepSummary\` keep their existing names and required/optional split. Mixed
 objects (properties plus a map \`additionalProperties\`) and enum/const
 values without a Python \`Literal\` form (objects, arrays, floats and unsafe

@@ -63,7 +63,7 @@ function expectFail(name, mutate, wantStderr) {
 
 // Success plus import: generates the synthetic client, asserts alias order,
 // then imports/runs the generated module so a misordered alias (`Alpha =
-// list[Zeta]` before `Zeta`) fails with `NameError` instead of passing a
+// builtins.list[Zeta]` before `Zeta`) fails with `NameError` instead of passing a
 // snippet check. The temp dir is kept alive for the import and removed after.
 function expectImportable(name, mutate, wantPython, wantOrder) {
   const spec = loadRealSpec();
@@ -145,7 +145,7 @@ expectFail(
 
 // Deep schemas, Python-Literal-supported values, plain numbers and nullable
 // component unions retain exact types and produce an importable client.
-const deepType = `${"list[".repeat(10)}str${"]".repeat(10)}`;
+const deepType = `${"builtins.list[".repeat(10)}builtins.str${"]".repeat(10)}`;
 expectImportable(
   "nested-literal-and-nullable-types",
   (spec) => {
@@ -171,8 +171,8 @@ expectImportable(
     `fail_closed_deep: ${deepType}`,
     "Literal[1, 2]",
     "Literal[True, False]",
-    "fail_closed_number: float",
-    "NullableText = str | None",
+    "fail_closed_number: builtins.float",
+    "NullableText = builtins.str | None",
   ],
   null,
 );
@@ -215,6 +215,27 @@ expectFail(
     };
     spec.components.schemas.GeneratorMeta.properties.fail_closed_composed = {
       $ref: "#/components/schemas/ComposedObject",
+    };
+  },
+  "unsupported schema combinator",
+);
+
+// Inline object variants must reject combinators rather than silently
+// dropping composed fields while synthesizing their TypedDict.
+expectFail(
+  "inline-variant-allOf",
+  (spec) => {
+    spec.components.schemas.ComposedUnion = {
+      oneOf: [
+        {
+          type: "object",
+          properties: { name: { type: "string" } },
+          allOf: [{ type: "object", properties: { count: { type: "integer" } } }],
+        },
+      ],
+    };
+    spec.components.schemas.GeneratorMeta.properties.fail_closed_variant = {
+      $ref: "#/components/schemas/ComposedUnion",
     };
   },
   "unsupported schema combinator",
@@ -305,7 +326,7 @@ expectImportable(
     spec.components.schemas.GeneratorMeta.required = [];
     delete spec.components.schemas.GeneratorMeta.additionalProperties;
   },
-  ["GeneratorMeta = dict[str, Any]"],
+  ["GeneratorMeta = builtins.dict[builtins.str, Any]"],
   null,
 );
 
@@ -334,16 +355,73 @@ expectImportable(
     };
   },
   [
-    "Zeta = list[str]",
-    "Alpha = list[Zeta]",
-    'Quoted = Literal["Map"] | str',
-    "Map = list[Quoted]",
+    "Zeta = builtins.list[builtins.str]",
+    "Alpha = builtins.list[Zeta]",
+    'Quoted = Literal["Map"] | builtins.str',
+    "Map = builtins.list[Quoted]",
   ],
   [
-    ["Zeta = list[str]", "Alpha = list[Zeta]"],
-    ['Quoted = Literal["Map"] | str', "Map = list[Quoted]"],
+    ["Zeta = builtins.list[builtins.str]", "Alpha = builtins.list[Zeta]"],
+    ['Quoted = Literal["Map"] | builtins.str', "Map = builtins.list[Quoted]"],
   ],
 );
+
+// A reachable component named `list` shadows the builtin constructor: the
+// alias RHS and every builtin generic/type reference are emitted as
+// `builtins.*` (`list = builtins.list[builtins.str]`), so later
+// `builtins.list[...]`/`builtins.dict[...]` annotations keep resolving to
+// the builtins instead of the shadowing alias (`list[str]` would be the
+// alias `list[str]`, which is not a generic class). Generation must succeed
+// and the module must import with the alias value intact, with all
+// TypedDict and `QcgClient` method hints resolving.
+(function builtinListComponent() {
+  const name = "builtin-list-component";
+  const spec = loadRealSpec();
+  spec.components.schemas.list = { type: "array", items: { type: "string" } };
+  spec.components.schemas.GeneratorMeta.properties.fail_closed_list = {
+    $ref: "#/components/schemas/list",
+  };
+  const dir = mkdtempSync(join(tmpdir(), "qcg-sdk-fail-closed-"));
+  const specFile = join(dir, "openapi.json");
+  const outDir = join(dir, "out");
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(specFile, JSON.stringify(spec));
+  const result = spawnSync(process.execPath, [generatorPath, outDir], {
+    env: { ...process.env, QCG_SDK_SPEC: specFile },
+    encoding: "utf8",
+  });
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  const fail = (message) => {
+    rmSync(dir, { recursive: true, force: true });
+    console.error(`check-sdk-fail-closed: FAIL: ${name}: ${message}`);
+    process.exit(1);
+  };
+  if (result.status !== 0) {
+    fail(`generation failed, want success:\n${output.slice(0, 2000)}`);
+  }
+  let python = null;
+  try {
+    python = readFileSync(join(outDir, "python", "qcg_client.py"), "utf8");
+  } catch {
+    python = null;
+  }
+  for (const snippet of ["list = builtins.list[builtins.str]", "fail_closed_list: list"]) {
+    if (!python || !python.includes(snippet)) fail(`python output lacks ${JSON.stringify(snippet)}`);
+  }
+  const importResult = spawnSync(
+    "python3",
+    [
+      "-c",
+      `import sys, typing, builtins; sys.path.insert(0, ${JSON.stringify(join(outDir, "python"))}); import qcg_client; [typing.get_type_hints(value) for value in vars(qcg_client).values() if isinstance(value, type) and typing.is_typeddict(value)]; [typing.get_type_hints(value) for value in vars(qcg_client.QcgClient).values() if callable(value)]; assert qcg_client.list == builtins.list[builtins.str], repr(qcg_client.list)`,
+    ],
+    { encoding: "utf8" },
+  );
+  if (importResult.status !== 0) {
+    fail(`generated python does not import/run: ${(importResult.stderr ?? "").slice(0, 2000)}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`check-sdk-fail-closed: ok (imports): ${name}`);
+})();
 
 // Circular aliases have no safe emission order and must fail generation
 // instead of emitting a module that cannot import.
@@ -365,7 +443,7 @@ expectFail(
   "circular alias",
 );
 
-// A self-recursive alias (`Alpha = list[Alpha]`) has no safe emission order
+// A self-recursive alias (`Alpha = builtins.list[Alpha]`) has no safe emission order
 // either: ignoring the self-edge would emit a module that `NameError`s at
 // import, so it must fail generation like any other cycle.
 expectFail(
