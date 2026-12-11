@@ -368,6 +368,13 @@ pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
     }
 }
 
+/// Local read failures never reach HTTP-status classification: only collector
+/// and payload-mapping failures carry an export error string.
+enum CycleError {
+    Read,
+    Export(String),
+}
+
 // One independently testable observation cycle. Execution never depends on it.
 pub(super) async fn export_cycle(
     service: &service::LocalService,
@@ -405,11 +412,13 @@ pub(super) async fn export_cycle(
                     let batch = service
                         .read_event_batch(&run, cursor)
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|_| CycleError::Read)?;
                     if !batch.events.is_empty() {
-                        export_batch(client, endpoint, &run, &batch.events).await?;
+                        export_batch(client, endpoint, &run, &batch.events)
+                            .await
+                            .map_err(CycleError::Export)?;
                     }
-                    Ok::<_, String>(batch.cursor)
+                    Ok::<_, CycleError>(batch.cursor)
                 }
                 .await;
                 (run, result)
@@ -425,7 +434,15 @@ pub(super) async fn export_cycle(
             Ok(cursor) => {
                 cursors.insert(run, cursor);
             }
-            Err(error) => {
+            Err(CycleError::Read) => {
+                EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    run_id = %run,
+                    diagnostic_code = "otlp_trace_read_error",
+                    "OTLP exporter could not read a run journal; batch will retry"
+                );
+            }
+            Err(CycleError::Export(error)) => {
                 EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
                 if let Some(http_status) = retryable_http_status(&error) {
                     tracing::warn!(
@@ -1333,6 +1350,144 @@ pub(super) mod tests {
             assert_eq!(spans.len(), 1);
             assert_eq!(spans[0]["spanId"], api::span_id_for_seq(seq));
         }
+        drop(journal);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[derive(Clone)]
+    struct CapturedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_failures_stay_out_of_export_diagnostics() {
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-otlp-read-{}", uuid::Uuid::now_v7()));
+        let service = crate::tests::single_run_service(root.join("generators"), root.join("runs"));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut cursors = BTreeMap::new();
+        let sentinel = "SENTINEL_OTLP_JOURNAL_PRIVATE_TEXT_9f3a";
+        let bad = "bad-read";
+        let meta = root.join("runs").join(bad).join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("journal.jsonl"), format!("{sentinel} not json\n")).unwrap();
+        std::fs::write(meta.join(".journal.lock"), b"").unwrap();
+        assert!(
+            service
+                .read_event_batch(bad, service::EventCursor::default())
+                .await
+                .is_err(),
+            "damaged journal must fail the local read"
+        );
+        assert!(
+            std::fs::read_to_string(meta.join("journal.jsonl"))
+                .unwrap()
+                .contains(sentinel)
+        );
+        let unreachable = OtlpConfig {
+            endpoint: "http://127.0.0.1:1/v1/traces".into(),
+            interval: Duration::from_millis(100),
+        };
+        let failures_before = EXPORT_FAILURES.load(Ordering::Relaxed);
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown).await;
+        }
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("otlp_trace_read_error"),
+            "captured log assertion failed"
+        );
+        assert!(output.contains(bad), "captured log assertion failed");
+        assert!(
+            !output.contains("otlp_trace_export_error"),
+            "captured log assertion failed"
+        );
+        assert!(
+            !output.contains("otlp_trace_retryable_http_status"),
+            "captured log assertion failed"
+        );
+        assert!(!output.contains(sentinel), "captured log assertion failed");
+        assert!(
+            !output.contains("journal.jsonl"),
+            "captured log assertion failed"
+        );
+        assert!(
+            !output.contains(root.as_str()),
+            "captured log assertion failed"
+        );
+        assert!(
+            !cursors.contains_key(bad),
+            "read failure must retry with cursor unchanged"
+        );
+        assert!(
+            EXPORT_FAILURES.load(Ordering::Relaxed) > failures_before,
+            "read failure keeps the failure counter"
+        );
+
+        std::fs::remove_dir_all(root.join("runs").join(bad)).unwrap();
+        let good = "good-export";
+        let journal = engine::JournalWriter::create(
+            &root.join("runs/good-export/meta/journal.jsonl"),
+            good,
+            false,
+            None,
+        )
+        .unwrap();
+        journal
+            .event("budget_charged", json!({"amount": 1}))
+            .unwrap();
+        let failures_before = EXPORT_FAILURES.load(Ordering::Relaxed);
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown).await;
+        }
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("otlp_trace_export_error"),
+            "captured log assertion failed"
+        );
+        assert!(output.contains(good), "captured log assertion failed");
+        assert!(
+            !output.contains("otlp_trace_read_error"),
+            "captured log assertion failed"
+        );
+        assert!(
+            !cursors.contains_key(good),
+            "export failure must retry with cursor unchanged"
+        );
+        assert!(
+            EXPORT_FAILURES.load(Ordering::Relaxed) > failures_before,
+            "export failure keeps the failure counter"
+        );
         drop(journal);
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
