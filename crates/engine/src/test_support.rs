@@ -13,6 +13,58 @@
 pub(crate) const TEST_LIVENESS_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
+pub(crate) fn capture_warns(operation: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<String>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Recorder<'a>(&'a mut String);
+
+            impl tracing::field::Visit for Recorder<'_> {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, " {field}={value:?}");
+                }
+            }
+
+            let mut text = String::new();
+            event.record(&mut Recorder(&mut text));
+            text.push('\n');
+            self.0.lock().expect("log buffer").push_str(&text);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let buffer = Arc::new(Mutex::new(String::new()));
+    tracing::subscriber::with_default(Capture(Arc::clone(&buffer)), || {
+        tracing::callsite::rebuild_interest_cache();
+        operation();
+    });
+    buffer.lock().expect("log buffer").clone()
+}
+
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};

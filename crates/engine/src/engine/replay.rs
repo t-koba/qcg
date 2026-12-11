@@ -192,13 +192,13 @@ impl JournalReplay {
                     }
                 };
                 let Some(digests) = self.state.historical_file_pins.get(path.as_str()) else {
-                    quarantine_workspace_file(workspace, metadata, path, &candidate);
+                    quarantine_workspace_file(metadata, path, &candidate);
                     return Err(EngineError::Failed(format!(
                         "cannot safely resume: output `{path}` has workspace bytes without a journaled revision; quarantined"
                     )));
                 };
                 if !digests.contains(&digest.sha256) {
-                    quarantine_workspace_file(workspace, metadata, path, &candidate);
+                    quarantine_workspace_file(metadata, path, &candidate);
                     return Err(EngineError::Failed(format!(
                         "cannot safely resume: output `{path}` does not match any journaled revision (got {}); quarantined",
                         digest.sha256
@@ -284,7 +284,7 @@ impl JournalReplay {
                 Some(expected) => {
                     if &digest.sha256 != expected {
                         drop(accounting_guard);
-                        quarantine_workspace_file(workspace, metadata, path, &candidate);
+                        quarantine_workspace_file(metadata, path, &candidate);
                         return Err(EngineError::Rewound(format!(
                             "cannot safely resume: output `{path}` does not match its latest pinned revision {expected} (got {}); quarantined",
                             digest.sha256
@@ -321,19 +321,16 @@ impl JournalReplay {
 /// is not a symlink after `create_dir_all`, and refuses the move (leaving
 /// the original in place with a warn) when it is.
 fn quarantine_workspace_file(
-    workspace: &camino::Utf8Path,
     metadata: &camino::Utf8Path,
     path: &camino::Utf8Path,
     candidate: &camino::Utf8Path,
 ) {
     let quarantine = metadata.join("quarantine").join(path);
     if let Some(parent) = quarantine.parent()
-        && let Err(error) = std::fs::create_dir_all(parent.as_std_path())
+        && std::fs::create_dir_all(parent.as_std_path()).is_err()
     {
         tracing::warn!(
-            workspace = %workspace,
-            path = %path,
-            error = %error,
+            diagnostic_code = "workspace_quarantine_parent_create_failed",
             "workspace quarantine parent creation failed; the mismatched file was left in place"
         );
         return;
@@ -342,12 +339,10 @@ fn quarantine_workspace_file(
     // quarantine parent must not be a symlink; otherwise the move could be
     // redirected outside the run metadata dir (E06).
     if let Some(parent) = quarantine.parent()
-        && let Err(error) = reject_symlinked_workspace_path(metadata, parent)
+        && reject_symlinked_workspace_path(metadata, parent).is_err()
     {
         tracing::warn!(
-            workspace = %workspace,
-            path = %path,
-            error = %error,
+            diagnostic_code = "workspace_quarantine_parent_symlinked",
             "workspace quarantine parent is symlinked; the mismatched file was left in place"
         );
         return;
@@ -364,8 +359,7 @@ fn quarantine_workspace_file(
             // the repeat refusals; never hand-edit it into a different
             // tampered shape.
             tracing::warn!(
-                workspace = %workspace,
-                path = %path,
+                diagnostic_code = "workspace_quarantine_failed",
                 "workspace quarantine failed; the mismatched file was left in place"
             );
         }
@@ -1247,5 +1241,143 @@ mod tests {
             "malformed digest must be named: {error}"
         );
         let _ = std::fs::remove_dir_all(&dirs.root);
+    }
+    use crate::test_support::capture_warns;
+
+    #[test]
+    fn quarantine_warnings_omit_paths_and_error_details() {
+        let ws_sentinel = "SENTINEL_WS_REDACT_9f3a7c";
+        let meta_sentinel = "SENTINEL_META_REDACT_4b2d8e";
+        let path_sentinel = "SENTINEL_PATH_REDACT_7c1e55";
+        let root = std::env::temp_dir().join(format!(
+            "replay-redact-{ws_sentinel}-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let workspace =
+            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join(format!("meta-{meta_sentinel}")))
+            .expect("metadata utf-8");
+        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
+        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
+
+        // Parent-creation failure: a regular file blocks the quarantine dir.
+        std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
+            .expect("quarantine block");
+        let rel = Utf8PathBuf::from(format!("{path_sentinel}/file.txt"));
+        let candidate = workspace.join(&rel);
+        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
+            .expect("candidate parent dir");
+        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        let logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel, &candidate);
+        });
+        assert!(
+            candidate.as_std_path().exists(),
+            "parent-create failure must leave the mismatched file in place"
+        );
+        assert!(
+            logs.contains("workspace_quarantine_parent_create_failed"),
+            "static category must stay: {logs}"
+        );
+        assert!(
+            !logs.contains(ws_sentinel),
+            "workspace path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(meta_sentinel),
+            "metadata path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(path_sentinel),
+            "journal path must be redacted: {logs}"
+        );
+
+        // Fallback failure: parent creation succeeds but rename and copy
+        // both fail, so the file stays in place with a redacted warning.
+        let _ = std::fs::remove_file(metadata.join("quarantine").as_std_path());
+        std::fs::create_dir_all(metadata.join("quarantine").as_std_path()).expect("quarantine dir");
+        let blocked = metadata.join("quarantine").join(&rel);
+        std::fs::create_dir_all(blocked.parent().expect("blocked parent").as_std_path())
+            .expect("blocked parent dir");
+        std::fs::create_dir_all(blocked.as_std_path()).expect("quarantine block dir");
+        // Re-create the candidate (it was left in place above).
+        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        let logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel, &candidate);
+        });
+        assert!(
+            candidate.as_std_path().exists(),
+            "quarantine failure must leave the mismatched file in place"
+        );
+        assert!(
+            logs.contains("workspace_quarantine_failed"),
+            "static category must stay: {logs}"
+        );
+        assert!(
+            !logs.contains(ws_sentinel),
+            "workspace path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(meta_sentinel),
+            "metadata path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(path_sentinel),
+            "journal path must be redacted: {logs}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_symlink_warning_omits_paths_and_error_chain() {
+        // The symlink-rejection error display names the candidate path, so
+        // this branch proves error-chain redaction as well as field redaction.
+        let ws_sentinel = "SENTINEL_WS_SYMLINK_aa11";
+        let meta_sentinel = "SENTINEL_META_SYMLINK_bb22";
+        let path_sentinel = "SENTINEL_PATH_SYMLINK_cc33";
+        let root = std::env::temp_dir().join(format!(
+            "replay-redact-symlink-{ws_sentinel}-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let workspace =
+            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join(format!("meta-{meta_sentinel}")))
+            .expect("metadata utf-8");
+        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
+        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).expect("symlink target");
+        std::os::unix::fs::symlink(&target, metadata.join("quarantine").as_std_path())
+            .expect("quarantine symlink");
+        let rel = Utf8PathBuf::from(format!("{path_sentinel}/file.txt"));
+        let candidate = workspace.join(&rel);
+        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
+            .expect("candidate parent dir");
+        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        let logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel, &candidate);
+        });
+        assert!(
+            candidate.as_std_path().exists(),
+            "symlinked quarantine parent must leave the file in place"
+        );
+        assert!(
+            logs.contains("workspace_quarantine_parent_symlinked"),
+            "static category must stay: {logs}"
+        );
+        assert!(
+            !logs.contains(ws_sentinel),
+            "workspace path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(meta_sentinel),
+            "metadata path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(path_sentinel),
+            "journal path must be redacted: {logs}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

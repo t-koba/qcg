@@ -824,9 +824,10 @@ impl RunContext {
 
     /// Completion record for an error path that already returns its own
     /// error: a failed record must neither replace the original error nor
-    /// vanish silently, so the full completion failure (node, operation,
-    /// outcome debug, and error chain) is surfaced as a warning instead of
-    /// being swallowed (E07).
+    /// vanish silently, so a redacted warning with a static diagnostic
+    /// category is surfaced instead of being swallowed (E07). The warning
+    /// carries no workspace/journal paths, node/operation identifiers, or
+    /// error-chain display.
     pub fn finish_external_operation_with_warn(
         &self,
         journal: &JournalWriter,
@@ -834,15 +835,12 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) {
-        if let Err(error) =
-            self.finish_external_operation_with(journal, node, operation_id, outcome)
+        if self
+            .finish_external_operation_with(journal, node, operation_id, outcome)
+            .is_err()
         {
             tracing::warn!(
-                node = %node.id,
-                operation_id = %operation_id,
-                run_id = %self.run_id,
-                journal = %journal.journal_path.as_str(),
-                error = %format!("{error:#}"),
+                diagnostic_code = "operation_completion_record_failed",
                 "operation completion record failed; the original step error is returned"
             );
         }
@@ -949,6 +947,7 @@ mod tests {
     use super::*;
     use crate::OperationRecord;
     use crate::OperationStatus;
+    use crate::test_support::capture_warns;
 
     #[test]
     fn non_task_mcp_operation_keeps_explicit_repeat_policy() {
@@ -2904,5 +2903,75 @@ mod tests {
             GuardDecision::Resend { result, .. } => assert_eq!(result, big),
             GuardDecision::Proceed { .. } => panic!("resend must not re-execute"),
         }
+    }
+    #[test]
+    fn finish_warn_omits_identifiers_paths_and_error_chain() {
+        // Force the completion record to fail with a tiny journal event
+        // bound, so the redacted warning fires. Sentinel identifiers cover
+        // the node/operation/run/journal fields and the StepError chain,
+        // which names the node id.
+        let node_sentinel = "SENTINEL_NODE_REDACT_d4e5f6";
+        let op_sentinel = "SENTINEL_OP_REDACT_a1b2c3";
+        let run_sentinel = "SENTINEL_RUN_REDACT_112233";
+        let journal_sentinel = "SENTINEL_JOURNAL_REDACT_445566";
+        let reason_sentinel = "SENTINEL_REASON_REDACT_778899";
+        let (_dir, metadata, mut ctx, mut node) = guard_harness("redact-finish-warn");
+        node.id = node_sentinel.to_string();
+        ctx.run_id = run_sentinel.to_string();
+        let journal_path = metadata.join(format!("journal-{journal_sentinel}.jsonl"));
+        let limits = crate::JournalLimits {
+            max_event_bytes: Some(1),
+            ..crate::JournalLimits::default()
+        };
+        let journal = crate::JournalWriter::create_with_limits(
+            &journal_path,
+            &ctx.run_id,
+            false,
+            None,
+            limits,
+        )
+        .expect("test journal should open");
+        let outcome = OperationOutcome::FailedNoReplay {
+            reason: reason_sentinel.to_string(),
+        };
+        let logs = capture_warns(|| {
+            ctx.finish_external_operation_with_warn(&journal, &node, op_sentinel, outcome);
+        });
+        assert!(
+            logs.contains("operation_completion_record_failed"),
+            "static category must stay: {logs}"
+        );
+        assert!(
+            logs.contains("operation completion record failed"),
+            "static message must stay: {logs}"
+        );
+        assert!(
+            !logs.contains(node_sentinel),
+            "node id must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(op_sentinel),
+            "operation id must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(run_sentinel),
+            "run id must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(journal_sentinel),
+            "journal path must be redacted: {logs}"
+        );
+        assert!(
+            !logs.contains(reason_sentinel),
+            "outcome reason must be redacted: {logs}"
+        );
+        // The journal write failed, so no completion record was settled;
+        // the warn path neither panics nor journals a partial record.
+        assert!(
+            journal_values(&metadata.join(format!("journal-{journal_sentinel}.jsonl")))
+                .iter()
+                .all(|event| event.get("t").and_then(Value::as_str) != Some("operation_finished")),
+            "failed completion must not settle a partial record"
+        );
     }
 }
