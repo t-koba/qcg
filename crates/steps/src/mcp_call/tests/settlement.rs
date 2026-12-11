@@ -1929,3 +1929,222 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
         "settled tasks must release their private sidecar"
     );
 }
+
+// Real OAuth session-open regression: expired/rejected refresh and reactive
+// 401 `invalid_grant` must flow through `mcp.call` contract behavior. Uses
+// the shared `mcp::test_support` issuer plus 401 MCP fixture.
+use mcp::test_support::{OAuthFixture, OAuthRefresh};
+
+fn real_oauth_harness(optional: bool, action: Option<&str>) -> Harness {
+    let action = action
+        .map(|action| format!("on_authorization_required = \"{action}\"\n"))
+        .unwrap_or_default();
+    Harness::with_manifest(&format!(
+        r#"
+[generator]
+id = "cleanup-test"
+name = "Authorization test"
+version = "0.1.0"
+[permissions]
+fs_read = []
+fs_write = ["workspace"]
+network = ["127.0.0.1"]
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "call"
+type = "mcp.call"
+[flow.params]
+server = "oauth"
+tool = "echo"
+arguments = {{}}
+side_effects = false
+optional = {optional}
+{action}"#
+    ))
+}
+
+fn assert_no_oauth_disclosure(message: &str, debug: &str) {
+    for rendered in [message, debug] {
+        assert!(!rendered.contains("private-"), "{rendered}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+        assert!(!rendered.contains("invalid_grant"), "{rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("WWW-Authenticate"), "{rendered}");
+        assert!(!rendered.contains("www-authenticate"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn oauth_expired_refresh_rejection_flows_through_contract_policy() {
+    use std::sync::atomic::Ordering;
+    for (optional, configured, expected, source) in [
+        (false, None, "fail", "default"),
+        (true, None, "degrade", "default"),
+        (false, Some("wait"), "wait", "node_parameter"),
+        (false, Some("degrade"), "degrade", "node_parameter"),
+        (true, Some("fail"), "fail", "node_parameter"),
+    ] {
+        let fixture = OAuthFixture::start("oauth", 0, OAuthRefresh::InvalidGrant).await;
+        fixture.login().await;
+        let harness = real_oauth_harness(optional, configured);
+        let journal = harness.journal();
+        let step = McpCallStep {
+            runtime: Arc::new(fixture.mcp.clone()),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_authorization_step(&step, &harness, &journal),
+        )
+        .await
+        .expect("expired OAuth session open must finish before the watchdog");
+        match expected {
+            "fail" => assert!(
+                matches!(
+                    result,
+                    Err(StepError::McpAuthorizationRequired { ref server, .. })
+                        if server == "oauth"
+                ),
+                "{result:?}"
+            ),
+            "wait" => assert!(
+                matches!(
+                    result,
+                    Ok(StepOutcome::NeedsUser { ref question, .. })
+                        if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
+                ),
+                "{result:?}"
+            ),
+            "degrade" => assert!(
+                matches!(result, Ok(StepOutcome::Success { output: None, .. })),
+                "{result:?}"
+            ),
+            _ => unreachable!(),
+        }
+        // An expired credential must fail before any MCP request or tool
+        // dispatch, so the contract keeps its fail/wait/degrade provenance.
+        let event = harness.records("mcp_authorization_required");
+        assert_eq!(event.len(), 1, "{event:?}");
+        assert_eq!(event[0]["node"], "call");
+        assert_eq!(event[0]["server"], "oauth");
+        assert_eq!(event[0]["phase"], "connect");
+        assert_eq!(event[0]["action"], expected);
+        assert_eq!(event[0]["source"], source);
+        assert!(harness.records("operation_started").is_empty());
+        assert!(harness.records("tool_call").is_empty());
+        assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+        if let Err(error) = &result {
+            assert_no_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_reactive_401_invalid_grant_flows_through_contract_policy() {
+    use std::sync::atomic::Ordering;
+    for (optional, configured, expected, source) in [
+        (false, None, "fail", "default"),
+        (true, None, "degrade", "default"),
+        (false, Some("wait"), "wait", "node_parameter"),
+        (false, Some("degrade"), "degrade", "node_parameter"),
+        (true, Some("fail"), "fail", "node_parameter"),
+    ] {
+        let fixture = OAuthFixture::start("oauth", 3600, OAuthRefresh::InvalidGrant).await;
+        fixture.login().await;
+        let harness = real_oauth_harness(optional, configured);
+        let journal = harness.journal();
+        let step = McpCallStep {
+            runtime: Arc::new(fixture.mcp.clone()),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            execute_authorization_step(&step, &harness, &journal),
+        )
+        .await
+        .expect("reactive OAuth session open must finish before the watchdog");
+        match expected {
+            "fail" => assert!(
+                matches!(
+                    result,
+                    Err(StepError::McpAuthorizationRequired { ref server, .. })
+                        if server == "oauth"
+                ),
+                "{result:?}"
+            ),
+            "wait" => assert!(
+                matches!(
+                    result,
+                    Ok(StepOutcome::NeedsUser { ref question, .. })
+                        if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
+                ),
+                "{result:?}"
+            ),
+            "degrade" => assert!(
+                matches!(result, Ok(StepOutcome::Success { output: None, .. })),
+                "{result:?}"
+            ),
+            _ => unreachable!(),
+        }
+        // A locally fresh token the server rejects exercises the reactive
+        // 401 challenge plus the silent `invalid_grant` refresh behind it.
+        let event = harness.records("mcp_authorization_required");
+        assert_eq!(event.len(), 1, "{event:?}");
+        assert_eq!(event[0]["node"], "call");
+        assert_eq!(event[0]["server"], "oauth");
+        assert_eq!(event[0]["phase"], "connect");
+        assert_eq!(event[0]["action"], expected);
+        assert_eq!(event[0]["source"], source);
+        assert!(harness.records("operation_started").is_empty());
+        assert!(harness.records("tool_call").is_empty());
+        assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+        if let Err(error) = &result {
+            let message = error.to_string();
+            assert_eq!(
+                message, "step `call` requires MCP authorization for `oauth`",
+                "{error:?}"
+            );
+            assert_no_oauth_disclosure(&message, &format!("{error:?}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_transient_refresh_failure_stays_generic_without_dispatch() {
+    use std::sync::atomic::Ordering;
+    let fixture = OAuthFixture::start("oauth", 0, OAuthRefresh::Transient).await;
+    fixture.login().await;
+    let harness = real_oauth_harness(false, None);
+    let journal = harness.journal();
+    let step = McpCallStep {
+        runtime: Arc::new(fixture.mcp.clone()),
+    };
+    let error = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_authorization_step(&step, &harness, &journal),
+    )
+    .await
+    .expect("transient OAuth session open must finish before the watchdog")
+    .expect_err("a failing token endpoint must fail the session open");
+    // A transient refresh failure must stay a distinct generic error, never
+    // reconnect guidance, and must not dispatch a tool.
+    assert!(
+        !matches!(error, StepError::McpAuthorizationRequired { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "step `call` failed: MCP authorization failed: authorization protocol operation failed",
+        "{error:?}"
+    );
+    assert_no_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
+    assert!(harness.records("mcp_authorization_required").is_empty());
+    assert!(harness.records("operation_started").is_empty());
+    assert!(harness.records("tool_call").is_empty());
+    assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+}

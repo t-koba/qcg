@@ -3616,3 +3616,255 @@ async fn agent_session_bound_task(empty_input: bool) {
         "settled tasks must release their private sidecar"
     );
 }
+
+// Real OAuth session-open regression for `llm.agent`: expired/rejected
+// refresh and reactive 401 `invalid_grant` must flow through discovery
+// contract behavior. Uses the shared `mcp::test_support` issuer plus 401
+// MCP fixture with the correct `lifecycle` field.
+use mcp::test_support::{OAuthFixture, OAuthRefresh};
+
+fn real_oauth_agent_runtime(
+    mcp: &mcp::McpRuntime,
+    provider: Option<Arc<dyn llm::LlmProvider>>,
+) -> Arc<llm::LlmRuntime> {
+    let mut runtime = test_runtime();
+    runtime.mcp = mcp.clone();
+    if let Some(provider) = provider {
+        runtime.provider = provider;
+    }
+    Arc::new(runtime)
+}
+
+fn assert_no_agent_oauth_disclosure(message: &str, debug: &str) {
+    for rendered in [message, debug] {
+        assert!(!rendered.contains("private-"), "{rendered}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+        assert!(!rendered.contains("invalid_grant"), "{rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("WWW-Authenticate"), "{rendered}");
+        assert!(!rendered.contains("www-authenticate"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn agent_oauth_expired_refresh_rejection_flows_through_discovery_policy() {
+    use std::sync::atomic::Ordering;
+    for (configured, expected, source) in [
+        (None, "fail", "agent_default"),
+        (Some("wait"), "wait", "node_parameter"),
+        (Some("degrade"), "degrade", "node_parameter"),
+    ] {
+        let fixture = OAuthFixture::start("mock", 0, OAuthRefresh::InvalidGrant).await;
+        fixture.login().await;
+        let harness = ApprovalHarness::setup("mcp-auth-oauth-expired");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider: Option<Arc<dyn llm::LlmProvider>> = (expected == "degrade").then(|| {
+            Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
+        });
+        let runtime = real_oauth_agent_runtime(&fixture.mcp, provider);
+        let mut agent_node = node();
+        if let Some(action) = configured {
+            agent_node
+                .params
+                .insert("on_authorization_required".into(), action.into());
+        }
+        let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
+        let mut initial_run = run(&harness, BTreeMap::new());
+        if expected == "degrade" {
+            initial_run.contract.manifest.llm = Some(
+                serde_json::from_value(json!({
+                    "model": {"provider": "fake", "model": "test"},
+                    "max_tokens": 1000
+                }))
+                .unwrap(),
+            );
+        }
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            LlmAgentStep {
+                runtime: runtime.clone(),
+            }
+            .execute(&mut ctx, &agent_node),
+        )
+        .await
+        .expect("expired OAuth discovery must finish before the watchdog");
+        match expected {
+            "fail" => assert!(
+                matches!(
+                    result,
+                    Err(StepError::McpAuthorizationRequired { ref server, .. })
+                        if server == "mock"
+                ),
+                "{result:?}"
+            ),
+            "wait" => match &result {
+                Ok(StepOutcome::NeedsUser { question, .. }) => {
+                    assert!(question.fields.is_empty());
+                }
+                other => panic!("expected an authorization prerequisite form: {other:?}"),
+            },
+            "degrade" => {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(StepOutcome::Success { output: Some(ref value), .. })
+                            if value == &json!({"ok": true})
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(*captured.lock().unwrap(), vec![Vec::<String>::new()]);
+            }
+            _ => unreachable!(),
+        }
+        let events = authorization_events(&harness);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["server"], "mock");
+        assert_eq!(events[0]["phase"], "discovery");
+        assert_eq!(events[0]["action"], expected);
+        assert_eq!(events[0]["source"], source);
+        assert_eq!(harness.operation_started_count(&operation_id), 0);
+        assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+        if let Err(error) = &result {
+            assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_oauth_reactive_401_invalid_grant_flows_through_discovery_policy() {
+    use std::sync::atomic::Ordering;
+    for (configured, expected, source) in [
+        (None, "fail", "agent_default"),
+        (Some("wait"), "wait", "node_parameter"),
+        (Some("degrade"), "degrade", "node_parameter"),
+    ] {
+        let fixture = OAuthFixture::start("mock", 3600, OAuthRefresh::InvalidGrant).await;
+        fixture.login().await;
+        let harness = ApprovalHarness::setup("mcp-auth-oauth-reactive");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let provider: Option<Arc<dyn llm::LlmProvider>> = (expected == "degrade").then(|| {
+            Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
+        });
+        let runtime = real_oauth_agent_runtime(&fixture.mcp, provider);
+        let mut agent_node = node();
+        if let Some(action) = configured {
+            agent_node
+                .params
+                .insert("on_authorization_required".into(), action.into());
+        }
+        let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
+        let mut initial_run = run(&harness, BTreeMap::new());
+        if expected == "degrade" {
+            initial_run.contract.manifest.llm = Some(
+                serde_json::from_value(json!({
+                    "model": {"provider": "fake", "model": "test"},
+                    "max_tokens": 1000
+                }))
+                .unwrap(),
+            );
+        }
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            LlmAgentStep {
+                runtime: runtime.clone(),
+            }
+            .execute(&mut ctx, &agent_node),
+        )
+        .await
+        .expect("reactive OAuth discovery must finish before the watchdog");
+        match expected {
+            "fail" => assert!(
+                matches!(
+                    result,
+                    Err(StepError::McpAuthorizationRequired { ref server, .. })
+                        if server == "mock"
+                ),
+                "{result:?}"
+            ),
+            "wait" => match &result {
+                Ok(StepOutcome::NeedsUser { question, .. }) => {
+                    assert!(question.fields.is_empty());
+                }
+                other => panic!("expected an authorization prerequisite form: {other:?}"),
+            },
+            "degrade" => {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(StepOutcome::Success { output: Some(ref value), .. })
+                            if value == &json!({"ok": true})
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(*captured.lock().unwrap(), vec![Vec::<String>::new()]);
+            }
+            _ => unreachable!(),
+        }
+        let events = authorization_events(&harness);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["server"], "mock");
+        assert_eq!(events[0]["phase"], "discovery");
+        assert_eq!(events[0]["action"], expected);
+        assert_eq!(events[0]["source"], source);
+        assert_eq!(harness.operation_started_count(&operation_id), 0);
+        assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+        if let Err(error) = &result {
+            let message = error.to_string();
+            assert_eq!(
+                message, "step `agent` requires MCP authorization for `mock`",
+                "{error:?}"
+            );
+            assert_no_agent_oauth_disclosure(&message, &format!("{error:?}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_oauth_transient_refresh_failure_stays_generic_without_dispatch() {
+    use std::sync::atomic::Ordering;
+    let fixture = OAuthFixture::start("mock", 0, OAuthRefresh::Transient).await;
+    fixture.login().await;
+    let harness = ApprovalHarness::setup("mcp-auth-oauth-transient");
+    let runtime = real_oauth_agent_runtime(&fixture.mcp, None);
+    let agent_node = node();
+    let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
+    let initial_run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
+    let error = tokio::time::timeout(
+        Duration::from_secs(15),
+        LlmAgentStep {
+            runtime: runtime.clone(),
+        }
+        .execute(&mut ctx, &agent_node),
+    )
+    .await
+    .expect("transient OAuth discovery must finish before the watchdog")
+    .expect_err("a failing token endpoint must fail discovery");
+    assert!(
+        !matches!(error, StepError::McpAuthorizationRequired { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("MCP server discovery failed"),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("MCP authorization failed"),
+        "{error:?}"
+    );
+    assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
+    assert!(authorization_events(&harness).is_empty());
+    assert_eq!(harness.operation_started_count(&operation_id), 0);
+    assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+}

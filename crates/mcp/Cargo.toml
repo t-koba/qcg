@@ -17,6 +17,9 @@ required-features = ["mcp-test-server"]
 default = ["mcp-oauth"]
 # Test-only runtime probes; never enabled by production dependencies.
 test-probe = []
+# Shared OAuth issuer/MCP fixture for contract tests; never enabled by
+# production dependencies. Reuses the existing workspace axum version.
+test-support = ["dep:axum", "mcp-oauth"]
 mcp-oauth = ["dep:async-trait", "dep:keyring-store", "dep:oauth2", "rmcp/auth"]
 mcp-test-server = [
     "rmcp/server",
@@ -25,6 +28,7 @@ mcp-test-server = [
 ]
 
 [dependencies]
+axum = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true

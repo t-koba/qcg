@@ -2,6 +2,8 @@ mod bounded_http;
 mod bounded_stdio;
 mod http_egress;
 mod mcp;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use mcp::*;
 #[cfg(test)]

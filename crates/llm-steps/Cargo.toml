@@ -34,7 +34,7 @@ url.workspace = true
 [dev-dependencies]
 # Enables engine's test-support builder for approval/resume e2e tests.
 engine = { path = "../engine", features = ["test-support"] }
-# Real in-process MCP transport and test-only session-binding probe for regression tests.
+# Tests use in-process MCP transport, session probes and the shared OAuth fixture.
 axum.workspace = true
-mcp = { path = "../mcp", features = ["test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
