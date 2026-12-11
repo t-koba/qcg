@@ -14,7 +14,10 @@ import { fileURLToPath } from "node:url";
 import { openapiTypes } from "../frontend/generator/scripts/openapi-types.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const spec = JSON.parse(readFileSync(resolve(root, "docs/openapi.json"), "utf8"));
+// QCG_SDK_SPEC overrides the input document for the fail-closed regression
+// (`scripts/check-sdk-fail-closed.mjs`); the default stays docs/openapi.json.
+const specPath = process.env.QCG_SDK_SPEC ? resolve(process.env.QCG_SDK_SPEC) : resolve(root, "docs/openapi.json");
+const spec = JSON.parse(readFileSync(specPath, "utf8"));
 // The output root is overridable so `scripts/check-sdk.sh` can generate into
 // a temporary directory and compare, leaving the checked-in `clients/` tree
 // untouched instead of rewriting the worktree and reverting it.
@@ -235,52 +238,371 @@ function pyResponseKind(entry) {
   return responseKind(entry);
 }
 
-function pySnapshotTypes() {
-  const schema = spec.components.schemas.RunSnapshot;
-  const enums = new Set();
-  const enumValues = (schema) => {
-    if (schema.enum) return schema.enum;
-    if (Object.hasOwn(schema, "const")) return [schema.const];
-    if (schema.oneOf) {
-      const values = schema.oneOf.map(enumValues);
-      if (values.every(Boolean)) return values.flat();
+// Python response typing: dependency-free OpenAPI-derived aliases.
+//
+// The generator emits a compact, deterministic model section covering the
+// transitive closure of component schemas reachable from JSON success
+// responses. JSON-scalar enums, consts, and oneOf/anyOf scalar unions become
+// `Literal` aliases (strings, numbers, booleans and null map to Python
+// `Literal[...]` with `True`/`False`/`None`); objects become
+// Required/optional `TypedDict` pairs; oneOf/anyOf object unions (for example
+// ContainerNetwork) become named variant `TypedDict`s plus a union alias.
+// `dict[str, X]` follows schema-directed `additionalProperties`; `Any` is
+// reserved for genuinely open schemas (schemaless JSON bodies, free-form
+// `meta`/`ui` maps, the opaque `ConfirmSpec.details` field and the
+// JSON-Schema `InputField.schema` field). Mixed objects (properties plus a
+// map `additionalProperties`), non-scalar enum/const values, closed empty
+// objects, unknown types and unmodelled
+// combinators (`allOf`/`not`/`if`) fail generation instead of widening, so a
+// future spec shape without a faithful stdlib form cannot land as a wrong
+// type. Runtime wire behavior is unchanged: annotations are strings under
+// `from __future__ import annotations`.
+function pyCap(word) {
+  const text = String(word);
+  return text.length === 0 ? text : text[0].toUpperCase() + text.slice(1);
+}
+
+function pyRefName(ref) {
+  return String(ref).split("/").at(-1);
+}
+
+function pyLiteralValues(schema, seen = new Set()) {
+  const schemas = spec.components.schemas;
+  if (!schema || typeof schema !== "object" || seen.has(schema)) return null;
+  if (typeof schema.$ref === "string") {
+    const target = schemas[pyRefName(schema.$ref)];
+    if (!target) return null;
+    seen.add(schema);
+    return pyLiteralValues(target, seen);
+  }
+  if (Array.isArray(schema.enum)) return [...schema.enum];
+  if (Object.hasOwn(schema, "const")) return [schema.const];
+  for (const key of ["oneOf", "anyOf"]) {
+    if (Array.isArray(schema[key])) {
+      const parts = schema[key].map((branch) => pyLiteralValues(branch, new Set(seen)));
+      if (parts.length > 0 && parts.every(Boolean)) return parts.flat();
     }
-    return null;
+  }
+  return null;
+}
+
+// Python literal for one JSON scalar (str/number/boolean/null); null for
+// non-scalars (objects/arrays) which have no faithful `Literal` form.
+function pyScalarLiteral(value) {
+  if (value === null) return "None";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "True" : "False";
+  if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
+  return null;
+}
+
+function pyLiteralExpr(values) {
+  const parts = values.map(pyScalarLiteral);
+  if (parts.some((part) => part === null)) return null;
+  return `Literal[${parts.join(", ")}]`;
+}
+
+// Any JSON-scalar enum/const (str/number/boolean/null) has a faithful
+// `Literal` form; objects/arrays do not and must fail generation.
+function pyIsScalarLiteral(schema) {
+  const values = pyLiteralValues(schema);
+  return Array.isArray(values) && values.length > 0 && values.every((value) => pyScalarLiteral(value) !== null);
+}
+
+// Follows $ref through properties, items, additionalProperties and
+// oneOf/anyOf branches starting from a root schema object.
+function pyCollectRefs(root, into) {
+  const schemas = spec.components.schemas;
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (typeof node.$ref === "string" && node.$ref.startsWith("#/components/schemas/")) {
+      const name = pyRefName(node.$ref);
+      if (into.has(name)) return;
+      into.add(name);
+      visit(schemas[name]);
+      return;
+    }
+    for (const key of ["properties", "items", "additionalProperties", "oneOf", "anyOf"]) {
+      const child = node[key];
+      if (!child || typeof child !== "object") continue;
+      if (Array.isArray(child)) child.forEach(visit);
+      else if (key === "properties") Object.values(child).forEach(visit);
+      else visit(child);
+    }
   };
-  const type = (field) => {
-    if (field.$ref) {
-      const name = field.$ref.split('/').at(-1);
-      if (enumValues(spec.components.schemas[name] ?? {})) { enums.add(name); return name; }
-      if (name === "StepSummary") return name;
-      return "dict[str, Any]";
+  visit(root);
+}
+
+// Named models reachable from every JSON success response, including the
+// item type of inline array responses (GET /api/generators).
+function pyReachableModels() {
+  const names = new Set();
+  for (const path of Object.keys(spec.paths)) {
+    for (const method of METHODS) {
+      const operation = spec.paths[path][method];
+      if (!operation) continue;
+      const codes = Object.keys(operation.responses ?? {})
+        .filter((code) => /^2\d\d$/.test(code))
+        .sort((left, right) => Number(left) - Number(right));
+      for (const code of codes) {
+        const schema = operation.responses[code]?.content?.["application/json"]?.schema;
+        if (schema) {
+          pyCollectRefs(schema, names);
+          break;
+        }
+      }
     }
-    if (field.type === "object" && field.additionalProperties?.$ref === "#/components/schemas/StepSummary") {
-      type(field.additionalProperties);
-      return "dict[str, StepSummary]";
+  }
+  return [...names].sort();
+}
+
+// Inline type expression for fields and branches. `owner`/`field` name
+// synthetic `TypedDict`s for inline objects with properties; every
+// synthesized definition is recorded in `synths` for emission. Fail-closed:
+// shapes without a faithful stdlib form (mixed objects,
+// non-scalar/empty literals, closed empty objects, unknown types, unmodelled
+// combinators) throw instead of widening to `Any`/`dict[str, Any]`/primitives.
+function pyTypeOf(schema, owner, field, synths) {
+  const label = `${owner}.${field}`;
+  if (schema === true) return "Any";
+  if (schema === false) throw new Error(`unsupported false schema for ${label}`);
+  if (schema === null || schema === undefined) return "Any";
+  if (typeof schema !== "object") throw new Error(`unsupported schema shape for ${label}`);
+  if (typeof schema.$ref === "string") return pyRefName(schema.$ref);
+  if (
+    schema.allOf !== undefined ||
+    schema.not !== undefined ||
+    schema.if !== undefined ||
+    schema.then !== undefined ||
+    schema.else !== undefined
+  ) {
+    throw new Error(`unsupported schema combinator for ${label}`);
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length === 0) {
+    throw new Error(`unsupported empty enum for ${label}`);
+  }
+  const literal = pyLiteralValues(schema);
+  if (Array.isArray(literal) && literal.length > 0) {
+    const expr = pyLiteralExpr(literal);
+    if (expr === null) throw new Error(`unsupported non-scalar enum/const for ${label}`);
+    return expr;
+  }
+  for (const key of ["oneOf", "anyOf"]) {
+    if (Array.isArray(schema[key])) {
+      if (schema[key].length === 0) throw new Error(`unsupported empty ${key} for ${label}`);
+      const parts = [...new Set(schema[key].map((branch) => pyTypeOf(branch, owner, field, synths)))];
+      return parts.join(" | ");
     }
-    if (field.anyOf) return [...new Set(field.anyOf.map(type))].join(" | ");
-    if (Array.isArray(field.type)) return field.type.map(value => type({type:value})).join(" | ");
-    switch (field.type) {
-      case "string": return "str";
-      case "integer": return "int";
-      case "number": return "float";
-      case "boolean": return "bool";
-      case "null": return "None";
-      case "array": return `list[${type(field.items ?? {})}]`;
-      case "object": return `dict[str, ${type(field.additionalProperties ?? {})}]`;
-      default: return "Any";
+  }
+  if (Array.isArray(schema.type)) {
+    if (schema.type.length === 0) throw new Error(`unsupported empty type array for ${label}`);
+    const parts = [
+      ...new Set(
+        schema.type.map((name) =>
+          pyTypeOf({ ...schema, type: name, oneOf: undefined, anyOf: undefined }, owner, field, synths),
+        ),
+      ),
+    ];
+    return parts.join(" | ");
+  }
+  switch (schema.type) {
+    case "string":
+      return "str";
+    case "integer":
+      return "int";
+    case "number":
+      return "float";
+    case "boolean":
+      return "bool";
+    case "null":
+      return "None";
+    case "array":
+      return `list[${pyTypeOf(schema.items ?? {}, owner, field, synths)}]`;
+    case "object":
+      break;
+    case undefined:
+      break;
+    default:
+      throw new Error(`unsupported type ${JSON.stringify(schema.type)} for ${label}`);
+  }
+  // Schemaless open value (for example `{"description": ...}` or
+  // `{"default": null}` with no type/properties/map): genuinely open.
+  if (schema.type === undefined && !schema.properties && schema.additionalProperties === undefined) return "Any";
+  if (schema.properties && typeof schema.properties === "object") {
+    if (Object.keys(schema.properties).length === 0) {
+      if (schema.additionalProperties === false) {
+        throw new Error(`unsupported closed empty object for ${label}`);
+      }
+      const valueType =
+        schema.additionalProperties === undefined || schema.additionalProperties === true
+          ? "Any"
+          : pyTypeOf(schema.additionalProperties, owner, `${field}Value`, synths);
+      return `dict[str, ${valueType}]`;
     }
+    if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
+      throw new Error(`unsupported mixed object with properties and additionalProperties for ${label}`);
+    }
+    const name = `${owner}${pyCap(field)}`;
+    if (!synths.has(name)) synths.set(name, schema);
+    return name;
+  }
+  const ap = schema.additionalProperties;
+  if (ap === undefined || ap === true) return "dict[str, Any]";
+  if (ap === false) throw new Error(`unsupported closed empty object for ${label}`);
+  return `dict[str, ${pyTypeOf(ap, owner, field, synths)}]`;
+}
+
+function pyModelTypes() {
+  const schemas = spec.components.schemas;
+  const literals = new Map();
+  const unions = new Map();
+  const objects = new Map();
+  const synths = new Map();
+  for (const name of pyReachableModels()) {
+    const schema = schemas[name];
+    if (!schema || typeof schema !== "object") throw new Error(`unresolved response schema: ${name}`);
+    if (pyIsScalarLiteral(schema)) {
+      literals.set(name, pyLiteralValues(schema));
+    } else if (Array.isArray(schema.oneOf) || Array.isArray(schema.anyOf)) {
+      unions.set(name, schema);
+    } else if (schema.properties || schema.type === "object") {
+      const propertyCount = Object.keys(schema.properties ?? {}).length;
+      if (propertyCount === 0) {
+        if (schema.additionalProperties === false) {
+          throw new Error(`unsupported closed empty object: ${name}`);
+        }
+        const valueType =
+          schema.additionalProperties === undefined || schema.additionalProperties === true
+            ? "Any"
+            : pyTypeOf(schema.additionalProperties, name, "value", synths);
+        unions.set(name, `dict[str, ${valueType}]`);
+      } else {
+        if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
+          throw new Error(`unsupported mixed object with properties and additionalProperties: ${name}`);
+        }
+        objects.set(name, schema);
+      }
+    } else if (schema.type === "array") {
+      unions.set(name, schema);
+    } else {
+      throw new Error(`unsupported response schema shape: ${name}`);
+    }
+  }
+  for (const [name, schema] of [...unions]) {
+    if (schema.type === "array") {
+      unions.set(name, `list[${pyTypeOf(schema.items ?? {}, name, "item", synths)}]`);
+    }
+  }
+  // Object-union branches with properties become named variant TypedDicts;
+  // discriminant `mode` consts give readable names (ContainerNetworkNone).
+  // Mixed variant objects (properties plus a map additionalProperties) fail
+  // instead of dropping the map half.
+  for (const [name, schema] of [...unions]) {
+    if (typeof schema === "string") continue;
+    const key = Array.isArray(schema.oneOf) ? "oneOf" : "anyOf";
+    const parts = schema[key].map((branch, index) => {
+      if (branch && typeof branch === "object" && !branch.$ref && branch.properties) {
+        if (branch.additionalProperties !== undefined && branch.additionalProperties !== false) {
+          throw new Error(`unsupported mixed object with properties and additionalProperties: ${name}Variant${index}`);
+        }
+        let suffix = `Variant${index}`;
+        const mode = branch.properties?.mode;
+        if (mode && typeof mode.const === "string") {
+          const clean = mode.const
+            .split(/[^A-Za-z0-9]+/)
+            .filter(Boolean)
+            .map(pyCap)
+            .join("");
+          if (clean) suffix = clean;
+        }
+        const variant = `${name}${suffix}`;
+        if (!synths.has(variant)) synths.set(variant, branch);
+        return variant;
+      }
+      return pyTypeOf(branch, name, `variant${index}`, synths);
+    });
+    unions.set(name, [...new Set(parts)].join(" | "));
+  }
+  const computed = new Map();
+  const computeFields = (typeName, modelSchema) => {
+    if (
+      modelSchema.properties &&
+      modelSchema.additionalProperties !== undefined &&
+      modelSchema.additionalProperties !== false
+    ) {
+      throw new Error(`unsupported mixed object with properties and additionalProperties: ${typeName}`);
+    }
+    const required = new Set(modelSchema.required ?? []);
+    const req = [];
+    const opt = [];
+    for (const [fieldName, fieldSchema] of Object.entries(modelSchema.properties ?? {})) {
+      const fieldType = pyTypeOf(fieldSchema, typeName, fieldName, synths);
+      (required.has(fieldName) ? req : opt).push([fieldName, fieldType]);
+    }
+    computed.set(typeName, { req, opt });
   };
-  const summarySchema = spec.components.schemas.StepSummary;
-  const summaryFields = Object.entries(summarySchema.properties).map(([name, field]) => [name, type(field)]);
-  const fields = Object.entries(schema.properties).map(([name, field]) => [name, type(field)]);
-  const required = new Set(schema.required);
-  const aliases = [...enums].sort().map(name => `${name} = Literal[${enumValues(spec.components.schemas[name]).map(value => JSON.stringify(value)).join(", ")}]`).join("\n");
-  const members = (needed) => fields.filter(([name]) => required.has(name) === needed).map(([name, value]) => `    ${name}: ${value}`).join("\n");
-  const summaryRequired = new Set(summarySchema.required);
-  const summaryRequiredMembers = summaryFields.filter(([name]) => summaryRequired.has(name)).map(([name, value]) => `    ${name}: ${value}`).join("\n");
-  const summaryOptionalMembers = summaryFields.filter(([name]) => !summaryRequired.has(name)).map(([name, value]) => `    ${name}: ${value}`).join("\n");
-  return `${aliases}\n\n\nclass _StepSummaryRequired(TypedDict):\n${summaryRequiredMembers}\n\n\nclass StepSummary(_StepSummaryRequired, total=False):\n${summaryOptionalMembers}\n\n\nclass _RunSnapshotRequired(TypedDict):\n${members(true)}\n\n\nclass RunSnapshot(_RunSnapshotRequired, total=False):\n${members(false)}`;
+  for (const [name, schema] of objects) computeFields(name, schema);
+  // Drain synthesized inline objects (and any objects nested inside them).
+  const drained = new Set();
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [synthName, synthSchema] of [...synths]) {
+      if (!computed.has(synthName) && !drained.has(synthName)) {
+        drained.add(synthName);
+        computeFields(synthName, synthSchema);
+        grew = true;
+      }
+    }
+  }
+  const lines = [];
+  for (const name of [...literals.keys()].sort()) {
+    const expr = pyLiteralExpr(literals.get(name));
+    if (expr === null) throw new Error(`unsupported non-scalar enum/const: ${name}`);
+    lines.push(`${name} = ${expr}`);
+  }
+  for (const typeName of [...new Set([...objects.keys(), ...synths.keys()])].sort()) {
+    const entry = computed.get(typeName);
+    const req = entry.req;
+    const opt = entry.opt;
+    const reqBody = req.map(([key, value]) => `    ${key}: ${value}`).join("\n");
+    const optBody = opt.map(([key, value]) => `    ${key}: ${value}`).join("\n");
+    if (req.length > 0 && opt.length > 0) {
+      lines.push(`class _${typeName}Required(TypedDict):\n${reqBody}`, `class ${typeName}(_${typeName}Required, total=False):\n${optBody}`);
+    } else if (req.length > 0) {
+      lines.push(`class ${typeName}(TypedDict):\n${reqBody}`);
+    } else if (opt.length > 0) {
+      lines.push(`class ${typeName}(TypedDict, total=False):\n${optBody}`);
+    } else {
+      lines.push(`class ${typeName}(TypedDict, total=False):\n    pass`);
+    }
+  }
+  for (const name of [...unions.keys()].sort()) {
+    lines.push(`${name} = ${unions.get(name)}`);
+  }
+  return lines.join("\n\n\n");
+}
+
+// Inline JSON return type for an operation: a named model, a list of one,
+// or Any for genuinely open (schemaless) bodies such as /healthz.
+function pyJsonReturnType(entry) {
+  const responses = entry.operation.responses ?? {};
+  const codes = Object.keys(responses)
+    .filter((code) => /^2\d\d$/.test(code))
+    .sort((left, right) => Number(left) - Number(right));
+  for (const code of codes) {
+    const content = responses[code]?.content?.["application/json"];
+    if (content) {
+      const schema = content.schema;
+      if (!schema || Object.keys(schema).length === 0) return "Any";
+      if (typeof schema.$ref === "string") return pyRefName(schema.$ref);
+      if (schema.type === "array" && schema.items && typeof schema.items.$ref === "string") {
+        return `list[${pyRefName(schema.items.$ref)}]`;
+      }
+      throw new Error(`unsupported JSON response schema for ${entry.method.toUpperCase()} ${entry.path}`);
+    }
+  }
+  return "Any";
 }
 
 function pyOperation(entry) {
@@ -316,9 +638,17 @@ function pyOperation(entry) {
   if (headers.length > 0) call.push("headers=headers");
   if (headers.includes("Idempotency-Key")) call.push("idempotency_key=idempotency_key");
   const signature = ["self", ...args].join(", ");
-  const snapshotResponse = Object.entries(entry.operation.responses ?? {}).some(([code, response]) => /^2\d\d$/.test(code) && response.content?.["application/json"]?.schema?.$ref === "#/components/schemas/RunSnapshot");
-  return `    def ${snakeCase(entry.name)}(${signature})${snapshotResponse ? " -> RunSnapshot | None" : ""}:
-        return ${reader}("${entry.method.toUpperCase()}", ${path}${call.length ? ", " + call.join(", ") : ""})`;
+  const annotation =
+    kind === "json"
+      ? ` -> ${pyJsonReturnType(entry)} | None`
+      : kind === "ndjson"
+        ? " -> list[Any] | None"
+        : kind === "text"
+          ? " -> str | None"
+          : kind === "bytes"
+            ? " -> bytes | None"
+            : " -> None";
+  return `    def ${snakeCase(entry.name)}(${signature})${annotation}:\n        return ${reader}("${entry.method.toUpperCase()}", ${path}${call.length ? ", " + call.join(", ") : ""})`;
 }
 
 const pinned = operations();
@@ -684,7 +1014,7 @@ from typing import Any, Iterator, Literal, TypedDict
 from urllib.parse import quote, urlencode
 
 
-${pySnapshotTypes()}
+${pyModelTypes()}
 
 
 class QcgError(Exception):
@@ -1074,8 +1404,11 @@ Generated by \`scripts/generate-sdk.mjs\` from \`docs/openapi.json\`.
 - \`python/qcg_client.py\` — dependency-free Python client (stdlib only).
 
 Regenerate with \`node scripts/generate-sdk.mjs\`; \`scripts/check-sdk.sh\`
-fails CI when the checked-in clients are stale or fail strict TypeScript
-typechecking (using the existing frontend TypeScript compiler), and
+fails CI when the checked-in clients are stale, fail strict TypeScript
+typechecking (using the existing frontend TypeScript compiler), fail the
+stdlib Python typing gate (\`python3 scripts/check-sdk-typing.py\`), or fail
+the fail-closed generation regression (\`node
+scripts/check-sdk-fail-closed.mjs\`), and
 \`scripts/check-sdk-behavior.sh\` proves runtime behavior (SSE delivery and
 framing, redirect bounds, typed readers, HTTP problem errors). Both clients
 send the bearer token only as an Authorization header and never place it
@@ -1126,6 +1459,31 @@ Run snapshots expose \`queue_position_quality\`: \`exact\`, \`estimated\`, or
 \`unavailable\`. Python returns the same fields in dictionaries. Transport
 markers \`lagged\`, \`stream_error\`, and \`shutdown\` do not advance a
 reconnection cursor; use the last actual run-event sequence.
+
+Python response typing: every operation helper carries a return annotation
+derived from \`docs/openapi.json\` (stdlib \`TypedDict\`/\`Literal\` only, no new
+dependencies). JSON operations return \`Model | None\` (\`None\` on 204/304 or
+empty bodies); the generator list returns \`list[GeneratorSummary] | None\`;
+schemaless JSON bodies (\`health\`, \`openapi\`) return \`Any | None\`. Text
+operations return \`str | None\`, byte operations \`bytes | None\`, empty (204)
+operations \`None\`, and the NDJSON journal \`list[Any] | None\`. Object
+schemas become \`TypedDict\`s split into required (\`_NameRequired\`) and
+optional halves; JSON-scalar enums, consts, and oneOf/anyOf scalar unions
+become \`Literal\` aliases (strings, numbers, booleans and null map to
+\`Literal[...]\` with \`True\`/\`False\`/\`None\`); oneOf/anyOf object unions
+become named variant \`TypedDict\`s plus a union alias. \`dict[str, X]\`
+follows schema-directed \`additionalProperties\` (\`labels\` is
+\`dict[str, str]\`, \`step_summaries\` is \`dict[str, StepSummary]\`);
+free-form maps and opaque fields (\`AssetSpec.meta\`, \`InputField.ui\`,
+\`ConfirmSpec.details\`) stay \`dict[str, Any]\`/\`Any\`. \`RunSnapshot\` and
+\`StepSummary\` keep their existing names and required/optional split. Mixed
+objects (properties plus a map \`additionalProperties\`), non-scalar
+enum/const values, and other shapes without a faithful
+stdlib form fail generation instead of widening. \`scripts/check-sdk.sh\`
+runs \`python3 scripts/check-sdk-typing.py\`, which re-derives the expected
+annotations from \`docs/openapi.json\` and checks them against the generated
+client, plus \`node scripts/check-sdk-fail-closed.mjs\`, which proves
+fail-closed generation for those shapes.
 `,
 );
 console.log(`generated ${pinned.length} SDK operations`);

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Fails when SDKs are stale relative to docs/openapi.json or fail strict TS checks.
+# Fails when SDKs are stale relative to docs/openapi.json, fail strict TS checks,
+# fail the stdlib Python typing gate, or fail the fail-closed generation regression.
 #
 # Generation runs into a temporary directory and the result is diffed against
 # clients/, so the check never rewrites the worktree and never depends on a
 # clean git index. CI re-runs it and requires a zero diff, so a spec change
-# without a regenerated SDK cannot land.
+# without a regenerated SDK cannot land. The stdlib typing gate
+# (`scripts/check-sdk-typing.py`) and the fail-closed generation regression
+# (`scripts/check-sdk-fail-closed.mjs`) run here so the typing regression is
+# CI-protected by the same gate.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,4 +35,12 @@ node "$repo_root/frontend/generator/node_modules/typescript/bin/tsc" \
   --noEmit --strict --target ES2022 --module ESNext --moduleResolution bundler \
   --lib ES2022,DOM "$repo_root"/clients/ts/*.ts
 
-echo "SDK freshness and strict TypeScript check passed"
+# Stdlib Python typing gate: re-derives the expected annotations from
+# docs/openapi.json and checks them against the generated client.
+python3 "$repo_root/scripts/check-sdk-typing.py"
+
+# Fail-closed generation regression: mixed objects, deep nesting and
+# non-scalar literals must fail generation; scalar literals stay faithful.
+node "$repo_root/scripts/check-sdk-fail-closed.mjs"
+
+echo "SDK freshness, strict TypeScript, Python typing, and fail-closed checks passed"

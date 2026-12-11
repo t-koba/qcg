@@ -12,17 +12,393 @@ from typing import Any, Iterator, Literal, TypedDict
 from urllib.parse import quote, urlencode
 
 
+ArtifactPreview = Literal["auto", "text", "json", "markdown", "image", "html", "pdf", "audio", "video", "none"]
+
+
+CommandIsolation = Literal["container", "trusted_host"]
+
+
+ContainerRuntime = Literal["docker", "podman", "docker_runsc", "incus", "lxd"]
+
+
+DependencyStatus = Literal["skipped", "failed"]
+
+
+FailureCode = Literal["when_false", "dependency_unsatisfied", "no_dependency_succeeded", "check_failed", "execution_failed", "elapsed_exceeded", "repair_exhausted", "scheduler_failed", "canceled", "interrupted", "budget_exceeded", "provider_context_exhausted", "mcp_authorization_required", "timed_out", "refused"]
+
+
 QueuePositionQuality = Literal["exact", "estimated", "unavailable"]
+
+
+RunDiagnosticCause = Literal["engine_contract", "engine_step", "engine_gateway", "engine_io", "engine_journal", "engine_expression", "engine_failed", "engine_settled", "engine_rewound", "engine_canceled", "admission_stale_incomplete_wiped", "admission_meta_cleanup_not_empty", "admission_meta_cleanup_denied", "admission_meta_cleanup_failed", "admission_run_cleanup_not_empty", "admission_run_cleanup_denied", "admission_run_cleanup_failed"]
+
+
 RunStatus = Literal["queued", "running", "waiting", "confirming", "succeeded", "failed", "canceled", "interrupted", "cancel_requested"]
+
+
+SideEffectScope = Literal["invocation", "content"]
+
+
+SideEffects = Literal["none", "confirm", "dry_run_first", "allowed"]
+
+
 StepSummaryStatus = Literal["success", "failed", "skipped"]
 
 
-class _StepSummaryRequired(TypedDict):
-    status: StepSummaryStatus
+class AssetSpec(TypedDict, total=False):
+    dirs: list[str]
+    files: list[str]
+    meta: dict[str, Any]
 
 
-class StepSummary(_StepSummaryRequired, total=False):
-    reason: dict[str, Any] | None
+class _BudgetExhaustionRequired(TypedDict):
+    allowed: int
+    resource: str
+    used: int
+
+
+class BudgetExhaustion(_BudgetExhaustionRequired, total=False):
+    used_subsec_nanoseconds: int | None
+
+
+class _CommandPermissionRequired(TypedDict):
+    bin: str
+
+
+class CommandPermission(_CommandPermissionRequired, total=False):
+    args: list[str]
+    image: str | None
+    isolation: CommandIsolation | None
+    purpose: str
+
+
+class _ConfirmSpecRequired(TypedDict):
+    dry_run: bool
+    id: str
+    kind: str
+    operation_digest: str
+    scope: SideEffectScope
+    target: str
+    title: str
+
+
+class ConfirmSpec(_ConfirmSpecRequired, total=False):
+    details: Any
+
+
+class ContainerNetworkDestination(TypedDict):
+    host: str
+    mode: Literal["destination"]
+
+
+class ContainerNetworkNone(TypedDict):
+    mode: Literal["none"]
+
+
+class ContainerPermission(TypedDict, total=False):
+    enabled: bool
+    images: list[str]
+    network: ContainerNetwork
+    on_missing: str | None
+    resources: ContainerResources
+    runtime: ContainerRuntime | None
+
+
+class ContainerResources(TypedDict, total=False):
+    cpu_limit: str | None
+    memory_limit: str | None
+    pids_limit: int
+    tmpfs_size: str
+
+
+class DependencyFailure(TypedDict):
+    message: str
+    path: str
+    status: DependencyStatus
+
+
+class _FailureDetailRequired(TypedDict):
+    code: FailureCode
+    message: str
+
+
+class FailureDetail(_FailureDetailRequired, total=False):
+    dependencies: list[DependencyFailure]
+    exhaustion: BudgetExhaustion | None
+
+
+class _FormSpecRequired(TypedDict):
+    fields: list[InputField]
+    id: str
+    title: str
+
+
+class FormSpec(_FormSpecRequired, total=False):
+    mcp_urls: list[McpUrlRequest] | None
+    title_i18n: dict[str, str]
+
+
+class GeneratorDetail(TypedDict):
+    assets: AssetSpec
+    generator: GeneratorMeta
+    inputs: InputSpec
+    package_sha256: str
+    permissions: Permissions
+
+
+class _GeneratorMetaRequired(TypedDict):
+    id: str
+    version: str
+
+
+class GeneratorMeta(_GeneratorMetaRequired, total=False):
+    authors: list[str]
+    description: str
+    name: str
+
+
+class GeneratorSummary(TypedDict):
+    description: str
+    id: str
+    name: str
+    version: str
+
+
+class _InputFieldRequired(TypedDict):
+    id: str
+    type: str
+
+
+class InputField(_InputFieldRequired, total=False):
+    default: Any
+    description: str | None
+    description_i18n: dict[str, str]
+    item_type: str | None
+    label: str | None
+    label_i18n: dict[str, str]
+    min_items: int | None
+    option_labels_i18n: dict[str, dict[str, str]]
+    options: list[str]
+    options_from: str | None
+    pattern: str | None
+    placeholder: str | None
+    placeholder_i18n: dict[str, str]
+    required: bool
+    schema: Any
+    ui: dict[str, Any]
+
+
+class InputSpec(TypedDict, total=False):
+    stages: list[InputStage]
+
+
+class _InputStageRequired(TypedDict):
+    id: str
+
+
+class InputStage(_InputStageRequired, total=False):
+    fields: list[InputField]
+    when: str | None
+
+
+class LlmCatalogCapabilities(TypedDict):
+    audio_input: bool
+    file_input: bool
+    image_input: bool
+    json_schema: bool
+    parallel_tool_calls: bool
+    seed: bool
+    stop_sequences: bool
+    streaming: bool
+    structured_output_with_tools: bool
+    temperature: bool
+    tool_choice: bool
+    tool_use: bool
+    top_p: bool
+    verbosity: bool
+
+
+class _LlmCatalogCostTierRequired(TypedDict):
+    threshold_tokens: int
+
+
+class LlmCatalogCostTier(_LlmCatalogCostTierRequired, total=False):
+    cache_creation_input_cost_per_million_usd: float | None
+    cache_read_input_cost_per_million_usd: float | None
+    input_cost_per_million_usd: float | None
+    output_cost_per_million_usd: float | None
+
+
+class _LlmCatalogModelRequired(TypedDict):
+    capabilities: LlmCatalogCapabilities
+    enabled: bool
+    id: str
+    source: str
+
+
+class LlmCatalogModel(_LlmCatalogModelRequired, total=False):
+    cache_creation_input_cost_per_million_usd: float | None
+    cache_read_input_cost_per_million_usd: float | None
+    context_tokens: int | None
+    cost_tiers: list[LlmCatalogCostTier]
+    input_cost_per_million_usd: float | None
+    label: str | None
+    max_output_tokens: int | None
+    output_cost_per_million_usd: float | None
+    reasoning_effort: list[str]
+    warning: str | None
+
+
+class _LlmCatalogProviderRequired(TypedDict):
+    available: bool
+    discovery: bool
+    id: str
+    models: list[LlmCatalogModel]
+
+
+class LlmCatalogProvider(_LlmCatalogProviderRequired, total=False):
+    error: str | None
+    label: str | None
+
+
+class _LlmCatalogResponseRequired(TypedDict):
+    providers: list[LlmCatalogProvider]
+
+
+class LlmCatalogResponse(_LlmCatalogResponseRequired, total=False):
+    fetched_at: str | None
+    sources: list[LlmCatalogSource]
+    stale: bool
+
+
+class _LlmCatalogSourceRequired(TypedDict):
+    kind: str
+    location: str
+
+
+class LlmCatalogSource(_LlmCatalogSourceRequired, total=False):
+    error: str | None
+    fetched_at: str | None
+
+
+class McpAuthorizationStart(TypedDict):
+    authorization_url: str
+
+
+class McpServerList(TypedDict):
+    items: list[McpServerSummary]
+
+
+class McpServerSummary(TypedDict):
+    auth: str
+    authorized: bool
+    id: str
+    transport: str
+
+
+class McpUrlRequest(TypedDict):
+    host: str
+    id: str
+    message: str
+    requester: str
+    url: str
+
+
+class _OutputArtifactRequired(TypedDict):
+    bytes: int
+    label: str
+    path: str
+    required: bool
+    sha256: str
+
+
+class OutputArtifact(_OutputArtifactRequired, total=False):
+    description: str
+    mime: str | None
+    preview: ArtifactPreview
+
+
+class OutputManifest(TypedDict):
+    artifacts: list[OutputArtifact]
+
+
+class _PermissionsRequired(TypedDict):
+    commands: list[CommandPermission]
+    containers: ContainerPermission
+    fs_read: list[str]
+    fs_write: list[str]
+    network: list[str]
+    side_effects: SideEffects
+
+
+class Permissions(_PermissionsRequired, total=False):
+    network_deny_private_ips: bool
+    side_effects_scope: SideEffectScope
+
+
+class _RunCostMetricsRequired(TypedDict):
+    priced: bool
+    run_id: str
+    state: RunStatus
+
+
+class RunCostMetrics(_RunCostMetricsRequired, total=False):
+    cost_usd: float | None
+    metrics: RunMetrics | None
+
+
+class _RunDiagnosticsRequired(TypedDict):
+    run_id: str
+
+
+class RunDiagnostics(_RunDiagnosticsRequired, total=False):
+    causes: list[RunDiagnosticCause]
+
+
+class RunInvalidation(TypedDict):
+    actor_label: str
+    invalidated_at: str
+    reason: str
+    run_id: str
+
+
+class _RunListItemRequired(TypedDict):
+    generator_id: str
+    run_id: str
+    started_at: str
+    state: RunStatus
+
+
+class RunListItem(_RunListItemRequired, total=False):
+    invalidation: RunInvalidation | None
+    seq: int
+
+
+class _RunListResponseRequired(TypedDict):
+    items: list[RunListItem]
+
+
+class RunListResponse(_RunListResponseRequired, total=False):
+    next_cursor: str | None
+
+
+class RunMetrics(TypedDict, total=False):
+    budget_charged: int
+    cost_microusd: int
+    duration_ms: int
+    llm_calls: int
+    regenerate_attempts: int
+    repair_attempts: int
+    steps_executed: int
+    steps_failed: int
+    steps_skipped: int
+    steps_succeeded: int
+    steps_total: int
+    tokens_cache_creation_input: int
+    tokens_cached_input: int
+    tokens_input: int
+    tokens_output: int
+    tokens_total: int
 
 
 class _RunSnapshotRequired(TypedDict):
@@ -33,20 +409,31 @@ class _RunSnapshotRequired(TypedDict):
 
 
 class RunSnapshot(_RunSnapshotRequired, total=False):
-    artifacts: dict[str, Any] | None
-    confirm: dict[str, Any] | None
+    artifacts: OutputManifest | None
+    confirm: ConfirmSpec | None
     contract_sha256: str | None
-    invalidation: dict[str, Any] | None
+    invalidation: RunInvalidation | None
     labels: dict[str, str]
-    metrics: dict[str, Any] | None
+    metrics: RunMetrics | None
     parent_run_id: str | None
     priority: int
-    question: dict[str, Any] | None
+    question: FormSpec | None
     queue_position: int | None
     queue_position_quality: QueuePositionQuality
     queued_at: str | None
     seq: int
     unresolved_effect: bool
+
+
+class _StepSummaryRequired(TypedDict):
+    status: StepSummaryStatus
+
+
+class StepSummary(_StepSummaryRequired, total=False):
+    reason: FailureDetail | None
+
+
+ContainerNetwork = ContainerNetworkNone | ContainerNetworkDestination
 
 
 class QcgError(Exception):
@@ -418,37 +805,37 @@ class QcgClient:
                 except Exception:
                     pass
 
-    def list_generators(self):
+    def list_generators(self) -> list[GeneratorSummary] | None:
         return self._request_json("GET", "/api/generators")
 
-    def get_generator(self, id, headers=None):
+    def get_generator(self, id, headers=None) -> GeneratorDetail | None:
         return self._request_json("GET", f"/api/generators/{_encode_segment(id)}", headers=headers)
 
-    def read_generator_asset(self, id, path):
+    def read_generator_asset(self, id, path) -> bytes | None:
         return self._request_bytes("GET", f"/api/generators/{_encode_segment(id)}/assets/{_encode_path(path)}")
 
-    def llm_catalog(self, query=None):
+    def llm_catalog(self, query=None) -> LlmCatalogResponse | None:
         return self._request_json("GET", "/api/llm/catalog", query=query)
 
-    def complete_mcp_authorization(self, query=None):
+    def complete_mcp_authorization(self, query=None) -> str | None:
         return self._request_text("GET", "/api/mcp/oauth/callback", query=query)
 
-    def list_mcp_servers(self):
+    def list_mcp_servers(self) -> McpServerList | None:
         return self._request_json("GET", "/api/mcp/servers")
 
-    def start_mcp_authorization(self, id):
+    def start_mcp_authorization(self, id) -> McpAuthorizationStart | None:
         return self._request_json("POST", f"/api/mcp/servers/{_encode_segment(id)}/authorization")
 
-    def clear_mcp_authorization(self, id):
+    def clear_mcp_authorization(self, id) -> None:
         return self._request_empty("DELETE", f"/api/mcp/servers/{_encode_segment(id)}/authorization")
 
-    def cancel_pending_mcp_authorization(self, id):
+    def cancel_pending_mcp_authorization(self, id) -> None:
         return self._request_empty("DELETE", f"/api/mcp/servers/{_encode_segment(id)}/authorization/pending")
 
-    def openapi(self):
+    def openapi(self) -> Any | None:
         return self._request_json("GET", "/api/openapi.json")
 
-    def list_runs(self, query=None):
+    def list_runs(self, query=None) -> RunListResponse | None:
         return self._request_json("GET", "/api/runs", query=query)
 
     def start_run(self, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
@@ -457,19 +844,19 @@ class QcgClient:
     def get_run(self, id, headers=None) -> RunSnapshot | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}", headers=headers)
 
-    def delete_run(self, id):
+    def delete_run(self, id) -> None:
         return self._request_empty("DELETE", f"/api/runs/{_encode_segment(id)}")
 
-    def list_artifacts(self, id, headers=None):
+    def list_artifacts(self, id, headers=None) -> OutputManifest | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/artifacts", headers=headers)
 
-    def download_artifacts_zip(self, id):
+    def download_artifacts_zip(self, id) -> bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/artifacts.zip")
 
-    def read_artifact(self, id, path, headers=None):
+    def read_artifact(self, id, path, headers=None) -> bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/artifacts/{_encode_path(path)}", headers=headers)
 
-    def download_run_bundle(self, id):
+    def download_run_bundle(self, id) -> bytes | None:
         return self._request_bytes("GET", f"/api/runs/{_encode_segment(id)}/bundle")
 
     def confirm_run(self, id, cid, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
@@ -478,22 +865,22 @@ class QcgClient:
     def continue_run(self, id, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}/continue", headers=headers, idempotency_key=idempotency_key)
 
-    def read_run_diagnostics(self, id):
+    def read_run_diagnostics(self, id) -> RunDiagnostics | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/diagnostics")
 
-    def run_events(self, id, headers=None):
+    def run_events(self, id, headers=None) -> str | None:
         return self._request_text("GET", f"/api/runs/{_encode_segment(id)}/events", headers=headers)
 
     def fork_run(self, id, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}/fork", body=body, headers=headers, idempotency_key=idempotency_key)
 
-    def invalidate_run(self, id, body=None):
+    def invalidate_run(self, id, body=None) -> RunInvalidation | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}/invalidation", body=body)
 
-    def read_run_journal(self, id):
+    def read_run_journal(self, id) -> list[Any] | None:
         return self._request_ndjson("GET", f"/api/runs/{_encode_segment(id)}/journal")
 
-    def read_run_metrics(self, id):
+    def read_run_metrics(self, id) -> RunCostMetrics | None:
         return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/metrics")
 
     def answer_question(self, id, qid, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
@@ -502,8 +889,8 @@ class QcgClient:
     def cancel_run(self, id, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}:cancel", headers=headers, idempotency_key=idempotency_key)
 
-    def health(self):
+    def health(self) -> Any | None:
         return self._request_json("GET", "/healthz")
 
-    def metrics(self):
+    def metrics(self) -> str | None:
         return self._request_text("GET", "/metrics")
