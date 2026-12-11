@@ -1565,27 +1565,40 @@ mod tests {
             "no credential suffix may reach the log: {assignment_logs}"
         );
 
-        // A URL-shaped value inside a Unix path must be checked before URL
-        // preprocessing can interpret the assignment as userinfo.
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_warning_sanitizes_url_shaped_assignment_path() {
+        // This reproduces an actual URL-shaped Unix path. The colon in
+        // "http://" is not a legal Windows filename character; the raw-path
+        // sanitizer regression is covered independently of filesystem paths.
+        let safe_tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret_tag = uuid::Uuid::now_v7().simple().to_string();
         let url_secret = format!("SENTINEL_VALUE_{secret_tag}");
-        let url_assignment_rel = Utf8PathBuf::from(format!(
+        let root =
+            std::env::temp_dir().join(format!("replay-url-sanitize-{}", uuid::Uuid::now_v7()));
+        let workspace =
+            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
+        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
+        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
+        std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
+            .expect("quarantine block");
+
+        let rel = Utf8PathBuf::from(format!(
             "out-{safe_tag}/http://token=abc@host/{url_secret}/file.txt"
         ));
-        let url_assignment_candidate = workspace.join(&url_assignment_rel);
-        std::fs::create_dir_all(
-            url_assignment_candidate
-                .parent()
-                .expect("URL assignment candidate parent")
-                .as_std_path(),
-        )
-        .expect("URL assignment candidate parent dir");
-        std::fs::write(url_assignment_candidate.as_std_path(), b"mismatched")
-            .expect("URL assignment candidate bytes");
-        let url_assignment_logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &url_assignment_rel, &url_assignment_candidate);
+        let candidate = workspace.join(&rel);
+        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
+            .expect("candidate parent dir");
+        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        let logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel, &candidate);
         });
         assert!(
-            url_assignment_candidate.as_std_path().exists(),
+            candidate.as_std_path().exists(),
             "sanitized warning must leave the mismatched file in place"
         );
         for needle in [
@@ -1598,18 +1611,15 @@ mod tests {
             &safe_tag,
             "[REDACTED]",
         ] {
-            assert!(
-                url_assignment_logs.contains(needle),
-                "log must carry {needle}: {url_assignment_logs}"
-            );
+            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
         }
         assert!(
-            !url_assignment_logs.contains(&url_secret),
-            "URL-shaped path suffix must not reach the log: {url_assignment_logs}"
+            !logs.contains(&url_secret),
+            "URL-shaped path suffix must not reach the log: {logs}"
         );
         assert!(
-            !url_assignment_logs.contains("SENTINEL_VALUE"),
-            "URL preprocessing must not expose a secret suffix: {url_assignment_logs}"
+            !logs.contains("SENTINEL_VALUE"),
+            "URL preprocessing must not expose a secret suffix: {logs}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
