@@ -543,3 +543,286 @@ async fn resume_task(
         )
         .await
 }
+
+/// Fake OAuth issuer plus an MCP server that always answers 401 with a
+/// provider challenge. The token endpoint verdict is scripted per test so the
+/// session-open path runs end to end without provider I/O.
+struct OAuthSessionOpenFixture {
+    _server: tokio::task::JoinHandle<()>,
+    runtime: McpRuntime,
+    access: McpAccess,
+    store: ProfileCredentialStore,
+    issuer: String,
+    token_posts: Arc<std::sync::atomic::AtomicU64>,
+    mcp_posts: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn oauth_session_open_fixture(
+    token_status: StatusCode,
+    token_body: Value,
+    expired_credentials: bool,
+) -> OAuthSessionOpenFixture {
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let token_posts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mcp_posts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let resource = format!("{base}/mcp");
+    let issuer = format!("{base}/issuer");
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post({
+                let mcp_posts = mcp_posts.clone();
+                let base = base.clone();
+                move |_headers: HeaderMap, Json(request): Json<Value>| {
+                    let mcp_posts = mcp_posts.clone();
+                    let base = base.clone();
+                    async move {
+                        mcp_posts.fetch_add(1, Ordering::SeqCst);
+                        if request["method"] == "notifications/initialized" {
+                            return StatusCode::ACCEPTED.into_response();
+                        }
+                        // A revoked, expired or missing token all end here:
+                        // the 401 challenge drives rmcp's reactive path.
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [(
+                                "www-authenticate",
+                                format!(
+                                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", error=\"invalid_token\", error_description=\"private-provider-challenge https://auth.example.test/private?secret=challenge-canary\""
+                                ),
+                            )],
+                            "private-challenge-body-canary",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get({
+                let resource = resource.clone();
+                let issuer = issuer.clone();
+                move || async move {
+                    Json(json!({
+                        "resource": resource,
+                        "authorization_servers": [issuer]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/issuer",
+            get({
+                let issuer = issuer.clone();
+                move || async move {
+                    Json(json!({
+                        "issuer": issuer,
+                        "authorization_endpoint": format!("{issuer}/authorize"),
+                        "token_endpoint": format!("{issuer}/token")
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/issuer/token",
+            post({
+                let token_posts = token_posts.clone();
+                move || {
+                    let token_posts = token_posts.clone();
+                    async move {
+                        token_posts.fetch_add(1, Ordering::SeqCst);
+                        (token_status, Json(token_body)).into_response()
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let spec: McpServerSpec = toml::from_str(&format!(
+        r#"
+            id = "oauth-session-open"
+            url = "{resource}"
+            allowed_hosts = ["127.0.0.1"]
+            auth = "oauth"
+            oauth_store = "memory"
+            timeout_seconds = 5
+        "#
+    ))
+    .unwrap();
+    let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+    let profile = runtime.resolve("oauth-session-open").unwrap().clone();
+    let store = runtime.store(&profile).unwrap();
+    let received_at = if expired_credentials {
+        0
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let token_response: rmcp::transport::auth::OAuthTokenResponse = serde_json::from_value(json!({
+        "access_token": "private-seeded-access-token",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "refresh_token": "private-seeded-refresh-token"
+    }))
+    .unwrap();
+    store
+        .save(
+            StoredCredentials::new(
+                "registered-client".into(),
+                Some(token_response),
+                vec![],
+                Some(received_at),
+            )
+            .with_issuer(Some(issuer.clone())),
+        )
+        .await
+        .unwrap();
+    let access = McpAccess {
+        network_hosts: ["127.0.0.1".to_string()].into(),
+        commands: Vec::new(),
+        workspace: std::env::temp_dir(),
+        host_cgroup: None,
+        effects: None,
+    };
+    OAuthSessionOpenFixture {
+        _server: server,
+        runtime,
+        access,
+        store,
+        issuer,
+        token_posts,
+        mcp_posts,
+    }
+}
+
+fn assert_no_provider_disclosure(error: &McpError) {
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendered.contains("private-"), "{rendered}");
+        assert!(!rendered.contains("canary"), "{rendered}");
+        assert!(!rendered.contains("auth.example.test"), "{rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+        assert!(!rendered.contains("invalid_grant"), "{rendered}");
+        assert!(!rendered.contains("WWW-Authenticate"), "{rendered}");
+        assert!(!rendered.contains("www-authenticate"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn oauth_invalid_grant_surfaces_static_reconnect_guidance() {
+    // The library cannot suppress arbitrary downstream subscribers: rmcp itself
+    // logs the `invalid_grant` body at `rmcp::transport::auth` WARN
+    // ("Token refresh not possible, re-authorization required") and the
+    // `WWW-Authenticate` challenge at `rmcp::transport::worker` ERROR
+    // ("worker quit with fatal ... AuthRequired(...)"). Log secrecy for the
+    // supported product is enforced by the CLI's forced `off` filter for
+    // exactly those targets (see `cli::setup`); this test asserts only the
+    // returned public error and credential retention.
+    use std::sync::atomic::Ordering;
+
+    let fixture = oauth_session_open_fixture(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "error": "invalid_grant",
+            "error_description": "private-provider-text https://auth.example.test/token?secret=token-canary"
+        }),
+        false,
+    )
+    .await;
+    // A locally fresh token the server rejects exercises the reactive HTTP
+    // 401 challenge path plus the silent `invalid_grant` refresh.
+    let error = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.runtime.connect(
+            "oauth-session-open",
+            &fixture.access,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("session open must finish before the watchdog")
+    {
+        Ok(_) => panic!("invalid_grant must fail the session open"),
+        Err(error) => error,
+    };
+    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 1);
+    assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+    let message = error.to_string();
+    assert_eq!(
+        message,
+        "MCP authorization failed: OAuth authorization is required; disconnect and reconnect this MCP server",
+        "{error:?}"
+    );
+    assert!(!message.to_lowercase().contains("revok"));
+    assert!(!message.to_lowercase().contains("reject"));
+    assert_no_provider_disclosure(&error);
+    // The rejection must not consume or clear the stored credentials: the
+    // reconnect flow reuses the same store, and the issuer binding is intact.
+    let stored = fixture
+        .store
+        .load()
+        .await
+        .expect("stored credentials must stay readable")
+        .expect("stored credentials must survive invalid_grant");
+    assert_eq!(stored.client_id, "registered-client");
+    assert_eq!(stored.issuer.as_deref(), Some(fixture.issuer.as_str()));
+    let response = stored.token_response.expect("token must be retained");
+    assert_eq!(
+        serde_json::to_value(&response).unwrap()["refresh_token"],
+        json!("private-seeded-refresh-token")
+    );
+}
+
+#[tokio::test]
+async fn oauth_transient_refresh_failure_stays_generic() {
+    use std::sync::atomic::Ordering;
+
+    let fixture = oauth_session_open_fixture(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({
+            "error": "server_error",
+            "error_description": "private-provider-text transient-canary"
+        }),
+        true,
+    )
+    .await;
+    // An expired token with an unreachable token endpoint is transient: it
+    // must stay a distinct generic error, never reconnect guidance.
+    let error = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.runtime.connect(
+            "oauth-session-open",
+            &fixture.access,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("session open must finish before the watchdog")
+    {
+        Ok(_) => panic!("a failing token endpoint must fail the session open"),
+        Err(error) => error,
+    };
+    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 1);
+    assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        error.to_string(),
+        "MCP authorization failed: authorization protocol operation failed",
+        "{error:?}"
+    );
+    assert_no_provider_disclosure(&error);
+    let stored = fixture
+        .store
+        .load()
+        .await
+        .expect("stored credentials must stay readable")
+        .expect("stored credentials must survive a transient failure");
+    assert_eq!(
+        serde_json::to_value(stored.token_response.expect("token must be retained")).unwrap()["refresh_token"],
+        json!("private-seeded-refresh-token")
+    );
+}

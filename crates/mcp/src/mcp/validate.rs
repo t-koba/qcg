@@ -6,6 +6,8 @@ use url::Url;
 
 use super::error::McpError;
 use super::spec::McpSpecOrigin;
+#[cfg(feature = "mcp-oauth")]
+use super::transport::McpAuth;
 
 pub(crate) fn required_env(name: &str) -> Result<String, McpError> {
     match std::env::var(name) {
@@ -20,6 +22,15 @@ pub(crate) fn required_env(name: &str) -> Result<String, McpError> {
 }
 
 #[cfg(feature = "mcp-oauth")]
+/// Static reconnect guidance for authorization states rmcp reports without a
+/// definitive cause. rmcp collapses missing credentials, expired sessions,
+/// rejected refresh tokens and server 401 challenges into
+/// `AuthError::AuthorizationRequired` and the reactive `AuthRequired`
+/// outcome, so this guidance must not claim a confirmed revocation.
+pub(crate) const OAUTH_RECONNECT_GUIDANCE: &str =
+    "OAuth authorization is required; disconnect and reconnect this MCP server";
+
+#[cfg(feature = "mcp-oauth")]
 pub(crate) fn auth_error(error: AuthError) -> McpError {
     // OAuth protocol errors may contain token response bodies, so keep the
     // public error stable and omit the provider-supplied message. Credential
@@ -29,11 +40,31 @@ pub(crate) fn auth_error(error: AuthError) -> McpError {
     // hosts without an unlocked OS keyring.
     match error {
         AuthError::CredentialStoreError(message) => McpError::Authorization(message),
+        AuthError::AuthorizationRequired => {
+            McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into())
+        }
         AuthError::TokenRefreshRejected(_) => McpError::Authorization(
             "OAuth refresh token was rejected; disconnect and reconnect this MCP server".into(),
         ),
         _ => McpError::Authorization("authorization protocol operation failed".into()),
     }
+}
+
+#[cfg(feature = "mcp-oauth")]
+/// Maps rmcp's collapsed authorization-required outcomes to static reconnect
+/// guidance on the OAuth session-open path: a missing or expired local
+/// authorization, a refresh rejection collapsed by `try_refresh_or_reauth`,
+/// and the reactive HTTP 401 challenge. Returns `None` for anything else, so
+/// transient refresh failures stay a distinct generic error and non-OAuth
+/// transports keep their existing mapping.
+pub(crate) fn oauth_session_open_error(
+    auth: McpAuth,
+    error: &rmcp::service::ClientInitializeError,
+) -> Option<McpError> {
+    if auth != McpAuth::Oauth || !error.is_authorization_required() {
+        return None;
+    }
+    Some(McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into()))
 }
 
 pub(crate) fn guarded_initialize_error(
@@ -425,6 +456,85 @@ fn is_json_string(value: &serde_json::value::RawValue) -> bool {
 mod tests {
     use super::*;
     use rmcp::model::{ErrorCode, ErrorData};
+
+    #[cfg(feature = "mcp-oauth")]
+    #[test]
+    fn authorization_required_has_static_reconnect_guidance_without_revocation_claim() {
+        // rmcp collapses missing credentials, expired sessions, rejected
+        // refreshes and server challenges into `AuthorizationRequired`, so the
+        // guidance must not claim a confirmed revocation.
+        let required = auth_error(rmcp::transport::auth::AuthError::AuthorizationRequired);
+        assert_eq!(
+            required.to_string(),
+            "MCP authorization failed: OAuth authorization is required; disconnect and reconnect this MCP server"
+        );
+        assert!(!required.to_string().to_lowercase().contains("revok"));
+        assert!(!required.to_string().to_lowercase().contains("reject"));
+        assert!(!format!("{required:?}").contains("AuthorizationRequired("));
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[test]
+    fn oauth_session_open_error_maps_collapsed_authorization_outcomes() {
+        use rmcp::service::ClientInitializeError;
+        use rmcp::transport::DynamicTransportError;
+        use rmcp::transport::streamable_http_client::{AuthRequiredError, StreamableHttpError};
+        use std::any::TypeId;
+
+        fn transport_error(
+            error: Box<dyn std::error::Error + Send + Sync>,
+        ) -> ClientInitializeError {
+            ClientInitializeError::TransportError {
+                error: DynamicTransportError::from_parts(
+                    "test-transport",
+                    TypeId::of::<()>(),
+                    error,
+                ),
+                context: "test".into(),
+            }
+        }
+
+        let expected = McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into()).to_string();
+        // Direct local authorization requirement (e.g. refresh impossible).
+        let local = transport_error(Box::new(
+            rmcp::transport::auth::AuthError::AuthorizationRequired,
+        ));
+        assert!(local.is_authorization_required());
+        assert_eq!(
+            oauth_session_open_error(McpAuth::Oauth, &local).map(|error| error.to_string()),
+            Some(expected.clone())
+        );
+        // Reactive HTTP 401 challenge after a server-side rejection such as
+        // `invalid_grant`: the provider challenge must not surface.
+        let challenge = "Bearer resource_metadata=\"https://auth.example.test/private?secret=canary\", error_description=\"private-provider-text\"";
+        let reactive = transport_error(Box::new(
+            StreamableHttpError::<std::io::Error>::AuthRequired(AuthRequiredError::new(
+                challenge.into(),
+            )),
+        ));
+        assert!(reactive.is_authorization_required());
+        let mapped = oauth_session_open_error(McpAuth::Oauth, &reactive)
+            .expect("reactive challenge must map to reconnect guidance");
+        assert_eq!(mapped.to_string(), expected);
+        for rendered in [mapped.to_string(), format!("{mapped:?}")] {
+            assert!(!rendered.contains("canary"));
+            assert!(!rendered.contains("auth.example.test"));
+            assert!(!rendered.contains("private-provider-text"));
+        }
+        // Non-OAuth transports keep their existing mapping.
+        assert!(oauth_session_open_error(McpAuth::Bearer, &local).is_none());
+        assert!(oauth_session_open_error(McpAuth::None, &reactive).is_none());
+        // Transient refresh failures stay distinct and generic.
+        let transient = transport_error(Box::new(StreamableHttpError::<std::io::Error>::Auth(
+            rmcp::transport::auth::AuthError::TokenRefreshFailed("private-detail".into()),
+        )));
+        assert!(!transient.is_authorization_required());
+        assert!(oauth_session_open_error(McpAuth::Oauth, &transient).is_none());
+        // Unrelated initialize failures never map.
+        assert!(
+            oauth_session_open_error(McpAuth::Oauth, &ClientInitializeError::Cancelled).is_none()
+        );
+    }
 
     #[cfg(feature = "mcp-oauth")]
     #[test]

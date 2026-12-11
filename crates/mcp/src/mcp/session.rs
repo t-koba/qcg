@@ -29,6 +29,8 @@ use super::error::{
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::{ActiveSessionReservation, McpClient, signal_tool_list_changed};
 use super::transport::McpLifecycle;
+#[cfg(feature = "mcp-oauth")]
+use super::validate::oauth_session_open_error;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
     reject_credential_reflection, reject_credential_reflection_in_encoded,
@@ -190,7 +192,15 @@ impl McpSession {
             ) => {
                 result
                     .map_err(|_| McpError::TimedOut { seconds })?
-                    .map_err(|error| guarded_initialize_error(error, &sensitive_values, profile.url.as_ref()))?
+                    .map_err(|error| {
+                        #[cfg(feature = "mcp-oauth")]
+                        if let Some(reconnect) =
+                            oauth_session_open_error(profile.spec.auth, &error)
+                        {
+                            return reconnect;
+                        }
+                        guarded_initialize_error(error, &sensitive_values, profile.url.as_ref())
+                    })?
             }
         };
         Ok(Self {
