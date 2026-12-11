@@ -340,12 +340,11 @@ fn quarantine_workspace_file(
     // quarantine parent must not be a symlink; otherwise the move could be
     // redirected outside the run metadata dir (E06).
     if let Some(parent) = quarantine.parent()
-        && let Err(error) = reject_symlinked_workspace_path(metadata, parent)
+        && reject_symlinked_workspace_path(metadata, parent).is_err()
     {
         tracing::warn!(
-            diagnostic_code = "workspace_quarantine_parent_symlinked",
-            failure_kind = io_failure_kind(error.kind()),
-            "workspace quarantine parent is symlinked; the mismatched file was left in place"
+            diagnostic_code = "workspace_quarantine_parent_check_failed",
+            "workspace quarantine parent check failed; the mismatched file was left in place"
         );
         return;
     }
@@ -1355,7 +1354,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn quarantine_symlink_warning_omits_paths_and_error_chain() {
+    fn quarantine_parent_check_warning_omits_paths_and_error_chain() {
         // The symlink-rejection error display names the candidate path, so
         // this branch proves error-chain redaction as well as field redaction.
         let ws_sentinel = "SENTINEL_WS_SYMLINK_aa11";
@@ -1388,12 +1387,12 @@ mod tests {
             "symlinked quarantine parent must leave the file in place"
         );
         assert!(
-            logs.contains("workspace_quarantine_parent_symlinked"),
-            "static category must stay: {logs}"
+            logs.contains("workspace_quarantine_parent_check_failed"),
+            "generic check-failure category must stay: {logs}"
         );
         assert!(
-            logs.contains("failure_kind"),
-            "failure category must be present: {logs}"
+            !logs.contains("failure_kind"),
+            "an ambiguous path-check error must not claim a cause: {logs}"
         );
         assert!(
             !logs.contains(ws_sentinel),
