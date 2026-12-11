@@ -369,8 +369,10 @@ fn cleanup_remove_cause_classifies_typed_kinds_per_site() {
 }
 
 /// The same wipe-site removal, exercised directly with two injected kinds,
-/// warns with a static redacted code and returns distinct causes. No raw
-/// display, path, or kind text reaches the log.
+/// warns locally with the stable code plus actionable context (operation,
+/// site, host paths, safe OS cause) and returns distinct causes. Raw error
+/// displays and secret content never reach the log; public outputs carry
+/// only the typed causes.
 #[test]
 fn same_wipe_site_warns_redacted_for_each_injected_kind() {
     use crate::run_dirs::{inject_cleanup_remove_failure, try_remove_empty_dir};
@@ -406,10 +408,21 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
 
     let root = temp_run_dir("diagnostics-wipe-site-redacted");
     let _guard = TempGuard(root.clone());
-    let run_dir = root.join("run-wipe-site");
+    // Two affected objects: the same injected kind at different run dirs
+    // must be distinguishable by host path alongside the kind.
+    let run_dir = root.join(format!("run-wipe-a-{}", uuid::Uuid::now_v7().simple()));
+    let run_dir_b = root.join(format!("run-wipe-b-{}", uuid::Uuid::now_v7().simple()));
     std::fs::create_dir_all(run_dir.as_std_path()).expect("run dir should exist");
-    let sentinel = format!("wipe-secret-{}-token", uuid::Uuid::now_v7().simple());
-    let _ = Utf8PathBuf::from(sentinel.clone());
+    std::fs::create_dir_all(run_dir_b.as_std_path()).expect("run dir B should exist");
+    // Planted secret content: file bytes that must never reach the log even
+    // though the surrounding host paths do. The wipe removal never reads
+    // file content, so any sentinel leak would be a logging defect.
+    let secret = format!("wipe-secret-{}-token", uuid::Uuid::now_v7().simple());
+    std::fs::write(run_dir.join("secret.txt"), secret.as_bytes())
+        .expect("secret content should be planted");
+    std::fs::write(run_dir_b.join("secret.txt"), secret.as_bytes())
+        .expect("secret content should be planted");
+    let _ = Utf8PathBuf::from(secret.clone());
 
     let collected = Collected::default();
     let _subscriber = tracing::subscriber::set_default(collected.clone());
@@ -419,7 +432,7 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
     let first = try_remove_empty_dir(&run_dir.join("meta"), true, &run_dir);
     assert_eq!(first, Some(RunDiagnosticCause::AdmissionMetaCleanupDenied));
 
-    // Second kind at the SAME site.
+    // Second kind at the SAME site: same object, different cause.
     inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::DirectoryNotEmpty);
     let second = try_remove_empty_dir(&run_dir.join("meta"), true, &run_dir);
     assert_eq!(
@@ -427,6 +440,12 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
         Some(RunDiagnosticCause::AdmissionMetaCleanupNotEmpty)
     );
     assert_ne!(first, second, "same site must distinguish kinds");
+
+    // Same kind at a DIFFERENT object: same cause, different host path.
+    inject_cleanup_remove_failure(&run_dir_b, true, std::io::ErrorKind::PermissionDenied);
+    let third = try_remove_empty_dir(&run_dir_b.join("meta"), true, &run_dir_b);
+    assert_eq!(third, Some(RunDiagnosticCause::AdmissionMetaCleanupDenied));
+    assert_eq!(first, third, "same kind must map to the same cause");
 
     // `NotFound` injection is already clean: no warn, no diagnostic.
     inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::NotFound);
@@ -444,18 +463,37 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
         events.contains("admission_meta_cleanup_not_empty"),
         "not-empty warn must carry its static code: {events:?}"
     );
+    // Actionable local context: fixed operation/site labels, affected host
+    // paths for both objects, and safe distinguishable causes. Public
+    // outputs still carry only the typed causes (asserted via return
+    // values above); these fields are local-log only.
+    for needle in [
+        "admission_cleanup_remove_empty_dir",
+        "site",
+        "meta",
+        "failure_kind",
+        "os_code",
+        "operation",
+        "PermissionDenied",
+        "DirectoryNotEmpty",
+    ] {
+        assert!(
+            events.contains(needle),
+            "log must carry {needle}: {events:?}"
+        );
+    }
     assert!(
-        !events.contains(run_dir.as_str()),
-        "log must not carry the path: {events:?}"
+        events.contains(run_dir.as_str()),
+        "log must identify the affected run dir: {events:?}"
     );
     assert!(
-        !events.contains(&sentinel),
-        "log must not carry secrets: {events:?}"
+        events.contains(run_dir_b.as_str()),
+        "log must distinguish the second affected run dir: {events:?}"
     );
-    // No raw error display or kind text leaks: the warn message is fixed.
+    // Secrets and raw displays never reach the log.
     assert!(
-        !events.contains("permission") && !events.contains("PermissionDenied"),
-        "log must not carry kind displays: {events:?}"
+        !events.contains(&secret),
+        "log must not carry secret file content: {events:?}"
     );
 }
 

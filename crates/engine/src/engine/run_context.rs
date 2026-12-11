@@ -691,29 +691,25 @@ impl RunContext {
         outcome: OperationOutcome,
     ) -> Result<(), StepError> {
         self.finish_external_operation_classified(journal, node, operation_id, outcome)
-            .map_err(|(error, _)| error)
+            .map_err(|(error, _, _)| *error)
     }
 
-    /// Shared completion settlement for [`Self::finish_external_operation_with`]
-    /// and [`Self::finish_external_operation_with_warn`]: the `StepError` is
-    /// exactly what `finish_external_operation_with` has always returned,
-    /// while the `&'static str` is the redacted failure category for the warn
-    /// path only. Pre-journal result-cache failures map to a fixed
-    /// `result_cache` category; journal failures map to the typed
-    /// [`crate::JournalError`] variant (see `Self::journal_failure_kind`).
+    /// Shares completion settlement between the returning and warn-only
+    /// callers without changing the returned error. The category is a fixed
+    /// label; the optional OS code is present only for I/O failures.
     fn finish_external_operation_classified(
         &self,
         journal: &JournalWriter,
         node: &NodeDef,
         operation_id: &str,
         outcome: OperationOutcome,
-    ) -> Result<(), (StepError, &'static str)> {
+    ) -> Result<(), (Box<StepError>, &'static str, Option<i32>)> {
         let (status, reason, result, result_ref) = match outcome {
             OperationOutcome::Success { result } => {
                 let (cached, spilled) = match result {
                     Some(value) => self
                         .cache_success_result(node, operation_id, &value)
-                        .map_err(|error| (error, "result_cache"))?,
+                        .map_err(|error| (Box::new(error), "result_cache", None))?,
                     None => (None, None),
                 };
                 ("success", None, cached, spilled)
@@ -741,8 +737,9 @@ impl RunContext {
             .event("operation_finished", payload)
             .map_err(|error| {
                 let kind = Self::journal_failure_kind(&error);
+                let os_code = Self::journal_failure_os_code(&error);
                 let step = StepError::failed(&node.id, error.to_string());
-                (step, kind)
+                (Box::new(step), kind, os_code)
             })
     }
 
@@ -865,12 +862,18 @@ impl RunContext {
         }
     }
 
-    /// Completion record for an error path that already returns its own
-    /// error: a failed record must neither replace the original error nor
-    /// vanish silently, so a redacted warning with a static diagnostic
-    /// category is surfaced instead of being swallowed (E07). The warning
-    /// carries no workspace/journal paths, node/operation identifiers, or
-    /// error-chain display.
+    /// Numeric OS code only; never formats the error display.
+    fn journal_failure_os_code(error: &crate::JournalError) -> Option<i32> {
+        match error {
+            crate::JournalError::Io(error) => error.raw_os_error(),
+            _ => None,
+        }
+    }
+
+    /// Warns with local-only operation, run/node, journal-path and typed
+    /// cause details when completion journaling fails. The original step
+    /// error and settlement behavior are unchanged; outcome content is never
+    /// logged.
     pub fn finish_external_operation_with_warn(
         &self,
         journal: &JournalWriter,
@@ -878,12 +881,18 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) {
-        if let Err((_, failure_kind)) =
+        if let Err((_, failure_kind, os_code)) =
             self.finish_external_operation_classified(journal, node, operation_id, outcome)
         {
             tracing::warn!(
                 diagnostic_code = "operation_completion_record_failed",
                 failure_kind = failure_kind,
+                operation = "operation_finished",
+                run_id = %self.run_id,
+                node = %node.id,
+                operation_id = %operation_id,
+                journal_path = %journal.journal_path,
+                os_code = ?os_code,
                 "operation completion record failed; the original step error is returned"
             );
         }
@@ -2954,20 +2963,26 @@ mod tests {
     }
 
     #[test]
-    fn finish_warn_omits_identifiers_paths_and_error_chain() {
+    fn finish_warn_carries_actionable_context_without_outcome_content() {
         // Force the completion record to fail with a tiny journal event
-        // bound, so the redacted warning fires. Sentinel identifiers cover
-        // the node/operation/run/journal fields and the StepError chain,
-        // which names the node id.
-        let node_sentinel = "SENTINEL_NODE_REDACT_d4e5f6";
-        let op_sentinel = "SENTINEL_OP_REDACT_a1b2c3";
-        let run_sentinel = "SENTINEL_RUN_REDACT_112233";
-        let journal_sentinel = "SENTINEL_JOURNAL_REDACT_445566";
-        let reason_sentinel = "SENTINEL_REASON_REDACT_778899";
-        let (_dir, metadata, mut ctx, mut node) = guard_harness("redact-finish-warn");
-        node.id = node_sentinel.to_string();
-        ctx.run_id = run_sentinel.to_string();
-        let journal_path = metadata.join(format!("journal-{journal_sentinel}.jsonl"));
+        // bound, so the warning fires. Two distinct operation ids at the
+        // same node prove affected-object distinction; the stable code plus
+        // operation, authenticated run/node/operation identifiers, journal
+        // path, and safe OS cause identify what failed. Planted outcome
+        // content (including a credential and a URL query value) must never
+        // reach the log even though the identifiers do. Settlement is
+        // unchanged: no completion record is journaled.
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        let node_id = format!("node-{tag}");
+        let run_id = format!("run-{tag}");
+        let op_a = format!("op-a-{tag}");
+        let op_b = format!("op-b-{tag}");
+        let secret = format!("SECRET-TOKEN-{tag}-https://example.test/?token=SECRET-{tag}");
+        let reason = format!("generator-reason-{tag} {secret}");
+        let (_dir, metadata, mut ctx, mut node) = guard_harness("context-finish-warn");
+        node.id = node_id.clone();
+        ctx.run_id = run_id.clone();
+        let journal_path = metadata.join(format!("journal-{tag}.jsonl"));
         let limits = crate::JournalLimits {
             max_event_bytes: Some(1),
             ..crate::JournalLimits::default()
@@ -2980,55 +2995,79 @@ mod tests {
             limits,
         )
         .expect("test journal should open");
-        let outcome = OperationOutcome::FailedNoReplay {
-            reason: reason_sentinel.to_string(),
-        };
-        let logs = capture_warns(|| {
-            ctx.finish_external_operation_with_warn(&journal, &node, op_sentinel, outcome);
+        let logs_a = capture_warns(|| {
+            ctx.finish_external_operation_with_warn(
+                &journal,
+                &node,
+                &op_a,
+                OperationOutcome::FailedNoReplay {
+                    reason: reason.clone(),
+                },
+            );
         });
+        let logs_b = capture_warns(|| {
+            ctx.finish_external_operation_with_warn(
+                &journal,
+                &node,
+                &op_b,
+                OperationOutcome::FailedNoReplay {
+                    reason: reason.clone(),
+                },
+            );
+        });
+        for (logs, op) in [(&logs_a, &op_a), (&logs_b, &op_b)] {
+            assert!(
+                logs.contains("operation_completion_record_failed"),
+                "static category must stay: {logs}"
+            );
+            assert!(
+                logs.contains("operation completion record failed"),
+                "static message must stay: {logs}"
+            );
+            for needle in [
+                "failure_kind",
+                "os_code",
+                "operation",
+                "operation_finished",
+                "limit_exceeded",
+                "run_id",
+                "node",
+                "operation_id",
+                "journal_path",
+                &run_id,
+                &node_id,
+                op.as_str(),
+                tag.as_str(),
+            ] {
+                assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+            }
+            assert!(
+                !logs.contains(&secret),
+                "outcome content and URL query values must never reach the log: {logs}"
+            );
+            assert!(
+                !logs.contains("SECRET-TOKEN"),
+                "credential text must never reach the log: {logs}"
+            );
+        }
         assert!(
-            logs.contains("operation_completion_record_failed"),
-            "static category must stay: {logs}"
+            logs_a.contains(&op_a) && !logs_a.contains(&op_b),
+            "object A log must identify only A: {logs_a}"
         );
         assert!(
-            logs.contains("operation completion record failed"),
-            "static message must stay: {logs}"
+            logs_b.contains(&op_b) && !logs_b.contains(&op_a),
+            "object B log must identify only B: {logs_b}"
         );
+        assert_ne!(logs_a, logs_b, "different objects must be distinguishable");
+        // The journal writes failed, so no completion records were settled;
+        // the warn path neither panics nor journals partial records. The
+        // returned errors still carry the original failure (settlement
+        // behavior unchanged).
         assert!(
-            logs.contains("failure_kind"),
-            "failure category must be present: {logs}"
-        );
-        assert!(
-            logs.contains("limit_exceeded"),
-            "event-size failure must report a safe limit category: {logs}"
-        );
-        assert!(
-            !logs.contains(node_sentinel),
-            "node id must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(op_sentinel),
-            "operation id must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(run_sentinel),
-            "run id must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(journal_sentinel),
-            "journal path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(reason_sentinel),
-            "outcome reason must be redacted: {logs}"
-        );
-        // The journal write failed, so no completion record was settled;
-        // the warn path neither panics nor journals a partial record.
-        assert!(
-            journal_values(&metadata.join(format!("journal-{journal_sentinel}.jsonl")))
+            journal_values(&journal_path)
                 .iter()
                 .all(|event| event.get("t").and_then(Value::as_str) != Some("operation_finished")),
-            "failed completion must not settle a partial record"
+            "failed completions must not settle partial records"
         );
     }
 }

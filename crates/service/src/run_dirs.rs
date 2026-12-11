@@ -1622,8 +1622,10 @@ fn wipe_incomplete_run_dir(
 
 /// Static classification for empty-directory removal failures at the
 /// stale-incomplete wipe site. `NotFound` means already gone: not a failure,
-/// so no diagnostic. Every other kind maps to a fixed per-site category
-/// without carrying kind displays, paths, or other untrusted text.
+/// so no diagnostic. Every other kind maps to a fixed per-site category.
+/// The typed cause feeds the bearer-protected diagnostics endpoint; the
+/// local operator log carries the same code plus the operation, site, host
+/// paths, and safe OS cause below (never error displays or secrets).
 pub(crate) fn cleanup_remove_cause(
     is_meta: bool,
     kind: std::io::ErrorKind,
@@ -1647,8 +1649,6 @@ pub(crate) fn cleanup_remove_cause(
     }
 }
 
-/// Static log code parallel to the cause, for the redacted warn at the same
-/// site. Never carries error displays, paths, secrets, URLs, or user text.
 fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static str {
     use api::RunDiagnosticCause::*;
     match cause {
@@ -1664,21 +1664,36 @@ fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static st
 
 /// Attempts to remove one empty directory at the wipe site, returning the
 /// static failure cause when the typed removal fails. `NotFound` is already
-/// clean: no warn, no diagnostic. All other failures warn with a static
-/// redacted message and return their fixed category; no raw error display
-/// or path ever reaches logs, journals, events, or responses.
+/// clean: no warn, no diagnostic. All other failures warn locally with the
+/// stable diagnostic code plus actionable context (operation, site, host
+/// paths, safe OS cause) and return their fixed category for the
+/// bearer-protected diagnostics endpoint. No raw error display, secret,
+/// URL, or generator-controlled text ever reaches logs, journals, events,
+/// or responses: only the fixed code, operation/site labels, host paths,
+/// the safe `ErrorKind` label, and the numeric OS code.
 pub(crate) fn try_remove_empty_dir(
     path: &Utf8Path,
     is_meta: bool,
     run_dir: &Utf8Path,
 ) -> Option<api::RunDiagnosticCause> {
-    #[cfg(not(test))]
-    let _ = run_dir;
+    // Local-operator context: fixed operation/site labels plus the affected
+    // host paths identify the wipe target; `failure_kind` + `os_code` carry
+    // the safe OS cause without the arbitrary error display. The stable
+    // `diagnostic_code` stays for alerting; journals, events, responses,
+    // and the diagnostics endpoint carry only the typed cause.
+    let site: &'static str = if is_meta { "meta" } else { "run" };
     #[cfg(test)]
     if let Some(kind) = take_cleanup_remove_failure(run_dir, is_meta) {
         if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
+            let os_code: Option<i32> = None;
             tracing::warn!(
                 diagnostic_code = cleanup_remove_diagnostic_code(cause),
+                operation = "admission_cleanup_remove_empty_dir",
+                site = site,
+                path = %path,
+                run_dir = %run_dir,
+                failure_kind = ?kind,
+                os_code = ?os_code,
                 "incomplete wipe left an empty directory"
             );
             return Some(cause);
@@ -1690,9 +1705,16 @@ pub(crate) fn try_remove_empty_dir(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             let kind = error.kind();
+            let os_code = error.raw_os_error();
             if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
                 tracing::warn!(
                     diagnostic_code = cleanup_remove_diagnostic_code(cause),
+                    operation = "admission_cleanup_remove_empty_dir",
+                    site = site,
+                    path = %path,
+                    run_dir = %run_dir,
+                    failure_kind = ?kind,
+                    os_code = ?os_code,
                     "incomplete wipe left an empty directory"
                 );
                 Some(cause)

@@ -325,13 +325,20 @@ fn quarantine_workspace_file(
     path: &camino::Utf8Path,
     candidate: &camino::Utf8Path,
 ) {
+    // Keep the stable code; local logs add operation, host paths, and the
+    // typed OS cause. Never log file bytes, error displays, or generator text.
     let quarantine = metadata.join("quarantine").join(path);
     if let Some(parent) = quarantine.parent()
         && let Err(error) = std::fs::create_dir_all(parent.as_std_path())
     {
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_create_failed",
+            operation = "workspace_quarantine",
+            candidate = %candidate,
+            quarantine = %quarantine,
+            metadata = %metadata,
             failure_kind = io_failure_kind(error.kind()),
+            os_code = ?error.raw_os_error(),
             "workspace quarantine parent creation failed; the mismatched file was left in place"
         );
         return;
@@ -340,10 +347,16 @@ fn quarantine_workspace_file(
     // quarantine parent must not be a symlink; otherwise the move could be
     // redirected outside the run metadata dir (E06).
     if let Some(parent) = quarantine.parent()
-        && reject_symlinked_workspace_path(metadata, parent).is_err()
+        && let Err(error) = reject_symlinked_workspace_path(metadata, parent)
     {
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_check_failed",
+            operation = "workspace_quarantine",
+            candidate = %candidate,
+            quarantine = %quarantine,
+            metadata = %metadata,
+            failure_kind = io_failure_kind(error.kind()),
+            os_code = ?error.raw_os_error(),
             "workspace quarantine parent check failed; the mismatched file was left in place"
         );
         return;
@@ -363,7 +376,12 @@ fn quarantine_workspace_file(
                 // tampered shape.
                 tracing::warn!(
                     diagnostic_code = "workspace_quarantine_failed",
+                    operation = "workspace_quarantine",
+                            candidate = %candidate,
+                    quarantine = %quarantine,
+                    metadata = %metadata,
                     failure_kind = io_failure_kind(error.kind()),
+                    os_code = ?error.raw_os_error(),
                     "workspace quarantine failed; the mismatched file was left in place"
                 );
             }
@@ -1261,124 +1279,150 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_warnings_omit_paths_and_error_details() {
-        let ws_sentinel = "SENTINEL_WS_REDACT_9f3a7c";
-        let meta_sentinel = "SENTINEL_META_REDACT_4b2d8e";
-        let path_sentinel = "SENTINEL_PATH_REDACT_7c1e55";
-        let root = std::env::temp_dir().join(format!(
-            "replay-redact-{ws_sentinel}-{}",
-            uuid::Uuid::now_v7()
-        ));
+    fn quarantine_warnings_carry_actionable_context_without_secrets() {
+        // Two affected objects with distinct journal-relative outputs; each
+        // failure warns with the stable code plus operation, host paths, and
+        // safe OS cause. Planted secret file bytes (including a credential
+        // and a URL query value) must never reach the log even though the
+        // surrounding host paths do. Settlement is unchanged: both failures
+        // leave the mismatched files in place.
+        let tag_a = uuid::Uuid::now_v7().simple().to_string();
+        let tag_b = uuid::Uuid::now_v7().simple().to_string();
+        let secret = format!(
+            "SECRET-TOKEN-{}-https://example.test/?token=SECRET-{}",
+            tag_a, tag_a
+        );
+        let root = std::env::temp_dir().join(format!("replay-context-{}", uuid::Uuid::now_v7()));
         let workspace =
             Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
-        let metadata = Utf8PathBuf::from_path_buf(root.join(format!("meta-{meta_sentinel}")))
-            .expect("metadata utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
         std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
         std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
 
-        // Parent-creation failure: a regular file blocks the quarantine dir.
+        // Parent-creation failure for object A: a regular file blocks the
+        // quarantine dir.
         std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
             .expect("quarantine block");
-        let rel = Utf8PathBuf::from(format!("{path_sentinel}/file.txt"));
-        let candidate = workspace.join(&rel);
-        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
-            .expect("candidate parent dir");
-        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
-        let logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &rel, &candidate);
+        let rel_a = Utf8PathBuf::from(format!("out-{tag_a}/file.txt"));
+        let candidate_a = workspace.join(&rel_a);
+        std::fs::create_dir_all(
+            candidate_a
+                .parent()
+                .expect("candidate parent")
+                .as_std_path(),
+        )
+        .expect("candidate parent dir");
+        std::fs::write(candidate_a.as_std_path(), secret.as_bytes())
+            .expect("candidate bytes carry the planted secret");
+        let logs_a = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel_a, &candidate_a);
         });
         assert!(
-            candidate.as_std_path().exists(),
+            candidate_a.as_std_path().exists(),
             "parent-create failure must leave the mismatched file in place"
         );
         assert!(
-            logs.contains("workspace_quarantine_parent_create_failed"),
-            "static category must stay: {logs}"
+            logs_a.contains("workspace_quarantine_parent_create_failed"),
+            "static category must stay: {logs_a}"
+        );
+        for needle in [
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "operation",
+            "candidate",
+            "quarantine",
+            "metadata",
+            &tag_a,
+        ] {
+            assert!(logs_a.contains(needle), "log must carry {needle}: {logs_a}");
+        }
+        assert!(
+            !logs_a.contains(&secret),
+            "file bytes and URL query values must never reach the log: {logs_a}"
         );
         assert!(
-            logs.contains("failure_kind"),
-            "failure category must be present: {logs}"
-        );
-        assert!(
-            !logs.contains(ws_sentinel),
-            "workspace path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(meta_sentinel),
-            "metadata path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(path_sentinel),
-            "journal path must be redacted: {logs}"
+            !logs_a.contains("SECRET-TOKEN"),
+            "credential text must never reach the log: {logs_a}"
         );
 
-        // Fallback failure: parent creation succeeds but rename and copy
-        // both fail, so the file stays in place with a redacted warning.
+        // Fallback failure for object B: parent creation succeeds but rename
+        // and copy both fail, so the file stays in place.
         let _ = std::fs::remove_file(metadata.join("quarantine").as_std_path());
         std::fs::create_dir_all(metadata.join("quarantine").as_std_path()).expect("quarantine dir");
-        let blocked = metadata.join("quarantine").join(&rel);
+        let rel_b = Utf8PathBuf::from(format!("out-{tag_b}/file.txt"));
+        let candidate_b = workspace.join(&rel_b);
+        std::fs::create_dir_all(
+            candidate_b
+                .parent()
+                .expect("candidate parent")
+                .as_std_path(),
+        )
+        .expect("candidate parent dir");
+        std::fs::write(candidate_b.as_std_path(), secret.as_bytes())
+            .expect("candidate bytes carry the planted secret");
+        let blocked = metadata.join("quarantine").join(&rel_b);
         std::fs::create_dir_all(blocked.parent().expect("blocked parent").as_std_path())
             .expect("blocked parent dir");
         std::fs::create_dir_all(blocked.as_std_path()).expect("quarantine block dir");
-        // Re-create the candidate (it was left in place above).
-        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
-        let logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &rel, &candidate);
+        let logs_b = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel_b, &candidate_b);
         });
         assert!(
-            candidate.as_std_path().exists(),
+            candidate_b.as_std_path().exists(),
             "quarantine failure must leave the mismatched file in place"
         );
         assert!(
-            logs.contains("workspace_quarantine_failed"),
-            "static category must stay: {logs}"
+            logs_b.contains("workspace_quarantine_failed"),
+            "static category must stay: {logs_b}"
+        );
+        for needle in ["workspace_quarantine", "failure_kind", "os_code", &tag_b] {
+            assert!(logs_b.contains(needle), "log must carry {needle}: {logs_b}");
+        }
+        assert!(
+            !logs_b.contains(&secret),
+            "file bytes must never reach the log: {logs_b}"
         );
         assert!(
-            logs.contains("failure_kind"),
-            "failure category must be present: {logs}"
+            !logs_b.contains(&tag_a),
+            "object B log must not carry object A identity: {logs_b}"
         );
         assert!(
-            !logs.contains(ws_sentinel),
-            "workspace path must be redacted: {logs}"
+            !logs_a.contains(&tag_b),
+            "object A log must not carry object B identity: {logs_a}"
         );
-        assert!(
-            !logs.contains(meta_sentinel),
-            "metadata path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(path_sentinel),
-            "journal path must be redacted: {logs}"
+        assert_ne!(
+            logs_a, logs_b,
+            "different objects must produce distinguishable logs"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
-    fn quarantine_parent_check_warning_omits_paths_and_error_chain() {
+    fn quarantine_parent_check_warning_carries_context_without_content() {
         // The symlink-rejection error display names the candidate path, so
-        // this branch proves error-chain redaction as well as field redaction.
-        let ws_sentinel = "SENTINEL_WS_SYMLINK_aa11";
-        let meta_sentinel = "SENTINEL_META_SYMLINK_bb22";
-        let path_sentinel = "SENTINEL_PATH_SYMLINK_cc33";
-        let root = std::env::temp_dir().join(format!(
-            "replay-redact-symlink-{ws_sentinel}-{}",
-            uuid::Uuid::now_v7()
-        ));
+        // this branch proves the safe typed cause is logged instead of the
+        // display: host paths, operation, and `failure_kind` + `os_code`
+        // appear while file bytes and credential text do not.
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret = format!("SECRET-TOKEN-{tag}-https://example.test/?token=SECRET-{tag}");
+        let root = std::env::temp_dir().join(format!("replay-symlink-{}", uuid::Uuid::now_v7()));
         let workspace =
             Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
-        let metadata = Utf8PathBuf::from_path_buf(root.join(format!("meta-{meta_sentinel}")))
-            .expect("metadata utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
         std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
         std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
         let target = root.join("target");
         std::fs::create_dir_all(&target).expect("symlink target");
         std::os::unix::fs::symlink(&target, metadata.join("quarantine").as_std_path())
             .expect("quarantine symlink");
-        let rel = Utf8PathBuf::from(format!("{path_sentinel}/file.txt"));
+        let rel = Utf8PathBuf::from(format!("out-{tag}/file.txt"));
         let candidate = workspace.join(&rel);
         std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
             .expect("candidate parent dir");
-        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        std::fs::write(candidate.as_std_path(), secret.as_bytes())
+            .expect("candidate bytes carry the planted secret");
         let logs = capture_warns(|| {
             quarantine_workspace_file(&metadata, &rel, &candidate);
         });
@@ -1390,21 +1434,23 @@ mod tests {
             logs.contains("workspace_quarantine_parent_check_failed"),
             "generic check-failure category must stay: {logs}"
         );
+        for needle in [
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "operation",
+            "candidate",
+            &tag,
+        ] {
+            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+        }
         assert!(
-            !logs.contains("failure_kind"),
-            "an ambiguous path-check error must not claim a cause: {logs}"
+            !logs.contains(&secret),
+            "file bytes and URL query values must never reach the log: {logs}"
         );
         assert!(
-            !logs.contains(ws_sentinel),
-            "workspace path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(meta_sentinel),
-            "metadata path must be redacted: {logs}"
-        );
-        assert!(
-            !logs.contains(path_sentinel),
-            "journal path must be redacted: {logs}"
+            !logs.contains("SECRET-TOKEN"),
+            "credential text must never reach the log: {logs}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
