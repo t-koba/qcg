@@ -4,7 +4,9 @@ use crate::server::error::ApiHttpError;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use service::sync_dir_entry as sync_dir;
-fn ready_sync(runs_dir: &Utf8PathBuf) -> io::Result<()> {
+// Filesystem errors may contain the private store path; expose only this category.
+const READY_SYNC_FAILURE: &str = "Idempotency recovery could not synchronize Ready state";
+fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), &'static str> {
     #[cfg(test)]
     if FAIL_READY_SYNC.with(|fail| fail.get())
         || FAIL_READY_SYNC_AFTER.with(|remaining| {
@@ -13,9 +15,9 @@ fn ready_sync(runs_dir: &Utf8PathBuf) -> io::Result<()> {
             count == 1
         })
     {
-        return Err(io::Error::other("injected Ready directory sync failure"));
+        return Err(READY_SYNC_FAILURE);
     }
-    sync_dir(&idempotency_dir(runs_dir))
+    sync_dir(&idempotency_dir(runs_dir)).map_err(|_| READY_SYNC_FAILURE)
 }
 #[cfg(test)]
 thread_local! {
@@ -1007,25 +1009,33 @@ fn retire_ready_pending(
     owner: Option<&str>,
 ) -> Result<bool, String> {
     if ready.binding.is_some() {
-        ready_sync(runs_dir).map_err(|e| e.to_string())?;
+        ready_sync(runs_dir)
+            .map_err(|_| "Idempotency recovery could not synchronize Ready state".to_owned())?;
     }
     let path = pending_path(runs_dir, &ready.key);
     let bytes = match read_bounded_idempotency_file(&path) {
         // Retry sync when Pending was already unlinked but its sync failed.
         BoundedRead::Absent => {
-            ready_sync(runs_dir).map_err(|error| error.to_string())?;
+            ready_sync(runs_dir)
+                .map_err(|_| "Idempotency recovery could not synchronize Ready state".to_owned())?;
             return Ok(false);
         }
         BoundedRead::Present(bytes) => bytes,
-        BoundedRead::Unreadable(error) => {
-            tracing::warn!(%error, "unreadable pending retained after Ready resolution");
+        BoundedRead::Unreadable(_) => {
+            tracing::warn!(
+                diagnostic_code = "idempotency_ready_pending_unreadable",
+                "unreadable pending retained after Ready resolution"
+            );
             return Ok(false);
         }
     };
     let pending: DurablePendingRecord = match serde_json::from_slice(&bytes) {
         Ok(pending) => pending,
-        Err(error) => {
-            tracing::warn!(%error, "corrupt pending retained after Ready resolution");
+        Err(_) => {
+            tracing::warn!(
+                diagnostic_code = "idempotency_ready_pending_corrupt",
+                "corrupt pending retained after Ready resolution"
+            );
             return Ok(false);
         }
     };
@@ -1036,17 +1046,25 @@ fn retire_ready_pending(
         || pending.generation != ready.generation
         || owner.is_some_and(|owner| pending.owner != owner)
     {
-        tracing::warn!("mismatched pending retained after Ready resolution");
+        tracing::warn!(
+            diagnostic_code = "idempotency_ready_pending_mismatch",
+            "mismatched pending retained after Ready resolution"
+        );
         return Ok(false);
     }
-    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-    if let Err(error) = ready_sync(runs_dir) {
+    std::fs::remove_file(&path)
+        .map_err(|_| "Idempotency recovery could not retire Pending state".to_owned())?;
+    if ready_sync(runs_dir).is_err() {
         if ready.binding.is_some() {
             // Restore exact Pending evidence if its retirement sync is unresolved.
-            replace_pending(runs_dir, &ready.key, &bytes)
-                .map_err(|restore| format!("{error}; Pending restoration failed: {restore}"))?;
+            if replace_pending(runs_dir, &ready.key, &bytes).is_err() {
+                return Err(
+                    "Idempotency recovery could not synchronize retirement or restore Pending state"
+                        .to_owned(),
+                );
+            }
         }
-        return Err(error.to_string());
+        return Err("Idempotency recovery could not synchronize Pending retirement".to_owned());
     }
     Ok(true)
 }
@@ -1399,7 +1417,10 @@ pub(crate) fn store_ready_bound(
                     if binding.is_some() {
                         return Err(error.into());
                     }
-                    tracing::warn!(%error, "Ready committed; pending retirement incomplete");
+                    tracing::warn!(
+                        diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+                        "Ready committed; pending retirement incomplete"
+                    );
                 }
                 return Ok(existing);
             }
@@ -1484,11 +1505,16 @@ pub(crate) fn store_ready_bound(
     }
     // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
     // until directory sync succeeds, so Pending must remain on this failure.
-    if let Err(error) = ready_sync(runs_dir) {
+    if ready_sync(runs_dir).is_err() {
         if binding.is_some() {
-            return Err(error.to_string().into());
+            return Err("Idempotency recovery could not synchronize Ready state"
+                .to_owned()
+                .into());
         }
-        tracing::warn!(%error, "idempotency ready directory sync failed; file sync already durable");
+        tracing::warn!(
+            diagnostic_code = "idempotency_ready_directory_sync_failed",
+            "idempotency ready directory sync failed; file sync already durable"
+        );
     }
     // Ready is committed: retirement failure must not turn success into a
     // retryable mutation. Exact Ready expiry can retry leftover retirement.
@@ -1496,7 +1522,10 @@ pub(crate) fn store_ready_bound(
         if binding.is_some() {
             return Err(error.into());
         }
-        tracing::warn!(%error, "Ready committed; pending retirement incomplete");
+        tracing::warn!(
+            diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+            "Ready committed; pending retirement incomplete"
+        );
     }
     Ok(record)
 }
@@ -2648,6 +2677,152 @@ mod tests {
         }
     }
 
+    fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(CapturedLogs(std::sync::Arc::clone(&buffer)))
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            operation()
+        });
+        let logs = String::from_utf8(
+            buffer
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .clone(),
+        )
+        .expect("log output should be UTF-8");
+        (result, logs)
+    }
+
+    #[test]
+    fn ready_retirement_logs_categories_not_corrupt_pending_values() {
+        let runs_dir = temp_runs_dir("ready-retirement-log-private-value");
+        let _guard = TempGuard(runs_dir.clone());
+        std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
+            .expect("idempotency directory should be created");
+        let key = "ready-retirement-log-key";
+        let ready = DurableIdempotencyRecord {
+            binding: None,
+            key: key.into(),
+            digest: "digest".into(),
+            run_id: "run".into(),
+            created_at_unix: 1,
+            generation: 1,
+            publication_id: None,
+        };
+        let marker = "private-pending-value-sentinel";
+        let corrupt = serde_json::to_vec(&serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "operation_id": "operation",
+            "owner": "owner",
+            "created_at_unix": 1,
+            "generation": marker
+        }))
+        .expect("corrupt value should serialize");
+        let path = pending_path(&runs_dir, key);
+        std::fs::write(path.as_std_path(), &corrupt).expect("corrupt pending should be written");
+
+        let (retired, logs) = capture_logs(|| retire_ready_pending(&runs_dir, &ready, None));
+        assert!(
+            !retired.expect("ambiguous pending should be retained"),
+            "corrupt Pending must remain unresolved"
+        );
+        assert!(
+            logs.contains("idempotency_ready_pending_corrupt"),
+            "expected static corruption category in logs: {logs}"
+        );
+        assert!(
+            !logs.contains(marker),
+            "untrusted pending value leaked into logs: {logs}"
+        );
+        assert!(
+            !logs.contains(runs_dir.as_str()),
+            "private fixture path leaked into logs: {logs}"
+        );
+        assert_eq!(
+            std::fs::read(path.as_std_path()).expect("ambiguous pending evidence remains"),
+            corrupt
+        );
+    }
+
+    #[test]
+    fn ready_retirement_sync_failure_returns_generic_error_and_restores_pending() {
+        let runs_dir = temp_runs_dir("ready-retirement-sync-error");
+        let _guard = TempGuard(runs_dir.clone());
+        std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
+            .expect("idempotency directory should be created");
+        let key = "ready-retirement-sync-key";
+        let binding: ForkPlanBinding = serde_json::from_value(serde_json::json!({
+            "binding_version": 1,
+            "plan_digest": "a".repeat(64)
+        }))
+        .expect("test binding should be valid");
+        let ready = DurableIdempotencyRecord {
+            binding: Some(binding.clone()),
+            key: key.into(),
+            digest: "digest".into(),
+            run_id: "run".into(),
+            created_at_unix: 1,
+            generation: 1,
+            publication_id: None,
+        };
+        let pending = DurablePendingRecord {
+            binding: Some(binding),
+            operation_id: Some("operation".into()),
+            key: key.into(),
+            digest: "digest".into(),
+            run_id: Some("run".into()),
+            owner: "owner".into(),
+            created_at_unix: 1,
+            generation: 1,
+        };
+        let bytes = serde_json::to_vec(&pending).expect("pending should serialize");
+        let path = pending_path(&runs_dir, key);
+        std::fs::write(path.as_std_path(), &bytes).expect("pending should be written");
+
+        FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(2));
+        let error = retire_ready_pending(&runs_dir, &ready, None)
+            .expect_err("failed retirement sync must remain unresolved");
+        FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(0));
+        assert_eq!(
+            error,
+            "Idempotency recovery could not synchronize Pending retirement"
+        );
+        assert_eq!(
+            std::fs::read(path.as_std_path()).expect("pending evidence should be restored"),
+            bytes
+        );
+    }
+
+    #[test]
+    fn ready_sync_failure_logs_only_static_diagnostics() {
+        let runs_dir = temp_runs_dir("ready-sync-log-private-path");
+        let _guard = TempGuard(runs_dir.clone());
+        let key = "ready-sync-log-key";
+        let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run");
+        FAIL_READY_SYNC.with(|fail| fail.set(true));
+        let (result, logs) =
+            capture_logs(|| store_ready(&runs_dir, key, "digest", "run", &owner, generation));
+        FAIL_READY_SYNC.with(|fail| fail.set(false));
+        assert_eq!(
+            result.expect("ordinary Ready sync failure is warn-only"),
+            "run"
+        );
+        assert!(logs.contains("idempotency_ready_directory_sync_failed"));
+        assert!(logs.contains("idempotency_ready_pending_retirement_incomplete"));
+        assert!(
+            !logs.contains(runs_dir.as_str()),
+            "private fixture path leaked into logs: {logs}"
+        );
+    }
+
     #[test]
     fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
         let runs_dir = temp_runs_dir("orphan-log-private-path-sentinel");
@@ -2683,31 +2858,16 @@ mod tests {
         )
         .expect("corrupt sidecar should be written");
 
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(CapturedLogs(std::sync::Arc::clone(&buffer)))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let found = find_orphan_bound(
+        let (found, logs) = capture_logs(|| {
+            find_orphan_bound(
                 &runs_dir,
                 "unrelated-key",
                 std::time::Duration::from_secs(3600),
                 None,
             )
-            .expect("unrelated malformed sidecars should be skipped");
-            assert!(found.is_none());
+            .expect("unrelated malformed sidecars should be skipped")
         });
-
-        let logs = String::from_utf8(
-            buffer
-                .lock()
-                .expect("log buffer should not be poisoned")
-                .clone(),
-        )
-        .expect("log output should be UTF-8");
+        assert!(found.is_none());
         assert!(logs.contains("idempotency_orphan_sidecar_unreadable"));
         assert!(logs.contains("idempotency_orphan_sidecar_corrupt"));
         assert!(
@@ -3928,7 +4088,11 @@ mod plan_binding_tests {
         );
         let replay = load_durable_ready_result(&fixture.0, "key", policy::IDEMPOTENCY_TTL);
         FAIL_READY_SYNC.with(|flag| flag.set(false));
-        assert!(result.is_err());
+        let error = result.expect_err("bound Ready sync failure must be refused");
+        assert_eq!(
+            error.to_string(),
+            "Idempotency recovery could not synchronize Ready state"
+        );
         assert!(replay.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), pending);
         let ready_bytes = std::fs::read(idempotency_path(&fixture.0, "key")).unwrap();
