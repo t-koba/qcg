@@ -204,6 +204,13 @@ jobs:
 
       - name: Install Playwright
         run: |
+          # The hosted Ubuntu image includes an unused Microsoft APT source;
+          # its 403 responses can block Playwright's dependency install.
+          for source in /etc/apt/sources.list.d/*; do
+            if [[ -f "$source" ]] && grep -qF 'packages.microsoft.com' "$source"; then
+              sudo rm -f -- "$source"
+            fi
+          done
           npm --prefix frontend/generator exec -- playwright install --with-deps chromium
 
       - name: SchemaField component interaction
