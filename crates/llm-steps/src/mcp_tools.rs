@@ -209,6 +209,48 @@ fn discovery_failure_is_clean(error: &McpError) -> bool {
     )
 }
 
+/// Safe discovery/close diagnostic for [`McpError`].
+///
+/// Discovery failures join untrusted server output (command lines, paths,
+/// URLs, tokens, JSON-RPC payloads) into `Configuration`/`Authorization`/
+/// `Transport` strings and raw server names elsewhere, so `Display` must
+/// never reach the journal-facing `StepError`. Each variant maps to a static
+/// category; only code-defined constants cross the boundary (`method`,
+/// `stage`, numeric `code`/`seconds`). Server identifiers are omitted from the
+/// outer `StepError` too because they come from configuration.
+fn mcp_discovery_error_summary(error: &McpError) -> String {
+    match error {
+        McpError::Configuration(_) => "MCP server configuration is invalid".to_owned(),
+        McpError::AuthorizationRequired { .. } => {
+            "MCP server requires OAuth authorization".to_owned()
+        }
+        McpError::Authorization(_) => "MCP authorization failed".to_owned(),
+        McpError::Transport(_) => "MCP transport failed".to_owned(),
+        McpError::RemoteError { method, code } => {
+            format!("MCP peer rejected `{method}` (JSON-RPC error {code})")
+        }
+        McpError::ProtocolIncompatible { stage } => {
+            format!("MCP peer is incompatible at `{stage}`")
+        }
+        McpError::ToolFailed { .. } => "MCP tool returned an error".to_owned(),
+        McpError::ToolListChanged => "MCP tool list changed before dispatch".to_owned(),
+        McpError::TaskFailed => "MCP task failed".to_owned(),
+        McpError::TaskUnrecoverable => "MCP task started but its handle could not be safely retained; refusing to repeat the tool call"
+            .to_owned(),
+        McpError::TimedOut { seconds } => {
+            format!("MCP operation timed out after {seconds} seconds")
+        }
+        McpError::Canceled => "MCP operation was canceled".to_owned(),
+    }
+}
+
+fn mcp_discovery_step_error(node: &NodeDef, context: &str, error: &McpError) -> StepError {
+    StepError::failed(
+        &node.id,
+        format!("{context}: {}", mcp_discovery_error_summary(error)),
+    )
+}
+
 fn settle_discovery_launch(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -229,15 +271,15 @@ fn settle_discovery_launch(
 fn settle_after_close(
     ctx: &StepContext<'_>,
     node: &NodeDef,
-    server: &str,
     operation_id: Option<&str>,
     close: Result<(), McpError>,
 ) -> Result<(), StepError> {
     match close {
         Ok(()) => settle_discovery_launch(ctx, node, operation_id),
-        Err(error) => Err(StepError::failed(
-            &node.id,
-            format!("MCP server `{server}` discovery session close failed: {error}"),
+        Err(error) => Err(mcp_discovery_step_error(
+            node,
+            "MCP server discovery session close failed",
+            &error,
         )),
     }
 }
@@ -256,7 +298,6 @@ async fn close_and_settle_sessions(
         let result = settle_after_close(
             ctx,
             node,
-            &server,
             entry.launch.as_deref(),
             entry.session.close().await,
         );
@@ -523,10 +564,9 @@ impl McpAgentTools {
         let mut stdio_launches = BTreeMap::new();
         let setup = (|| -> Result<(), StepError> {
             for server in requested.keys() {
-                let profile = runtime
-                    .mcp
-                    .resolve(server)
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                let profile = runtime.mcp.resolve(server).map_err(|error| {
+                    mcp_discovery_step_error(node, "MCP server discovery failed", &error)
+                })?;
                 destinations.insert(server.clone(), profile.allowed_destinations().to_vec());
                 non_network_tools.insert(
                     server.clone(),
@@ -743,8 +783,11 @@ impl McpAgentTools {
                         discovery_error = Some(error);
                     }
                     if discovery_error.is_none() {
-                        discovery_error =
-                            Some(StepError::failed(&node.id, failure.error.to_string()));
+                        discovery_error = Some(mcp_discovery_step_error(
+                            node,
+                            "MCP server discovery failed",
+                            &failure.error,
+                        ));
                     }
                     // A post-connect failure owns a live session that would
                     // otherwise be dropped with the JoinSet. Close it so its
@@ -755,7 +798,6 @@ impl McpAgentTools {
                         && settle_after_close(
                             ctx,
                             node,
-                            &failure.server,
                             failure.launch.as_deref(),
                             session.close().await,
                         )
@@ -1731,6 +1773,121 @@ mod tests {
     }
 
     #[test]
+    fn discovery_step_error_omits_server_and_backend_details() {
+        let node = node();
+        let error = super::mcp_discovery_step_error(
+            &node,
+            "MCP server discovery failed",
+            &McpError::Configuration(
+                "raw-server-id https://user:secret@example.invalid SENTINEL_DISCOVERY_WRAPPER"
+                    .into(),
+            ),
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("configuration is invalid"),
+            "safe category: {message}"
+        );
+        for secret in [
+            "raw-server-id",
+            "https://user:secret@example.invalid",
+            "secret",
+            "SENTINEL_DISCOVERY_WRAPPER",
+        ] {
+            assert!(
+                !message.contains(secret),
+                "untrusted detail leaked: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_error_summary_redacts_untrusted_detail() {
+        // Every variant carrying a raw string must lose its sentinel while
+        // keeping a useful static category.
+        for (error, category) in [
+            (
+                McpError::Configuration("SENTINEL_CFG_7f3a1c secret-token".to_owned()),
+                "configuration",
+            ),
+            (
+                McpError::Authorization("SENTINEL_AUTH_7f3a1c secret-token".to_owned()),
+                "authorization",
+            ),
+            (
+                McpError::Transport("SENTINEL_TRANSPORT_7f3a1c /tmp/secret.sock token".to_owned()),
+                "transport",
+            ),
+            (
+                McpError::AuthorizationRequired {
+                    server: "SENTINEL_SERVER_7f3a1c".to_owned(),
+                },
+                "authorization",
+            ),
+            (
+                McpError::ToolFailed {
+                    tool: "SENTINEL_TOOL_7f3a1c".to_owned(),
+                    result: serde_json::json!({"SENTINEL_RESULT_7f3a1c": 1}),
+                },
+                "tool",
+            ),
+        ] {
+            let summary = super::mcp_discovery_error_summary(&error);
+            for sentinel in [
+                "SENTINEL_CFG_7f3a1c",
+                "SENTINEL_AUTH_7f3a1c",
+                "SENTINEL_TRANSPORT_7f3a1c",
+                "SENTINEL_SERVER_7f3a1c",
+                "SENTINEL_TOOL_7f3a1c",
+                "SENTINEL_RESULT_7f3a1c",
+                "secret-token",
+                "secret.sock",
+            ] {
+                assert!(
+                    !summary.contains(sentinel),
+                    "summary must not leak {sentinel}: {summary}"
+                );
+            }
+            assert!(
+                summary.to_lowercase().contains(category),
+                "summary must stay useful ({category}): {summary}"
+            );
+        }
+        // Raw server text never crosses even when the Display impl would
+        // include it: the summary for `AuthorizationRequired` drops the id.
+        let required = super::mcp_discovery_error_summary(&McpError::AuthorizationRequired {
+            server: "raw-server-id".to_owned(),
+        });
+        assert!(
+            !required.contains("raw-server-id"),
+            "server identity must not leak through the summary: {required}"
+        );
+        // Numeric timeout stays (bounded, non-sensitive) and names its unit.
+        let timeout = super::mcp_discovery_error_summary(&McpError::TimedOut { seconds: 5 });
+        assert!(
+            timeout.contains('5') && timeout.to_lowercase().contains("timed out"),
+            "timeout must report its numeric budget: {timeout}"
+        );
+        // Code-defined constants remain visible: method/stage/code are
+        // static protocol facts, not server output.
+        let remote = super::mcp_discovery_error_summary(&McpError::RemoteError {
+            method: "tools/list",
+            code: -32000,
+        });
+        assert!(
+            remote.contains("tools/list") && remote.contains("-32000"),
+            "remote errors keep method/code: {remote}"
+        );
+        let incompatible = super::mcp_discovery_error_summary(&McpError::ProtocolIncompatible {
+            stage: "handshake",
+        });
+        assert!(
+            incompatible.contains("handshake"),
+            "protocol stage stays visible: {incompatible}"
+        );
+    }
+
+    #[test]
     fn delegated_destinations_narrow_the_operator_ceiling() {
         let node = node();
         // Absent narrowing inherits the ceiling: both hosts pass.
@@ -2360,12 +2517,11 @@ for line in sys.stdin:
             let unconfirmed = start_launch(&fixture, &journal, "unconfirmed");
             let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
             let ctx = fixture.context(&journal, &mut vars);
-            settle_after_close(&ctx, &fixture.node, "confirmed", Some(&confirmed), Ok(()))
+            settle_after_close(&ctx, &fixture.node, Some(&confirmed), Ok(()))
                 .expect("confirmed close settles");
             settle_after_close(
                 &ctx,
                 &fixture.node,
-                "unconfirmed",
                 Some(&unconfirmed),
                 Err(McpError::TimedOut { seconds: 5 }),
             )
