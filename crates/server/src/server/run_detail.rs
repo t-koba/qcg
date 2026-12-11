@@ -1458,6 +1458,58 @@ impl<'de> serde::Deserialize<'de> for JournalSeq {
     }
 }
 
+/// `serde_json::Value` rejects at the 128th open container. RawValue's
+/// iterative scanner bypasses that guard, so preflight depth and number range
+/// before it can grow nesting scratch or accept a number Value would reject.
+const MAX_JOURNAL_JSON_DEPTH: usize = 127;
+
+fn journal_json_within_value_limits(bytes: &[u8]) -> bool {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            index += 1;
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_JOURNAL_JSON_DEPTH {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b'-' | b'0'..=b'9' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && matches!(bytes[index], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+                {
+                    index += 1;
+                }
+                if serde_json::from_slice::<serde_json::Number>(&bytes[start..index]).is_err() {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    true
+}
+
 /// Decodes the `seq` order of one filtered source buffer. A line that does
 /// not parse or carries no seq fails the request instead of being dropped
 /// silently: the journal view must never hide corruption.
@@ -1471,6 +1523,9 @@ fn decode_journal_records(
         let len = line.len();
         let terminated = line.ends_with(b"\n");
         if !line.iter().all(u8::is_ascii_whitespace) {
+            if !journal_json_within_value_limits(line) {
+                return Err(ApiHttpError::internal("journal line carries no seq"));
+            }
             let seq = serde_json::from_slice::<JournalSeq>(line)
                 .ok()
                 .and_then(|record| record.seq)
@@ -3967,6 +4022,51 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].seq, 7);
         assert!(records[0].terminated);
+    }
+
+    #[test]
+    fn journal_seq_nesting_limit_matches_value_parser() {
+        for array_depth in [125, 126, 127, 128, 262_144] {
+            let mut line = b"{\"seq\":1,\"payload\":".to_vec();
+            line.extend(std::iter::repeat_n(b'[', array_depth));
+            line.push(b'0');
+            line.extend(std::iter::repeat_n(b']', array_depth));
+            line.extend_from_slice(b"}\n");
+
+            let legacy = serde_json::from_slice::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64));
+            let actual = decode_journal_records(&line, 0)
+                .ok()
+                .and_then(|records| records.first().map(|record| record.seq));
+            assert_eq!(actual, legacy, "array depth {array_depth}");
+        }
+    }
+
+    #[test]
+    fn journal_seq_preflight_ignores_structure_and_numbers_in_strings() {
+        let line = b"{\"seq\":7,\"payload\":\"{}[]\\\"1e400\"}\n";
+        let records = decode_journal_records(line, 0).expect("string contents are not JSON tokens");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 7);
+    }
+
+    #[test]
+    fn journal_seq_rejects_out_of_range_nested_numbers_like_value_parser() {
+        let line = b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n";
+        let legacy = serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64));
+        assert_eq!(
+            legacy, None,
+            "fixture must exceed serde_json Value's number range"
+        );
+        assert_eq!(
+            decode_journal_records(line, 0)
+                .ok()
+                .and_then(|records| records.first().map(|record| record.seq)),
+            legacy
+        );
     }
 
     #[test]
