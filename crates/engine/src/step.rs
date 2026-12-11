@@ -89,6 +89,124 @@ pub enum StepError {
     },
 }
 
+/// Safe, variant-level summary of a gateway failure for step diagnostics.
+///
+/// Never includes host/workspace paths, command arguments, raw URLs or
+/// credentials, or backend error text: every string payload (`path`,
+/// `workspace`, `bin`, `actual`/`allowed`, `host`/`ip`, `url`, backend
+/// `detail`/`reason`, I/O and HTTP internals) is replaced by its category.
+/// Only static categories and safe numeric budgets (`line_no`, counts,
+/// byte limits, timeouts) are retained. `GatewayError`'s `Display` is
+/// unchanged; this is the only gateway-to-step diagnostic path.
+pub(crate) fn gateway_error_summary(error: &crate::GatewayError) -> String {
+    use crate::GatewayError;
+    match error {
+        GatewayError::FsReadDenied => {
+            "filesystem read from workspace is not allowed by permissions.fs_read".to_owned()
+        }
+        GatewayError::FsWriteDenied => {
+            "filesystem write to workspace is not allowed by permissions.fs_write".to_owned()
+        }
+        GatewayError::PathDenied { .. } => "path is outside the allowed workspace".to_owned(),
+        GatewayError::EmptyCommand => "command is empty".to_owned(),
+        GatewayError::CommandDenied { .. } => {
+            "command is not allowed by permissions.commands".to_owned()
+        }
+        GatewayError::CommandArgsDenied { .. } => {
+            "command arguments are not allowed by permissions.commands".to_owned()
+        }
+        GatewayError::CommandPathDenied { .. } => {
+            "command path is not a safe executable inside the workspace".to_owned()
+        }
+        GatewayError::CommandIsolationMissing { .. } => {
+            "command has no declared execution isolation".to_owned()
+        }
+        GatewayError::ContainerRuntimeMissing { .. } => {
+            "container runtime was not found for command".to_owned()
+        }
+        GatewayError::ContainerImageMissing { .. } => {
+            "container-isolated command has no image".to_owned()
+        }
+        GatewayError::Container(inner) => {
+            // Container backends echo daemon output, instance names, and
+            // image/destination declarations: keep only the static stage and
+            // numeric timeouts, never instance/detail/host/reason/image text.
+            use container::ContainerError as C;
+            match inner {
+                C::BinaryMissing { .. } => "container client was not found on PATH".to_owned(),
+                C::InvalidImage { .. } => "container image is not valid".to_owned(),
+                C::InvalidDestination { .. } => "container destination is invalid".to_owned(),
+                C::InvalidResources { .. } => {
+                    "container resource declaration is invalid".to_owned()
+                }
+                C::StageFailed { stage, .. } => format!("container {stage} failed"),
+                C::InstanceAbsent { stage, .. } => {
+                    format!("container {stage} found instance already absent")
+                }
+                C::InstanceExists { stage, .. } => {
+                    format!("container {stage} found instance already exists")
+                }
+                C::StageTimedOut {
+                    stage,
+                    timeout_secs,
+                    ..
+                } => format!("container {stage} timed out after {timeout_secs}s"),
+                C::Canceled => "container operation was canceled".to_owned(),
+                C::Io(_) => "container I/O operation failed".to_owned(),
+            }
+        }
+        GatewayError::CommandTimedOut { .. } => "command timed out".to_owned(),
+        GatewayError::CommandOutputTooLarge { .. } => "command output exceeded limit".to_owned(),
+        GatewayError::CommandInputTooLarge { .. } => "command input exceeded limit".to_owned(),
+        GatewayError::NetworkDenied { .. } => {
+            "network access is not allowed by permissions.network".to_owned()
+        }
+        GatewayError::NetworkIpDenied { .. } => {
+            "network access is denied: resolved IP is not globally reachable".to_owned()
+        }
+        GatewayError::UnsupportedUrl { .. } => "unsupported URL".to_owned(),
+        GatewayError::HttpBodyTooLarge { .. } => "HTTP response body exceeded limit".to_owned(),
+        GatewayError::HttpRequestBodyTooLarge { .. } => {
+            "HTTP request body exceeded limit".to_owned()
+        }
+        GatewayError::HttpValidationTimedOut => "HTTP URL validation timed out".to_owned(),
+        GatewayError::Http(_) => "HTTP request failed".to_owned(),
+        GatewayError::AfterSend(inner) => format!(
+            "side-effect-bearing request was already sent when the operation failed: {}",
+            gateway_error_summary(inner)
+        ),
+        GatewayError::Io(_) => "I/O operation failed".to_owned(),
+        GatewayError::Canceled => "execution was canceled".to_owned(),
+        GatewayError::AnchoredPatch(inner) => {
+            // Anchors and base hashes name file content: keep only the
+            // rejection kind and safe numeric budgets, never hash strings.
+            use files::AnchoredPatchError as A;
+            match inner {
+                A::EmptyEdits => "patch has no edits".to_owned(),
+                A::AnchorInvalid { .. } => "patch anchor is invalid".to_owned(),
+                A::AnchorNotFound { .. } => "patch anchor targets a missing line".to_owned(),
+                A::BaseMismatch { .. } => "patch file base mismatch".to_owned(),
+                A::AnchorStale { .. } => "patch anchor is stale".to_owned(),
+                A::OverlappingEdits { line_no } => {
+                    format!("edits overlap on line {line_no}: only one replace per line")
+                }
+                A::TooManyEdits { count, limit } => {
+                    format!("too many edits: {count} > {limit}")
+                }
+                A::PatchTooLarge { bytes, limit } => {
+                    format!("patch payload too large: {bytes} > {limit} bytes")
+                }
+                A::ResultTooLarge { bytes, limit } => {
+                    format!("result too large: {bytes} > {limit} bytes")
+                }
+            }
+        }
+        GatewayError::PatchNotUtf8 { .. } => {
+            "file is not valid UTF-8 for anchored patch".to_owned()
+        }
+    }
+}
+
 impl StepError {
     pub fn failed(node: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Failed {
@@ -107,7 +225,7 @@ impl StepError {
             // `timeout_secs`, run `max_elapsed_seconds`, cancellation), not
             // to transport-internal limits, which carry no node budget to
             // report against.
-            Self::failed(node, error.to_string())
+            Self::failed(node, gateway_error_summary(&error))
         }
     }
 
@@ -1179,6 +1297,97 @@ mod tests {
             )
             .expect_err("template fuel should be bounded");
         assert!(error.to_string().contains("fuel"));
+    }
+
+    #[test]
+    fn from_gateway_preserves_cancellation() {
+        let error = super::StepError::from_gateway("node", crate::GatewayError::Canceled);
+        assert!(matches!(error, super::StepError::Cancelled));
+    }
+
+    #[test]
+    fn from_gateway_summarizes_without_sensitive_payloads() {
+        use crate::GatewayError;
+        use camino::Utf8PathBuf;
+
+        // Every gateway string payload below carries a sentinel; the step
+        // diagnostic must retain only the variant category, never the payload.
+        let cases: Vec<(GatewayError, &str)> = vec![
+            (
+                GatewayError::PathDenied {
+                    path: Utf8PathBuf::from("/tmp/SENTINEL_PATH_DENIED_7f31a4/secret.txt"),
+                    workspace: Utf8PathBuf::from("/tmp/SENTINEL_WORKSPACE_7f31a4"),
+                },
+                "outside the allowed workspace",
+            ),
+            (
+                GatewayError::CommandArgsDenied {
+                    bin: "git".to_string(),
+                    actual: vec!["--SENTINEL_ARGS_7f31a4=secret".to_string()],
+                    allowed: vec![crate::CommandPermissionSummary {
+                        bin: "git".to_string(),
+                        args: vec!["status".to_string()],
+                        purpose: "test".to_string(),
+                        isolation: None,
+                        image: None,
+                    }],
+                },
+                "not allowed by permissions.commands",
+            ),
+            (
+                GatewayError::UnsupportedUrl {
+                    url: "https://example.test/SENTINEL_URL_7f31a4?token=SENTINEL_TOKEN_7f31a4"
+                        .to_string(),
+                },
+                "unsupported URL",
+            ),
+            (
+                GatewayError::Io(std::io::Error::other("SENTINEL_IO_7f31a4 backend detail")),
+                "I/O operation failed",
+            ),
+            (
+                GatewayError::Container(container::ContainerError::StageFailed {
+                    stage: "run",
+                    instance: "SENTINEL_BACKEND_7f31a4".to_string(),
+                    detail: "SENTINEL_BACKEND_DETAIL_7f31a4".to_string(),
+                }),
+                "container run failed",
+            ),
+            (
+                GatewayError::AfterSend(Box::new(GatewayError::UnsupportedUrl {
+                    url: "https://example.test/SENTINEL_AFTERSEND_7f31a4?token=secret".to_string(),
+                })),
+                "already sent",
+            ),
+        ];
+        for (gateway, category) in cases {
+            let error = super::StepError::from_gateway("node", gateway);
+            let message = error.to_string();
+            for sentinel in [
+                "SENTINEL_PATH_DENIED_7f31a4",
+                "SENTINEL_WORKSPACE_7f31a4",
+                "SENTINEL_ARGS_7f31a4",
+                "SENTINEL_URL_7f31a4",
+                "SENTINEL_TOKEN_7f31a4",
+                "SENTINEL_IO_7f31a4",
+                "SENTINEL_BACKEND_7f31a4",
+                "SENTINEL_BACKEND_DETAIL_7f31a4",
+                "SENTINEL_AFTERSEND_7f31a4",
+            ] {
+                assert!(
+                    !message.contains(sentinel),
+                    "gateway diagnostic must not leak {sentinel}: {message}"
+                );
+            }
+            assert!(
+                message.contains(category),
+                "gateway diagnostic must keep its safe category `{category}`: {message}"
+            );
+            assert!(
+                matches!(error, super::StepError::Failed { .. }),
+                "gateway failures stay retryable Failed: {message}"
+            );
+        }
     }
 }
 

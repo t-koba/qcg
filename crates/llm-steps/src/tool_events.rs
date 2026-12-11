@@ -1510,4 +1510,27 @@ mod tests {
         assert!(!text.contains("SENTINEL_URL2"), "{text}");
         assert!(text.contains("api_key="), "keys stay visible: {text}");
     }
+
+    #[test]
+    fn tool_call_error_from_gateway_omits_sensitive_payloads() {
+        // Gateway-derived step diagnostics must already be category-only, so
+        // the public tool-call message never echoes paths, args, or URLs.
+        let gateway = engine::GatewayError::PathDenied {
+            path: camino::Utf8PathBuf::from("/tmp/SENTINEL_TOOL_PATH_7f31a4/secret.txt"),
+            workspace: camino::Utf8PathBuf::from("/tmp/SENTINEL_TOOL_WS_7f31a4"),
+        };
+        let step_error = engine::StepError::from_gateway("node", gateway);
+        let error = tool_call_error(ToolCallErrorCode::ExecutionFailed, &step_error);
+        let message = error.message.clone();
+        for sentinel in ["SENTINEL_TOOL_PATH_7f31a4", "SENTINEL_TOOL_WS_7f31a4"] {
+            assert!(
+                !message.contains(sentinel),
+                "public tool-call error must not leak {sentinel}: {message}"
+            );
+        }
+        assert!(
+            message.contains("outside the allowed workspace"),
+            "public tool-call error keeps its safe category: {message}"
+        );
+    }
 }
