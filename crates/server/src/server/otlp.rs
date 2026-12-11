@@ -657,6 +657,7 @@ pub(super) fn parse_rejections(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use tracing::instrument::WithSubscriber;
 
     #[test]
     fn retryable_http_status_diagnostic_extracts_only_controlled_codes() {
@@ -1411,10 +1412,9 @@ pub(super) mod tests {
             .with_ansi(false)
             .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
             .finish();
-        {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown).await;
-        }
+        export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown)
+            .with_subscriber(subscriber)
+            .await;
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains("otlp_trace_read_error"),
@@ -1466,10 +1466,9 @@ pub(super) mod tests {
             .with_ansi(false)
             .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
             .finish();
-        {
-            let _guard = tracing::subscriber::set_default(subscriber);
-            export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown).await;
-        }
+        export_cycle(&service, &client, &unreachable, &mut cursors, &shutdown)
+            .with_subscriber(subscriber)
+            .await;
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains("otlp_trace_export_error"),
