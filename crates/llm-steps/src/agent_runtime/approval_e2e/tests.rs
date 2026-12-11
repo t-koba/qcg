@@ -1940,6 +1940,92 @@ async fn a_file_the_agents_command_removed_is_not_reported() {
 // a constructed StepError. Both one-turn and multi-turn boundaries must keep
 // the last validation fact alongside the exhausted allowance and checkpoint.
 #[tokio::test]
+async fn http_tool_scope_errors_do_not_echo_untrusted_values() {
+    let harness = ApprovalHarness::setup("http-scope-error");
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let node = ApprovalHarness::node();
+    let runtime = test_runtime();
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut ctx = context(&run, &journal, &mut vars, &runtime);
+    let methods = vec!["GET".to_string()];
+    let hosts = vec!["allowed.example".to_string()];
+
+    let url = "https://SENTINEL_USER:SENTINEL_TOKEN@blocked.example/private/SENTINEL_PATH?token=SENTINEL_QUERY";
+    let error = match super::super::http::execute_http(
+        &mut ctx,
+        &node,
+        "fetch",
+        "call-1",
+        &json!({"method":"GET", "url":url}),
+        &methods,
+        &hosts,
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("out-of-scope host must fail before network access"),
+    };
+    assert!(error.contains("outside declared hosts"), "{error}");
+    for secret in [
+        "SENTINEL_USER",
+        "SENTINEL_TOKEN",
+        "SENTINEL_PATH",
+        "SENTINEL_QUERY",
+        "https://",
+    ] {
+        assert!(
+            !error.contains(secret),
+            "URL detail `{secret}` leaked: {error}"
+        );
+    }
+
+    let error = match super::super::http::execute_http(
+        &mut ctx,
+        &node,
+        "fetch",
+        "call-2",
+        &json!({"method":"SENTINEL_METHOD_SECRET", "url":"https://allowed.example/"}),
+        &methods,
+        &hosts,
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("undeclared method must fail"),
+    };
+    assert!(error.contains("method is not declared"), "{error}");
+    assert!(
+        !error.contains("SENTINEL_METHOD_SECRET"),
+        "method leaked: {error}"
+    );
+
+    let error = match super::super::http::execute_http(
+        &mut ctx,
+        &node,
+        "fetch",
+        "call-3",
+        &json!({
+            "method":"GET",
+            "url":"https://allowed.example/",
+            "headers":{"SENTINEL_HEADER_SECRET": 1}
+        }),
+        &methods,
+        &hosts,
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("non-string header must fail"),
+    };
+    assert!(error.contains("header values must be strings"), "{error}");
+    assert!(
+        !error.contains("SENTINEL_HEADER_SECRET"),
+        "header name leaked: {error}"
+    );
+}
+
+#[tokio::test]
 async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
     for max_turns in [1, 3] {
         let harness = ApprovalHarness::setup(&format!("iteration-validation-{max_turns}"));
@@ -1979,7 +2065,10 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
         };
         assert_eq!(*resource, "iterations");
         assert_eq!((*used, *allowed), (max_turns, max_turns));
-        assert!(validation.contains("answer"), "{validation}");
+        assert_eq!(
+            validation,
+            "LLM agent final response did not satisfy its output schema"
+        );
         assert!(error.to_string().contains(&format!(
             "failed final response validation after {max_turns} iterations: {validation}"
         )));
@@ -2078,7 +2167,10 @@ async fn specialist_iteration_exhaustion_keeps_validation_and_typed_facts() {
     else {
         panic!("expected delegated iteration and validation facts: {error:?}")
     };
-    assert!(validation.contains("answer"), "{validation}");
+    assert_eq!(
+        validation,
+        "LLM agent final response did not satisfy its output schema"
+    );
     assert_eq!(
         error.to_string(),
         format!(

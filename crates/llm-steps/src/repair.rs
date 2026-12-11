@@ -238,7 +238,7 @@ impl LlmRepairStep {
             .await
             .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let _guard = engine::lock_patch_paths(&[source_target.as_path(), target.as_path()]).await;
-        let current = read_repair_target_text(ctx, node, &snapshot.path, &source_target)?;
+        let current = read_repair_target_text(ctx, node, &source_target)?;
         let outcome =
             files::apply_anchored_patch(&current, Some(&snapshot.base_sha256), &edits, limits)
                 .map_err(|error| StepError::failed(&node.id, repair_patch_error(&error)))?;
@@ -296,7 +296,7 @@ fn verify_repair_base(
     target: &camino::Utf8Path,
     snapshot: &crate::prompting::RepairSourceSnapshot,
 ) -> Result<(), StepError> {
-    let current = read_repair_target_text(ctx, node, &snapshot.path, target)?;
+    let current = read_repair_target_text(ctx, node, target)?;
     if !repair_base_allowed(&snapshot.base_sha256, &current) {
         return Err(StepError::failed(
             &node.id,
@@ -315,7 +315,6 @@ fn verify_repair_base(
 fn read_repair_target_text(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
-    label: &str,
     target: &camino::Utf8Path,
 ) -> Result<String, StepError> {
     use std::io::Read as _;
@@ -329,21 +328,17 @@ fn read_repair_target_text(
     let mut bytes = Vec::new();
     file.take(cap)
         .read_to_end(&mut bytes)
-        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+        .map_err(|_| StepError::failed(&node.id, "repair target could not be read"))?;
     if let Some(value) = limit
         && bytes.len() > value
     {
         return Err(StepError::failed(
             &node.id,
-            format!("repair target `{label}` exceeds {value} bytes"),
+            format!("repair target exceeds {value} bytes"),
         ));
     }
-    String::from_utf8(bytes).map_err(|error| {
-        StepError::failed(
-            &node.id,
-            format!("repair target `{label}` is not valid UTF-8: {error}"),
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| StepError::failed(&node.id, "repair target is not valid UTF-8"))
 }
 
 #[cfg(test)]

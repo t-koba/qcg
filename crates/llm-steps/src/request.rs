@@ -90,13 +90,10 @@ pub(crate) fn build_user_message(
             .open_read_resolved(&path)
             .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let remaining = limit.saturating_sub(total);
-        let bytes = read_bytes_bounded(file, remaining).map_err(|error| {
+        let bytes = read_bytes_bounded(file, remaining).map_err(|_| {
             StepError::failed(
                 &node.id,
-                format!(
-                    "media input `{}` could not be read within its byte limit: {error}",
-                    media.path
-                ),
+                "media input could not be read within its byte limit",
             )
         })?;
         total = total
@@ -146,10 +143,7 @@ pub(crate) fn validate_media_input(node: &NodeDef, media: &MediaInput) -> Result
     {
         return Err(StepError::failed(
             &node.id,
-            format!(
-                "media input `{}` must declare a non-empty MIME type matching its kind",
-                media.path
-            ),
+            "media input must declare a non-empty MIME type matching its kind",
         ));
     }
     if media.detail.is_some() && !matches!(media.kind, MediaInputKind::Image) {

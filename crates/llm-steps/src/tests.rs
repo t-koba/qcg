@@ -638,6 +638,14 @@ fn parse_llm_json_extracts_balanced_object_from_prose() {
 }
 
 #[test]
+fn parse_llm_json_does_not_echo_invalid_provider_output() {
+    let sentinel = "SENTINEL_PROVIDER_OUTPUT_SECRET";
+    let error = parse_llm_json(sentinel).expect_err("plain text must not parse as JSON");
+    assert!(error.contains("did not contain a JSON value"), "{error}");
+    assert!(!error.contains(sentinel), "provider output leaked: {error}");
+}
+
+#[test]
 fn parse_llm_json_prefers_first_top_level_object() {
     let two = "{\"a\":1} trailing {\"b\":2}";
     let value = parse_llm_json(two).expect("first object should parse");
@@ -754,9 +762,191 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
         Some(&schema),
     )
     .expect_err("missing required output must fail");
-    assert!(error.contains("sources"), "{error}");
+    assert!(error.contains("output schema"), "{error}");
+    assert!(!error.contains("sources"), "schema detail leaked: {error}");
+    let sentinel = "SENTINEL_PROVIDER_RESPONSE_SECRET";
+    let error = parse_agent_final("research", sentinel, Some(&schema))
+        .expect_err("plain text must fail when a schema is required");
+    assert!(!error.contains(sentinel), "provider output leaked: {error}");
+    let error = parse_agent_final(
+        "research",
+        r#"{"SENTINEL_UNTRUSTED_FIELD":"value"}"#,
+        Some(&schema),
+    )
+    .expect_err("schema violations must fail");
+    assert!(
+        !error.contains("SENTINEL_UNTRUSTED_FIELD"),
+        "field leaked: {error}"
+    );
     assert!(parse_agent_final("research", "plain text", None).is_ok());
-    assert!(parse_agent_final("research", "plain text", Some(&schema)).is_err());
+}
+
+#[test]
+fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
+    let node = agent_node();
+    let tool = ToolDecl::AskUser {
+        name: "ask".into(),
+        description: None,
+        input_schema: None,
+    };
+    let sentinel_field = "SENTINEL_UNTRUSTED_ARGUMENT_FIELD";
+    let error = crate::agent_tools::validate_agent_tool_args(
+        &node,
+        &tool,
+        &json!({
+            "question": "city?",
+            "SENTINEL_UNTRUSTED_ARGUMENT_FIELD": "value"
+        }),
+    )
+    .expect_err("unexpected tool argument must fail schema validation")
+    .to_string();
+    assert!(error.contains("schema validation"), "{error}");
+    assert!(
+        !error.contains(sentinel_field),
+        "tool input leaked: {error}"
+    );
+
+    let sentinel_form_field = "SENTINEL_UNTRUSTED_FORM_FIELD";
+    let error = crate::agent_tools::dynamic_form_fields(
+        &node.id,
+        &json!({
+            "fields": [{
+                "id": "safe",
+                "type": "string",
+                "SENTINEL_UNTRUSTED_FORM_FIELD": "value"
+            }]
+        }),
+    )
+    .expect_err("unknown dynamic form field must fail")
+    .to_string();
+    assert!(error.contains("agent form fields are invalid"), "{error}");
+    assert!(
+        !error.contains(sentinel_form_field),
+        "form input leaked: {error}"
+    );
+
+    let root = std::env::temp_dir().join(format!("qcg-agent-output-schema-{}", uuid_suffix()));
+    let contract = contract_with_llm_generate(&root, "local");
+    let sentinel_path = "SENTINEL_SCHEMA_PATH_SECRET";
+    let error = crate::agent_tools::load_agent_output_schema(
+        &contract,
+        "agent",
+        "assistant",
+        sentinel_path,
+    )
+    .expect_err("missing output schema must fail")
+    .to_string();
+    assert!(error.contains("path is invalid or unavailable"), "{error}");
+    assert!(
+        !error.contains(sentinel_path),
+        "schema path leaked: {error}"
+    );
+    let root_display = root.display().to_string();
+    assert!(
+        !error.contains(&root_display),
+        "package root leaked: {error}"
+    );
+    let prompt_error = crate::prompting::resolve_prompt_path(&contract, &node, sentinel_path)
+        .expect_err("missing prompt must fail")
+        .to_string();
+    assert!(
+        !prompt_error.contains(sentinel_path),
+        "prompt path leaked: {prompt_error}"
+    );
+    let schema_error = crate::prompting::load_response_schema(&contract, &node, sentinel_path)
+        .expect_err("missing response schema must fail")
+        .to_string();
+    assert!(
+        !schema_error.contains(sentinel_path),
+        "schema path leaked: {schema_error}"
+    );
+    assert!(
+        !prompt_error.contains(&root_display),
+        "package root leaked: {prompt_error}"
+    );
+    assert!(
+        !schema_error.contains(&root_display),
+        "package root leaked: {schema_error}"
+    );
+    std::fs::write(
+        root.join("bad-schema.json"),
+        r#"{"type":"string","pattern":"SENTINEL_INVALID_PATTERN["}"#,
+    )
+    .expect("bad schema fixture should be written");
+    let bad_schema_error =
+        crate::prompting::load_response_schema(&contract, &node, "bad-schema.json")
+            .expect_err("invalid schema must fail")
+            .to_string();
+    assert!(
+        !bad_schema_error.contains("SENTINEL_INVALID_PATTERN"),
+        "schema detail leaked: {bad_schema_error}"
+    );
+    std::fs::remove_dir_all(&root).expect("fixture should be removed");
+}
+
+#[test]
+fn media_input_validation_does_not_echo_configured_paths() {
+    let sentinel_path = "SENTINEL_MEDIA_INPUT_PATH";
+    let media = crate::request_policy::MediaInput {
+        kind: crate::request_policy::MediaInputKind::Image,
+        path: sentinel_path.into(),
+        media_type: "text/plain".into(),
+        detail: None,
+    };
+    let error = crate::request::validate_media_input(&agent_node(), &media)
+        .expect_err("non-image MIME type must fail")
+        .to_string();
+    assert!(error.contains("MIME type"), "{error}");
+    assert!(!error.contains(sentinel_path), "media path leaked: {error}");
+}
+
+#[test]
+fn reasoning_effort_template_errors_do_not_echo_template_source() {
+    let mut llm = contract::LlmConfig::default();
+    let sentinel = "SENTINEL_TEMPLATE_SECRET";
+    llm.reasoning_effort = Some(contract::ReasoningEffortSpec::Template(format!(
+        "{{{{ {sentinel}"
+    )));
+    let error = crate::validation::validate_effort_templates(
+        &agent_node(),
+        &llm,
+        &contract::LlmRequestPolicy::default(),
+        None,
+    )
+    .expect_err("malformed effort template must fail")
+    .to_string();
+    assert!(error.contains("reasoning_effort"), "{error}");
+    assert!(!error.contains(sentinel), "template leaked: {error}");
+}
+
+#[test]
+fn agent_http_tool_validation_does_not_echo_untrusted_host_urls() {
+    let root = std::env::temp_dir().join(format!("qcg-agent-http-tool-{}", uuid_suffix()));
+    let contract = contract_with_llm_generate(&root, "local");
+    let host = "https://SENTINEL_USER:SENTINEL_TOKEN@example.test/private";
+    let tool = ToolDecl::Http {
+        name: "fetch".into(),
+        description: None,
+        input_schema: None,
+        methods: vec!["GET".into()],
+        hosts: vec![host.into()],
+    };
+    let error = crate::agent_tools::validate_agent_tool(
+        &agent_node(),
+        &contract,
+        &LlmRuntime::builtins(),
+        &tool,
+    )
+    .expect_err("undeclared HTTP host must be rejected")
+    .to_string();
+    assert!(error.contains("host is not allowed"), "{error}");
+    assert!(!error.contains("SENTINEL_USER"), "host URL leaked: {error}");
+    assert!(
+        !error.contains("SENTINEL_TOKEN"),
+        "host secret leaked: {error}"
+    );
+    assert!(!error.contains("https://"), "raw URL leaked: {error}");
+    std::fs::remove_dir_all(&root).expect("fixture should be removed");
 }
 
 #[test]

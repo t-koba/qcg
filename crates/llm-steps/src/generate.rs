@@ -162,10 +162,9 @@ impl StepExecutor for LlmFillStep {
                 }
             };
             if let Some(schema) = &schema
-                && let Err(error) =
-                    validate_json_schema_step(&node.id, schema, &value, "LLM response")
+                && validate_json_schema_step(&node.id, schema, &value, "LLM response").is_err()
             {
-                let message = error.to_string();
+                let message = "LLM response did not satisfy its output schema".to_string();
                 record_llm_validation_failure(ctx, node, attempt, &message)?;
                 last_error = Some(message);
                 continue;

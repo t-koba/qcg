@@ -17,7 +17,7 @@ pub(super) async fn execute_http(
     if !methods.iter().any(|allowed| allowed == &method) {
         return Err(StepError::failed(
             &node.id,
-            format!("tool `{name}` method `{method}` is not declared"),
+            format!("tool `{name}` method is not declared"),
         ));
     }
     let url = args
@@ -26,12 +26,9 @@ pub(super) async fn execute_http(
         .ok_or_else(|| StepError::failed(&node.id, "http tool requires url"))?;
     let host_allowed = hosts.iter().any(|host| url_host_matches(url, host));
     if !host_allowed {
-        // E09-2: error strings never echo query values; truncation
-        // alone is not redaction.
-        let safe_url = policy::redact_all_query_values(url);
         return Err(StepError::failed(
             &node.id,
-            format!("tool `{name}` url `{safe_url}` is outside declared hosts"),
+            format!("tool `{name}` URL is outside declared hosts"),
         ));
     }
     let mut headers = std::collections::BTreeMap::new();
@@ -40,7 +37,7 @@ pub(super) async fn execute_http(
             let value = value.as_str().ok_or_else(|| {
                 StepError::failed(
                     &node.id,
-                    format!("tool `{name}` header `{key}` must be a string"),
+                    format!("tool `{name}` header values must be strings"),
                 )
             })?;
             // Casing is normalized once inside

@@ -62,10 +62,10 @@ pub(crate) fn validate_llm_node(
         let environment = minijinja::Environment::new();
         environment
             .template_from_str(&model.provider)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|_| StepError::failed(&node.id, "LLM provider template is invalid"))?;
         environment
             .template_from_str(&model.model)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            .map_err(|_| StepError::failed(&node.id, "LLM model template is invalid"))?;
     }
     validate_effort_templates(node, llm, &params.request, None)?;
     let required = required_capabilities(node, &policy, &params, has_response_schema, has_tools)?;
@@ -125,12 +125,12 @@ pub(crate) fn validate_effort_templates(
         if !template.contains("{{") {
             return Err(StepError::failed(
                 &node.id,
-                format!("{field} `{template}` is neither a known effort nor a template"),
+                format!("{field} is neither a known effort nor a template"),
             ));
         }
         environment
             .template_from_str(template)
-            .map_err(|error| StepError::failed(&node.id, format!("{field}: {error}")))?;
+            .map_err(|_| StepError::failed(&node.id, format!("{field} template is invalid")))?;
     }
     Ok(())
 }

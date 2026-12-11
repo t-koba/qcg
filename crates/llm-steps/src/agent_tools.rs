@@ -117,10 +117,7 @@ pub(crate) fn validate_agent_tool(
                 {
                     return Err(StepError::failed(
                         &node.id,
-                        format!(
-                            "tool `{}` host `{host}` is not allowed by permissions.network",
-                            name
-                        ),
+                        format!("tool `{name}` host is not allowed by permissions.network"),
                     ));
                 }
             }
@@ -454,10 +451,10 @@ pub(crate) fn validate_local_agent_tool_schema(
             format!("tool `{tool_name}` input_schema root must have type `object`"),
         ));
     }
-    validate_bounded_json_schema(schema).map_err(|message| {
+    validate_bounded_json_schema(schema).map_err(|_| {
         StepError::failed(
             &node.id,
-            format!("tool `{tool_name}` input_schema is invalid or unsafe: {message}"),
+            format!("tool `{tool_name}` input_schema is invalid or unsafe"),
         )
     })?;
     Ok(())
@@ -512,16 +509,16 @@ pub(crate) fn load_agent_output_schema(
     agent_name: &str,
     path: &str,
 ) -> Result<Value, StepError> {
-    let schema_path = contract.resolve_package_path(path).map_err(|error| {
+    let schema_path = contract.resolve_package_path(path).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema path is invalid: {error}"),
+            format!("agent tool `{agent_name}` output_schema path is invalid or unavailable"),
         )
     })?;
-    let metadata = std::fs::metadata(&schema_path).map_err(|error| {
+    let metadata = std::fs::metadata(&schema_path).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema could not be read: {error}"),
+            format!("agent tool `{agent_name}` output_schema could not be read"),
         )
     })?;
     if metadata.len() > MAX_JSON_SCHEMA_BYTES as u64 {
@@ -532,28 +529,28 @@ pub(crate) fn load_agent_output_schema(
             ),
         ));
     }
-    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES).map_err(|error| {
+    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema could not be read: {error}"),
+            format!("agent tool `{agent_name}` output_schema could not be read"),
         )
     })?;
-    let source = String::from_utf8(source).map_err(|error| {
+    let source = String::from_utf8(source).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema is not valid UTF-8: {error}"),
+            format!("agent tool `{agent_name}` output_schema is not valid UTF-8"),
         )
     })?;
-    let schema: Value = serde_json::from_str(&source).map_err(|error| {
+    let schema: Value = serde_json::from_str(&source).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema is not JSON: {error}"),
+            format!("agent tool `{agent_name}` output_schema is not JSON"),
         )
     })?;
-    validate_bounded_json_schema(&schema).map_err(|message| {
+    validate_bounded_json_schema(&schema).map_err(|_| {
         StepError::failed(
             node_id,
-            format!("agent tool `{agent_name}` output_schema is invalid or unsafe: {message}"),
+            format!("agent tool `{agent_name}` output_schema is invalid or unsafe"),
         )
     })?;
     Ok(schema)
@@ -565,13 +562,10 @@ pub(crate) fn validate_agent_tool_args(
     args: &Value,
 ) -> Result<(), StepError> {
     let schema = agent_tool_schema(tool)?;
-    validate_json_schema_step(&node.id, &schema, args, "tool arguments").map_err(|error| {
+    validate_json_schema_step(&node.id, &schema, args, "tool arguments").map_err(|_| {
         StepError::failed(
             &node.id,
-            format!(
-                "tool `{}` arguments failed schema validation: {error}",
-                tool.name()
-            ),
+            format!("tool `{}` arguments failed schema validation", tool.name()),
         )
     })?;
     if let ToolDecl::WebSearch { max_results, .. } = tool {
@@ -738,9 +732,8 @@ pub(crate) fn dynamic_form_fields(
     let Some(value) = args.get("fields") else {
         return Ok(None);
     };
-    let fields: Vec<InputField> = serde_json::from_value(value.clone()).map_err(|error| {
-        StepError::failed(node_id, format!("agent form fields are invalid: {error}"))
-    })?;
+    let fields: Vec<InputField> = serde_json::from_value(value.clone())
+        .map_err(|_| StepError::failed(node_id, "agent form fields are invalid"))?;
     if fields.is_empty() {
         return Err(StepError::failed(
             node_id,

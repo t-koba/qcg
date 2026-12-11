@@ -306,12 +306,7 @@ pub(crate) fn retry_prompt(
                 &ctx.run.contract.manifest.runtime,
                 ctx.vars.read_recorder(),
             )
-            .map_err(|render_error| {
-                StepError::failed(
-                    &node.id,
-                    format!("[llm].retry_prompt failed to render: {render_error}"),
-                )
-            })?;
+            .map_err(|_| StepError::failed(&node.id, "[llm].retry_prompt failed to render"))?;
         prompt.push_str(&rendered);
     }
     Ok(prompt)

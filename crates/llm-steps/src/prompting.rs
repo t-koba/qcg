@@ -215,18 +215,14 @@ pub(crate) fn read_repair_source(
         .open_read_resolved(&source_path)
         .map_err(|error| StepError::from_gateway(&node.id, error))?;
     let source_limit = prompt_source_byte_limit(&ctx.run.contract);
-    let source_bytes = read_bytes_bounded(source_file, source_limit).map_err(|error| {
+    let source_bytes = read_bytes_bounded(source_file, source_limit).map_err(|_| {
         StepError::failed(
             &node.id,
-            format!("repair source `{source}` could not be read within its byte limit: {error}"),
+            "repair source could not be read within its byte limit",
         )
     })?;
-    let source_text = String::from_utf8(source_bytes).map_err(|error| {
-        StepError::failed(
-            &node.id,
-            format!("repair source `{source}` is not valid UTF-8: {error}"),
-        )
-    })?;
+    let source_text = String::from_utf8(source_bytes)
+        .map_err(|_| StepError::failed(&node.id, "repair source is not valid UTF-8"))?;
     let base_sha256 = files::base_sha256(&source_text);
     Ok(Some(RepairSourceSnapshot {
         path: source,
@@ -286,7 +282,7 @@ pub(crate) fn resolve_workspace_read(
     {
         return Err(StepError::failed(
             &node.id,
-            format!("source path `{path}` was not found"),
+            "source path is unavailable or not a file",
         ));
     }
     Ok(full_path)
@@ -310,18 +306,14 @@ pub(crate) fn load_prompt_source(
 ) -> Result<String, StepError> {
     let prompt_path = resolve_prompt_path(contract, node, path)?;
     let limit = prompt_source_byte_limit(contract);
-    let bytes = read_path_bounded(&prompt_path, limit).map_err(|error| {
+    let bytes = read_path_bounded(&prompt_path, limit).map_err(|_| {
         StepError::failed(
             &node.id,
-            format!("LLM prompt source `{path}` could not be read within {limit} bytes: {error}"),
+            "LLM prompt source could not be read within its byte limit",
         )
     })?;
-    String::from_utf8(bytes).map_err(|error| {
-        StepError::failed(
-            &node.id,
-            format!("LLM prompt `{path}` is not valid UTF-8: {error}"),
-        )
-    })
+    String::from_utf8(bytes)
+        .map_err(|_| StepError::failed(&node.id, "LLM prompt is not valid UTF-8"))
 }
 
 pub(crate) fn resolve_prompt_path(
@@ -329,20 +321,20 @@ pub(crate) fn resolve_prompt_path(
     node: &NodeDef,
     path: &str,
 ) -> Result<camino::Utf8PathBuf, StepError> {
-    let prompt_path = contract.resolve_package_path(path).step_err(&node.id)?;
-    let metadata = std::fs::metadata(&prompt_path)?;
+    let prompt_path = contract
+        .resolve_package_path(path)
+        .map_err(|_| StepError::failed(&node.id, "LLM prompt path is invalid or unavailable"))?;
+    let metadata = std::fs::metadata(&prompt_path)
+        .map_err(|_| StepError::failed(&node.id, "LLM prompt could not be inspected"))?;
     if !metadata.is_file() {
-        return Err(StepError::failed(
-            &node.id,
-            format!("LLM prompt `{path}` is not a file"),
-        ));
+        return Err(StepError::failed(&node.id, "LLM prompt is not a file"));
     }
     let limit = prompt_source_byte_limit(contract);
     if metadata.len() > limit as u64 {
         return Err(StepError::failed(
             &node.id,
             format!(
-                "LLM prompt source `{path}` exceeds byte limit: {} > {limit}",
+                "LLM prompt source exceeds byte limit: {} > {limit}",
                 metadata.len()
             ),
         ));
@@ -368,33 +360,32 @@ pub(crate) fn load_response_schema(
     node: &NodeDef,
     path: &str,
 ) -> Result<Value, StepError> {
-    let schema_path = contract.resolve_package_path(path).step_err(&node.id)?;
-    let metadata = std::fs::metadata(&schema_path)?;
+    let schema_path = contract.resolve_package_path(path).map_err(|_| {
+        StepError::failed(
+            &node.id,
+            "LLM response schema path is invalid or unavailable",
+        )
+    })?;
+    let metadata = std::fs::metadata(&schema_path)
+        .map_err(|_| StepError::failed(&node.id, "LLM response schema could not be inspected"))?;
     if !metadata.is_file() {
         return Err(StepError::failed(
             &node.id,
-            format!("LLM response schema `{path}` is not a file"),
+            "LLM response schema is not a file",
         ));
     }
     if metadata.len() > MAX_JSON_SCHEMA_BYTES as u64 {
         return Err(StepError::failed(
             &node.id,
-            format!("LLM response schema `{path}` exceeds {MAX_JSON_SCHEMA_BYTES} bytes"),
+            format!("LLM response schema exceeds {MAX_JSON_SCHEMA_BYTES} bytes"),
         ));
     }
-    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES)?;
-    let schema: Value = serde_json::from_slice(&source).map_err(|error| {
-        StepError::failed(
-            &node.id,
-            format!("LLM response schema `{path}` is not valid JSON: {error}"),
-        )
-    })?;
-    validate_bounded_json_schema(&schema).map_err(|error| {
-        StepError::failed(
-            &node.id,
-            format!("LLM response schema `{path}` is invalid or unsafe: {error}"),
-        )
-    })?;
+    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES)
+        .map_err(|_| StepError::failed(&node.id, "LLM response schema could not be read"))?;
+    let schema: Value = serde_json::from_slice(&source)
+        .map_err(|_| StepError::failed(&node.id, "LLM response schema is not valid JSON"))?;
+    validate_bounded_json_schema(&schema)
+        .map_err(|_| StepError::failed(&node.id, "LLM response schema is invalid or unsafe"))?;
     Ok(schema)
 }
 
@@ -600,7 +591,7 @@ pub(crate) fn parse_llm_json(text: &str) -> Result<Value, String> {
             return unwrap_text_wrapped(value);
         }
     }
-    Err(trimmed.chars().take(120).collect())
+    Err("LLM response did not contain a JSON value".into())
 }
 
 fn parse_raw_json_value(text: &str) -> Result<Option<Value>, String> {
@@ -709,14 +700,15 @@ pub(crate) fn parse_agent_final(
     let parsed = parse_llm_json(text);
     let value = match (parsed, schema) {
         (Ok(value), _) => value,
-        (Err(error), Some(_)) => {
-            return Err(format!("LLM agent final response was not JSON: {error}"));
+        (Err(_), Some(_)) => {
+            return Err("LLM agent final response was not valid JSON".into());
         }
         (Err(_), None) => json!({ "text": text }),
     };
     if let Some(schema) = schema {
-        validate_json_schema_step(node_id, schema, &value, "LLM agent final response")
-            .map_err(|error| error.to_string())?;
+        validate_json_schema_step(node_id, schema, &value, "LLM agent final response").map_err(
+            |_| "LLM agent final response did not satisfy its output schema".to_string(),
+        )?;
     }
     Ok(value)
 }
