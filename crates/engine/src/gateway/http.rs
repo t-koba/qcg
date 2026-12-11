@@ -472,18 +472,14 @@ pub fn sensitive_query_values(
     if names.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let parsed = Url::parse(url).map_err(|_| GatewayError::UnsupportedUrl {
-        url: error_url(url, &BTreeMap::new()),
-    })?;
+    let parsed = Url::parse(url).map_err(|_| GatewayError::SensitiveQueryInvalidUrl)?;
     let mut values = BTreeMap::new();
     for name in names {
         let value = parsed
             .query_pairs()
             .find(|(key, _)| key == name.as_str())
             .map(|(_, value)| value.into_owned())
-            .ok_or_else(|| GatewayError::UnsupportedUrl {
-                url: format!("sensitive_query parameter `{name}` is not present in the url"),
-            })?;
+            .ok_or(GatewayError::SensitiveQueryParameterMissing)?;
         values.insert(name.clone(), value);
     }
     Ok(values)
@@ -549,17 +545,13 @@ pub fn sensitive_names_from_decl(
     };
     let names = declared
         .as_array()
-        .ok_or_else(|| GatewayError::UnsupportedUrl {
-            url: "sensitive_query must be an array of strings".into(),
-        })?;
+        .ok_or(GatewayError::SensitiveQueryInvalidDeclaration)?;
     names
         .iter()
         .map(|name| {
             name.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| GatewayError::UnsupportedUrl {
-                    url: "sensitive_query entries must be strings".into(),
-                })
+                .ok_or(GatewayError::SensitiveQueryInvalidEntry)
         })
         .collect()
 }

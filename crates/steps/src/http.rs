@@ -13,12 +13,14 @@ use super::common::{
 pub(crate) struct HttpStep;
 
 fn collect_sensitive_query(
+    node_id: &str,
     url: &str,
     names: &[String],
-) -> Result<std::collections::BTreeMap<String, String>, String> {
+) -> Result<std::collections::BTreeMap<String, String>, StepError> {
     // Single shared parser in the gateway: manual query splitting here
     // would disagree with it on percent-encoding (E09).
-    engine::sensitive_query_values(url, names).map_err(|error| error.to_string())
+    engine::sensitive_query_values(url, names)
+        .map_err(|error| StepError::from_gateway(node_id, error))
 }
 
 #[derive(Deserialize)]
@@ -48,8 +50,16 @@ struct HttpParams {
     /// Query parameter names whose values are credentials: they stay out of
     /// the journaled target and step output, but are digested into the
     /// approval and passed to the gateway for canary redaction (E09).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_sensitive_query")]
     sensitive_query: Vec<String>,
+}
+
+fn deserialize_sensitive_query<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let declared = Value::deserialize(deserializer)?;
+    engine::sensitive_names_from_decl(Some(&declared)).map_err(serde::de::Error::custom)
 }
 
 // Redacting Debug (E07): URL query values, header values, and bodies never
@@ -333,8 +343,7 @@ impl StepExecutor for HttpStep {
         // the journal in plaintext. Declared sensitivity still drives
         // digest salting via `sensitive` below; this display redaction is
         // the fail-closed default (E09-1).
-        let sensitive = collect_sensitive_query(&url, &params.sensitive_query)
-            .map_err(|error| StepError::failed(&node.id, error))?;
+        let sensitive = collect_sensitive_query(&node.id, &url, &params.sensitive_query)?;
         let journal_url = policy::redact_all_query_values(
             &engine::redact_query_parameters(&url, &sensitive)
                 .map_err(|error| StepError::failed(&node.id, error.to_string()))?,
@@ -601,6 +610,66 @@ pub(crate) fn http_approval_details(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sensitive_query_errors_are_sanitized_for_plain_http() {
+        use super::{collect_sensitive_query, http_params};
+        use serde_json::json;
+
+        for (declaration, category) in [
+            (json!("SENTINEL_DECLARATION"), "must be an array of strings"),
+            (
+                json!([{"SENTINEL_ENTRY": "SENTINEL_VALUE"}]),
+                "entries must be strings",
+            ),
+        ] {
+            let node: contract::NodeDef = serde_json::from_value(json!({
+                "id": "http",
+                "type": "http",
+                "params": {
+                    "url": "https://example.test/search?token=SENTINEL_QUERY_VALUE",
+                    "sensitive_query": declaration,
+                },
+            }))
+            .expect("node");
+            let error = http_params(&node)
+                .expect_err("malformed declaration must fail")
+                .to_string();
+            assert!(error.contains(category), "{error}");
+            assert!(
+                !error.contains("SENTINEL"),
+                "malformed declaration leaked: {error}"
+            );
+        }
+
+        let missing = collect_sensitive_query(
+            "http",
+            "https://example.test/search?token=SENTINEL_QUERY_VALUE",
+            &["SENTINEL_QUERY_PARAMETER".to_string()],
+        )
+        .expect_err("missing sensitive parameter must fail")
+        .to_string();
+        assert!(missing.contains("sensitive_query parameter is not present"));
+        for sentinel in [
+            "SENTINEL_QUERY_PARAMETER",
+            "SENTINEL_QUERY_VALUE",
+            "example.test",
+        ] {
+            assert!(!missing.contains(sentinel), "leaked {sentinel}: {missing}");
+        }
+
+        let invalid = collect_sensitive_query(
+            "http",
+            ":::/SENTINEL_TARGET_URL?token=SENTINEL_QUERY_VALUE",
+            &["token".to_string()],
+        )
+        .expect_err("invalid target must fail")
+        .to_string();
+        assert!(invalid.contains("sensitive_query target URL is invalid"));
+        for sentinel in ["SENTINEL_TARGET_URL", "SENTINEL_QUERY_VALUE"] {
+            assert!(!invalid.contains(sentinel), "leaked {sentinel}: {invalid}");
+        }
+    }
+
     #[tokio::test]
     async fn json_response_guards_number_tokens_before_step_output() {
         use super::*;

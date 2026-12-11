@@ -150,6 +150,10 @@ impl OperationOutcome {
             | GatewayError::NetworkDenied { .. }
             | GatewayError::NetworkIpDenied { .. }
             | GatewayError::UnsupportedUrl { .. }
+            | GatewayError::SensitiveQueryInvalidDeclaration
+            | GatewayError::SensitiveQueryInvalidEntry
+            | GatewayError::SensitiveQueryInvalidUrl
+            | GatewayError::SensitiveQueryParameterMissing
             | GatewayError::HttpRequestBodyTooLarge { .. }
             | GatewayError::HttpValidationTimedOut
             | GatewayError::FsReadDenied
@@ -2464,6 +2468,25 @@ mod tests {
             1,
             "the refused replay must not journal a new start"
         );
+    }
+
+    #[test]
+    fn sensitive_query_validation_errors_are_clean_before_dispatch() {
+        use crate::GatewayError;
+
+        for error in [
+            GatewayError::SensitiveQueryInvalidDeclaration,
+            GatewayError::SensitiveQueryInvalidEntry,
+            GatewayError::SensitiveQueryInvalidUrl,
+            GatewayError::SensitiveQueryParameterMissing,
+        ] {
+            for side_effect_free in [false, true] {
+                assert!(matches!(
+                    OperationOutcome::gateway_error(&error, side_effect_free),
+                    OperationOutcome::CleanError,
+                ));
+            }
+        }
     }
 
     #[test]

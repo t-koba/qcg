@@ -161,7 +161,7 @@ fn agent_sensitive_query(
     declared: Option<&Value>,
 ) -> Result<BTreeMap<String, String>, StepError> {
     engine::sensitive_query_values_from_decl(url, declared)
-        .map_err(|error| StepError::failed(node_id, error.to_string()))
+        .map_err(|error| StepError::from_gateway(node_id, error))
 }
 
 /// Redacts one agent tool call's arguments for journaling. HTTP tools get
@@ -2085,19 +2085,53 @@ mod tests {
     }
 
     #[test]
-    fn malformed_sensitive_query_declaration_fails_closed() {
-        // E09: the agent delegates to the shared gateway parser, so this
-        // test pins delegation only (one malformed shape fails through the
-        // agent path); the full typo/URL matrix lives with the parser in
-        // `gateway::tests::sensitive_query_values_refuse_typos_and_bad_urls`
-        // and is not duplicated here.
+    fn sensitive_query_errors_are_specific_and_sanitized() {
+        let invalid_declaration = json!({"SENTINEL_DECLARATION": "SENTINEL_VALUE"});
         let error = agent_sensitive_query(
             "agent",
-            "https://example.test/search?q=x",
-            Some(&json!(["api_key"])),
+            "https://example.test/search?token=SENTINEL_QUERY_VALUE",
+            Some(&invalid_declaration),
         )
-        .expect_err("an absent name must fail through delegation");
-        assert!(error.to_string().contains("not present in the url"));
+        .expect_err("a malformed declaration must fail");
+        let message = error.to_string();
+        assert!(message.contains("sensitive_query must be an array of strings"));
+        assert!(!message.contains("SENTINEL"), "{message}");
+
+        let invalid_entry = json!([{"SENTINEL_ENTRY": "SENTINEL_VALUE"}]);
+        let error = agent_sensitive_query(
+            "agent",
+            "https://example.test/search?token=SENTINEL_QUERY_VALUE",
+            Some(&invalid_entry),
+        )
+        .expect_err("a non-string declaration entry must fail");
+        let message = error.to_string();
+        assert!(message.contains("sensitive_query entries must be strings"));
+        assert!(!message.contains("SENTINEL"), "{message}");
+
+        let missing_name = "SENTINEL_QUERY_PARAMETER";
+        let url = "https://example.test/search?token=SENTINEL_QUERY_VALUE";
+        let declaration = json!([missing_name]);
+        let error = agent_sensitive_query("agent", url, Some(&declaration))
+            .expect_err("an absent name must fail");
+        let message = error.to_string();
+        assert!(message.contains("sensitive_query parameter is not present in the target URL"));
+        for sentinel in [
+            "SENTINEL_QUERY_PARAMETER",
+            "SENTINEL_QUERY_VALUE",
+            "example.test",
+        ] {
+            assert!(!message.contains(sentinel), "leaked {sentinel}: {message}");
+        }
+
+        let invalid_url = ":::/SENTINEL_TARGET_URL?token=SENTINEL_QUERY_VALUE";
+        let declaration = json!(["token"]);
+        let error = agent_sensitive_query("agent", invalid_url, Some(&declaration))
+            .expect_err("an invalid target URL must fail");
+        let message = error.to_string();
+        assert!(message.contains("sensitive_query target URL is invalid"));
+        for sentinel in ["SENTINEL_TARGET_URL", "SENTINEL_QUERY_VALUE"] {
+            assert!(!message.contains(sentinel), "leaked {sentinel}: {message}");
+        }
     }
 
     #[test]

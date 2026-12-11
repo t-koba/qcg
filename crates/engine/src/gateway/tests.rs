@@ -658,14 +658,31 @@ fn sensitive_query_values_refuse_typos_and_bad_urls() {
         values.get("api_key").map(String::as_str),
         Some("secret-value")
     );
-    assert!(
-        sensitive_query_values(
-            "https://example.com/search?engine=google",
-            &["api_key".to_string()]
-        )
-        .is_err()
-    );
-    assert!(sensitive_query_values(":::/not a url", &["api_key".to_string()]).is_err());
+    let missing_name = "SENTINEL_QUERY_PARAMETER_7f31a4";
+    let missing = sensitive_query_values(
+        "https://example.com/search?engine=google&api_key=SENTINEL_QUERY_VALUE_7f31a4",
+        &[missing_name.to_string()],
+    )
+    .expect_err("an absent declaration must fail closed");
+    assert!(matches!(
+        &missing,
+        GatewayError::SensitiveQueryParameterMissing
+    ));
+    let missing_message = missing.to_string();
+    assert!(missing_message.contains("parameter is not present"));
+    assert!(!missing_message.contains(missing_name));
+    assert!(!missing_message.contains("SENTINEL_QUERY_VALUE_7f31a4"));
+
+    let invalid = sensitive_query_values(
+        ":::/SENTINEL_QUERY_URL_7f31a4?token=SENTINEL_QUERY_VALUE_7f31a4",
+        &["token".to_string()],
+    )
+    .expect_err("an invalid target must fail closed");
+    assert!(matches!(&invalid, GatewayError::SensitiveQueryInvalidUrl));
+    let invalid_message = invalid.to_string();
+    assert!(invalid_message.contains("target URL is invalid"));
+    assert!(!invalid_message.contains("SENTINEL_QUERY_URL_7f31a4"));
+    assert!(!invalid_message.contains("SENTINEL_QUERY_VALUE_7f31a4"));
     assert!(sensitive_query_values("https://example.com/plain", &[]).is_ok());
 }
 

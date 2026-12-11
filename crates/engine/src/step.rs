@@ -165,6 +165,18 @@ pub(crate) fn gateway_error_summary(error: &crate::GatewayError) -> String {
             "network access is denied: resolved IP is not globally reachable".to_owned()
         }
         GatewayError::UnsupportedUrl { .. } => "unsupported URL".to_owned(),
+        GatewayError::SensitiveQueryInvalidDeclaration => {
+            "sensitive_query must be an array of strings".to_owned()
+        }
+        GatewayError::SensitiveQueryInvalidEntry => {
+            "sensitive_query entries must be strings".to_owned()
+        }
+        GatewayError::SensitiveQueryInvalidUrl => {
+            "sensitive_query target URL is invalid".to_owned()
+        }
+        GatewayError::SensitiveQueryParameterMissing => {
+            "sensitive_query parameter is not present in the target URL".to_owned()
+        }
         GatewayError::HttpBodyTooLarge { .. } => "HTTP response body exceeded limit".to_owned(),
         GatewayError::HttpRequestBodyTooLarge { .. } => {
             "HTTP request body exceeded limit".to_owned()
@@ -1350,6 +1362,22 @@ mod tests {
                         .to_string(),
                 },
                 "unsupported URL",
+            ),
+            (
+                GatewayError::SensitiveQueryInvalidDeclaration,
+                "sensitive_query must be an array of strings",
+            ),
+            (
+                GatewayError::SensitiveQueryInvalidEntry,
+                "sensitive_query entries must be strings",
+            ),
+            (
+                GatewayError::SensitiveQueryInvalidUrl,
+                "sensitive_query target URL is invalid",
+            ),
+            (
+                GatewayError::SensitiveQueryParameterMissing,
+                "sensitive_query parameter is not present in the target URL",
             ),
             (
                 GatewayError::Io(std::io::Error::other("SENTINEL_IO_7f31a4 backend detail")),

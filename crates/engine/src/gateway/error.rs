@@ -54,6 +54,14 @@ pub enum GatewayError {
     NetworkIpDenied { host: String, ip: String },
     #[error("unsupported URL `{url}`")]
     UnsupportedUrl { url: String },
+    #[error("sensitive_query must be an array of strings")]
+    SensitiveQueryInvalidDeclaration,
+    #[error("sensitive_query entries must be strings")]
+    SensitiveQueryInvalidEntry,
+    #[error("sensitive_query target URL is invalid")]
+    SensitiveQueryInvalidUrl,
+    #[error("sensitive_query parameter is not present in the target URL")]
+    SensitiveQueryParameterMissing,
     #[error("HTTP response body exceeded limit for `{url}`")]
     HttpBodyTooLarge { url: String },
     #[error("HTTP request body exceeded limit for `{url}`")]
