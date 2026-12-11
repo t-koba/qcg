@@ -46,7 +46,7 @@ pub use cost::{LlmCostBudget, PricingRow, select_pricing};
 pub use credential::{
     credential_like_name, extract_mcp_destinations, mcp_destination_is_allowed,
     redact_all_query_values, redact_credential_assignments_in_text, redact_header_values,
-    redact_urls_in_text,
+    redact_urls_in_text, sanitize_diagnostic_value,
 };
 pub use destination_decider::{
     DECIDER_INPUT_LIMIT_BYTES, DECIDER_OUTPUT_LIMIT_BYTES, DECIDER_PROTOCOL_VERSION,

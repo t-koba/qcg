@@ -325,7 +325,7 @@ fn quarantine_workspace_file(
     path: &camino::Utf8Path,
     candidate: &camino::Utf8Path,
 ) {
-    // Keep the stable code; local logs add operation, host paths, and the
+    // Keep the stable code; local logs add operation, sanitized host paths, and the
     // typed OS cause. Never log file bytes, error displays, or generator text.
     let quarantine = metadata.join("quarantine").join(path);
     if let Some(parent) = quarantine.parent()
@@ -334,9 +334,9 @@ fn quarantine_workspace_file(
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_create_failed",
             operation = "workspace_quarantine",
-            candidate = %candidate,
-            quarantine = %quarantine,
-            metadata = %metadata,
+            candidate = %policy::sanitize_diagnostic_value(candidate.as_str()),
+            quarantine = %policy::sanitize_diagnostic_value(quarantine.as_str()),
+            metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
             failure_kind = io_failure_kind(error.kind()),
             os_code = ?error.raw_os_error(),
             "workspace quarantine parent creation failed; the mismatched file was left in place"
@@ -352,9 +352,9 @@ fn quarantine_workspace_file(
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_check_failed",
             operation = "workspace_quarantine",
-            candidate = %candidate,
-            quarantine = %quarantine,
-            metadata = %metadata,
+            candidate = %policy::sanitize_diagnostic_value(candidate.as_str()),
+            quarantine = %policy::sanitize_diagnostic_value(quarantine.as_str()),
+            metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
             failure_kind = io_failure_kind(error.kind()),
             os_code = ?error.raw_os_error(),
             "workspace quarantine parent check failed; the mismatched file was left in place"
@@ -377,9 +377,9 @@ fn quarantine_workspace_file(
                 tracing::warn!(
                     diagnostic_code = "workspace_quarantine_failed",
                     operation = "workspace_quarantine",
-                            candidate = %candidate,
-                    quarantine = %quarantine,
-                    metadata = %metadata,
+                            candidate = %policy::sanitize_diagnostic_value(candidate.as_str()),
+                    quarantine = %policy::sanitize_diagnostic_value(quarantine.as_str()),
+                    metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
                     failure_kind = io_failure_kind(error.kind()),
                     os_code = ?error.raw_os_error(),
                     "workspace quarantine failed; the mismatched file was left in place"
@@ -1451,6 +1451,71 @@ mod tests {
         assert!(
             !logs.contains("SECRET-TOKEN"),
             "credential text must never reach the log: {logs}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_warning_sanitizes_credential_like_path_segment() {
+        // Regression for the secret-path leak: a credential-like filename
+        // component carrying a sentinel must be sanitized in the quarantine
+        // warning, while safe parent context, operation, cause, and the
+        // stable code remain visible. File bytes stay safe here on purpose:
+        // the leak under test is the path itself, not the content.
+        let safe_tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret_tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret_component = format!("credential-SENTINEL_SECRET_{secret_tag}");
+        let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
+        let root = std::env::temp_dir().join(format!("replay-sanitize-{}", uuid::Uuid::now_v7()));
+        let workspace =
+            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
+        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
+        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
+        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
+        // Block the quarantine directory so parent creation fails.
+        std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
+            .expect("quarantine block");
+        let rel = Utf8PathBuf::from(format!("out-{safe_tag}/{secret_component}/file.txt"));
+        let candidate = workspace.join(&rel);
+        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
+            .expect("candidate parent dir");
+        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+        let logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &rel, &candidate);
+        });
+        assert!(
+            candidate.as_std_path().exists(),
+            "sanitized warning must leave the mismatched file in place"
+        );
+        assert!(
+            logs.contains("workspace_quarantine_parent_create_failed"),
+            "static category must stay: {logs}"
+        );
+        for needle in [
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "operation",
+            "candidate",
+            "quarantine",
+            "metadata",
+            &safe_tag,
+            "file.txt",
+            "[REDACTED]",
+        ] {
+            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+        }
+        assert!(
+            !logs.contains(&secret_value),
+            "credential-like path value must never reach the log: {logs}"
+        );
+        assert!(
+            !logs.contains("SENTINEL_SECRET"),
+            "credential text must never reach the log: {logs}"
+        );
+        assert!(
+            !logs.contains(&secret_component),
+            "raw credential segment must be sanitized: {logs}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

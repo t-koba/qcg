@@ -1665,19 +1665,19 @@ fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static st
 /// Attempts to remove one empty directory at the wipe site, returning the
 /// static failure cause when the typed removal fails. `NotFound` is already
 /// clean: no warn, no diagnostic. All other failures warn locally with the
-/// stable diagnostic code plus actionable context (operation, site, host
-/// paths, safe OS cause) and return their fixed category for the
+/// stable diagnostic code plus actionable context (operation, site, sanitized
+/// host paths, safe OS cause) and return their fixed category for the
 /// bearer-protected diagnostics endpoint. No raw error display, secret,
 /// URL, or generator-controlled text ever reaches logs, journals, events,
-/// or responses: only the fixed code, operation/site labels, host paths,
-/// the safe `ErrorKind` label, and the numeric OS code.
+/// or responses: only the fixed code, operation/site labels, sanitized host
+/// paths, the safe `ErrorKind` label, and the numeric OS code.
 pub(crate) fn try_remove_empty_dir(
     path: &Utf8Path,
     is_meta: bool,
     run_dir: &Utf8Path,
 ) -> Option<api::RunDiagnosticCause> {
-    // Local-operator context: fixed operation/site labels plus the affected
-    // host paths identify the wipe target; `failure_kind` + `os_code` carry
+    // Local-operator context: fixed operation/site labels plus the sanitized
+    // affected host paths identify the wipe target; `failure_kind` + `os_code` carry
     // the safe OS cause without the arbitrary error display. The stable
     // `diagnostic_code` stays for alerting; journals, events, responses,
     // and the diagnostics endpoint carry only the typed cause.
@@ -1690,8 +1690,8 @@ pub(crate) fn try_remove_empty_dir(
                 diagnostic_code = cleanup_remove_diagnostic_code(cause),
                 operation = "admission_cleanup_remove_empty_dir",
                 site = site,
-                path = %path,
-                run_dir = %run_dir,
+                path = %policy::sanitize_diagnostic_value(path.as_str()),
+                run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
                 failure_kind = ?kind,
                 os_code = ?os_code,
                 "incomplete wipe left an empty directory"
@@ -1711,8 +1711,8 @@ pub(crate) fn try_remove_empty_dir(
                     diagnostic_code = cleanup_remove_diagnostic_code(cause),
                     operation = "admission_cleanup_remove_empty_dir",
                     site = site,
-                    path = %path,
-                    run_dir = %run_dir,
+                    path = %policy::sanitize_diagnostic_value(path.as_str()),
+                    run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
                     failure_kind = ?kind,
                     os_code = ?os_code,
                     "incomplete wipe left an empty directory"

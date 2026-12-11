@@ -870,10 +870,10 @@ impl RunContext {
         }
     }
 
-    /// Warns with local-only operation, run/node, journal-path and typed
-    /// cause details when completion journaling fails. The original step
-    /// error and settlement behavior are unchanged; outcome content is never
-    /// logged.
+    /// Warns with local-only operation, sanitized run/node, journal-path and
+    /// typed cause details when completion journaling fails. The original
+    /// step error and settlement behavior are unchanged; outcome content is
+    /// never logged.
     pub fn finish_external_operation_with_warn(
         &self,
         journal: &JournalWriter,
@@ -888,10 +888,10 @@ impl RunContext {
                 diagnostic_code = "operation_completion_record_failed",
                 failure_kind = failure_kind,
                 operation = "operation_finished",
-                run_id = %self.run_id,
-                node = %node.id,
-                operation_id = %operation_id,
-                journal_path = %journal.journal_path,
+                run_id = %policy::sanitize_diagnostic_value(self.run_id.as_str()),
+                node = %policy::sanitize_diagnostic_value(node.id.as_str()),
+                operation_id = %policy::sanitize_diagnostic_value(operation_id),
+                journal_path = %policy::sanitize_diagnostic_value(journal.journal_path.as_str()),
                 os_code = ?os_code,
                 "operation completion record failed; the original step error is returned"
             );
@@ -3063,6 +3063,84 @@ mod tests {
         // the warn path neither panics nor journals partial records. The
         // returned errors still carry the original failure (settlement
         // behavior unchanged).
+        assert!(
+            journal_values(&journal_path)
+                .iter()
+                .all(|event| event.get("t").and_then(Value::as_str) != Some("operation_finished")),
+            "failed completions must not settle partial records"
+        );
+    }
+
+    #[test]
+    fn finish_warn_sanitizes_sensitive_node_and_journal_path() {
+        // Regression for the secret-path leak in operation identifiers: a
+        // credential-like node id and journal path carrying sentinels must
+        // be sanitized, while the safe run context, operation, cause, and
+        // stable code remain visible. Settlement is unchanged: no completion
+        // record is journaled.
+        let safe_tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret_tag = uuid::Uuid::now_v7().simple().to_string();
+        let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
+        let run_id = format!("run-{safe_tag}");
+        let node_id = format!("node-credential-{secret_value}");
+        let op_id = format!("op-{safe_tag}");
+        let (_dir, metadata, mut ctx, mut node) = guard_harness("context-finish-sanitize");
+        node.id = node_id.clone();
+        ctx.run_id = run_id.clone();
+        let journal_path = metadata.join(format!("journal-credential-{secret_value}.jsonl"));
+        let limits = crate::JournalLimits {
+            max_event_bytes: Some(1),
+            ..crate::JournalLimits::default()
+        };
+        let journal = crate::JournalWriter::create_with_limits(
+            &journal_path,
+            &ctx.run_id,
+            false,
+            None,
+            limits,
+        )
+        .expect("test journal should open");
+        let logs = capture_warns(|| {
+            ctx.finish_external_operation_with_warn(
+                &journal,
+                &node,
+                &op_id,
+                OperationOutcome::FailedNoReplay {
+                    reason: format!("generator-reason-{safe_tag}"),
+                },
+            );
+        });
+        assert!(
+            logs.contains("operation_completion_record_failed"),
+            "static category must stay: {logs}"
+        );
+        for needle in [
+            "operation_finished",
+            "failure_kind",
+            "limit_exceeded",
+            "os_code",
+            "operation",
+            "run_id",
+            "journal_path",
+            &run_id,
+            op_id.as_str(),
+            safe_tag.as_str(),
+            "[REDACTED]",
+        ] {
+            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+        }
+        assert!(
+            !logs.contains(&secret_value),
+            "sensitive node/journal values must never reach the log: {logs}"
+        );
+        assert!(
+            !logs.contains("SENTINEL_SECRET"),
+            "credential text must never reach the log: {logs}"
+        );
+        assert!(
+            !logs.contains(&node_id),
+            "raw sensitive node id must be sanitized: {logs}"
+        );
         assert!(
             journal_values(&journal_path)
                 .iter()

@@ -497,6 +497,111 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
     );
 }
 
+#[test]
+fn wipe_warn_sanitizes_credential_like_path_segment() {
+    // Regression for the secret-path leak: a credential-like cleanup path
+    // component carrying a sentinel must be sanitized, while the safe run
+    // parent, operation, cause, and stable code remain visible.
+    use crate::run_dirs::{inject_cleanup_remove_failure, try_remove_empty_dir};
+
+    #[derive(Clone, Default)]
+    struct Collected(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Collected {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            matches!(
+                *metadata.level(),
+                tracing::Level::WARN | tracing::Level::ERROR
+            )
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            use std::fmt::Write;
+            let mut text = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    write!(&mut text, "{field}={value:?} ").unwrap();
+                },
+            );
+            self.0.lock().unwrap().push(text);
+        }
+    }
+
+    let root = temp_run_dir("diagnostics-wipe-sanitize");
+    let _guard = TempGuard(root.clone());
+    let safe_tag = uuid::Uuid::now_v7().simple().to_string();
+    let secret_tag = uuid::Uuid::now_v7().simple().to_string();
+    let secret_component = format!("credential-SENTINEL_SECRET_{secret_tag}");
+    let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
+    let run_dir = root.join(format!("run-{safe_tag}"));
+    std::fs::create_dir_all(run_dir.as_std_path()).expect("run dir should exist");
+    let sensitive_path = run_dir.join(&secret_component);
+    std::fs::create_dir_all(sensitive_path.as_std_path()).expect("sensitive dir should exist");
+
+    let collected = Collected::default();
+    let _subscriber = tracing::subscriber::set_default(collected.clone());
+
+    inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::PermissionDenied);
+    let cause = try_remove_empty_dir(&sensitive_path, true, &run_dir);
+    assert_eq!(
+        cause,
+        Some(RunDiagnosticCause::AdmissionMetaCleanupDenied),
+        "sanitized warn must keep the typed cause"
+    );
+
+    let events = collected.0.lock().unwrap().join("\n");
+    assert!(
+        events.contains("admission_meta_cleanup_denied"),
+        "sanitized warn must keep its static code: {events:?}"
+    );
+    for needle in [
+        "admission_cleanup_remove_empty_dir",
+        "site",
+        "meta",
+        "failure_kind",
+        "os_code",
+        "operation",
+        &safe_tag,
+        "[REDACTED]",
+    ] {
+        assert!(
+            events.contains(needle),
+            "log must carry {needle}: {events:?}"
+        );
+    }
+    assert!(
+        !events.contains(&secret_value),
+        "credential-like path value must never reach the log: {events:?}"
+    );
+    assert!(
+        !events.contains("SENTINEL_SECRET"),
+        "credential text must never reach the log: {events:?}"
+    );
+    assert!(
+        !events.contains(&secret_component),
+        "raw credential segment must be sanitized: {events:?}"
+    );
+    // Token assignment in a cleanup path keeps the key while hiding the value.
+    let token_secret = format!("SENTINEL_TOKEN_{secret_tag}");
+    let token_path = run_dir.join(format!("token={token_secret}"));
+    inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::PermissionDenied);
+    let _ = try_remove_empty_dir(&token_path, true, &run_dir);
+    let events = collected.0.lock().unwrap().join("\n");
+    assert!(
+        !events.contains(&token_secret),
+        "assignment value must never reach the log: {events:?}"
+    );
+    assert!(
+        events.contains("token="),
+        "assignment key must stay diagnosable: {events:?}"
+    );
+}
+
 /// Two separate runs inject two different error kinds at the SAME cleanup
 /// removal site (the stale-incomplete meta empty-dir removal). The
 /// bearer-protected diagnostics for each run carry the shared wiped-contents
