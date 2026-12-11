@@ -419,6 +419,10 @@ export class QcgClient {
     return this.requestJson<paths["/api/runs/{id}/continue"]["post"]["responses"][201]["content"]["application/json"] | null>("POST", `/api/runs/${encodeURIComponent(id)}/continue`, { headers: this.withIdempotency(options?.headers, options?.idempotencyKey) });
   }
 
+  async readRunDiagnostics(id: string): Promise<paths["/api/runs/{id}/diagnostics"]["get"]["responses"][200]["content"]["application/json"] | null> {
+    return this.requestJson<paths["/api/runs/{id}/diagnostics"]["get"]["responses"][200]["content"]["application/json"] | null>("GET", `/api/runs/${encodeURIComponent(id)}/diagnostics`);
+  }
+
   async runEvents(id: string, options?: { headers?: Record<string, string> }): Promise<string | null> {
     return this.requestText("GET", `/api/runs/${encodeURIComponent(id)}/events`, { headers: options?.headers });
   }

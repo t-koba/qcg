@@ -672,4 +672,20 @@ pub const API_ROUTES: &[ApiRoute] = &[
         query_parameters: NO_QUERY_PARAMETERS,
         errors: ERR_RESOURCE,
     },
+    ApiRoute {
+        method: "get",
+        path: "/api/runs/{id}/diagnostics",
+        summary: "Read per-run operator diagnostics",
+        response: ApiResponse {
+            status: 200,
+            description: "Static typed diagnostic cause categories retained in memory for the run. Disabled without an API token; bearer-protected when one is configured.",
+            body: ResponseBody::Json(Some(ResponseSchema::Ref("RunDiagnostics"))),
+            headers: NO_HEADERS,
+        },
+        additional_responses: NO_ADDITIONAL_RESPONSES,
+        request_schema: None,
+        request_headers: NO_HEADERS,
+        query_parameters: NO_QUERY_PARAMETERS,
+        errors: ERR_RESOURCE,
+    },
 ];

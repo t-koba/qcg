@@ -14,7 +14,7 @@ use super::rate_limit::{RateLimitOverflow, RateLimitPolicy, RateLimiter, enforce
 use super::run_detail::{
     answer_run, cancel_run_from_path, confirm_run, delete_run, dispatch_fallback, invalidate_run,
     read_artifact, read_artifacts_zip, read_cost_metrics, read_journal, read_run_bundle,
-    run_artifacts, run_events, run_snapshot,
+    run_artifacts, run_diagnostics, run_events, run_snapshot,
 };
 use super::runs::{continue_run, fork_run, list_runs, start_run};
 use anyhow::Result;
@@ -1064,6 +1064,7 @@ pub(crate) fn build_router(
         .route("/api/runs/{id}/artifacts/{*path}", get(read_artifact))
         .route("/api/runs/{id}/journal", get(read_journal))
         .route("/api/runs/{id}/metrics", get(read_cost_metrics))
+        .route("/api/runs/{id}/diagnostics", get(run_diagnostics))
         .fallback(dispatch_fallback)
         // Axum `Router::layer` is onion ordered: the last `layer` call is
         // the outermost middleware and runs first. Auth is layered before

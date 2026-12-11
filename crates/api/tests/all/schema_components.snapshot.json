@@ -110,6 +110,8 @@
   "RetryGuard",
   "RunCompletionStatus",
   "RunCostMetrics",
+  "RunDiagnosticCause",
+  "RunDiagnostics",
   "RunErrorEventData",
   "RunEvent",
   "RunEventData",

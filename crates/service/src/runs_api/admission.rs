@@ -768,6 +768,9 @@ impl LocalService {
             queued_at: None,
             owner_id: self.inner.owner_id.clone(),
             ephemeral: false,
+            // Cleanup evidence rides the existing admission snapshot into
+            // the retained record: no global or unbounded state.
+            diagnostics: adopt_snapshot.cleanup.clone(),
         };
         let effective = crate::types::ResolvedExecutionPolicy::resolve(
             staged.contract.manifest.budget.max_steps,
@@ -1171,6 +1174,9 @@ impl LocalService {
         // Single snapshot for the whole fork admission: adopted reuses the
         // adoption read (with its fold), fresh reads and folds once after
         // the checkpoint copy (E03).
+        // Stale-cleanup evidence observed by the adoption read rides the
+        // fresh fork snapshot into the retained child record.
+        let adopt_cleanup = adopt_snapshot.cleanup.clone();
         let fork_snapshot: crate::run_dirs::AdoptSnapshot = if adopted {
             adopt_snapshot
         } else {
@@ -1180,6 +1186,7 @@ impl LocalService {
                 adopted: false,
                 events,
                 state: Some(state),
+                cleanup: adopt_cleanup,
             }
         };
         let fork_elapsed_mode = fork_snapshot
@@ -1302,6 +1309,9 @@ impl LocalService {
             queued_at: None,
             owner_id: self.inner.owner_id.clone(),
             ephemeral: false,
+            // Cleanup evidence rides the existing admission snapshot into
+            // the retained record: no global or unbounded state.
+            diagnostics: fork_snapshot.cleanup.clone(),
         };
         let fork_effective = crate::types::ResolvedExecutionPolicy::resolve(
             staged.contract.manifest.budget.max_steps,
@@ -1443,6 +1453,7 @@ mod fork_protocol_tests {
                             adopted: false,
                             events,
                             state: None,
+                            cleanup: Vec::new(),
                         },
                         true,
                         Some(queue),
@@ -1613,6 +1624,7 @@ mod fork_protocol_tests {
                     adopted: false,
                     events,
                     state: Some(state),
+                    cleanup: Vec::new(),
                 },
                 true,
                 Some(queue),
@@ -1722,6 +1734,7 @@ mod fork_protocol_tests {
                     adopted: false,
                     events,
                     state: Some(state),
+                    cleanup: Vec::new(),
                 },
                 true,
                 Some(queue),
@@ -1784,6 +1797,7 @@ mod fork_protocol_tests {
                     adopted: false,
                     events,
                     state: None,
+                    cleanup: Vec::new(),
                 },
                 true,
                 Some(queue),

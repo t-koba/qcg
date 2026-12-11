@@ -340,9 +340,25 @@ pub(crate) struct RunRecord {
     /// ordering. The inline direct driver owns execution, so the queue
     /// resumres must never adopt it into a second engine task.
     pub(crate) ephemeral: bool,
+    /// Static operator-diagnostic causes retained only in memory for this
+    /// run: the variant-derived engine completion cause recorded at terminal
+    /// settlement plus any admission-snapshot cleanup evidence. Bounded by
+    /// this record's lifetime (evicted with the run); never journaled,
+    /// logged, emitted as an event, or included in any other API response.
+    /// Served only through the bearer-protected diagnostics route.
+    pub(crate) diagnostics: Vec<api::RunDiagnosticCause>,
 }
 
 impl RunRecord {
+    /// Records one static diagnostic cause, deduplicated. The vocabulary is
+    /// fixed (engine completion classes plus admission cleanup evidence), so
+    /// a run retains at most one entry per distinct cause.
+    pub(crate) fn push_diagnostic(&mut self, cause: api::RunDiagnosticCause) {
+        if !self.diagnostics.contains(&cause) {
+            self.diagnostics.push(cause);
+        }
+    }
+
     /// Clears any pending prompt display; settlement and requeue share one path.
     pub(crate) fn clear_prompt(&mut self) {
         self.question = None;

@@ -269,6 +269,12 @@ impl Engine {
             Err(error) => Progress::Failed(RunFailure {
                 kind: super::types::failure_kind_for_error(&error),
                 detail: failure_detail_for_error(&error),
+                // Variant-derived at completion time: the `Err` arm here only
+                // receives completions (suspensions match above), so the
+                // defensive fallback is unreachable. `Canceled` is a genuine
+                // completion and keeps its own cause.
+                cause: super::types::diagnostic_cause_for_error(&error)
+                    .unwrap_or(api::RunDiagnosticCause::EngineFailed),
             }),
         }
     }

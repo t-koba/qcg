@@ -478,6 +478,9 @@ class QcgClient:
     def continue_run(self, id, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}/continue", headers=headers, idempotency_key=idempotency_key)
 
+    def read_run_diagnostics(self, id):
+        return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/diagnostics")
+
     def run_events(self, id, headers=None):
         return self._request_text("GET", f"/api/runs/{_encode_segment(id)}/events", headers=headers)
 

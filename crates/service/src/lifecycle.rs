@@ -2262,6 +2262,9 @@ impl LocalService {
                         queued_at: Some(chrono::Utc::now()),
                         owner_id: self.inner.owner_id.clone(),
                         ephemeral: true,
+                        // Direct ephemeral runs never report operator
+                        // diagnostics: they have no API admission.
+                        diagnostics: Vec::new(),
                     },
                 );
             }
@@ -2855,6 +2858,13 @@ impl LocalService {
                 if let Some(state) = transition.state {
                     record.state = state;
                 }
+                // In-memory only: the variant-derived engine completion cause
+                // joins the record in the same settlement step, so settlement
+                // ordering, journal writes, and idempotency are unchanged and
+                // no diagnostic detail reaches any other surface.
+                if let Progress::Failed(error) = &progress {
+                    record.push_diagnostic(error.cause);
+                }
                 record.artifacts = transition.artifacts;
                 record.question = transition.question;
                 record.confirm = transition.confirm;
@@ -3001,6 +3011,11 @@ impl LocalService {
         if let Some(state) = transition.state {
             record.state = state;
         }
+        // In-memory only, same settlement step as the canceled path: no
+        // ordering, journal, or idempotency change.
+        if let Progress::Failed(error) = progress {
+            record.push_diagnostic(error.cause);
+        }
         record.artifacts = transition.artifacts;
         self.inner.queue_notify.notify_waiters();
     }
@@ -3110,6 +3125,7 @@ mod settlement_log_tests {
                 Progress::Failed(engine::RunFailure {
                     kind: RunFailureKind::Execution,
                     detail: FailureDetail::new(FailureCode::ExecutionFailed, error_detail),
+                    cause: api::RunDiagnosticCause::EngineStep,
                 }),
             )
             .await;

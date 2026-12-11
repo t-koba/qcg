@@ -55,6 +55,7 @@ async fn queued_snapshots_expose_admission_order() {
             queued_at: at,
             owner_id: String::new(),
             ephemeral: false,
+            diagnostics: Vec::new(),
         };
         write_run_event(
             &record,
@@ -1204,6 +1205,7 @@ async fn unknown_admission_time_sorts_last() {
             queued_at: at,
             owner_id: String::new(),
             ephemeral: false,
+            diagnostics: Vec::new(),
         };
         write_run_event(
             &record,

@@ -124,6 +124,9 @@ fn materialize_adopt_snapshot_for_fallback(
         adopted: true,
         events,
         state: Some(state),
+        // The rival-race fallback only reads; it never wipes, so there is no
+        // cleanup evidence to propagate.
+        cleanup: Vec::new(),
     })
 }
 

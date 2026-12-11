@@ -30,3 +30,4 @@ mod invalidation;
 mod run_page;
 
 mod budget_failures;
+mod diagnostics;

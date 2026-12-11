@@ -751,6 +751,7 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
         queued_at: None,
         owner_id: String::new(),
         ephemeral: false,
+        diagnostics: Vec::new(),
     };
     write_run_event(
         &record,
@@ -1085,6 +1086,7 @@ async fn fork_adoption_requires_the_same_source() {
         adopted: true,
         events: snapshot_events,
         state: Some(snapshot_state),
+        cleanup: Vec::new(),
     };
     let seed =
         |inputs: &BTreeMap<String, Value>, sha: &str, priority: i32, parent: Option<&str>| {
@@ -1189,6 +1191,7 @@ async fn plain_start_cannot_adopt_a_fork_journal() {
         adopted: true,
         events: snapshot_events,
         state: Some(snapshot_state),
+        cleanup: Vec::new(),
     };
     let error = crate::runs_api::seed_adopted_run_from_snapshot(
         &snapshot,
@@ -1269,6 +1272,7 @@ async fn adopted_seed_keeps_later_user_answers() {
         adopted: true,
         events: snapshot_events,
         state: Some(snapshot_state),
+        cleanup: Vec::new(),
     };
     let seed = crate::runs_api::seed_adopted_run_from_snapshot(
         &snapshot,
@@ -2463,6 +2467,7 @@ fn fork_adoption_ignores_source_admission_without_a_marker() {
         adopted: true,
         events: snapshot_events,
         state: Some(snapshot_state),
+        cleanup: Vec::new(),
     };
     let seed_with = |answers: &BTreeMap<String, Value>| {
         let inputs = BTreeMap::new();

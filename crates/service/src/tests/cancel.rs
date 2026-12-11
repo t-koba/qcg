@@ -644,6 +644,7 @@ async fn shutdown_converges_when_executor_ignores_cancellation() {
         queued_at: None,
         owner_id: String::new(),
         ephemeral: false,
+        diagnostics: Vec::new(),
     };
     write_run_event(
         &record,
@@ -1778,6 +1779,7 @@ async fn g01_forced_cancel_settles_without_self_conflict() {
         queued_at: None,
         owner_id: String::new(),
         ephemeral: false,
+        diagnostics: Vec::new(),
     };
     write_run_event(
         &record,

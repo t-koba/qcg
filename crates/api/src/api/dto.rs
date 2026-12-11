@@ -219,6 +219,56 @@ pub struct StepSummary {
     pub reason: Option<FailureDetail>,
 }
 
+/// Static operator-diagnostic cause for one run.
+///
+/// Every variant is a fixed category derived from the originating error
+/// variant or typed `io::ErrorKind`, never from its display text: engine
+/// variants name the `EngineError` variant that completed the run, and
+/// admission variants name the service run-directory cleanup the admission
+/// snapshot observed. `AdmissionStaleIncompleteWiped` records that admission
+/// cleared a stale incomplete run's contents while preserving the cancel
+/// mailbox (empty directories are removed only when the mailbox is already
+/// gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}` variants
+/// record typed empty-directory removal failures at that same wipe site,
+/// classified by `io::ErrorKind` without carrying kind displays. No variant
+/// carries paths, URLs, secrets, error displays, or user text, so a cause is
+/// safe to retain in memory and to serve to an authenticated operator.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RunDiagnosticCause {
+    EngineContract,
+    EngineStep,
+    EngineGateway,
+    EngineIo,
+    EngineJournal,
+    EngineExpression,
+    EngineFailed,
+    EngineSettled,
+    EngineRewound,
+    EngineCanceled,
+    AdmissionStaleIncompleteWiped,
+    AdmissionMetaCleanupNotEmpty,
+    AdmissionMetaCleanupDenied,
+    AdmissionMetaCleanupFailed,
+    AdmissionRunCleanupNotEmpty,
+    AdmissionRunCleanupDenied,
+    AdmissionRunCleanupFailed,
+}
+
+/// Per-run operator diagnostics: the run id plus the static cause categories
+/// retained in service memory for that run. Served only by the
+/// bearer-protected diagnostics route, which is disabled without an API
+/// token; never journaled, emitted as a run event, logged, or included in
+/// any other API response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunDiagnostics {
+    pub run_id: String,
+    #[serde(default)]
+    pub causes: Vec<RunDiagnosticCause>,
+}
+
 /// Caller-provided audit metadata for an irreversible successful-run invalidation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

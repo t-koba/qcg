@@ -542,6 +542,7 @@ pub(crate) fn synthetic_record(root: &Utf8Path, run_id: &str, generator: &str) -
         queued_at: Some(chrono::Utc::now()),
         owner_id: String::new(),
         ephemeral: false,
+        diagnostics: Vec::new(),
     };
     write_run_event(
         &record,

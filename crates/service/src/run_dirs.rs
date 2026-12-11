@@ -77,7 +77,7 @@ pub(crate) fn clear_fork_admission_pending(run_dir: &Utf8Path) -> Result<(), Ser
 
 pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     if fork_admission_pending(run_dir)? {
-        wipe_incomplete_run_dir(run_dir)?;
+        let _ = wipe_incomplete_run_dir(run_dir)?;
     }
     Ok(())
 }
@@ -1523,7 +1523,9 @@ pub(crate) fn journal_is_empty(path: &Utf8Path) -> std::io::Result<bool> {
 /// Cancel publication can race preparation, so never remove the whole directory.
 /// Partial idempotency sidecars/blobs carry no completed admission and are removed;
 /// host-cgroup evidence instead refuses the wipe until exclusively reconciled.
-fn wipe_incomplete_run_dir(run_dir: &Utf8Path) -> Result<(), ServiceError> {
+fn wipe_incomplete_run_dir(
+    run_dir: &Utf8Path,
+) -> Result<Vec<api::RunDiagnosticCause>, ServiceError> {
     use crate::summaries::run_meta_dir;
     let binding = engine::host_cgroup::binding_path(&run_meta_dir(run_dir));
     match std::fs::symlink_metadata(&binding) {
@@ -1600,23 +1602,135 @@ fn wipe_incomplete_run_dir(run_dir: &Utf8Path) -> Result<(), ServiceError> {
         Ok(_) => false,
         Err(error) => return Err(ServiceError::Io(error)),
     };
+    let mut cleanup_failures = Vec::new();
     if keep_missing {
-        // Cleanup failure leaves an adoptable directory; warn without losing the mailbox.
+        // Cleanup failure leaves an adoptable directory; warn without losing
+        // the mailbox. Failures are classified by typed `io::ErrorKind` into
+        // static per-site categories and returned for the per-run diagnostic
+        // state; cleanup, result, and settlement semantics are unchanged.
+        // `NotFound` means already gone: not a failure, no diagnostic.
         let meta = run_meta_dir(run_dir);
-        if std::fs::remove_dir(meta.as_std_path()).is_err() {
-            tracing::warn!(
-                diagnostic_code = "run_meta_cleanup_incomplete",
-                "incomplete wipe left an empty meta directory"
-            );
+        if let Some(cause) = try_remove_empty_dir(&meta, true, run_dir) {
+            cleanup_failures.push(cause);
         }
-        if std::fs::remove_dir(run_dir.as_std_path()).is_err() {
-            tracing::warn!(
-                diagnostic_code = "run_directory_cleanup_incomplete",
-                "incomplete wipe left an empty run directory"
-            );
+        if let Some(cause) = try_remove_empty_dir(run_dir, false, run_dir) {
+            cleanup_failures.push(cause);
         }
     }
-    Ok(())
+    Ok(cleanup_failures)
+}
+
+/// Static classification for empty-directory removal failures at the
+/// stale-incomplete wipe site. `NotFound` means already gone: not a failure,
+/// so no diagnostic. Every other kind maps to a fixed per-site category
+/// without carrying kind displays, paths, or other untrusted text.
+pub(crate) fn cleanup_remove_cause(
+    is_meta: bool,
+    kind: std::io::ErrorKind,
+) -> Option<api::RunDiagnosticCause> {
+    use api::RunDiagnosticCause::*;
+    if kind == std::io::ErrorKind::NotFound {
+        return None;
+    }
+    if is_meta {
+        match kind {
+            std::io::ErrorKind::DirectoryNotEmpty => Some(AdmissionMetaCleanupNotEmpty),
+            std::io::ErrorKind::PermissionDenied => Some(AdmissionMetaCleanupDenied),
+            _ => Some(AdmissionMetaCleanupFailed),
+        }
+    } else {
+        match kind {
+            std::io::ErrorKind::DirectoryNotEmpty => Some(AdmissionRunCleanupNotEmpty),
+            std::io::ErrorKind::PermissionDenied => Some(AdmissionRunCleanupDenied),
+            _ => Some(AdmissionRunCleanupFailed),
+        }
+    }
+}
+
+/// Static log code parallel to the cause, for the redacted warn at the same
+/// site. Never carries error displays, paths, secrets, URLs, or user text.
+fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static str {
+    use api::RunDiagnosticCause::*;
+    match cause {
+        AdmissionMetaCleanupNotEmpty => "admission_meta_cleanup_not_empty",
+        AdmissionMetaCleanupDenied => "admission_meta_cleanup_denied",
+        AdmissionMetaCleanupFailed => "admission_meta_cleanup_failed",
+        AdmissionRunCleanupNotEmpty => "admission_run_cleanup_not_empty",
+        AdmissionRunCleanupDenied => "admission_run_cleanup_denied",
+        AdmissionRunCleanupFailed => "admission_run_cleanup_failed",
+        _ => "admission_cleanup_incomplete",
+    }
+}
+
+/// Attempts to remove one empty directory at the wipe site, returning the
+/// static failure cause when the typed removal fails. `NotFound` is already
+/// clean: no warn, no diagnostic. All other failures warn with a static
+/// redacted message and return their fixed category; no raw error display
+/// or path ever reaches logs, journals, events, or responses.
+pub(crate) fn try_remove_empty_dir(
+    path: &Utf8Path,
+    is_meta: bool,
+    run_dir: &Utf8Path,
+) -> Option<api::RunDiagnosticCause> {
+    #[cfg(not(test))]
+    let _ = run_dir;
+    #[cfg(test)]
+    if let Some(kind) = take_cleanup_remove_failure(run_dir, is_meta) {
+        if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
+            tracing::warn!(
+                diagnostic_code = cleanup_remove_diagnostic_code(cause),
+                "incomplete wipe left an empty directory"
+            );
+            return Some(cause);
+        }
+        return None;
+    }
+    match std::fs::remove_dir(path.as_std_path()) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let kind = error.kind();
+            if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
+                tracing::warn!(
+                    diagnostic_code = cleanup_remove_diagnostic_code(cause),
+                    "incomplete wipe left an empty directory"
+                );
+                Some(cause)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+static CLEANUP_REMOVE_FAILURES: std::sync::Mutex<
+    std::collections::BTreeMap<(String, bool), std::io::ErrorKind>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Deterministic per-run fault injection for the wipe-site empty-directory
+/// removal: the next `try_remove_empty_dir` for `(run_dir, is_meta)` fails
+/// with `kind` instead of touching the filesystem. Scoped by run path like
+/// the cancel-observation faults, so concurrent tests cannot consume another
+/// test's failure; no permission or chmod tricks are used.
+#[cfg(test)]
+pub(crate) fn inject_cleanup_remove_failure(
+    run_dir: &Utf8Path,
+    is_meta: bool,
+    kind: std::io::ErrorKind,
+) {
+    CLEANUP_REMOVE_FAILURES
+        .lock()
+        .unwrap()
+        .insert((run_dir.as_str().to_owned(), is_meta), kind);
+}
+
+#[cfg(test)]
+fn take_cleanup_remove_failure(run_dir: &Utf8Path, is_meta: bool) -> Option<std::io::ErrorKind> {
+    CLEANUP_REMOVE_FAILURES
+        .lock()
+        .unwrap()
+        .remove(&(run_dir.as_str().to_owned(), is_meta))
 }
 
 /// Reusable admission snapshot: events, seed/queue inputs and one state fold.
@@ -1624,6 +1738,12 @@ pub(crate) struct AdoptSnapshot {
     pub(crate) adopted: bool,
     pub(crate) events: Vec<Value>,
     pub(crate) state: Option<RunState>,
+    /// Static cleanup evidence observed while building this snapshot: the
+    /// wiped-contents cause plus any typed empty-directory removal failure
+    /// causes from the same wipe site. The fresh record admitted from this
+    /// snapshot retains the causes in memory, so cleanup evidence needs no
+    /// global or unbounded state.
+    pub(crate) cleanup: Vec<api::RunDiagnosticCause>,
 }
 
 impl AdoptSnapshot {
@@ -1632,6 +1752,28 @@ impl AdoptSnapshot {
             adopted: false,
             events: Vec::new(),
             state: None,
+            cleanup: Vec::new(),
+        }
+    }
+
+    /// Empty snapshot that still carries stale-cleanup evidence: admission
+    /// wiped a stale incomplete run's contents while preserving the cancel
+    /// mailbox (empty directories are removed only when the mailbox is
+    /// already gone). `cleanup_failures` carries the typed removal-failure
+    /// causes observed at that same wipe site, if any.
+    fn cleaned(cleanup_failures: Vec<api::RunDiagnosticCause>) -> Self {
+        let mut cleanup = Vec::with_capacity(1 + cleanup_failures.len());
+        cleanup.push(api::RunDiagnosticCause::AdmissionStaleIncompleteWiped);
+        for cause in cleanup_failures {
+            if !cleanup.contains(&cause) {
+                cleanup.push(cause);
+            }
+        }
+        Self {
+            adopted: false,
+            events: Vec::new(),
+            state: None,
+            cleanup,
         }
     }
 
@@ -1667,8 +1809,8 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
     match std::fs::symlink_metadata(&metadata_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Incomplete preparation: preserve the cancel mailbox.
-            wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::empty());
+            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
+            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
         }
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(ServiceError::Invalid(
@@ -1683,8 +1825,8 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
     match std::fs::symlink_metadata(&journal_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Incomplete preparation: preserve the cancel mailbox.
-            wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::empty());
+            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
+            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
         }
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ServiceError::Invalid(format!(
@@ -1693,8 +1835,8 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
         }
         Ok(metadata) if metadata.len() == 0 => {
             // Empty preparation: preserve the cancel mailbox.
-            wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::empty());
+            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
+            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
         }
         Ok(_) => {}
         Err(error) => return Err(ServiceError::Io(error)),
@@ -1707,13 +1849,18 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
         RunState::fold_values(&events)
     }
     .map_err(ServiceError::invalid)?;
-    if !check_run_admission(run_dir, run_id, &events, &state)? {
-        return Ok(AdoptSnapshot::empty());
+    let (admitted, cleanup_failures) = check_run_admission(run_dir, run_id, &events, &state)?;
+    if !admitted {
+        // The refusal path wiped a stale incomplete run's contents (see
+        // `check_run_admission`); carry that cleanup evidence so the fresh
+        // record admitted from this snapshot retains it in memory.
+        return Ok(AdoptSnapshot::cleaned(cleanup_failures));
     }
     Ok(AdoptSnapshot {
         adopted: true,
         events,
         state: Some(state),
+        cleanup: Vec::new(),
     })
 }
 
@@ -1726,7 +1873,7 @@ pub(crate) fn check_run_admission(
     run_id: &str,
     events: &[Value],
     state: &RunState,
-) -> Result<bool, ServiceError> {
+) -> Result<(bool, Vec<api::RunDiagnosticCause>), ServiceError> {
     match state.run_id.as_deref() {
         Some(existing) if existing == run_id => {}
         Some(_) => {
@@ -1793,8 +1940,8 @@ pub(crate) fn check_run_admission(
             }
         }
         // Under admission ownership, non-admission writers cannot change this verdict.
-        wipe_incomplete_run_dir(run_dir)?;
-        return Ok(false);
+        let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
+        return Ok((false, cleanup_failures));
     }
     crate::fork_commit::verify(run_dir, run_id, events)?;
     // A crash after the child's queue append but before marker removal leaves
@@ -1803,7 +1950,7 @@ pub(crate) fn check_run_admission(
     if pending_marker {
         clear_fork_admission_pending(run_dir)?;
     }
-    Ok(true)
+    Ok((true, Vec::new()))
 }
 
 /// Rejects absolute paths, parent traversal, and terminal symlinks while
@@ -3895,7 +4042,11 @@ mod tests {
             engine::JournalLimits::default(),
         )
         .expect("publish");
-        wipe_incomplete_run_dir(&run_dir).expect("wipe should succeed");
+        let cleanup_failures = wipe_incomplete_run_dir(&run_dir).expect("wipe should succeed");
+        assert!(
+            cleanup_failures.is_empty(),
+            "live mailbox preserves directories: no removal attempted: {cleanup_failures:?}"
+        );
         assert!(
             dir.join(format!("cancel-{id}.json")).exists(),
             "a concurrently published cancel must survive the wipe"

@@ -387,6 +387,10 @@ fn rehydrate_run(
             queued_at,
             owner_id: String::new(),
             ephemeral: false,
+            // Recovery never restores diagnostics: causes live only in
+            // service memory and die with the evicted record. Non-terminal
+            // recovered runs have no terminal completion to report.
+            diagnostics: Vec::new(),
         },
     )))
 }
@@ -436,9 +440,9 @@ pub(crate) fn read_recovery_state(
             .any(|event| event["t"] == "run_forked")
     {
         match crate::run_dirs::check_run_admission(run_dir, &run_id, &journal_values, &state) {
-            Ok(true) => {}
+            Ok((true, _)) => {}
             // Incomplete fork wiped; its cancel mailbox is unchanged.
-            Ok(false) => return Ok(None),
+            Ok((false, _)) => return Ok(None),
             Err(error @ ServiceError::ForkTreeCommitUnavailable(_)) if state.effects.is_empty() => {
                 validate_recovery_events(&journal_values)?;
                 if state.terminal.is_none() {

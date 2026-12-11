@@ -107,6 +107,11 @@ pub struct RunFailure {
     pub kind: RunFailureKind,
     /// The same canonical detail persisted in step/run failure records.
     pub detail: model::FailureDetail,
+    /// Static operator-diagnostic cause derived from the originating
+    /// `EngineError` variant at completion time, never from display text.
+    /// Served only by the bearer-protected diagnostics route; never
+    /// journaled, logged, or included in any other API response.
+    pub cause: api::RunDiagnosticCause,
 }
 
 impl std::ops::Deref for RunFailure {
@@ -128,6 +133,34 @@ pub(crate) struct ForeachIteration<'a> {
     pub(crate) block: &'a [NodeDef],
     pub(crate) index: usize,
     pub(crate) item: Value,
+}
+
+/// Static operator-diagnostic cause for an engine completion error.
+///
+/// Matches only the `EngineError` variant (recursing through
+/// `ResumableAgent`, unwrapping nothing else): node names, messages, paths,
+/// URLs, and every other display payload are ignored, so two errors of one
+/// variant always share one cause no matter what untrusted text they carry.
+/// Suspensions (`Yielded`, `NeedsUser`, `NeedsConfirm`) are not completions
+/// and have no cause.
+pub fn diagnostic_cause_for_error(error: &EngineError) -> Option<api::RunDiagnosticCause> {
+    use api::RunDiagnosticCause::*;
+    match error {
+        EngineError::ResumableAgent(inner) => diagnostic_cause_for_error(inner),
+        EngineError::Contract(_) => Some(EngineContract),
+        EngineError::Step(_) => Some(EngineStep),
+        EngineError::Gateway(_) => Some(EngineGateway),
+        EngineError::Io(_) => Some(EngineIo),
+        EngineError::Journal(_) => Some(EngineJournal),
+        EngineError::Expr { .. } => Some(EngineExpression),
+        EngineError::Failed(_) => Some(EngineFailed),
+        EngineError::Settled(_) => Some(EngineSettled),
+        EngineError::Rewound(_) => Some(EngineRewound),
+        EngineError::Canceled => Some(EngineCanceled),
+        EngineError::Yielded | EngineError::NeedsUser { .. } | EngineError::NeedsConfirm { .. } => {
+            None
+        }
+    }
 }
 
 impl EngineError {
@@ -703,6 +736,94 @@ mod tests {
             .code,
             model::FailureCode::McpAuthorizationRequired
         );
+    }
+
+    #[test]
+    fn diagnostic_causes_derive_from_variants_not_display_text() {
+        use api::RunDiagnosticCause::*;
+        // Every completion variant maps to a cause; suspensions have none.
+        let completions = [
+            (
+                EngineError::Contract(contract::ContractError::Invalid("boom".into())),
+                EngineContract,
+            ),
+            (
+                EngineError::Step(crate::StepError::failed("n", "boom")),
+                EngineStep,
+            ),
+            (
+                EngineError::Gateway(crate::GatewayError::FsReadDenied),
+                EngineGateway,
+            ),
+            (
+                EngineError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                )),
+                EngineIo,
+            ),
+            (
+                EngineError::Journal(crate::JournalError::InvalidPayload),
+                EngineJournal,
+            ),
+            (
+                EngineError::Expr {
+                    node: "n".into(),
+                    message: "boom".into(),
+                },
+                EngineExpression,
+            ),
+            (EngineError::Failed("boom".into()), EngineFailed),
+            (
+                EngineError::Settled(model::FailureDetail::new(
+                    model::FailureCode::ExecutionFailed,
+                    "boom",
+                )),
+                EngineSettled,
+            ),
+            (EngineError::Rewound("rewound".into()), EngineRewound),
+            (EngineError::Canceled, EngineCanceled),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (error, expected) in &completions {
+            assert_eq!(
+                diagnostic_cause_for_error(error),
+                Some(*expected),
+                "variant must map to its own static cause: {error:?}"
+            );
+            assert!(
+                seen.insert(*expected),
+                "completion variants must stay pairwise distinct"
+            );
+        }
+        // Display text never influences the cause: the same variant carrying
+        // a raw path, URL, and secret maps identically, and the served
+        // cause serializes to its static name only.
+        let secret = "/tmp/diag-secret-token-9f3c https://example.test/leak?token=abc";
+        let first = EngineError::Expr {
+            node: "n".into(),
+            message: secret.into(),
+        };
+        let second = EngineError::Expr {
+            node: "other".into(),
+            message: "plain".into(),
+        };
+        assert_eq!(
+            diagnostic_cause_for_error(&first),
+            diagnostic_cause_for_error(&second)
+        );
+        let rendered = serde_json::to_string(&diagnostic_cause_for_error(&first).unwrap())
+            .expect("cause must serialize");
+        assert_eq!(rendered, "\"engine_expression\"");
+        assert!(!rendered.contains("diag-secret-token-9f3c"));
+        // A resumable agent error unwraps to its inner variant, like the
+        // durable failure projection does.
+        let wrapped = EngineError::ResumableAgent(Box::new(EngineError::Step(
+            crate::StepError::failed("n", secret),
+        )));
+        assert_eq!(diagnostic_cause_for_error(&wrapped), Some(EngineStep));
+        // Suspensions are not completions and carry no cause.
+        assert_eq!(diagnostic_cause_for_error(&EngineError::Yielded), None);
     }
 
     #[test]

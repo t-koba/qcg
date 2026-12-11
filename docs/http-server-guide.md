@@ -114,6 +114,10 @@ event, artifact, and journal routes. Principal paths include:
   recorded an unmetered hosted-search charge, or its pricing contract cannot
   be resolved. `metrics` and `cost_usd` are null when a terminal record has no
   recorded totals; the API never substitutes zero for unknown accounting.
+- `GET /api/runs/{id}/diagnostics` returns the run's static typed
+  diagnostic cause categories (`RunDiagnostics`). Disabled by default: without
+  an API token the route answers `404`; with one configured it requires the
+  bearer credential like every other JSON API route.
 
 ### Listing runs
 
@@ -127,6 +131,26 @@ does not examine does not affect it: the corruption surfaces when that run is
 listed on a page, read in detail, or processed by garbage collection. Runs
 added, changed, deleted or collected by another process appear on the next
 request.
+
+### Per-run operator diagnostics
+
+`GET /api/runs/{id}/diagnostics` returns `{run_id, causes}` where `causes`
+are static typed categories retained in service memory for that run: the
+variant-derived engine completion class (for example `engine_step` or
+`engine_failed`) recorded at terminal settlement, plus any admission-snapshot
+run-directory cleanup evidence (for example `admission_stale_incomplete_wiped`
+for wiped contents, or `admission_meta_cleanup_denied` /
+`admission_meta_cleanup_not_empty` for typed empty-directory removal failures
+at that same wipe site).
+Causes correlate with the run through the same authenticated run path as
+snapshots; a run with no retained causes reports an empty list. The endpoint
+is disabled by default: without `--api-token`/`API_TOKEN` it answers `404`
+like any unknown path, so unauthenticated listeners never reveal whether a
+run id exists. With a token configured, the existing bearer-auth middleware
+enforces the credential before the handler runs. Causes carry no paths, URLs,
+secrets, error displays, or user text, and they are never written to stderr,
+journals, public events, or any other API response: snapshots, journals,
+events, and errors are unchanged by diagnostics.
 
 ### Invalidating a successful result
 

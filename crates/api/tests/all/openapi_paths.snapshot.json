@@ -16,6 +16,7 @@
   "/api/runs/{id}/bundle",
   "/api/runs/{id}/confirmations/{cid}",
   "/api/runs/{id}/continue",
+  "/api/runs/{id}/diagnostics",
   "/api/runs/{id}/events",
   "/api/runs/{id}/fork",
   "/api/runs/{id}/invalidation",

@@ -150,6 +150,8 @@ impl LocalService {
                 queued_at: record.queued_at,
                 owner_id: self.inner.owner_id.clone(),
                 ephemeral: false,
+                // Requeue preserves the run's retained diagnostic causes.
+                diagnostics: record.diagnostics.clone(),
             };
             record.preempted = true;
             let handle = if self.inner.deployment_policy.preemption_mode

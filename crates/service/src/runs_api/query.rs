@@ -404,6 +404,34 @@ impl LocalService {
         })
     }
 
+    /// Per-run operator diagnostics: static typed cause categories retained
+    /// in service memory for this run.
+    ///
+    /// Correlation uses the same authenticated run path as every other
+    /// per-run read (`run_dir_for`): unknown or malformed ids fail there
+    /// before memory is consulted. Causes live only in the retained
+    /// `RunRecord` (engine completion classes recorded at terminal
+    /// settlement plus admission-snapshot cleanup evidence); an evicted or
+    /// never-admitted run reports no causes. Nothing is read from or written
+    /// to the journal, events, logs, or any other API surface.
+    pub async fn run_diagnostics(&self, id: &str) -> Result<api::RunDiagnostics, ApiError> {
+        // Authenticate the path first so an unknown id fails exactly like the
+        // other per-run reads, without consulting or creating memory state.
+        let _run_dir = self.run_dir_for(id).await?;
+        let causes = self
+            .inner
+            .runs
+            .read()
+            .await
+            .get(id)
+            .map(|record| record.diagnostics.clone())
+            .unwrap_or_default();
+        Ok(api::RunDiagnostics {
+            run_id: id.to_string(),
+            causes,
+        })
+    }
+
     pub async fn snapshot(&self, id: String) -> Result<RunSnapshot, ApiError> {
         let memory = self.inner.runs.read().await.get(&id).cloned();
         let run_dir = match &memory {

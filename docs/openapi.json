@@ -3265,6 +3265,52 @@
         "title": "RunCostMetrics",
         "type": "object"
       },
+      "RunDiagnosticCause": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Static operator-diagnostic cause for one run.\n\nEvery variant is a fixed category derived from the originating error\nvariant or typed `io::ErrorKind`, never from its display text: engine\nvariants name the `EngineError` variant that completed the run, and\nadmission variants name the service run-directory cleanup the admission\nsnapshot observed. `AdmissionStaleIncompleteWiped` records that admission\ncleared a stale incomplete run's contents while preserving the cancel\nmailbox (empty directories are removed only when the mailbox is already\ngone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}` variants\nrecord typed empty-directory removal failures at that same wipe site,\nclassified by `io::ErrorKind` without carrying kind displays. No variant\ncarries paths, URLs, secrets, error displays, or user text, so a cause is\nsafe to retain in memory and to serve to an authenticated operator.",
+        "enum": [
+          "engine_contract",
+          "engine_step",
+          "engine_gateway",
+          "engine_io",
+          "engine_journal",
+          "engine_expression",
+          "engine_failed",
+          "engine_settled",
+          "engine_rewound",
+          "engine_canceled",
+          "admission_stale_incomplete_wiped",
+          "admission_meta_cleanup_not_empty",
+          "admission_meta_cleanup_denied",
+          "admission_meta_cleanup_failed",
+          "admission_run_cleanup_not_empty",
+          "admission_run_cleanup_denied",
+          "admission_run_cleanup_failed"
+        ],
+        "title": "RunDiagnosticCause",
+        "type": "string"
+      },
+      "RunDiagnostics": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Per-run operator diagnostics: the run id plus the static cause categories\nretained in service memory for that run. Served only by the\nbearer-protected diagnostics route, which is disabled without an API\ntoken; never journaled, emitted as a run event, logged, or included in\nany other API response.",
+        "properties": {
+          "causes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RunDiagnosticCause"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "RunDiagnostics",
+        "type": "object"
+      },
       "RunErrorEventData": {
         "additionalProperties": false,
         "properties": {
@@ -6591,6 +6637,69 @@
           }
         },
         "summary": "Continue a terminally failed run into a verified child run"
+      }
+    },
+    "/api/runs/{id}/diagnostics": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDiagnostics"
+                }
+              }
+            },
+            "description": "Static typed diagnostic cause categories retained in memory for the run. Disabled without an API token; bearer-protected when one is configured."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Read per-run operator diagnostics"
       }
     },
     "/api/runs/{id}/events": {

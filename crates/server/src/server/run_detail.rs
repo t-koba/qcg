@@ -1803,6 +1803,33 @@ pub(crate) async fn read_journal(
         .body(body)
         .map_err(ApiHttpError::internal)
 }
+/// Per-run operator diagnostics for the authenticated bearer route.
+///
+/// Disabled by default: without a configured `API_TOKEN` the route answers
+/// 404 like any unknown path, so unauthenticated listeners never reveal
+/// whether a run id exists. With a token configured, the existing
+/// `API_TOKEN` middleware enforces the bearer credential before this
+/// handler runs. The body carries only static typed cause categories
+/// retained in service memory; no paths, URLs, secrets, error displays, or
+/// user text ever reach it.
+pub(crate) async fn run_diagnostics(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<api::RunDiagnostics>, ApiHttpError> {
+    if state.api_token_digest.is_none() {
+        return Err(ApiHttpError::from_api(api::ApiError::NotFound {
+            detail: "not found".into(),
+        }));
+    }
+    Ok(Json(
+        state
+            .service
+            .run_diagnostics(&id)
+            .await
+            .map_err(ApiHttpError::from_api)?,
+    ))
+}
+
 pub(crate) async fn read_cost_metrics(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1886,6 +1913,139 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/support/mcp_url.rs"
         ));
+    }
+
+    // Operator diagnostics are disabled by default and bearer-guarded when
+    // configured: without an API token the route answers 404 (indistinguishable
+    // from an unknown path), and with a token the existing API_TOKEN middleware
+    // returns 401 before the handler runs. The handler itself returns 404 when
+    // no token is configured, so direct calls cannot bypass the policy.
+    #[tokio::test]
+    async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() {
+        use axum::body::Body;
+        use tower::ServiceExt as _;
+
+        struct TempGuard(camino::Utf8PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0.as_std_path());
+            }
+        }
+
+        let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root should exist")
+            .to_path_buf();
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("run-diagnostics-auth-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(runs.clone());
+        let service =
+            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
+                .expect("service should initialize");
+        let run_id = service
+            .start_run(api::StartRun {
+                generator_id: "hello-template".into(),
+                inputs: [("name".into(), serde_json::json!("diagnostics"))].into(),
+                ..Default::default()
+            })
+            .await
+            .expect("run should start");
+        for _ in 0..600 {
+            let snapshot = service
+                .snapshot(run_id.clone())
+                .await
+                .expect("run snapshot should exist");
+            if snapshot.state.is_terminal() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            service
+                .snapshot(run_id.clone())
+                .await
+                .expect("run snapshot should exist")
+                .state
+                .is_terminal()
+        );
+
+        let app = |digest: Option<[u8; 32]>| {
+            let state = std::sync::Arc::new(crate::test_state(
+                service.clone(),
+                runs.clone(),
+                digest,
+                tokio_util::sync::CancellationToken::new(),
+            ));
+            axum::Router::new()
+                .route(
+                    "/api/runs/{id}/diagnostics",
+                    axum::routing::get(run_diagnostics),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    std::sync::Arc::clone(&state),
+                    super::super::middleware::require_api_auth,
+                ))
+                .with_state(state)
+        };
+        let get = |authorization: Option<&str>| {
+            let mut builder =
+                axum::http::Request::builder().uri(format!("/api/runs/{run_id}/diagnostics"));
+            if let Some(value) = authorization {
+                builder = builder.header(axum::http::header::AUTHORIZATION, value);
+            }
+            builder.body(Body::empty()).expect("request should build")
+        };
+
+        // Disabled by default: 404 with or without a credential, revealing
+        // nothing about the run.
+        for authorization in [None, Some("Bearer secret")] {
+            let response = app(None)
+                .oneshot(get(authorization))
+                .await
+                .expect("request should respond");
+            assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        }
+
+        // Guarded when configured: missing or wrong credentials are 401
+        // before the handler runs.
+        let guarded = app(Some(super::super::middleware::sha256_bytes("secret")));
+        for authorization in [None, Some("Bearer wrong")] {
+            let response = guarded
+                .clone()
+                .oneshot(get(authorization))
+                .await
+                .expect("request should respond");
+            assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        }
+
+        // The authenticated run path correlates: the known run answers 200
+        // with its retained causes, an unknown run answers 404.
+        let response = guarded
+            .clone()
+            .oneshot(get(Some("Bearer secret")))
+            .await
+            .expect("request should respond");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body should read");
+        let diagnostics: api::RunDiagnostics =
+            serde_json::from_slice(&body).expect("diagnostics must be typed JSON");
+        assert_eq!(diagnostics.run_id, run_id);
+
+        let missing = guarded
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/runs/diag-no-such-run/diagnostics")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .expect("request should build"),
+            )
+            .await
+            .expect("request should respond");
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
