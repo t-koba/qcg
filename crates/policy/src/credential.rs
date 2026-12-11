@@ -512,14 +512,26 @@ pub fn credential_like_name(name: &str) -> bool {
 
 /// Sanitizes a diagnostic path or identifier value for local operator logs.
 ///
-/// URL userinfo and query values are redacted first. Any remaining
-/// slash/backslash-delimited component with a credential-like name becomes
-/// `[REDACTED]`. If that component also contains `=` or `:`, the rest of the
-/// path is hidden too: a credential assignment can contain spaces or path
-/// separators, so free-text value boundaries are not safe here. Ordinary
-/// credential-like components preserve their safe parent and sibling context.
+/// Sensitive assignments are detected first and their entire suffix is
+/// removed because path values can span whitespace or separators. URL
+/// userinfo/query redaction then handles ordinary URLs, and remaining
+/// slash/backslash-delimited credential-like components are masked. Safe
+/// parents and siblings stay visible when they do not belong to a secret value.
 pub fn sanitize_diagnostic_value(value: &str) -> String {
-    let redacted = redact_urls_in_text(value);
+    let assigned = redact_credential_assignments_in_text(value);
+    let assignment_safe = if assigned == value {
+        value.to_owned()
+    } else {
+        let common_prefix_len = value
+            .char_indices()
+            .zip(assigned.char_indices())
+            .take_while(|((_, original), (_, redacted))| original == redacted)
+            .map(|((offset, character), _)| offset + character.len_utf8())
+            .last()
+            .unwrap_or(0);
+        format!("{}[REDACTED]", &value[..common_prefix_len])
+    };
+    let redacted = redact_urls_in_text(&assignment_safe);
     let mut out = String::with_capacity(redacted.len());
     let mut component_start = 0;
     for (index, ch) in redacted.char_indices() {
@@ -602,8 +614,8 @@ mod tests {
         // a component rather than treated as arbitrary free text.
         let bare = format!("token={secret}");
         assert_eq!(sanitize_diagnostic_value(&bare), "[REDACTED]");
-        // URL userinfo is stripped and query values are redacted before the
-        // credential-like key masks only its own path suffix.
+        // URL userinfo is stripped after path assignment detection; token
+        // query assignments are cut before URL preprocessing.
         let url = format!("https://user:{secret}@example.test/path?token={secret}");
         let sanitized_url = sanitize_diagnostic_value(&url);
         assert!(!sanitized_url.contains(secret), "{sanitized_url}");
@@ -632,6 +644,14 @@ mod tests {
             sanitize_diagnostic_value("/tmp/run/token=abc SENTINEL_SECRET/file.txt");
         assert_eq!(spaced_assignment, "/tmp/run/[REDACTED]");
         assert!(!spaced_assignment.contains("SENTINEL_SECRET"));
+        let url_shaped_path =
+            sanitize_diagnostic_value("/tmp/http://token=abc@host/SENTINEL_VALUE/file");
+        assert_eq!(url_shaped_path, "/tmp/http://[REDACTED]");
+        assert!(url_shaped_path.contains("[REDACTED]"), "{url_shaped_path}");
+        assert!(
+            !url_shaped_path.contains("SENTINEL_VALUE"),
+            "URL preprocessing must not erase the assignment before suffix masking: {url_shaped_path}"
+        );
         // Safe identifiers and paths pass through untouched.
         assert_eq!(
             sanitize_diagnostic_value("/tmp/run-abc123/out-abc/file.txt"),

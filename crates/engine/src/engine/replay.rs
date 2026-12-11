@@ -1564,6 +1564,53 @@ mod tests {
             !assignment_logs.contains("SENTINEL_SECRET"),
             "no credential suffix may reach the log: {assignment_logs}"
         );
+
+        // A URL-shaped value inside a Unix path must be checked before URL
+        // preprocessing can interpret the assignment as userinfo.
+        let url_secret = format!("SENTINEL_VALUE_{secret_tag}");
+        let url_assignment_rel = Utf8PathBuf::from(format!(
+            "out-{safe_tag}/http://token=abc@host/{url_secret}/file.txt"
+        ));
+        let url_assignment_candidate = workspace.join(&url_assignment_rel);
+        std::fs::create_dir_all(
+            url_assignment_candidate
+                .parent()
+                .expect("URL assignment candidate parent")
+                .as_std_path(),
+        )
+        .expect("URL assignment candidate parent dir");
+        std::fs::write(url_assignment_candidate.as_std_path(), b"mismatched")
+            .expect("URL assignment candidate bytes");
+        let url_assignment_logs = capture_warns(|| {
+            quarantine_workspace_file(&metadata, &url_assignment_rel, &url_assignment_candidate);
+        });
+        assert!(
+            url_assignment_candidate.as_std_path().exists(),
+            "sanitized warning must leave the mismatched file in place"
+        );
+        for needle in [
+            "workspace_quarantine_parent_create_failed",
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "operation",
+            "candidate",
+            &safe_tag,
+            "[REDACTED]",
+        ] {
+            assert!(
+                url_assignment_logs.contains(needle),
+                "log must carry {needle}: {url_assignment_logs}"
+            );
+        }
+        assert!(
+            !url_assignment_logs.contains(&url_secret),
+            "URL-shaped path suffix must not reach the log: {url_assignment_logs}"
+        );
+        assert!(
+            !url_assignment_logs.contains("SENTINEL_VALUE"),
+            "URL preprocessing must not expose a secret suffix: {url_assignment_logs}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
