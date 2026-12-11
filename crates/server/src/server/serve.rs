@@ -208,8 +208,13 @@ pub fn resolve_server_policy_with_container_timeouts(
     // Install the deployment ceiling before any contract is validated so a
     // tightened or raised ceiling is already effective for per-request
     // validation. Missing registry with no explicit path means built-ins.
-    service::preload_operational_limits(config.providers_path.as_deref())
-        .map_err(|error| format!("invalid providers registry: {error}"))?;
+    // The service layer has already stringified the registry error, so its
+    // Display carries raw paths, parser messages, and potentially invalid
+    // PROVIDERS bytes. Keep the boot refusal a static actionable category
+    // instead of reflecting untrusted text.
+    service::preload_operational_limits(config.providers_path.as_deref()).map_err(|_| {
+        "invalid providers registry: check providers registry file is valid".to_string()
+    })?;
     let oauth_public_origin = resolve_oauth_public_origin()?;
     let idempotency_timing = super::idempotency::config::IdempotencyTiming::resolve()?;
     let idempotency_ttl = super::idempotency::effective_idempotency_ttl()
@@ -3873,5 +3878,229 @@ command = ["sh", "-c", "sleep 30"]"#,
         );
         stop.cancel();
         handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn preload_registry_parse_failure_reports_static_category() {
+        // Server-boundary redaction: the service layer has already
+        // stringified the registry error, so its Display would carry the
+        // explicit path and the TOML parser message. Boot must refuse with
+        // one static actionable category instead.
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let path_sentinel = format!("qcg-leak-path-{}", uuid::Uuid::now_v7());
+        let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("preload-leak-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
+        // Sentinel directory fragment proves a leaked path would be
+        // detected; the invalid TOML line proves a leaked parser message
+        // would be too.
+        let registry_dir = root.join(&path_sentinel);
+        std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
+        let registry = registry_dir.join("providers.toml");
+        std::fs::write(
+            registry.as_std_path(),
+            format!("{parser_sentinel} = [[[not-toml\n"),
+        )
+        .expect("sentinel registry should write");
+        let mut config = boot_config(&generators, &runs);
+        config.providers_path = Some(registry.clone());
+        let error = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("invalid registry must refuse boot fail-closed");
+        assert!(
+            error.contains("invalid providers registry"),
+            "refusal must keep the safe category: {error}"
+        );
+        assert!(
+            !error.contains(&path_sentinel),
+            "refusal must not leak the registry path: {error}"
+        );
+        assert!(
+            !error.contains(registry.as_str()),
+            "refusal must not leak the full registry path: {error}"
+        );
+        assert!(
+            !error.contains(&parser_sentinel),
+            "refusal must not leak parser text: {error}"
+        );
+        assert!(
+            !error.contains("failed to parse"),
+            "refusal must not leak registry parser detail: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preload_registry_invalid_bytes_report_static_category() {
+        // Non-UTF8 registry bytes surface as an `Invalid` registry error
+        // naming the path; the server boundary must still refuse with the
+        // static category only.
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let path_sentinel = format!("qcg-leak-bytes-{}", uuid::Uuid::now_v7());
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("preload-bytes-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
+        let registry_dir = root.join(&path_sentinel);
+        std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
+        let registry = registry_dir.join("providers.toml");
+        std::fs::write(registry.as_std_path(), [0xff, 0xfe, b'x', b'\n'])
+            .expect("non-UTF8 registry should write");
+        let mut config = boot_config(&generators, &runs);
+        config.providers_path = Some(registry.clone());
+        let error = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("non-UTF8 registry must refuse boot fail-closed");
+        assert!(
+            error.contains("invalid providers registry"),
+            "refusal must keep the safe category: {error}"
+        );
+        assert!(
+            !error.contains(&path_sentinel),
+            "refusal must not leak the registry path: {error}"
+        );
+        assert!(
+            !error.contains(registry.as_str()),
+            "refusal must not leak the full registry path: {error}"
+        );
+        assert!(
+            !error.contains("valid UTF-8"),
+            "refusal must not leak registry decode detail: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preload_registry_providers_env_parse_failure_reports_static_category() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::preload_registry_providers_env_parse_failure_reports_static_category",
+        ) {
+            return;
+        }
+        // PROVIDERS-path route: the service layer has already stringified
+        // the registry error, so its Display would carry the environment
+        // path and the TOML parser message. Boot must refuse with one
+        // static actionable category instead.
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let path_sentinel = format!("qcg-leak-env-path-{}", uuid::Uuid::now_v7());
+        let parser_sentinel = format!("qcg-leak-env-parser-{}", uuid::Uuid::now_v7());
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("preload-env-leak-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
+        let registry_dir = root.join(&path_sentinel);
+        std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
+        let registry = registry_dir.join("providers.toml");
+        std::fs::write(
+            registry.as_std_path(),
+            format!("{parser_sentinel} = [[[not-toml\n"),
+        )
+        .expect("sentinel registry should write");
+        let config = boot_config(&generators, &runs);
+        // SAFETY: this test runs alone in a subprocess under the boot guard.
+        unsafe {
+            std::env::set_var("PROVIDERS", registry.as_str());
+        }
+        let error = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("invalid PROVIDERS registry must refuse boot fail-closed");
+        // SAFETY: isolated subprocess and guard as above; restore the
+        // environment so the child exits clean.
+        unsafe {
+            std::env::remove_var("PROVIDERS");
+        }
+        assert!(
+            error.contains("invalid providers registry"),
+            "refusal must keep the safe category: {error}"
+        );
+        assert!(
+            !error.contains(&path_sentinel),
+            "refusal must not leak the PROVIDERS path: {error}"
+        );
+        assert!(
+            !error.contains(registry.as_str()),
+            "refusal must not leak the full PROVIDERS path: {error}"
+        );
+        assert!(
+            !error.contains(&parser_sentinel),
+            "refusal must not leak parser text: {error}"
+        );
+        assert!(
+            !error.contains("failed to parse"),
+            "refusal must not leak registry parser detail: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preload_registry_providers_env_non_utf8_path_reports_static_category() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::preload_registry_providers_env_non_utf8_path_reports_static_category",
+        ) {
+            return;
+        }
+        // Non-UTF8 PROVIDERS value surfaces as an `Invalid` registry error
+        // debugging the raw bytes; the server boundary must still refuse
+        // with the static category only.
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("preload-env-nonutf8-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
+        let config = boot_config(&generators, &runs);
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = sentinel.clone().into_bytes();
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+            let value = std::ffi::OsString::from_vec(bytes);
+            // SAFETY: this test runs alone in a subprocess under the boot guard.
+            unsafe {
+                std::env::set_var("PROVIDERS", &value);
+            }
+        }
+        let error = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("non-UTF8 PROVIDERS path must refuse boot fail-closed");
+        // SAFETY: isolated subprocess and guard as above.
+        unsafe {
+            std::env::remove_var("PROVIDERS");
+        }
+        assert!(
+            error.contains("invalid providers registry"),
+            "refusal must keep the safe category: {error}"
+        );
+        assert!(
+            !error.contains(&sentinel),
+            "refusal must not leak PROVIDERS path bytes: {error}"
+        );
+        assert!(
+            !error.contains("PROVIDERS"),
+            "refusal must not leak the PROVIDERS variable detail: {error}"
+        );
+        assert!(
+            !error.contains("valid UTF-8"),
+            "refusal must not leak registry decode detail: {error}"
+        );
     }
 }
