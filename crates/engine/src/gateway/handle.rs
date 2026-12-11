@@ -398,19 +398,11 @@ fn not_file_or_dir() -> std::io::Error {
 }
 
 fn oversize(limit: Option<usize>) -> std::io::Error {
-    match limit {
-        Some(limit) => std::io::Error::other(format!("file input exceeds {limit} bytes")),
-        None => std::io::Error::other("file input exceeds the configured limit"),
-    }
+    super::error::FileTreeLimit::bytes(limit)
 }
 
 fn too_many_entries(count_limit: Option<usize>) -> std::io::Error {
-    match count_limit {
-        Some(limit) => {
-            std::io::Error::other(format!("file input contains more than {limit} entries"))
-        }
-        None => std::io::Error::other("file input contains more entries than allowed"),
-    }
+    super::error::FileTreeLimit::entries(count_limit)
 }
 
 /// Copies one regular file into `dest`, enforcing the cumulative byte

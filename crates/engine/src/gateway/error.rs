@@ -81,6 +81,68 @@ pub enum GatewayError {
     PatchNotUtf8 { path: String },
 }
 
+/// Private typed marker for the two safe file-tree input limits enforced
+/// by `FsGateway::bounded_tree_stats`/`snapshot_tree_to`.
+///
+/// Only the numeric `limit` (or the safe no-limit wording when no bound
+/// was configured) is retained: no paths, sizes, or backend detail travel
+/// with the marker. The `Display` renders the long-standing safe
+/// diagnostics verbatim so `GatewayError`'s `Display` is unchanged; the
+/// step summary downcasts to this type to restore those messages while
+/// every other `GatewayError::Io` stays at the generic category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileTreeLimitKind {
+    Bytes,
+    Entries,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileTreeLimit {
+    kind: FileTreeLimitKind,
+    limit: Option<usize>,
+}
+
+impl FileTreeLimit {
+    pub(crate) fn bytes(limit: Option<usize>) -> std::io::Error {
+        std::io::Error::other(Self {
+            kind: FileTreeLimitKind::Bytes,
+            limit,
+        })
+    }
+
+    pub(crate) fn entries(count_limit: Option<usize>) -> std::io::Error {
+        std::io::Error::other(Self {
+            kind: FileTreeLimitKind::Entries,
+            limit: count_limit,
+        })
+    }
+
+    pub(crate) fn message(&self) -> String {
+        match (self.kind, self.limit) {
+            (FileTreeLimitKind::Bytes, Some(limit)) => {
+                format!("file input exceeds {limit} bytes")
+            }
+            (FileTreeLimitKind::Bytes, None) => {
+                "file input exceeds the configured limit".to_owned()
+            }
+            (FileTreeLimitKind::Entries, Some(limit)) => {
+                format!("file input contains more than {limit} entries")
+            }
+            (FileTreeLimitKind::Entries, None) => {
+                "file input contains more entries than allowed".to_owned()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for FileTreeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for FileTreeLimit {}
+
 /// Formats an anchored-patch failure with a caller-provided prefix.
 ///
 /// Stale anchors render their remaps so the caller can show what moved;

@@ -9,6 +9,8 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::{CommandIsolation, Permissions};
 
+#[cfg(not(unix))]
+use super::error::FileTreeLimit;
 use super::error::GatewayError;
 #[cfg(unix)]
 use super::staging::AsyncStagingGuard;
@@ -182,9 +184,7 @@ impl FsGateway {
             if let Some(limit) = limit
                 && size > limit
             {
-                return Err(GatewayError::Io(std::io::Error::other(format!(
-                    "file input exceeds {limit} bytes"
-                ))));
+                return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
             }
             return Ok(());
         }
@@ -212,9 +212,7 @@ impl FsGateway {
                 if let Some(limit) = count_limit
                     && entries > limit
                 {
-                    return Err(GatewayError::Io(std::io::Error::other(format!(
-                        "file input contains more than {limit} entries"
-                    ))));
+                    return Err(GatewayError::Io(FileTreeLimit::entries(Some(limit))));
                 }
                 if file_type.is_dir() {
                     stack.push(Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
@@ -237,9 +235,7 @@ impl FsGateway {
                     if let Some(limit) = limit
                         && total > limit
                     {
-                        return Err(GatewayError::Io(std::io::Error::other(format!(
-                            "file input exceeds {limit} bytes"
-                        ))));
+                        return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
                     }
                 }
             }
@@ -339,10 +335,10 @@ impl FsGateway {
                 entries = entries.checked_add(1).ok_or_else(|| {
                     GatewayError::Io(std::io::Error::other("file input entry count overflowed"))
                 })?;
-                if count_limit.is_some_and(|limit| entries > limit) {
-                    return Err(GatewayError::Io(std::io::Error::other(
-                        "file input entry count exceeded during snapshot",
-                    )));
+                if let Some(limit) = count_limit
+                    && entries > limit
+                {
+                    return Err(GatewayError::Io(FileTreeLimit::entries(Some(limit))));
                 }
                 let entry_name = entry.file_name();
                 let entry_name = entry_name.to_str().ok_or_else(denied)?;
@@ -376,10 +372,10 @@ impl FsGateway {
                         .ok_or_else(|| {
                             GatewayError::Io(std::io::Error::other("file input size overflowed"))
                         })?;
-                    if limit.is_some_and(|limit| total > limit) {
-                        return Err(GatewayError::Io(std::io::Error::other(
-                            "file input byte limit exceeded during snapshot",
-                        )));
+                    if let Some(limit) = limit
+                        && total > limit
+                    {
+                        return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
                     }
                 }
             }

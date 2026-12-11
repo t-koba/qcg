@@ -175,7 +175,17 @@ pub(crate) fn gateway_error_summary(error: &crate::GatewayError) -> String {
             "side-effect-bearing request was already sent when the operation failed: {}",
             gateway_error_summary(inner)
         ),
-        GatewayError::Io(_) => "I/O operation failed".to_owned(),
+        GatewayError::Io(error) => {
+            // Only the two safe file-tree input limits carry a typed
+            // marker (`FileTreeLimit`); its numeric limit (or safe
+            // no-limit wording) is restored verbatim. Every other I/O
+            // backend detail stays at the generic category.
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<crate::FileTreeLimit>())
+                .map(|marker| marker.message())
+                .unwrap_or_else(|| "I/O operation failed".to_owned())
+        }
         GatewayError::Canceled => "execution was canceled".to_owned(),
         GatewayError::AnchoredPatch(inner) => {
             // Anchors and base hashes name file content: keep only the
@@ -1388,6 +1398,82 @@ mod tests {
                 "gateway failures stay retryable Failed: {message}"
             );
         }
+    }
+
+    #[test]
+    fn from_gateway_preserves_bounded_tree_limits() {
+        // Real file-tree limit errors must keep their safe numeric
+        // message through `StepError::from_gateway`, while arbitrary
+        // I/O detail stays hidden.
+        use camino::Utf8PathBuf;
+
+        let root = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("step-tree-limits-{}", uuid::Uuid::now_v7())),
+        )
+        .expect("temporary path must be UTF-8");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("out")).expect("workspace tree");
+        std::fs::write(workspace.join("out/a.txt"), b"0123456789").expect("file a");
+        std::fs::write(workspace.join("out/b.txt"), b"01234").expect("file b");
+        let mut permissions = contract::Permissions::default();
+        permissions.fs_read.push("workspace".into());
+        permissions.fs_write.push("workspace".into());
+        let gateway = crate::FsGateway::new(workspace.clone(), &permissions);
+        let tree = gateway.resolve_read("out").expect("tree should resolve");
+
+        let byte_error = gateway
+            .bounded_tree_stats(&tree, Some(5), Some(10))
+            .expect_err("byte limit must fail");
+        let byte_message = super::StepError::from_gateway("node", byte_error).to_string();
+        assert!(
+            byte_message.contains("file input exceeds 5 bytes"),
+            "byte limit must survive the step summary: {byte_message}"
+        );
+
+        let entry_error = gateway
+            .bounded_tree_stats(&tree, Some(100), Some(1))
+            .expect_err("entry limit must fail");
+        let entry_message = super::StepError::from_gateway("node", entry_error).to_string();
+        assert!(
+            entry_message.contains("file input contains more than 1 entries"),
+            "entry limit must survive the step summary: {entry_message}"
+        );
+
+        let snapshot_error = gateway
+            .snapshot_tree_to(&tree, &root.join("snapshot-over-limit"), Some(2), Some(10))
+            .expect_err("snapshot byte limit must fail");
+        let snapshot_message = super::StepError::from_gateway("node", snapshot_error).to_string();
+        assert!(
+            snapshot_message.contains("file input exceeds 2 bytes"),
+            "snapshot byte limit must survive the step summary: {snapshot_message}"
+        );
+
+        for detail in [
+            "SENTINEL_TREE_ARBITRARY_9c2e7a backend detail".to_owned(),
+            "file input exceeds 5 bytes SENTINEL_TREE_ARBITRARY_9c2e7a".to_owned(),
+            "file input contains more than 2 entries SENTINEL_TREE_ARBITRARY_9c2e7a".to_owned(),
+        ] {
+            let message = super::StepError::from_gateway(
+                "node",
+                crate::GatewayError::Io(std::io::Error::other(detail)),
+            )
+            .to_string();
+            assert!(
+                !message.contains("SENTINEL_TREE_ARBITRARY_9c2e7a"),
+                "arbitrary I/O detail must stay hidden: {message}"
+            );
+            assert!(
+                !message.contains("file input exceeds")
+                    && !message.contains("file input contains more than"),
+                "text that only resembles a safe limit marker must stay generic: {message}"
+            );
+            assert!(
+                message.contains("I/O operation failed"),
+                "arbitrary I/O must keep the generic category: {message}"
+            );
+        }
+        // Best-effort cleanup of this unique temporary fixture.
+        let _ = std::fs::remove_dir_all(root.as_std_path());
     }
 }
 
