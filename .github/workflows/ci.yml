@@ -64,6 +64,11 @@ jobs:
       - name: Install verification dependencies
         run: npm --prefix frontend/generator ci --ignore-scripts
 
+      - name: Windows MCP task-cancel regression (phase markers)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test -p llm-steps --lib --locked agent_runtime::approval_e2e::tests::actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll -- --nocapture
+
       - name: Shared core verification
         shell: bash
         env:

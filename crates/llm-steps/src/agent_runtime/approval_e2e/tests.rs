@@ -3165,7 +3165,17 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
 
 #[tokio::test]
 async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
+    struct LastPhase(&'static str);
+    impl Drop for LastPhase {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("last_phase={}", self.0);
+            }
+        }
+    }
+
     for abort in [false, true] {
+        let mut phase = LastPhase("setup/pre-dispatch");
         let harness = ApprovalHarness::setup("mcp-task-terminal-stop");
         let sidecars = harness.root.join("meta/pending-payloads");
         let mock = MockMcp::start_server(json!([]), json!([]), "safe", Some(sidecars), None).await;
@@ -3189,34 +3199,61 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
             &offered_checkpoint(&ctx, &node, &mock.runtime, call).await,
             &tools(),
         )
-        .unwrap();
+        .unwrap_or_else(|_| panic!("test checkpoint failed"));
 
         let mut execution = Box::pin(agent.execute(&mut ctx, &node));
+        phase.0 = "waiting-for-task-poll";
         tokio::select! {
-            result = &mut execution => panic!("agent ended before polling: {result:?}"),
+            _result = &mut execution => panic!("agent ended before task-poll phase"),
             polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
-                polled.expect("tasks/get was not observed"),
+                polled.unwrap_or_else(|_| panic!("task-poll timeout")),
         }
+        phase.0 = "task-poll-observed";
         run.cancellation.cancel();
+        phase.0 = "cancellation-requested";
         if abort {
             // A parallel parent may abort without polling the child again.
             drop(execution);
         } else {
+            phase.0 = "waiting-for-agent-cancellation";
             let outcome = tokio::time::timeout(Duration::from_secs(3), execution)
                 .await
-                .unwrap();
-            assert!(matches!(outcome, Err(StepError::Cancelled)), "{outcome:?}");
-            assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get", "cancel"]);
+                .unwrap_or_else(|_| panic!("agent-cancellation timeout"));
+            phase.0 = "agent-cancellation-observed";
+            assert!(
+                matches!(outcome, Err(StepError::Cancelled)),
+                "agent cancellation returned unexpected outcome"
+            );
+            assert!(
+                *mock
+                    .task_events
+                    .lock()
+                    .unwrap_or_else(|_| panic!("task events unavailable"))
+                    == ["call", "get", "cancel"],
+                "agent cancellation events incomplete"
+            );
         }
+        phase.0 = "waiting-for-remote-task-cancellation";
         tokio::time::timeout(Duration::from_secs(3), mock.task_cancelled.notified())
             .await
-            .expect("cancel must reach the task before the transport is dropped");
-        assert_eq!(*mock.task_events.lock().unwrap(), ["call", "get", "cancel"]);
+            .unwrap_or_else(|_| panic!("remote task cancellation timeout"));
+        phase.0 = "remote-task-cancellation-observed";
+        assert!(
+            *mock
+                .task_events
+                .lock()
+                .unwrap_or_else(|_| panic!("task events unavailable"))
+                == ["call", "get", "cancel"],
+            "remote task cancellation events incomplete"
+        );
+        phase.0 = "durable-journal-assertion";
         assert!(
             !std::fs::read_to_string(run.metadata.join("journal.jsonl"))
-                .unwrap()
-                .contains(PRIVATE_TASK_ID)
+                .unwrap_or_else(|_| panic!("durable journal unavailable"))
+                .contains(PRIVATE_TASK_ID),
+            "private task id appeared in durable journal"
         );
+        phase.0 = "complete";
     }
 }
 
