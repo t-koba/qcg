@@ -353,7 +353,10 @@ impl LocalService {
                 result = service.collect_retained_runs_with_retry() => result,
             };
             if let Err(error) = first {
-                tracing::error!(%error, "run retention failed; ending GC task");
+                tracing::error!(
+                    diagnostic_code = "retention_gc_task_failed",
+                    "run retention failed; ending GC task"
+                );
                 return Err(error);
             }
             let interval_secs = service.inner.deployment_policy.gc_interval_secs.max(1);
@@ -366,7 +369,10 @@ impl LocalService {
                 }
                 let result = service.collect_retained_runs_with_retry().await;
                 if let Err(error) = result {
-                    tracing::error!(%error, "run retention failed; ending GC task");
+                    tracing::error!(
+                        diagnostic_code = "retention_gc_task_failed",
+                        "run retention failed; ending GC task"
+                    );
                     return Err(error);
                 }
             }
@@ -380,14 +386,24 @@ impl LocalService {
         // Construction freezes both the attempt budget and the inter-attempt delay.
         let policy = &self.inner.deployment_policy;
         for attempt in 1..=policy.gc_retry_attempts {
+            #[cfg(test)]
+            let result = match crate::retention_gc_test_hooks::forced_failure() {
+                Some(detail) => Err(ServiceError::invalid(detail)),
+                None => self.collect_retained_runs().await,
+            };
+            #[cfg(not(test))]
             let result = self.collect_retained_runs().await;
             #[cfg(test)]
             crate::retention_gc_test_hooks::record_attempt();
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt == policy.gc_retry_attempts => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, attempt, "run retention pass failed; retrying");
+                Err(_) => {
+                    tracing::warn!(
+                        diagnostic_code = "retention_gc_pass_failed",
+                        attempt,
+                        "run retention pass failed; retrying"
+                    );
                     tokio::time::sleep(std::time::Duration::from_millis(
                         policy.gc_retry_delay_ms.into(),
                     ))

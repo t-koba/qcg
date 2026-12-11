@@ -184,6 +184,60 @@ async fn retention_gc_configured_exhaustion_sleeps_only_between_attempts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retention_gc_logs_redact_path_bearing_failures() {
+    let _test_lock = crate::retention_gc_test_hooks::TEST_LOCK.lock().await;
+    crate::retention_gc_test_hooks::ATTEMPTS.store(0, Ordering::SeqCst);
+    let root = temp_run_dir("retention-gc-log-redaction");
+    let _guard = TempGuard(root.clone());
+    let runs = root.join("runs");
+    let service = gc_service_with_policy(
+        &runs,
+        ServiceDeploymentPolicy {
+            gc_retry_attempts: 2,
+            gc_retry_delay_ms: 0,
+            ..ServiceDeploymentPolicy::default()
+        },
+    );
+    let sentinel = "SENTINEL_UNTRUSTED_RETENTION_GC_PATH_7e2a";
+    let detail = format!("cannot scan {}/{}: permission denied", runs, sentinel);
+    *crate::retention_gc_test_hooks::TEST_FAILURE.lock().unwrap() = Some(detail.clone());
+    let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+
+    let task = service
+        .start_retention_gc(CancellationToken::new())
+        .unwrap();
+    let task_result = task.await;
+    *crate::retention_gc_test_hooks::TEST_FAILURE.lock().unwrap() = None;
+    let error = task_result
+        .unwrap()
+        .expect_err("exhausted GC retries stay visible to the host");
+
+    assert_eq!(
+        error.to_string(),
+        detail,
+        "the returned error remains unchanged"
+    );
+    assert_eq!(
+        crate::retention_gc_test_hooks::ATTEMPTS.load(Ordering::SeqCst),
+        2,
+        "the configured retry budget remains in force"
+    );
+    let events = diagnostics.0.lock().unwrap();
+    let rendered = events.join("\n");
+    assert!(
+        !rendered.contains(sentinel),
+        "path-bearing error leaked: {events:?}"
+    );
+    assert!(rendered.contains("retention_gc_pass_failed"), "{events:?}");
+    assert!(rendered.contains("retention_gc_task_failed"), "{events:?}");
+    assert!(
+        rendered.contains("attempt=1"),
+        "retry count stays observable: {events:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn retention_gc_recovers_after_configured_delay() {
     let _test_lock = crate::retention_gc_test_hooks::TEST_LOCK.lock().await;
     let attempts = &crate::retention_gc_test_hooks::ATTEMPTS;

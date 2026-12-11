@@ -108,7 +108,12 @@ pub(crate) mod retention_gc_test_hooks {
 
     pub(crate) static PASSES: AtomicUsize = AtomicUsize::new(0);
     pub(crate) static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static TEST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    pub(crate) fn forced_failure() -> Option<String> {
+        TEST_FAILURE.lock().unwrap().clone()
+    }
 
     pub(crate) fn record_attempt() {
         ATTEMPTS.fetch_add(1, Ordering::SeqCst);
