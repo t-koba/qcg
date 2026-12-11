@@ -1,3 +1,5 @@
+/// Provider runtime consumed by both direct service creation and server preflight.
+pub use llm::LlmRuntime;
 pub mod package;
 mod run_package;
 pub use package::{

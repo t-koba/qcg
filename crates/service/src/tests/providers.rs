@@ -53,6 +53,10 @@ base_url = "http://127.0.0.1:9/v1"
     )
     .expect_err("an explicit missing path must not fall back to another registry");
     assert!(error.to_string().contains(missing.as_str()));
+    assert!(
+        !root.join("other-runs").exists(),
+        "an invalid provider registry must refuse before run-store creation"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -39,42 +39,72 @@ pub async fn serve_with_listener(
     config: ServerConfig,
     listener: tokio::net::TcpListener,
 ) -> Result<SocketAddr> {
-    // Production resolves once here so the environment drives both phases;
-    // tests keep their explicit short-deadline override below.
-    let policy = resolve_server_policy(&config).map_err(|detail| {
+    let boot = resolve_server_boot(&config).map_err(|detail| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid server configuration: {detail}"),
         )
     })?;
-    let settle = policy.shutdown_settle;
-    serve_with_resolved_policy_and_deadline(policy, config, listener, settle).await
+    let settle = boot.policy.shutdown_settle;
+    serve_with_resolved_boot_and_deadline(boot, config, listener, settle).await
 }
-/// Serve with an already-resolved policy: the single-freeze boot path.
-/// `main.rs` resolves once before bind and passes the frozen policy here,
-/// so validation and use observe identical values even if the environment
-/// changes mid-boot (E04). Direct callers may keep using
-/// `serve_with_listener` (resolve + delegate, one internal resolution).
+
+/// Serve a preflighted boot after the caller binds and announces readiness.
+/// The provider runtime is carried from preflight, so the run store cannot be
+/// created using a registry different from the one that passed validation.
+pub async fn serve_with_resolved_boot(
+    boot: ResolvedServerBoot,
+    config: ServerConfig,
+    listener: tokio::net::TcpListener,
+) -> Result<SocketAddr> {
+    let settle = boot.policy.shutdown_settle;
+    serve_with_resolved_boot_and_deadline(boot, config, listener, settle).await
+}
+
+/// Serve with policy resolved by a caller that already owns a bound listener.
+/// Callers that need provider-registry refusal before bind should use
+/// [`resolve_server_boot`] and [`serve_with_resolved_boot`] instead.
 pub async fn serve_with_resolved_policy(
     policy: ResolvedServerPolicy,
     config: ServerConfig,
     listener: tokio::net::TcpListener,
 ) -> Result<SocketAddr> {
-    let settle = policy.shutdown_settle;
-    serve_with_resolved_policy_and_deadline(policy, config, listener, settle).await
+    let provider_runtime = service::load_llm_runtime_with_container_timeouts(
+        config.providers_path.as_deref(),
+        policy.container_timeouts,
+    )
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            ServerBootError::InvalidProvidersRegistry,
+        )
+    })?;
+    let boot = ResolvedServerBoot {
+        policy,
+        provider_runtime,
+    };
+    serve_with_resolved_boot(boot, config, listener).await
 }
-/// Serve with an explicit outer shutdown deadline. Production passes the
-/// frozen `SHUTDOWN_SETTLE_SECS` policy value; tests may pass a short deadline
-/// so timeout paths run quickly (E05).
-/// Validates deployment policy without binding, locking, or creating
-/// directories: callers must run this before `TcpListener::bind` so a
-/// refused boot leaves no occupied port behind (E04). `serve_*` re-runs
-/// the same check after bind as defense in depth for direct callers that
-/// skip pre-validation; the pre-bind call is what keeps the port free.
-/// Resolve before binding for port-free refusal (`serve_with_listener` is already bound).
-/// Construction locks/creates directories; recovery and resident tasks start
-/// only after router success; failure releases the lock without recovered effects.
-/// Freeze flag/environment policy and check bounds before lock/port/recovery (E04).
+
+/// Safe startup refusal categories. Provider loader detail remains internal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerBootError {
+    InvalidProvidersRegistry,
+    InvalidConfiguration(String),
+}
+
+impl std::fmt::Display for ServerBootError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidProvidersRegistry => formatter
+                .write_str("invalid providers registry: check providers registry file is valid"),
+            Self::InvalidConfiguration(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for ServerBootError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedServerPolicy {
     pub container_timeouts: policy::ContainerTimeouts,
@@ -197,6 +227,8 @@ fn parse_oauth_public_origin(value: &str) -> Result<String, String> {
         .to_string())
 }
 
+/// Resolves server policy only. Serving must use [`resolve_server_boot`],
+/// which also loads and carries the authoritative provider runtime.
 pub fn resolve_server_policy(config: &ServerConfig) -> Result<ResolvedServerPolicy, String> {
     resolve_server_policy_with_container_timeouts(config, policy::ContainerTimeouts::from_env()?)
 }
@@ -205,16 +237,18 @@ pub fn resolve_server_policy_with_container_timeouts(
     config: &ServerConfig,
     container_timeouts: policy::ContainerTimeouts,
 ) -> Result<ResolvedServerPolicy, String> {
-    // Install the deployment ceiling before any contract is validated so a
-    // tightened or raised ceiling is already effective for per-request
-    // validation. Missing registry with no explicit path means built-ins.
-    // The service layer has already stringified the registry error, so its
-    // Display carries raw paths, parser messages, and potentially invalid
-    // PROVIDERS bytes. Keep the boot refusal a static actionable category
-    // instead of reflecting untrusted text.
+    // Keep operational-limit installation for policy-only probes. Server
+    // startup uses the full provider loader below, which also installs them.
     service::preload_operational_limits(config.providers_path.as_deref()).map_err(|_| {
         "invalid providers registry: check providers registry file is valid".to_string()
     })?;
+    resolve_server_policy_after_registry(config, container_timeouts)
+}
+
+fn resolve_server_policy_after_registry(
+    config: &ServerConfig,
+    container_timeouts: policy::ContainerTimeouts,
+) -> Result<ResolvedServerPolicy, String> {
     let oauth_public_origin = resolve_oauth_public_origin()?;
     let idempotency_timing = super::idempotency::config::IdempotencyTiming::resolve()?;
     let idempotency_ttl = super::idempotency::effective_idempotency_ttl()
@@ -392,9 +426,8 @@ pub fn resolve_server_policy_with_container_timeouts(
         }
     }
     // Providers path: an empty explicit path would silently fall back to
-    // another registry, so it refuses here. A missing file still fails at
-    // service construction (before router/resume/resident start) with zero
-    // recovery (E04).
+    // another registry, so it refuses here. Full startup preflight resolves
+    // the explicit or environment registry before binding and run-store setup.
     if let Some(providers_path) = &config.providers_path
         && providers_path.as_str().is_empty()
     {
@@ -445,6 +478,57 @@ pub fn resolve_server_policy_with_container_timeouts(
         shutdown_task_grace,
     })
 }
+
+/// A validated server configuration and the exact provider runtime it loaded.
+/// Carrying the runtime prevents a later service load from disagreeing with
+/// startup preflight or delaying a registry refusal until after binding.
+#[derive(Debug, Clone)]
+pub struct ResolvedServerBoot {
+    policy: ResolvedServerPolicy,
+    provider_runtime: Arc<service::LlmRuntime>,
+}
+
+impl ResolvedServerBoot {
+    /// The frozen server settings resolved alongside the provider runtime.
+    pub fn policy(&self) -> &ResolvedServerPolicy {
+        &self.policy
+    }
+}
+
+/// Fully validates server configuration and the provider registry before bind.
+pub fn resolve_server_boot(config: &ServerConfig) -> Result<ResolvedServerBoot, ServerBootError> {
+    let container_timeouts =
+        policy::ContainerTimeouts::from_env().map_err(ServerBootError::InvalidConfiguration)?;
+    resolve_server_boot_with_container_timeouts(config, container_timeouts)
+}
+
+/// Resolves a complete boot with container timeouts already frozen by the caller.
+pub fn resolve_server_boot_with_container_timeouts(
+    config: &ServerConfig,
+    container_timeouts: policy::ContainerTimeouts,
+) -> Result<ResolvedServerBoot, ServerBootError> {
+    if config
+        .providers_path
+        .as_ref()
+        .is_some_and(|path| path.as_str().is_empty())
+    {
+        return Err(ServerBootError::InvalidConfiguration(
+            "providers_path must not be empty when set".into(),
+        ));
+    }
+    let provider_runtime = service::load_llm_runtime_with_container_timeouts(
+        config.providers_path.as_deref(),
+        container_timeouts,
+    )
+    .map_err(|_| ServerBootError::InvalidProvidersRegistry)?;
+    let policy = resolve_server_policy_after_registry(config, container_timeouts)
+        .map_err(ServerBootError::InvalidConfiguration)?;
+    Ok(ResolvedServerBoot {
+        policy,
+        provider_runtime,
+    })
+}
+
 /// Derives the frozen MCP OAuth state from the bound address and the
 /// optional public origin. Loopback aliases come only from the bound port;
 /// a configured public origin contributes exactly one accepted Origin/Host
@@ -472,16 +556,24 @@ fn oauth_state_for_listener(
 /// Builds the service from the frozen server policy and config: the single
 /// policy-to-service handoff for every serve boot. Construct with frozen
 /// policy; post-construction setters could race recovery (E04).
-pub fn build_service_from_resolved_policy(
+pub fn build_service_from_resolved_boot(
+    boot: &ResolvedServerBoot,
+    config: &ServerConfig,
+) -> Result<LocalService, service::ServiceError> {
+    build_service_from_policy_and_runtime(&boot.policy, config, Arc::clone(&boot.provider_runtime))
+}
+
+fn build_service_from_policy_and_runtime(
     policy: &ResolvedServerPolicy,
     config: &ServerConfig,
+    provider_runtime: Arc<service::LlmRuntime>,
 ) -> Result<LocalService, service::ServiceError> {
     let mut roots = vec![config.generators_dir.clone()];
     roots.extend(config.extra_generators_dirs.clone());
-    LocalService::with_generator_roots_policy_and_store_mode(
+    LocalService::with_generator_roots_policy_and_store_mode_and_runtime(
         roots,
         config.runs_dir.clone(),
-        config.providers_path.clone(),
+        provider_runtime,
         config.max_active_runs,
         config.max_tracked_runs,
         config.run_store_mode,
@@ -510,14 +602,18 @@ pub fn build_service_from_resolved_policy(
     )
 }
 
-pub(crate) async fn serve_with_resolved_policy_and_deadline(
-    policy: ResolvedServerPolicy,
+async fn serve_with_resolved_boot_and_deadline(
+    boot: ResolvedServerBoot,
     config: ServerConfig,
     listener: tokio::net::TcpListener,
     shutdown_deadline: std::time::Duration,
 ) -> Result<SocketAddr> {
     // The caller already bound the listener; local_addr occupies no new port.
-    // Frozen policy stays authoritative without re-reading the environment (E04).
+    // Frozen policy and provider runtime both came from preflight (E04).
+    let ResolvedServerBoot {
+        policy,
+        provider_runtime,
+    } = boot;
     let actual_addr = listener.local_addr()?;
     // The frozen policy was validated before the service is created: a
     // misconfigured boot fails before acquiring the run-store lock or
@@ -527,7 +623,7 @@ pub(crate) async fn serve_with_resolved_policy_and_deadline(
     // preemption, and idempotency retention are startup choices with
     // explicit environment overrides (3.2). Invalid knobs refuse to boot
     // instead of degrading silently.
-    let service = build_service_from_resolved_policy(&policy, &config)?;
+    let service = build_service_from_policy_and_runtime(&policy, &config, provider_runtime)?;
     let ResolvedServerPolicy {
         oauth_public_origin,
         metrics_policy,
@@ -3625,13 +3721,16 @@ command = ["sh", "-c", "sleep 30"]"#,
         let runs = root.join("runs");
         std::fs::create_dir_all(&generators).expect("generators dir should create");
         let mut config = boot_config(&generators, &runs);
-        config.providers_path = Some(root.join("missing-providers.toml"));
+        let registry = root.join("providers.toml");
+        std::fs::write(&registry, "").expect("empty providers registry should be valid");
+        config.providers_path = Some(registry);
         unsafe {
             std::env::set_var("IDEMPOTENCY_PENDING_LEASE_SECS", "17");
             std::env::set_var("IDEMPOTENCY_PEER_WAIT_SECS", "3");
             std::env::set_var("IDEMPOTENCY_PEER_POLL_MS", "11");
         }
-        let policy = resolve_server_policy(&config).expect("policy should resolve clean");
+        let boot = resolve_server_boot(&config).expect("full server boot should resolve cleanly");
+        let policy = boot.policy().clone();
         assert_eq!(policy.idempotency_timing.pending_lease_secs, 17);
         assert_eq!(
             policy.idempotency_timing.peer_wait,
@@ -3641,16 +3740,12 @@ command = ["sh", "-c", "sleep 30"]"#,
             policy.idempotency_timing.peer_poll,
             std::time::Duration::from_millis(11)
         );
-        // Freeze proves equality: two resolves under one env agree.
-        let again = resolve_server_policy(&boot_config(&generators, &runs))
-            .expect("second resolve should agree");
-        assert_eq!(
-            policy.idempotency_ttl, again.idempotency_ttl,
-            "single freeze must keep TTL identical"
-        );
+        let again = resolve_server_policy(&config).expect("second policy resolve should agree");
+        assert_eq!(policy.idempotency_ttl, again.idempotency_ttl);
         assert_eq!(policy, again, "frozen policy must equal a fresh resolve");
-        // Mid-boot env change: fresh resolve refuses, frozen policy does not.
-        // SAFETY: the guard serializes environment mutation across tests.
+
+        // A later environment change cannot change the resolved policy or
+        // force the provider registry to be loaded a second time.
         unsafe {
             std::env::set_var("AUTO_GC", "maybe");
             std::env::set_var("IDEMPOTENCY_PENDING_LEASE_SECS", "0");
@@ -3661,22 +3756,12 @@ command = ["sh", "-c", "sleep 30"]"#,
             resolve_server_policy(&config).is_err(),
             "fresh resolve with poisoned env must refuse"
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let error = serve_with_resolved_policy_and_deadline(
-            policy,
-            config,
-            listener,
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .expect_err("frozen policy must survive the env change past policy");
-        assert!(
-            !error.to_string().contains("GC") && !error.to_string().contains("IDEMPOTENCY"),
-            "frozen serve must not fail on the poisoned env: {error}"
-        );
-        // SAFETY: still holding the guard.
+        let mut changed_config = config.clone();
+        changed_config.providers_path = Some(root.join("changed-after-preflight.toml"));
+        let service = build_service_from_resolved_boot(&boot, &changed_config)
+            .expect("service must use the exact preflighted provider runtime");
+        drop(service);
+
         unsafe {
             std::env::remove_var("AUTO_GC");
             std::env::remove_var("IDEMPOTENCY_PENDING_LEASE_SECS");
@@ -3934,6 +4019,139 @@ command = ["sh", "-c", "sleep 30"]"#,
         assert!(
             !error.contains("failed to parse"),
             "refusal must not leak registry parser detail: {error}"
+        );
+        let boot_error = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("full registry loader must refuse invalid TOML too");
+        assert_eq!(boot_error, ServerBootError::InvalidProvidersRegistry);
+        assert!(
+            !boot_error.to_string().contains(&parser_sentinel)
+                && !boot_error.to_string().contains(&path_sentinel),
+            "full loader refusal must keep path and parser details private: {boot_error}"
+        );
+        assert!(
+            !runs.exists(),
+            "invalid registry must not create the run store"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_explicit_registry_refuses_preflight_without_run_store_or_path_disclosure() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::missing_explicit_registry_refuses_preflight_without_run_store_or_path_disclosure",
+        ) {
+            return;
+        }
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("missing-registry-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let path_sentinel = format!("private-provider-path-{}", uuid::Uuid::now_v7());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let mut config = boot_config(&generators, &runs);
+        config.providers_path = Some(root.join(format!("{path_sentinel}.toml")));
+
+        let error = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("missing explicit registry must refuse before serving");
+        assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+        assert!(!error.to_string().contains(&path_sentinel));
+        assert!(
+            !runs.exists(),
+            "registry refusal must precede run-store creation"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_providers_environment_registry_refuses_preflight_before_run_store() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::missing_providers_environment_registry_refuses_preflight_before_run_store",
+        ) {
+            return;
+        }
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("missing-providers-env-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let path_sentinel = format!("private-env-provider-path-{}", uuid::Uuid::now_v7());
+        let registry = root.join(format!("{path_sentinel}.toml"));
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let config = boot_config(&generators, &runs);
+        let previous = std::env::var_os("PROVIDERS");
+        // SAFETY: this test runs in an isolated child process under the boot guard.
+        unsafe { std::env::set_var("PROVIDERS", registry.as_str()) };
+
+        let result = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        );
+        // SAFETY: restore the inherited value before asserting or returning.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("PROVIDERS", value),
+                None => std::env::remove_var("PROVIDERS"),
+            }
+        }
+        let error = result.expect_err("missing PROVIDERS registry must refuse preflight");
+        assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+        assert!(!error.to_string().contains(&path_sentinel));
+        assert!(
+            !runs.exists(),
+            "environment registry refusal must precede run-store creation"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_registry_loader_refusal_is_not_hidden_by_operational_limit_preload() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::full_registry_loader_refusal_is_not_hidden_by_operational_limit_preload",
+        ) {
+            return;
+        }
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("full-registry-loader-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let path_sentinel = format!("provider-directory-sentinel-{}", uuid::Uuid::now_v7());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        let registry_dir = root.join(&path_sentinel);
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        std::fs::create_dir_all(&registry_dir).expect("registry directory should create");
+        let mut config = boot_config(&generators, &runs);
+        config.providers_path = Some(registry_dir.clone());
+
+        // The operational-limits preload intentionally treats a missing file
+        // as absent. Only the full registry loader can establish that this
+        // explicit path is not a registry and must refuse server startup.
+        service::preload_operational_limits(config.providers_path.as_deref())
+            .expect("limit preloading alone should not establish a missing file");
+        resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect("policy-only resolution must preserve the preload behavior");
+        let error = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("full registry loader must refuse the explicit directory");
+        assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+        assert!(!error.to_string().contains(&path_sentinel));
+        assert!(
+            !runs.exists(),
+            "full registry refusal must precede run-store creation"
         );
     }
 

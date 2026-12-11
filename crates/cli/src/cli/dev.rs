@@ -113,6 +113,8 @@ pub(crate) async fn run_dev(
     if watch_interval_ms == 0 {
         anyhow::bail!("watch interval must be greater than zero");
     }
+    let boot = server::resolve_server_boot_with_container_timeouts(&config, container_timeouts)
+        .map_err(|detail| anyhow::anyhow!("invalid server configuration: {detail}"))?;
     let generators_dir = config.generators_dir.clone();
     let eval_target = eval_generator.map(|generator_id| {
         EvalTarget::new(
@@ -143,7 +145,7 @@ pub(crate) async fn run_dev(
         Duration::from_millis(watch_interval_ms),
         eval_target,
     ));
-    crate::serve_with_config(config, &bind, port, container_timeouts).await
+    crate::serve_with_preflighted_boot(boot, config, &bind, port).await
 }
 
 async fn watch_generators(
@@ -228,6 +230,55 @@ mod tests {
         Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory should be UTF-8")
             .join(format!("dev-{label}-{}", Uuid::now_v7()))
+    }
+
+    #[tokio::test]
+    async fn dev_preflights_provider_registry_before_watching_or_binding() {
+        let root = temp_root("provider-preflight");
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generator root should create");
+        let path_sentinel = format!("private-dev-provider-{}", Uuid::now_v7());
+        let config = ServerConfig {
+            generators_dir: generators,
+            providers_path: Some(root.join(format!("{path_sentinel}.toml"))),
+            extra_generators_dirs: Vec::new(),
+            runs_dir: runs.clone(),
+            max_active_runs: 1,
+            max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
+            run_store_mode: service::RunStoreMode::Exclusive,
+            cors_origins: Vec::new(),
+            api_token: None,
+            max_request_bytes: None,
+            max_artifact_bytes: None,
+            max_artifact_response_bytes: None,
+            max_artifact_entries: None,
+            max_asset_bytes: None,
+            max_total_steps: None,
+        };
+
+        let error = run_dev(
+            config,
+            "not-an-address".into(),
+            0,
+            100,
+            None,
+            policy::ContainerTimeouts::default(),
+            policy::RetentionPolicy::default(),
+        )
+        .await
+        .expect_err("invalid registry must stop dev before watcher or server startup")
+        .to_string();
+        assert!(error.contains("invalid providers registry"), "{error}");
+        assert!(
+            !error.contains(&path_sentinel),
+            "provider path leaked: {error}"
+        );
+        assert!(
+            !runs.exists(),
+            "dev preflight must precede run-store creation"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

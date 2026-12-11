@@ -3264,7 +3264,9 @@ pub fn load_llm_runtime(
     load_llm_runtime_with_container_timeouts(providers_path, policy::ContainerTimeouts::default())
 }
 
-pub(crate) fn load_llm_runtime_with_container_timeouts(
+/// Loads the authoritative provider registry (or built-ins when none is
+/// configured) and freezes its MCP container timeouts into the runtime.
+pub fn load_llm_runtime_with_container_timeouts(
     providers_path: Option<&Utf8Path>,
     timeouts: policy::ContainerTimeouts,
 ) -> Result<Arc<llm::LlmRuntime>, ServiceError> {

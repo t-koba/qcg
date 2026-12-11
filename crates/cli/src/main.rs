@@ -120,14 +120,25 @@ pub(crate) async fn serve_with_config(
     port: u16,
     container_timeouts: policy::ContainerTimeouts,
 ) -> Result<()> {
-    let policy = server::resolve_server_policy_with_container_timeouts(&config, container_timeouts)
+    let boot = server::resolve_server_boot_with_container_timeouts(&config, container_timeouts)
         .map_err(|detail| anyhow::anyhow!("invalid server configuration: {detail}"))?;
+    serve_with_preflighted_boot(boot, config, bind, port).await
+}
+
+/// Bind and announce only after a complete provider runtime and server policy
+/// have been resolved. `dev` calls this after starting its preflight too.
+pub(crate) async fn serve_with_preflighted_boot(
+    boot: server::ResolvedServerBoot,
+    config: server::ServerConfig,
+    bind: &str,
+    port: u16,
+) -> Result<()> {
     let addr: std::net::SocketAddr = format!("{bind}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let service = policy::default_service_name();
     println!("{service} listening on http://{actual_addr}");
-    server::serve_with_resolved_policy(policy, config, listener).await?;
+    server::serve_with_resolved_boot(boot, config, listener).await?;
     Ok(())
 }
 
@@ -763,7 +774,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
             ref api_token,
             ..
         } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
             let container_timeouts =
                 policy::ContainerTimeouts::from_env().map_err(anyhow::Error::msg)?;
             let api_token = resolve_api_token(api_token.clone())?;
@@ -779,7 +789,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
             watch_interval_ms,
             eval,
         } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
             let container_timeouts =
                 policy::ContainerTimeouts::from_env().map_err(anyhow::Error::msg)?;
             let retention = policy::RetentionPolicy::from_env()
@@ -987,6 +996,58 @@ mod tests {
     use std::fs::File;
     use uuid::Uuid;
 
+    #[tokio::test]
+    async fn serve_preflights_the_provider_registry_before_binding_or_readiness() {
+        if env_process::isolated() {
+            return;
+        }
+        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory should be UTF-8")
+            .join(format!("serve-provider-preflight-{}", Uuid::now_v7()));
+        let path_sentinel = format!("private-provider-path-{}", Uuid::now_v7());
+        let runs = root.join("runs");
+        let config = server::ServerConfig {
+            generators_dir: root.join("generators"),
+            providers_path: Some(root.join(format!("{path_sentinel}.toml"))),
+            extra_generators_dirs: Vec::new(),
+            runs_dir: runs.clone(),
+            max_active_runs: 1,
+            max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
+            run_store_mode: service::RunStoreMode::Exclusive,
+            cors_origins: Vec::new(),
+            api_token: None,
+            max_request_bytes: None,
+            max_artifact_bytes: None,
+            max_artifact_response_bytes: None,
+            max_artifact_entries: None,
+            max_asset_bytes: None,
+            max_total_steps: None,
+        };
+
+        // This deliberately invalid address makes ordering observable: the
+        // registry refusal must happen before address parsing, listener bind,
+        // or the listening announcement below that bind.
+        let error = serve_with_config(
+            config,
+            "not-an-address",
+            0,
+            policy::ContainerTimeouts::default(),
+        )
+        .await
+        .expect_err("invalid provider registry must stop serve startup")
+        .to_string();
+        assert!(error.contains("invalid providers registry"), "{error}");
+        assert!(
+            !error.contains(&path_sentinel),
+            "provider path leaked: {error}"
+        );
+        assert!(
+            !runs.exists(),
+            "provider refusal must precede run-store creation"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn command_hints_use_the_binary_not_the_service_name() {
         if env_process::isolated() {
@@ -1190,9 +1251,9 @@ output_file = "three.txt"
         let deployment = CliDeployment::from_env(None).expect("valid ceiling should boot via CLI");
         assert_eq!(deployment.max_total_steps, Some(2));
         let config = served_half_config(Some(2));
-        let server_policy =
-            server::resolve_server_policy(&config).expect("valid ceiling should resolve");
-        assert_eq!(server_policy.max_total_steps, Some(2));
+        let server_boot =
+            server::resolve_server_boot(&config).expect("valid ceiling should resolve");
+        assert_eq!(server_boot.policy().max_total_steps, Some(2));
 
         let request = api::StartRun {
             generator_id: "tiny-three-steps".into(),
@@ -1248,8 +1309,8 @@ output_file = "three.txt"
         let addr = listener
             .local_addr()
             .expect("listener should have an address");
-        let server_task = tokio::spawn(server::serve_with_resolved_policy(
-            server_policy,
+        let server_task = tokio::spawn(server::serve_with_resolved_boot(
+            server_boot,
             config.clone(),
             listener,
         ));
@@ -1478,13 +1539,12 @@ output_file = "three.txt"
         assert_eq!(default_cli_capacity, policy::LIVE_EVENT_CHANNEL_CAPACITY);
         drop(default_cli);
 
-        let default_server =
-            server::resolve_server_policy(&config).expect("default should resolve");
+        let default_server = server::resolve_server_boot(&config).expect("default should resolve");
         assert_eq!(
-            default_server.live_event_channel_capacity,
+            default_server.policy().live_event_channel_capacity,
             policy::LIVE_EVENT_CHANNEL_CAPACITY
         );
-        let default_serve = server::build_service_from_resolved_policy(&default_server, &config)
+        let default_serve = server::build_service_from_resolved_boot(&default_server, &config)
             .expect("default serve boot should construct its service");
         let default_serve_capacity = default_serve.live_event_channel_capacity_probe();
         assert_eq!(default_serve_capacity, policy::LIVE_EVENT_CHANNEL_CAPACITY);
@@ -1501,8 +1561,8 @@ output_file = "three.txt"
         assert_eq!(cli_capacity, 1024);
         drop(cli);
 
-        let server = server::resolve_server_policy(&config).expect("valid capacity should resolve");
-        let serve = server::build_service_from_resolved_policy(&server, &config)
+        let server = server::resolve_server_boot(&config).expect("valid capacity should resolve");
+        let serve = server::build_service_from_resolved_boot(&server, &config)
             .expect("valid capacity should construct the serve service");
         let serve_capacity = serve.live_event_channel_capacity_probe();
         assert_eq!(serve_capacity, 1024);
@@ -1521,10 +1581,13 @@ output_file = "three.txt"
             )
             .expect_err("invalid capacity must refuse CLI startup")
             .to_string();
-            let server_error = server::resolve_server_policy(&config)
+            let server_error = server::resolve_server_boot(&config)
                 .expect_err("invalid capacity must refuse server startup");
             assert!(cli_error.contains(variable), "{cli_error}");
-            assert!(server_error.contains(variable), "{server_error}");
+            assert!(
+                server_error.to_string().contains(variable),
+                "{server_error}"
+            );
         }
         unset();
         let _ = std::fs::remove_dir_all(&root);

@@ -169,10 +169,37 @@ impl LocalService {
         run_store_mode: RunStoreMode,
         policy: ServiceDeploymentPolicy,
     ) -> Result<Self, ServiceError> {
+        let llm_runtime = crate::run_dirs::load_llm_runtime_with_container_timeouts(
+            providers_path.as_deref(),
+            policy.container_timeouts,
+        )?;
+        Self::with_generator_roots_policy_and_store_mode_and_runtime(
+            generator_roots,
+            runs_dir,
+            llm_runtime,
+            max_active_runs,
+            max_tracked_runs,
+            run_store_mode,
+            policy,
+        )
+    }
+
+    /// Builds the service with a provider runtime already validated during
+    /// server preflight. The runtime is the same instance used to decide boot
+    /// readiness, so service construction cannot defer registry refusal.
+    pub fn with_generator_roots_policy_and_store_mode_and_runtime(
+        generator_roots: Vec<Utf8PathBuf>,
+        runs_dir: Utf8PathBuf,
+        llm_runtime: Arc<llm::LlmRuntime>,
+        max_active_runs: usize,
+        max_tracked_runs: usize,
+        run_store_mode: RunStoreMode,
+        policy: ServiceDeploymentPolicy,
+    ) -> Result<Self, ServiceError> {
         Self::build_service(
             generator_roots,
             runs_dir,
-            providers_path,
+            llm_runtime,
             max_active_runs,
             max_tracked_runs,
             run_store_mode,
@@ -181,19 +208,18 @@ impl LocalService {
     }
 
     /// Shared construction core: validates limits, locks, rehydrates, and freezes
-    /// the deployment policy atomically for both constructors (E04).
+    /// the deployment policy atomically after provider runtime validation (E04).
     ///
-    /// Host ordering contract (E04): construction performs lock plus
-    /// directory creation plus rehydration only, and starts no resident
-    /// task and no recovery. The host must build the router next and run
-    /// recovery (`resume_recovered_runs`, shared-store recovery, GC,
-    /// resumer) only after the router succeeds, so a refused boot drops
-    /// the service with its lock released and zero recovered side effects.
+    /// Host ordering contract (E04): provider registry parsing and runtime
+    /// validation precede directory creation; construction then locks and
+    /// rehydrates, but starts no resident task or recovery. The host builds
+    /// the HTTP router next and starts recovery only after it succeeds, so a
+    /// refused router drops the service with zero recovered side effects.
     /// No resident or recovery work may run before router success.
     fn build_service(
         generator_roots: Vec<Utf8PathBuf>,
         runs_dir: Utf8PathBuf,
-        providers_path: Option<Utf8PathBuf>,
+        llm_runtime: Arc<llm::LlmRuntime>,
         max_active_runs: usize,
         max_tracked_runs: usize,
         run_store_mode: RunStoreMode,
@@ -240,10 +266,6 @@ impl LocalService {
             max_tracked_runs,
             policy.max_directory_scan_entries,
             policy.live_event_channel_capacity,
-        )?;
-        let llm_runtime = crate::run_dirs::load_llm_runtime_with_container_timeouts(
-            providers_path.as_deref(),
-            policy.container_timeouts,
         )?;
         Ok(Self {
             inner: Arc::new(LocalServiceInner {
