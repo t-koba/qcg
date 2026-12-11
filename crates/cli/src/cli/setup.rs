@@ -2,7 +2,10 @@ use camino::Utf8PathBuf;
 
 use super::args::LogFormat;
 use tracing_subscriber::{
+    Registry,
     filter::{EnvFilter, FilterExt, LevelFilter, Targets},
+    fmt::MakeWriter,
+    layer::Layer,
     prelude::*,
 };
 
@@ -20,14 +23,43 @@ fn safe_rmcp_targets() -> Targets {
     )
 }
 
-fn cli_filter_from_env_or(
-    default_filter: &str,
-) -> impl tracing_subscriber::layer::Filter<tracing_subscriber::Registry> {
-    let user_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+fn cli_filter_with_user_filter(
+    user_filter: EnvFilter,
+) -> impl tracing_subscriber::layer::Filter<Registry> {
     // Use an independent target filter as well as EnvFilter directives. This
     // prevents span-field RUST_LOG selectors from re-enabling unsafe targets.
     user_filter.and(safe_rmcp_targets())
+}
+
+fn cli_filter_from_env_or(
+    default_filter: &str,
+) -> impl tracing_subscriber::layer::Filter<Registry> {
+    let user_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    cli_filter_with_user_filter(user_filter)
+}
+
+fn filtered_fmt_layer<F, W>(
+    filter: F,
+    format: LogFormat,
+    make_writer: W,
+) -> Box<dyn Layer<Registry> + Send + Sync>
+where
+    F: tracing_subscriber::layer::Filter<Registry> + Send + Sync + 'static,
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    match format {
+        LogFormat::Text => tracing_subscriber::fmt::layer()
+            .compact()
+            .with_writer(make_writer)
+            .with_filter(filter)
+            .boxed(),
+        LogFormat::Json => tracing_subscriber::fmt::layer()
+            .json()
+            .with_writer(make_writer)
+            .with_filter(filter)
+            .boxed(),
+    }
 }
 
 /// Read-only generator catalog bundled next to the binary
@@ -46,52 +78,114 @@ pub(crate) fn bundled_generators_root() -> Option<Utf8PathBuf> {
 pub(crate) fn init_tracing(verbose: bool, format: LogFormat) {
     let default_filter = if verbose { "debug" } else { "info" };
     let filter = cli_filter_from_env_or(default_filter);
-    match format {
-        LogFormat::Text => tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .compact()
-                    .with_filter(filter),
-            )
-            .init(),
-        LogFormat::Json => tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().json().with_filter(filter))
-            .init(),
-    }
+    let layer = filtered_fmt_layer(filter, format, std::io::stderr);
+    tracing_subscriber::registry().with(layer).init()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn unsafe_rmcp_targets_are_off_even_when_user_filter_enables_them() {
-        // EnvFilter supports more-specific span-field directives; combine it
-        // with an independent Targets filter so those directives cannot
-        // re-enable these dependency targets.
-        let user_filter: EnvFilter = "trace,rmcp::transport::auth=trace,\
-            rmcp::transport::worker=trace,\
-            rmcp::transport::auth[oauth_request{secret=true}]=trace"
+    #[derive(Clone, Debug)]
+    struct SharedCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture buffer lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for SharedCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    const AUTH_PROVIDER_BODY_CANARY: &str = "AUTH_PROVIDER_BODY_CANARY_9f2c4a";
+    const WORKER_CHALLENGE_CANARY: &str = "WORKER_CHALLENGE_CANARY_51ad7e";
+    const SIBLING_RMCP_CANARY: &str = "SIBLING_RMCP_CANARY_3b8d10";
+    const QCG_DIAGNOSTIC_CANARY: &str = "QCG_DIAGNOSTIC_CANARY_6e04fc";
+
+    /// RUST_LOG-style overrides under test: trace-level default, exact-target
+    /// enables for both suppressed subtrees, and a span-field selector for the
+    /// auth subtree.
+    const USER_FILTER_WITH_OVERRIDES: &str = "trace,rmcp::transport::auth=trace,\
+        rmcp::transport::worker=trace,\
+        rmcp::transport::auth[oauth_request{secret=true}]=trace";
+
+    fn captured_output(format: LogFormat) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let capture = SharedCapture(buf.clone());
+        let user_filter: EnvFilter = USER_FILTER_WITH_OVERRIDES
             .parse()
             .expect("test filter directives must be valid");
-        let safe_targets = safe_rmcp_targets();
-        let _subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer().with_filter(user_filter.and(safe_targets.clone())),
-        );
+        let filter = cli_filter_with_user_filter(user_filter);
+        let layer = filtered_fmt_layer(filter, format, capture);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            // Emit the auth sentinel from inside the span the span-field
+            // selector matches, so the test proves that selector cannot
+            // re-enable the suppressed subtree.
+            let span = tracing::span!(
+                target: "rmcp::transport::auth",
+                tracing::Level::TRACE,
+                "oauth_request",
+                secret = true
+            );
+            {
+                let _entered = span.enter();
+                tracing::warn!(
+                    target: "rmcp::transport::auth",
+                    "{AUTH_PROVIDER_BODY_CANARY} provider body must stay suppressed"
+                );
+            }
+            tracing::error!(
+                target: "rmcp::transport::worker",
+                "{WORKER_CHALLENGE_CANARY} challenge must stay suppressed"
+            );
+            tracing::trace!(
+                target: "rmcp::transport",
+                "{SIBLING_RMCP_CANARY} sibling stays visible at trace"
+            );
+            tracing::info!(
+                target: "qcg::cli",
+                "{QCG_DIAGNOSTIC_CANARY} diagnostic stays visible"
+            );
+        });
+        String::from_utf8(buf.lock().expect("capture buffer lock").clone())
+            .expect("captured tracing output must be UTF-8")
+    }
 
-        assert_eq!(
-            safe_targets.default_level(),
-            Some(LevelFilter::TRACE),
-            "unrelated targets retain user-requested maximum verbosity"
-        );
-        for target in SUPPRESSED_RMCP_TARGETS {
-            assert_eq!(
-                safe_targets
-                    .iter()
-                    .find(|(configured, _)| configured == target)
-                    .map(|(_, level)| level),
-                Some(LevelFilter::OFF),
-                "{target} must remain disabled regardless of EnvFilter directives"
+    #[test]
+    fn suppressed_rmcp_targets_emit_nothing_while_siblings_stay_visible() {
+        for format in [LogFormat::Text, LogFormat::Json] {
+            let output = captured_output(format);
+            assert!(
+                !output.contains(AUTH_PROVIDER_BODY_CANARY),
+                "rmcp::transport::auth WARN provider body leaked in {format:?} output"
+            );
+            assert!(
+                !output.contains(WORKER_CHALLENGE_CANARY),
+                "rmcp::transport::worker ERROR challenge leaked in {format:?} output"
+            );
+            assert!(
+                output.contains(SIBLING_RMCP_CANARY),
+                "sibling rmcp event missing in {format:?} output"
+            );
+            assert!(
+                output.contains(QCG_DIAGNOSTIC_CANARY),
+                "qcg diagnostic missing in {format:?} output"
             );
         }
     }

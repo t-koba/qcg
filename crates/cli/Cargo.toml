@@ -48,3 +48,4 @@ zip.workspace = true
 
 [dev-dependencies]
 service = { path = "../service", features = ["test-probe"] }
+tracing.workspace = true
