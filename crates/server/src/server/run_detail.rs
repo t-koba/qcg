@@ -3891,7 +3891,6 @@ mod tests {
     async fn merged_journal_stream_preserves_long_unterminated_chunk_boundaries() {
         use super::super::artifact_response::ArtifactResponseBudget;
 
-        let budget = ArtifactResponseBudget::new(Some(32 * 1024)).unwrap();
         let prefix = b"{\"seq\":1,\"payload\":\"";
         let suffix = b"\"}";
         for record_len in [MERGED_JOURNAL_CHUNK_BYTES, MERGED_JOURNAL_CHUNK_BYTES + 1] {
@@ -3905,6 +3904,7 @@ mod tests {
             let mut expected = record.clone();
             expected.push(b'\n');
             let output_len = expected.len() as u64;
+            let budget = ArtifactResponseBudget::new(Some(output_len)).unwrap();
             let reservation = budget.reserve(output_len).unwrap();
             let response = merged_journal_response(
                 &HeaderMap::new(),
@@ -3922,21 +3922,29 @@ mod tests {
             );
 
             let mut data = response.into_body().into_data_stream();
-            let mut chunks = Vec::new();
-            while let Some(chunk) = FuturesStreamExt::next(&mut data).await {
-                chunks.push(chunk.unwrap());
-            }
-            assert_eq!(chunks.len(), 2, "record length {record_len}");
-            assert_eq!(chunks[0].len(), MERGED_JOURNAL_CHUNK_BYTES);
-            assert_eq!(chunks[1].len(), expected.len() - MERGED_JOURNAL_CHUNK_BYTES);
-            assert_eq!(chunks[1].last(), Some(&b'\n'));
-            let served: Vec<u8> = chunks
-                .iter()
-                .flat_map(|chunk| chunk.iter().copied())
-                .collect();
+            let first = FuturesStreamExt::next(&mut data)
+                .await
+                .expect("first chunk")
+                .unwrap();
+            assert_eq!(first.len(), MERGED_JOURNAL_CHUNK_BYTES);
+            assert!(
+                budget.reserve(1).is_err(),
+                "one extra byte must not fit while the first chunk is delivered"
+            );
+            let second = FuturesStreamExt::next(&mut data)
+                .await
+                .expect("second chunk")
+                .unwrap();
+            assert_eq!(second.len(), expected.len() - MERGED_JOURNAL_CHUNK_BYTES);
+            assert_eq!(second.last(), Some(&b'\n'));
+            assert!(
+                FuturesStreamExt::next(&mut data).await.is_none(),
+                "the second chunk must exhaust the body"
+            );
+            let served: Vec<u8> = [first.as_ref(), second.as_ref()].concat();
             assert_eq!(served, expected, "record length {record_len}");
-            // The exhausted stream releases the server-side reservation even
-            // while the test still owns the emitted chunks.
+            // EOF releases the server-side reservation even while the stream
+            // object and emitted chunks remain alive.
             drop(budget.reserve(output_len).unwrap());
         }
     }
