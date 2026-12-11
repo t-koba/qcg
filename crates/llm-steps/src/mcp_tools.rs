@@ -209,16 +209,13 @@ fn discovery_failure_is_clean(error: &McpError) -> bool {
     )
 }
 
-/// Safe discovery/close diagnostic for [`McpError`].
+/// Safe summary for an [`McpError`] crossing into a public `StepError`.
 ///
-/// Discovery failures join untrusted server output (command lines, paths,
-/// URLs, tokens, JSON-RPC payloads) into `Configuration`/`Authorization`/
-/// `Transport` strings and raw server names elsewhere, so `Display` must
-/// never reach the journal-facing `StepError`. Each variant maps to a static
-/// category; only code-defined constants cross the boundary (`method`,
-/// `stage`, numeric `code`/`seconds`). Server identifiers are omitted from the
-/// outer `StepError` too because they come from configuration.
-fn mcp_discovery_error_summary(error: &McpError) -> String {
+/// MCP errors may carry untrusted server output (commands, paths, URLs,
+/// tokens, JSON-RPC data, or names), so `Display` must never reach diagnostics.
+/// Categories are static; only code-defined method/stage and numeric code or
+/// timeout details are retained.
+fn mcp_error_summary(error: &McpError) -> String {
     match error {
         McpError::Configuration(_) => "MCP server configuration is invalid".to_owned(),
         McpError::AuthorizationRequired { .. } => {
@@ -245,10 +242,7 @@ fn mcp_discovery_error_summary(error: &McpError) -> String {
 }
 
 fn mcp_discovery_step_error(node: &NodeDef, context: &str, error: &McpError) -> StepError {
-    StepError::failed(
-        &node.id,
-        format!("{context}: {}", mcp_discovery_error_summary(error)),
-    )
+    StepError::failed(&node.id, format!("{context}: {}", mcp_error_summary(error)))
 }
 
 fn settle_discovery_launch(
@@ -314,6 +308,14 @@ async fn close_and_settle_sessions(
     match first_error {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+fn agent_mcp_error_message(error: &McpError, task_continuation: bool) -> String {
+    if task_continuation {
+        engine::MCP_TASK_CONTINUATION_FAILED.into()
+    } else {
+        mcp_error_summary(error)
     }
 }
 
@@ -1152,11 +1154,7 @@ impl McpAgentTools {
         let result = agent_mcp_result(outcome).map_err(|error| {
             StepError::failed(
                 &node.id,
-                if resume.task.is_some() {
-                    engine::MCP_TASK_CONTINUATION_FAILED.into()
-                } else {
-                    error.to_string()
-                },
+                agent_mcp_error_message(&error, resume.task.is_some()),
             )
         })?;
         let value = match result {
@@ -1802,7 +1800,49 @@ mod tests {
     }
 
     #[test]
-    fn discovery_error_summary_redacts_untrusted_detail() {
+    fn agent_call_error_message_redacts_transport_and_authorization_details() {
+        for (error, category, sentinel) in [
+            (
+                McpError::Transport(
+                    "SENTINEL_CALL_TRANSPORT https://user:token@example.invalid /tmp/private.sock"
+                        .into(),
+                ),
+                "transport",
+                "SENTINEL_CALL_TRANSPORT",
+            ),
+            (
+                McpError::Authorization("SENTINEL_CALL_AUTH token=opaque".into()),
+                "authorization",
+                "SENTINEL_CALL_AUTH",
+            ),
+        ] {
+            let message = super::agent_mcp_error_message(&error, false);
+            assert!(
+                message.to_lowercase().contains(category),
+                "safe category should remain useful: {message}"
+            );
+            assert!(
+                !message.contains(sentinel),
+                "inner detail leaked: {message}"
+            );
+            assert!(
+                !message.contains("example.invalid"),
+                "URL leaked: {message}"
+            );
+            assert!(!message.contains("private.sock"), "path leaked: {message}");
+            assert!(!message.contains("opaque"), "token leaked: {message}");
+        }
+
+        let continuation = super::agent_mcp_error_message(
+            &McpError::Transport("SENTINEL_CONTINUATION".into()),
+            true,
+        );
+        assert_eq!(continuation, engine::MCP_TASK_CONTINUATION_FAILED);
+        assert!(!continuation.contains("SENTINEL_CONTINUATION"));
+    }
+
+    #[test]
+    fn mcp_error_summary_redacts_untrusted_detail() {
         // Every variant carrying a raw string must lose its sentinel while
         // keeping a useful static category.
         for (error, category) in [
@@ -1832,7 +1872,7 @@ mod tests {
                 "tool",
             ),
         ] {
-            let summary = super::mcp_discovery_error_summary(&error);
+            let summary = super::mcp_error_summary(&error);
             for sentinel in [
                 "SENTINEL_CFG_7f3a1c",
                 "SENTINEL_AUTH_7f3a1c",
@@ -1855,7 +1895,7 @@ mod tests {
         }
         // Raw server text never crosses even when the Display impl would
         // include it: the summary for `AuthorizationRequired` drops the id.
-        let required = super::mcp_discovery_error_summary(&McpError::AuthorizationRequired {
+        let required = super::mcp_error_summary(&McpError::AuthorizationRequired {
             server: "raw-server-id".to_owned(),
         });
         assert!(
@@ -1863,14 +1903,14 @@ mod tests {
             "server identity must not leak through the summary: {required}"
         );
         // Numeric timeout stays (bounded, non-sensitive) and names its unit.
-        let timeout = super::mcp_discovery_error_summary(&McpError::TimedOut { seconds: 5 });
+        let timeout = super::mcp_error_summary(&McpError::TimedOut { seconds: 5 });
         assert!(
             timeout.contains('5') && timeout.to_lowercase().contains("timed out"),
             "timeout must report its numeric budget: {timeout}"
         );
         // Code-defined constants remain visible: method/stage/code are
         // static protocol facts, not server output.
-        let remote = super::mcp_discovery_error_summary(&McpError::RemoteError {
+        let remote = super::mcp_error_summary(&McpError::RemoteError {
             method: "tools/list",
             code: -32000,
         });
@@ -1878,9 +1918,8 @@ mod tests {
             remote.contains("tools/list") && remote.contains("-32000"),
             "remote errors keep method/code: {remote}"
         );
-        let incompatible = super::mcp_discovery_error_summary(&McpError::ProtocolIncompatible {
-            stage: "handshake",
-        });
+        let incompatible =
+            super::mcp_error_summary(&McpError::ProtocolIncompatible { stage: "handshake" });
         assert!(
             incompatible.contains("handshake"),
             "protocol stage stays visible: {incompatible}"
