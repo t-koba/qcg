@@ -156,7 +156,11 @@ fn reject_zero_explicit_max(config: &ServerConfig) -> Result<(), String> {
 fn resolve_oauth_public_origin() -> Result<Option<String>, String> {
     match std::env::var("OAUTH_PUBLIC_ORIGIN") {
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("invalid OAUTH_PUBLIC_ORIGIN: {error}")),
+        // Never surface `VarError`'s `Display`: its non-Unicode form echoes
+        // the raw bytes. Startup errors stay a static, actionable category.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("invalid OAUTH_PUBLIC_ORIGIN: must be Unicode".to_string())
+        }
         Ok(value) => parse_oauth_public_origin(&value).map(Some),
     }
 }
@@ -166,10 +170,11 @@ fn resolve_oauth_public_origin() -> Result<Option<String>, String> {
 /// port; its single serialized trailing slash is trimmed so callback URLs
 /// and exact Origin/Host comparisons stay canonical.
 fn parse_oauth_public_origin(value: &str) -> Result<String, String> {
+    // The error never echoes `value`: it may carry credentials or tokens.
+    // Callers get a static, actionable category instead of the raw origin.
     let invalid = || {
-        format!(
-            "invalid OAUTH_PUBLIC_ORIGIN `{value}`: must be an absolute HTTPS origin with no whitespace, userinfo, path, query, or fragment"
-        )
+        "invalid OAUTH_PUBLIC_ORIGIN: must be an absolute HTTPS origin with no whitespace, userinfo, path, query, or fragment"
+            .to_string()
     };
     if value.is_empty() || value.chars().any(char::is_whitespace) {
         return Err(invalid());
@@ -2760,6 +2765,99 @@ command = ["sh", "-c", "sleep 30"]"#,
         ] {
             let error = parse_oauth_public_origin(invalid).unwrap_err();
             assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{invalid}: {error}");
+        }
+    }
+
+    #[test]
+    fn oauth_public_origin_errors_never_echo_values() {
+        // Startup errors name the variable but never echo the raw origin,
+        // which may carry credentials, tokens, or internal paths.
+        for secret in [
+            "https://user:pw-secret-123@qcg.example.com",
+            "https://qcg.example.com/sensitive-path-abc",
+            "https://qcg.example.com?token=secret-token-123",
+            "https://qcg.example.com#fragment-secret-456",
+            "not a url ::: secret-marker-789",
+        ] {
+            let error = parse_oauth_public_origin(secret).unwrap_err();
+            assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{secret}: {error}");
+            assert!(
+                !error.contains(secret),
+                "{secret}: startup error must not echo the raw origin: {error}"
+            );
+        }
+        for marker in [
+            "pw-secret-123",
+            "sensitive-path-abc",
+            "secret-token-123",
+            "fragment-secret-456",
+            "secret-marker-789",
+        ] {
+            let error = parse_oauth_public_origin(&format!("https://qcg.example.com/{marker}"))
+                .unwrap_err();
+            assert!(
+                !error.contains(marker),
+                "path marker must not leak into the error: {error}"
+            );
+        }
+        // Parse errors never embed `VarError`'s `Display` text either.
+        for secret in [
+            "https://user:pw-secret-123@qcg.example.com",
+            "https://qcg.example.com?token=secret-token-123",
+        ] {
+            let error = parse_oauth_public_origin(secret).unwrap_err();
+            assert!(!error.contains("environment variable"), "{secret}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
+        if crate::tests::isolate_environment_test(
+            "server::serve::tests::oauth_public_origin_non_unicode_refuses_without_env_display",
+        ) {
+            return;
+        }
+        let _env_guard = BOOT_ENV_GUARD.lock().await;
+        // SAFETY: this test runs alone in a subprocess under the boot guard.
+        unsafe {
+            std::env::remove_var("OAUTH_PUBLIC_ORIGIN");
+        }
+        assert_eq!(
+            resolve_oauth_public_origin().expect("unset must keep the loopback default"),
+            None
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            // SAFETY: isolated child process and guard as above.
+            unsafe {
+                std::env::set_var(
+                    "OAUTH_PUBLIC_ORIGIN",
+                    std::ffi::OsString::from_vec(vec![0xff]),
+                );
+            }
+            let error =
+                resolve_oauth_public_origin().expect_err("non-Unicode origin must refuse boot");
+            assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{error}");
+            assert!(error.contains("Unicode"), "{error}");
+            assert!(
+                !error.contains("environment variable"),
+                "raw VarError Display must not reach startup errors: {error}"
+            );
+            let display = std::env::VarError::NotUnicode(std::ffi::OsString::from_vec(vec![0xff]))
+                .to_string();
+            assert!(
+                !error.contains(&display),
+                "raw VarError Display must not reach startup errors: {error}"
+            );
+            // SAFETY: isolated process and guard as above.
+            unsafe {
+                std::env::remove_var("OAUTH_PUBLIC_ORIGIN");
+            }
+            assert_eq!(
+                resolve_oauth_public_origin().expect("cleanup must restore the loopback default"),
+                None
+            );
         }
     }
 
