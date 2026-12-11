@@ -26,9 +26,17 @@ pub(crate) fn required_env(name: &str) -> Result<String, McpError> {
 /// definitive cause. rmcp collapses missing credentials, expired sessions,
 /// rejected refresh tokens and server 401 challenges into
 /// `AuthError::AuthorizationRequired` and the reactive `AuthRequired`
-/// outcome, so this guidance must not claim a confirmed revocation.
+/// outcome, so this guidance must not claim a confirmed revocation. Session
+/// open callers preserve that typed state directly (see
+/// `oauth_session_credential_error` and `oauth_session_open_error`) without
+/// reparsing `McpError` text; other OAuth helpers keep the generic mapping
+/// so transient, store, and protocol errors stay distinct.
 pub(crate) const OAUTH_RECONNECT_GUIDANCE: &str =
     "OAuth authorization is required; disconnect and reconnect this MCP server";
+
+#[cfg(feature = "mcp-oauth")]
+pub(crate) const OAUTH_REFRESH_REJECTED_GUIDANCE: &str =
+    "OAuth refresh token was rejected; disconnect and reconnect this MCP server";
 
 #[cfg(feature = "mcp-oauth")]
 pub(crate) fn auth_error(error: AuthError) -> McpError {
@@ -43,28 +51,73 @@ pub(crate) fn auth_error(error: AuthError) -> McpError {
         AuthError::AuthorizationRequired => {
             McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into())
         }
-        AuthError::TokenRefreshRejected(_) => McpError::Authorization(
-            "OAuth refresh token was rejected; disconnect and reconnect this MCP server".into(),
-        ),
+        AuthError::TokenRefreshRejected(_) => {
+            McpError::Authorization(OAUTH_REFRESH_REJECTED_GUIDANCE.into())
+        }
         _ => McpError::Authorization("authorization protocol operation failed".into()),
     }
 }
 
 #[cfg(feature = "mcp-oauth")]
-/// Maps rmcp's collapsed authorization-required outcomes to static reconnect
-/// guidance on the OAuth session-open path: a missing or expired local
-/// authorization, a refresh rejection collapsed by `try_refresh_or_reauth`,
-/// and the reactive HTTP 401 challenge. Returns `None` for anything else, so
-/// transient refresh failures stay a distinct generic error and non-OAuth
-/// transports keep their existing mapping.
+/// Maps rmcp's collapsed authorization-required outcomes to the typed
+/// `McpError::AuthorizationRequired` on the OAuth session-open path: a
+/// missing or expired local authorization, a refresh rejection collapsed by
+/// `try_refresh_or_reauth`, and the reactive HTTP 401 challenge. Returns
+/// `None` for anything else, so transient refresh failures stay a distinct
+/// generic error and non-OAuth transports keep their existing mapping.
+///
+/// `server_id` must be the operator-configured server id (`profile.id()`).
+/// The typed `Display` keeps safe reconnect guidance
+/// ("requires OAuth authorization; connect it from the web UI") without
+/// claiming a confirmed revocation, and the public summary drops the id, so
+/// never forward user/provider strings, credentials, URLs, or
+/// server-controlled details here.
 pub(crate) fn oauth_session_open_error(
+    server_id: &str,
     auth: McpAuth,
     error: &rmcp::service::ClientInitializeError,
 ) -> Option<McpError> {
     if auth != McpAuth::Oauth || !error.is_authorization_required() {
         return None;
     }
-    Some(McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into()))
+    Some(McpError::AuthorizationRequired {
+        server: server_id.to_string(),
+    })
+}
+
+#[cfg(feature = "mcp-oauth")]
+/// Maps credential-layer `AuthError`s on the OAuth session-open path to the
+/// typed `McpError::AuthorizationRequired` without reparsing `McpError`
+/// text. rmcp collapses missing/expired local authorization and rejected
+/// refreshes (via `try_refresh_or_reauth`) into
+/// `AuthError::AuthorizationRequired`; a definitive refresh rejection that
+/// escapes the collapse surfaces as `AuthError::TokenRefreshRejected`.
+/// Only those two typed variants become `AuthorizationRequired` when `auth`
+/// is OAuth. Every other `AuthError` (credential-store, transient refresh,
+/// protocol, and internal failures) keeps the generic `auth_error` mapping
+/// so classification, credential retention, and issuer behavior are
+/// preserved. Cancellation and timeout never enter this function: the
+/// bounded session-open select maps them to `McpError::Canceled`/`TimedOut`
+/// before any `AuthError` is produced.
+///
+/// `server_id` must be the operator-configured server id (`profile.id()`),
+/// for the same redaction reasons as `oauth_session_open_error`.
+pub(crate) fn oauth_session_credential_error(
+    server_id: &str,
+    auth: McpAuth,
+    error: AuthError,
+) -> McpError {
+    if auth != McpAuth::Oauth {
+        return auth_error(error);
+    }
+    match error {
+        AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_) => {
+            McpError::AuthorizationRequired {
+                server: server_id.to_string(),
+            }
+        }
+        error => auth_error(error),
+    }
 }
 
 pub(crate) fn guarded_initialize_error(
@@ -494,16 +547,28 @@ mod tests {
             }
         }
 
-        let expected = McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into()).to_string();
+        // The typed outcome keeps safe reconnect guidance for the agent/user
+        // without claiming a confirmed revocation; the server id is the
+        // operator-configured id, never provider output.
+        let server = "test-server";
         // Direct local authorization requirement (e.g. refresh impossible).
         let local = transport_error(Box::new(
             rmcp::transport::auth::AuthError::AuthorizationRequired,
         ));
         assert!(local.is_authorization_required());
-        assert_eq!(
-            oauth_session_open_error(McpAuth::Oauth, &local).map(|error| error.to_string()),
-            Some(expected.clone())
+        let mapped = oauth_session_open_error(server, McpAuth::Oauth, &local)
+            .expect("local authorization requirement must map to typed outcome");
+        assert!(
+            matches!(mapped, McpError::AuthorizationRequired { ref server } if server == "test-server")
         );
+        let message = mapped.to_string();
+        assert!(
+            message.contains("requires OAuth authorization"),
+            "{message}"
+        );
+        assert!(message.contains("connect it from the web UI"), "{message}");
+        assert!(!message.to_lowercase().contains("revok"), "{message}");
+        assert!(!message.to_lowercase().contains("reject"), "{message}");
         // Reactive HTTP 401 challenge after a server-side rejection such as
         // `invalid_grant`: the provider challenge must not surface.
         let challenge = "Bearer resource_metadata=\"https://auth.example.test/private?secret=canary\", error_description=\"private-provider-text\"";
@@ -513,27 +578,118 @@ mod tests {
             )),
         ));
         assert!(reactive.is_authorization_required());
-        let mapped = oauth_session_open_error(McpAuth::Oauth, &reactive)
-            .expect("reactive challenge must map to reconnect guidance");
-        assert_eq!(mapped.to_string(), expected);
+        let mapped = oauth_session_open_error(server, McpAuth::Oauth, &reactive)
+            .expect("reactive challenge must map to typed outcome");
+        assert!(
+            matches!(mapped, McpError::AuthorizationRequired { ref server } if server == "test-server")
+        );
+        assert_eq!(
+            mapped.to_string(),
+            "MCP server `test-server` requires OAuth authorization; connect it from the web UI"
+        );
         for rendered in [mapped.to_string(), format!("{mapped:?}")] {
-            assert!(!rendered.contains("canary"));
-            assert!(!rendered.contains("auth.example.test"));
-            assert!(!rendered.contains("private-provider-text"));
+            assert!(!rendered.contains("canary"), "{rendered}");
+            assert!(!rendered.contains("auth.example.test"), "{rendered}");
+            assert!(!rendered.contains("private-provider-text"), "{rendered}");
+            assert!(
+                !rendered.to_lowercase().contains("invalid_grant"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("WWW-Authenticate"), "{rendered}");
         }
+        // The typed Debug carries only the operator id, never provider text.
+        let debug = format!("{mapped:?}");
+        assert!(debug.contains("test-server"), "{debug}");
         // Non-OAuth transports keep their existing mapping.
-        assert!(oauth_session_open_error(McpAuth::Bearer, &local).is_none());
-        assert!(oauth_session_open_error(McpAuth::None, &reactive).is_none());
+        assert!(oauth_session_open_error(server, McpAuth::Bearer, &local).is_none());
+        assert!(oauth_session_open_error(server, McpAuth::None, &reactive).is_none());
         // Transient refresh failures stay distinct and generic.
         let transient = transport_error(Box::new(StreamableHttpError::<std::io::Error>::Auth(
             rmcp::transport::auth::AuthError::TokenRefreshFailed("private-detail".into()),
         )));
         assert!(!transient.is_authorization_required());
-        assert!(oauth_session_open_error(McpAuth::Oauth, &transient).is_none());
-        // Unrelated initialize failures never map.
+        assert!(oauth_session_open_error(server, McpAuth::Oauth, &transient).is_none());
+        // Protocol and unrelated initialize failures never map.
         assert!(
-            oauth_session_open_error(McpAuth::Oauth, &ClientInitializeError::Cancelled).is_none()
+            oauth_session_open_error(server, McpAuth::Oauth, &ClientInitializeError::Cancelled)
+                .is_none()
         );
+        let protocol = ClientInitializeError::NoPreferredProtocolVersion;
+        assert!(oauth_session_open_error(server, McpAuth::Oauth, &protocol).is_none());
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    #[test]
+    fn oauth_session_credential_error_maps_only_collapsed_authorization() {
+        use rmcp::transport::auth::AuthError;
+        let server = "test-server";
+        // The typed path preserves the collapsed authorization state without
+        // reparsing `McpError` text: both the collapsed requirement and a
+        // definitive refresh rejection become typed on OAuth.
+        for collapsed in [
+            AuthError::AuthorizationRequired,
+            AuthError::TokenRefreshRejected(
+                "private-provider-detail https://auth.example.test/token?secret=canary".into(),
+            ),
+        ] {
+            let mapped = oauth_session_credential_error(server, McpAuth::Oauth, collapsed);
+            assert!(
+                matches!(mapped, McpError::AuthorizationRequired { ref server } if server == "test-server"),
+                "{mapped:?}"
+            );
+            let message = mapped.to_string();
+            assert!(
+                message.contains("requires OAuth authorization"),
+                "{message}"
+            );
+            assert!(message.contains("connect it from the web UI"), "{message}");
+            assert!(!message.to_lowercase().contains("revok"), "{message}");
+            for rendered in [message.clone(), format!("{mapped:?}")] {
+                assert!(!rendered.contains("canary"), "{rendered}");
+                assert!(!rendered.contains("auth.example.test"), "{rendered}");
+                assert!(!rendered.contains("private-provider-detail"), "{rendered}");
+            }
+        }
+        // Non-OAuth transports keep the generic mapping even for the
+        // collapsed variants.
+        for auth in [McpAuth::Bearer, McpAuth::None] {
+            let generic =
+                oauth_session_credential_error(server, auth, AuthError::AuthorizationRequired);
+            assert!(
+                matches!(generic, McpError::Authorization(_)),
+                "non-OAuth must stay generic: {generic:?}"
+            );
+            assert_eq!(
+                generic.to_string(),
+                McpError::Authorization(OAUTH_RECONNECT_GUIDANCE.into()).to_string()
+            );
+        }
+        // Credential-store, transient, protocol, and internal errors stay
+        // generic on OAuth so their classification and retention are
+        // preserved. Cancellation and timeout never enter this function:
+        // the bounded session-open select maps them to
+        // `McpError::Canceled`/`TimedOut` before any `AuthError` exists.
+        for other in [
+            AuthError::CredentialStoreError("OS keyring unavailable (load)".into()),
+            AuthError::TokenRefreshFailed("private-transient-detail".into()),
+            AuthError::TokenExchangeFailed("private-exchange-detail".into()),
+            AuthError::AuthorizationFailed("private-auth-detail".into()),
+            AuthError::InternalError("private-internal-detail".into()),
+        ] {
+            let mapped = oauth_session_credential_error(server, McpAuth::Oauth, other);
+            assert!(
+                matches!(mapped, McpError::Authorization(_)),
+                "must stay generic: {mapped:?}"
+            );
+            for rendered in [mapped.to_string(), format!("{mapped:?}")] {
+                assert!(!rendered.contains("private-"), "{rendered}");
+                assert!(!rendered.contains("canary"), "{rendered}");
+            }
+            assert!(
+                !matches!(mapped, McpError::AuthorizationRequired { .. }),
+                "must not become typed: {mapped:?}"
+            );
+        }
     }
 
     #[cfg(feature = "mcp-oauth")]

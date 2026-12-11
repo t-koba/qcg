@@ -214,12 +214,14 @@ fn discovery_failure_is_clean(error: &McpError) -> bool {
 /// MCP errors may carry untrusted server output (commands, paths, URLs,
 /// tokens, JSON-RPC data, or names), so `Display` must never reach diagnostics.
 /// Categories are static; only code-defined method/stage and numeric code or
-/// timeout details are retained.
+/// timeout details are retained. `AuthorizationRequired` keeps static
+/// reconnect guidance without the operator server id or any
+/// provider-supplied detail.
 fn mcp_error_summary(error: &McpError) -> String {
     match error {
         McpError::Configuration(_) => "MCP server configuration is invalid".to_owned(),
         McpError::AuthorizationRequired { .. } => {
-            "MCP server requires OAuth authorization".to_owned()
+            "MCP server requires OAuth authorization; reconnect it from the web UI".to_owned()
         }
         McpError::Authorization(_) => "MCP authorization failed".to_owned(),
         McpError::Transport(_) => "MCP transport failed".to_owned(),
@@ -1894,13 +1896,29 @@ mod tests {
             );
         }
         // Raw server text never crosses even when the Display impl would
-        // include it: the summary for `AuthorizationRequired` drops the id.
+        // include it: the summary for `AuthorizationRequired` drops the id
+        // but keeps static reconnect guidance for the agent/user.
         let required = super::mcp_error_summary(&McpError::AuthorizationRequired {
             server: "raw-server-id".to_owned(),
         });
         assert!(
             !required.contains("raw-server-id"),
             "server identity must not leak through the summary: {required}"
+        );
+        assert!(
+            required.to_lowercase().contains("authorization"),
+            "authorization summary must name its category: {required}"
+        );
+        assert!(
+            required.to_lowercase().contains("reconnect")
+                && required.to_lowercase().contains("web ui"),
+            "authorization summary must carry safe reconnect guidance: {required}"
+        );
+        assert!(
+            !required.contains("https://")
+                && !required.contains("token")
+                && !required.contains("Bearer"),
+            "authorization summary must not carry provider/token/URL data: {required}"
         );
         // Numeric timeout stays (bounded, non-sensitive) and names its unit.
         let timeout = super::mcp_error_summary(&McpError::TimedOut { seconds: 5 });

@@ -723,6 +723,12 @@ async fn oauth_invalid_grant_surfaces_static_reconnect_guidance() {
     // supported product is enforced by the CLI's forced `off` filter for
     // exactly those targets (see `cli::setup`); this test asserts only the
     // returned public error and credential retention.
+    //
+    // rmcp only establishes authorization-required here (missing/expired
+    // credentials, rejected refresh collapsed by `try_refresh_or_reauth`,
+    // and the reactive 401 challenge), so the typed outcome must keep safe
+    // reconnect guidance without claiming a confirmed revocation, and the
+    // server id must stay the operator-configured id.
     use std::sync::atomic::Ordering;
 
     let fixture = oauth_session_open_fixture(
@@ -752,14 +758,21 @@ async fn oauth_invalid_grant_surfaces_static_reconnect_guidance() {
     };
     assert!(fixture.token_posts.load(Ordering::SeqCst) >= 1);
     assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+    assert!(
+        matches!(
+            error,
+            McpError::AuthorizationRequired { ref server }
+            if server == "oauth-session-open"
+        ),
+        "{error:?}"
+    );
     let message = error.to_string();
     assert_eq!(
         message,
-        "MCP authorization failed: OAuth authorization is required; disconnect and reconnect this MCP server",
+        "MCP server `oauth-session-open` requires OAuth authorization; connect it from the web UI",
         "{error:?}"
     );
-    assert!(!message.to_lowercase().contains("revok"));
-    assert!(!message.to_lowercase().contains("reject"));
+    assert!(!message.to_lowercase().contains("revok"), "{message}");
     assert_no_provider_disclosure(&error);
     // The rejection must not consume or clear the stored credentials: the
     // reconnect flow reuses the same store, and the issuer binding is intact.
@@ -774,6 +787,73 @@ async fn oauth_invalid_grant_surfaces_static_reconnect_guidance() {
     let response = stored.token_response.expect("token must be retained");
     assert_eq!(
         serde_json::to_value(&response).unwrap()["refresh_token"],
+        json!("private-seeded-refresh-token")
+    );
+}
+
+#[tokio::test]
+async fn oauth_expired_refresh_rejection_surfaces_authorization_required() {
+    // An actually expired local token whose refresh is rejected with
+    // `invalid_grant` exercises the credential-layer collapsed path
+    // (`get_access_token` -> `try_refresh_or_reauth` -> `AuthorizationRequired`)
+    // before any MCP request, so no tool dispatch happens.
+    use std::sync::atomic::Ordering;
+
+    let fixture = oauth_session_open_fixture(
+        StatusCode::BAD_REQUEST,
+        json!({
+            "error": "invalid_grant",
+            "error_description": "private-provider-text https://auth.example.test/token?secret=expired-canary"
+        }),
+        true,
+    )
+    .await;
+    let error = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.runtime.connect(
+            "oauth-session-open",
+            &fixture.access,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("session open must finish before the watchdog")
+    {
+        Ok(_) => panic!("expired invalid_grant must fail the session open"),
+        Err(error) => error,
+    };
+    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        fixture.mcp_posts.load(Ordering::SeqCst),
+        0,
+        "expired credentials must fail before any MCP request"
+    );
+    assert!(
+        matches!(
+            error,
+            McpError::AuthorizationRequired { ref server }
+            if server == "oauth-session-open"
+        ),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert_eq!(
+        message,
+        "MCP server `oauth-session-open` requires OAuth authorization; connect it from the web UI",
+        "{error:?}"
+    );
+    assert!(!message.to_lowercase().contains("revok"), "{message}");
+    assert_no_provider_disclosure(&error);
+    let stored = fixture
+        .store
+        .load()
+        .await
+        .expect("stored credentials must stay readable")
+        .expect("stored credentials must survive an expired rejection");
+    assert_eq!(stored.client_id, "registered-client");
+    assert_eq!(stored.issuer.as_deref(), Some(fixture.issuer.as_str()));
+    assert_eq!(
+        serde_json::to_value(stored.token_response.expect("token must be retained")).unwrap()["refresh_token"],
         json!("private-seeded-refresh-token")
     );
 }

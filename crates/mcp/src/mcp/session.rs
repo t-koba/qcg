@@ -29,12 +29,12 @@ use super::error::{
 use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::{ActiveSessionReservation, McpClient, signal_tool_list_changed};
 use super::transport::McpLifecycle;
-#[cfg(feature = "mcp-oauth")]
-use super::validate::oauth_session_open_error;
 use super::validate::{
     guarded_initialize_error, guarded_service_error, guarded_transport_error,
     reject_credential_reflection, reject_credential_reflection_in_encoded,
 };
+#[cfg(feature = "mcp-oauth")]
+use super::validate::{oauth_session_credential_error, oauth_session_open_error};
 
 /// Deterministic failure in the owned session close path, for tests only.
 /// Compiled solely with the `test-probe` feature; production builds never
@@ -179,8 +179,40 @@ impl McpSession {
     {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
-        let sensitive_values =
-            bounded_credential_values(&credential_guard, &cancellation, seconds, deadline).await?;
+        let sensitive_values = {
+            #[cfg(feature = "mcp-oauth")]
+            {
+                // Preserve the typed `AuthError` for OAuth without reparsing
+                // `McpError` text. Cancellation and timeout are mapped here
+                // before any `AuthError` exists, so they cannot be
+                // misclassified as authorization-required.
+                if let CredentialGuard::OAuth(client) = &credential_guard {
+                    let token = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => return Err(McpError::Canceled),
+                        _ = wait_for_deadline(deadline) => {
+                            return Err(McpError::TimedOut { seconds });
+                        }
+                        result = client.get_access_token() => result.map_err(|error| {
+                            oauth_session_credential_error(
+                                profile.id(),
+                                profile.spec.auth,
+                                error,
+                            )
+                        })?,
+                    };
+                    vec![token]
+                } else {
+                    bounded_credential_values(&credential_guard, &cancellation, seconds, deadline)
+                        .await?
+                }
+            }
+            #[cfg(not(feature = "mcp-oauth"))]
+            {
+                bounded_credential_values(&credential_guard, &cancellation, seconds, deadline)
+                    .await?
+            }
+        };
         let client = tokio::select! {
             _ = cancellation.cancelled() => return Err(McpError::Canceled),
             result = tokio::time::timeout(
@@ -194,10 +226,10 @@ impl McpSession {
                     .map_err(|_| McpError::TimedOut { seconds })?
                     .map_err(|error| {
                         #[cfg(feature = "mcp-oauth")]
-                        if let Some(reconnect) =
-                            oauth_session_open_error(profile.spec.auth, &error)
+                        if let Some(required) =
+                            oauth_session_open_error(profile.id(), profile.spec.auth, &error)
                         {
-                            return reconnect;
+                            return required;
                         }
                         guarded_initialize_error(error, &sensitive_values, profile.url.as_ref())
                     })?
