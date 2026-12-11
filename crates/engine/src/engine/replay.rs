@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::checkpoint::{CheckpointAccounting, hash_file_bounded, is_symlink_no_follow};
-use super::types::{EngineError, RunContext};
+use super::types::{EngineError, RunContext, io_failure_kind};
 
 #[derive(Debug)]
 pub(crate) struct JournalReplay {
@@ -327,10 +327,11 @@ fn quarantine_workspace_file(
 ) {
     let quarantine = metadata.join("quarantine").join(path);
     if let Some(parent) = quarantine.parent()
-        && std::fs::create_dir_all(parent.as_std_path()).is_err()
+        && let Err(error) = std::fs::create_dir_all(parent.as_std_path())
     {
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_create_failed",
+            failure_kind = io_failure_kind(error.kind()),
             "workspace quarantine parent creation failed; the mismatched file was left in place"
         );
         return;
@@ -339,10 +340,11 @@ fn quarantine_workspace_file(
     // quarantine parent must not be a symlink; otherwise the move could be
     // redirected outside the run metadata dir (E06).
     if let Some(parent) = quarantine.parent()
-        && reject_symlinked_workspace_path(metadata, parent).is_err()
+        && let Err(error) = reject_symlinked_workspace_path(metadata, parent)
     {
         tracing::warn!(
             diagnostic_code = "workspace_quarantine_parent_symlinked",
+            failure_kind = io_failure_kind(error.kind()),
             "workspace quarantine parent is symlinked; the mismatched file was left in place"
         );
         return;
@@ -350,18 +352,22 @@ fn quarantine_workspace_file(
     if std::fs::rename(candidate.as_std_path(), quarantine.as_std_path()).is_err() {
         // A rename across filesystems or over an existing quarantine entry
         // falls back to copy-then-remove; every failure is best-effort.
-        if std::fs::copy(candidate.as_std_path(), quarantine.as_std_path()).is_ok() {
-            let _ = std::fs::remove_file(candidate.as_std_path());
-        } else {
-            // Operational note (E06): the mismatched bytes stay in place, so
-            // every later resume re-detects and re-refuses them — noisy but
-            // fail-closed. Remove or restore the file out of band to stop
-            // the repeat refusals; never hand-edit it into a different
-            // tampered shape.
-            tracing::warn!(
-                diagnostic_code = "workspace_quarantine_failed",
-                "workspace quarantine failed; the mismatched file was left in place"
-            );
+        match std::fs::copy(candidate.as_std_path(), quarantine.as_std_path()) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(candidate.as_std_path());
+            }
+            Err(error) => {
+                // Operational note (E06): the mismatched bytes stay in place, so
+                // every later resume re-detects and re-refuses them — noisy but
+                // fail-closed. Remove or restore the file out of band to stop
+                // the repeat refusals; never hand-edit it into a different
+                // tampered shape.
+                tracing::warn!(
+                    diagnostic_code = "workspace_quarantine_failed",
+                    failure_kind = io_failure_kind(error.kind()),
+                    "workspace quarantine failed; the mismatched file was left in place"
+                );
+            }
         }
     }
 }
@@ -1245,6 +1251,17 @@ mod tests {
     use crate::test_support::capture_warns;
 
     #[test]
+    fn quarantine_failure_kinds_distinguish_common_filesystem_causes() {
+        for (kind, expected) in [
+            (std::io::ErrorKind::PermissionDenied, "permission_denied"),
+            (std::io::ErrorKind::NotFound, "not_found"),
+            (std::io::ErrorKind::StorageFull, "storage_full"),
+        ] {
+            assert_eq!(io_failure_kind(kind), expected);
+        }
+    }
+
+    #[test]
     fn quarantine_warnings_omit_paths_and_error_details() {
         let ws_sentinel = "SENTINEL_WS_REDACT_9f3a7c";
         let meta_sentinel = "SENTINEL_META_REDACT_4b2d8e";
@@ -1280,6 +1297,10 @@ mod tests {
             "static category must stay: {logs}"
         );
         assert!(
+            logs.contains("failure_kind"),
+            "failure category must be present: {logs}"
+        );
+        assert!(
             !logs.contains(ws_sentinel),
             "workspace path must be redacted: {logs}"
         );
@@ -1312,6 +1333,10 @@ mod tests {
         assert!(
             logs.contains("workspace_quarantine_failed"),
             "static category must stay: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind"),
+            "failure category must be present: {logs}"
         );
         assert!(
             !logs.contains(ws_sentinel),
@@ -1365,6 +1390,10 @@ mod tests {
         assert!(
             logs.contains("workspace_quarantine_parent_symlinked"),
             "static category must stay: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind"),
+            "failure category must be present: {logs}"
         );
         assert!(
             !logs.contains(ws_sentinel),

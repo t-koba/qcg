@@ -16,6 +16,28 @@ use std::sync::Mutex;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+/// Maps typed OS failure kinds to fixed diagnostic values; never formats the
+/// error display, which may contain a path or other untrusted text.
+pub(super) fn io_failure_kind(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::StorageFull => "storage_full",
+        std::io::ErrorKind::ReadOnlyFilesystem => "read_only_filesystem",
+        std::io::ErrorKind::NotADirectory => "not_a_directory",
+        std::io::ErrorKind::IsADirectory => "is_a_directory",
+        std::io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
+        std::io::ErrorKind::AlreadyExists => "already_exists",
+        std::io::ErrorKind::InvalidInput => "invalid_input",
+        std::io::ErrorKind::TimedOut => "timed_out",
+        std::io::ErrorKind::Interrupted => "interrupted",
+        std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        std::io::ErrorKind::OutOfMemory => "out_of_memory",
+        std::io::ErrorKind::CrossesDevices => "crosses_devices",
+        _ => "io_error",
+    }
+}
+
 use super::checkpoint::CheckpointAccounting;
 use super::replay::ReplayedStep;
 use policy::DEFAULT_MAX_TOTAL_STEPS;

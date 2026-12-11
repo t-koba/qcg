@@ -9,7 +9,7 @@ use contract::RetryOnIndeterminate;
 use contract::SideEffects;
 use serde_json::{Value, json};
 
-use super::types::{EngineError, RunContext};
+use super::types::{EngineError, RunContext, io_failure_kind};
 
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
@@ -690,10 +690,30 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) -> Result<(), StepError> {
+        self.finish_external_operation_classified(journal, node, operation_id, outcome)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Shared completion settlement for [`Self::finish_external_operation_with`]
+    /// and [`Self::finish_external_operation_with_warn`]: the `StepError` is
+    /// exactly what `finish_external_operation_with` has always returned,
+    /// while the `&'static str` is the redacted failure category for the warn
+    /// path only. Pre-journal result-cache failures map to a fixed
+    /// `result_cache` category; journal failures map to the typed
+    /// [`crate::JournalError`] variant (see `Self::journal_failure_kind`).
+    fn finish_external_operation_classified(
+        &self,
+        journal: &JournalWriter,
+        node: &NodeDef,
+        operation_id: &str,
+        outcome: OperationOutcome,
+    ) -> Result<(), (StepError, &'static str)> {
         let (status, reason, result, result_ref) = match outcome {
             OperationOutcome::Success { result } => {
                 let (cached, spilled) = match result {
-                    Some(value) => self.cache_success_result(node, operation_id, &value)?,
+                    Some(value) => self
+                        .cache_success_result(node, operation_id, &value)
+                        .map_err(|error| (error, "result_cache"))?,
                     None => (None, None),
                 };
                 ("success", None, cached, spilled)
@@ -719,7 +739,11 @@ impl RunContext {
         }
         journal
             .event("operation_finished", payload)
-            .map_err(|error| StepError::failed(&node.id, error.to_string()))
+            .map_err(|error| {
+                let kind = Self::journal_failure_kind(&error);
+                let step = StepError::failed(&node.id, error.to_string());
+                (step, kind)
+            })
     }
 
     /// Caches a success result for same-invocation resends. Results within
@@ -822,6 +846,25 @@ impl RunContext {
         })
     }
 
+    /// Static failure category for operation-completion warnings: the typed
+    /// [`crate::JournalError`] variant only, never the error display (which can
+    /// name nodes, operations, or journal paths). Pre-journal result-cache
+    /// failures use the fixed `result_cache` category at the call site.
+    fn journal_failure_kind(error: &crate::JournalError) -> &'static str {
+        match error {
+            crate::JournalError::Io(error) => io_failure_kind(error.kind()),
+            crate::JournalError::Json(_) => "serialization",
+            crate::JournalError::InvalidLine { .. } => "invalid",
+            crate::JournalError::InvalidPayload => "invalid",
+            crate::JournalError::InvalidEvent(_) => "invalid",
+            crate::JournalError::PreconditionFailed(_) => "precondition_failed",
+            crate::JournalError::InvalidAnswer(_) => "invalid",
+            crate::JournalError::LimitExceeded { .. } => "limit_exceeded",
+            crate::JournalError::EventCountExceeded { .. } => "event_count_exceeded",
+            crate::JournalError::InvalidLimit { .. } => "invalid_limit",
+        }
+    }
+
     /// Completion record for an error path that already returns its own
     /// error: a failed record must neither replace the original error nor
     /// vanish silently, so a redacted warning with a static diagnostic
@@ -835,12 +878,12 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) {
-        if self
-            .finish_external_operation_with(journal, node, operation_id, outcome)
-            .is_err()
+        if let Err((_, failure_kind)) =
+            self.finish_external_operation_classified(journal, node, operation_id, outcome)
         {
             tracing::warn!(
                 diagnostic_code = "operation_completion_record_failed",
+                failure_kind = failure_kind,
                 "operation completion record failed; the original step error is returned"
             );
         }
@@ -2905,6 +2948,12 @@ mod tests {
         }
     }
     #[test]
+    fn journal_failure_kind_uses_safe_io_categories() {
+        let error = crate::JournalError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert_eq!(RunContext::journal_failure_kind(&error), "storage_full");
+    }
+
+    #[test]
     fn finish_warn_omits_identifiers_paths_and_error_chain() {
         // Force the completion record to fail with a tiny journal event
         // bound, so the redacted warning fires. Sentinel identifiers cover
@@ -2944,6 +2993,14 @@ mod tests {
         assert!(
             logs.contains("operation completion record failed"),
             "static message must stay: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind"),
+            "failure category must be present: {logs}"
+        );
+        assert!(
+            logs.contains("limit_exceeded"),
+            "event-size failure must report a safe limit category: {logs}"
         );
         assert!(
             !logs.contains(node_sentinel),
