@@ -1112,7 +1112,8 @@ pub(crate) fn build_router(
 /// construction so no second parse exists (E04). Validation is semantic,
 /// not just header syntax: origins must be `http(s)://host[:port]` without
 /// path, query, or fragment, so a syntactically valid header like
-/// `https://example.com/evil` cannot boot (E04).
+/// `https://example.com/evil` cannot boot (E04). Refusals are static
+/// categories that never echo the configured value or parser detail.
 pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderValue>, String> {
     #[cfg(not(feature = "server-cors"))]
     if !cors_origins.is_empty() {
@@ -1123,24 +1124,26 @@ pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderVa
     }
     let mut validated = Vec::with_capacity(cors_origins.len());
     for origin in cors_origins {
+        // Startup errors never echo the configured value or the header
+        // parser detail: every refusal below is a static, actionable
+        // category (E04).
         origin
             .parse::<HeaderValue>()
-            .map_err(|error| format!("invalid CORS origin `{origin}`: {error}"))?;
+            .map_err(|_| "invalid CORS origin: invalid header syntax".to_string())?;
         // Semantic check beyond header syntax (E04).
         let lower = origin.to_ascii_lowercase();
         let rest = lower
             .strip_prefix("http://")
             .or_else(|| lower.strip_prefix("https://"))
             .ok_or_else(|| {
-                format!("invalid CORS origin `{origin}`: must start with http:// or https://")
+                "invalid CORS origin: unsupported scheme (must start with http:// or https://)"
+                    .to_string()
             })?;
         // Semantic check beyond header syntax (E04). Userinfo is refused
         // so `https://evil@example.com` cannot smuggle credentials or
         // mislead an allowlist comparison.
         if rest.contains('@') {
-            return Err(format!(
-                "invalid CORS origin `{origin}`: userinfo is not allowed"
-            ));
+            return Err("invalid CORS origin: userinfo is not allowed".to_string());
         }
         if rest.is_empty()
             || rest.contains('/')
@@ -1148,9 +1151,10 @@ pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderVa
             || rest.contains('#')
             || rest.contains(' ')
         {
-            return Err(format!(
-                "invalid CORS origin `{origin}`: must be scheme + host[:port] without path"
-            ));
+            return Err(
+                "invalid CORS origin: path, query, fragment, or whitespace is not allowed (expected scheme + host[:port])"
+                    .to_string(),
+            );
         }
         // A present port must be numeric; `https://host:abc` is refused
         // instead of passed to the CORS layer (E04). Bracketed IPv6
@@ -1163,9 +1167,7 @@ pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderVa
                     after.strip_prefix(':')
                 }
                 None => {
-                    return Err(format!(
-                        "invalid CORS origin `{origin}`: malformed IPv6 literal"
-                    ));
+                    return Err("invalid CORS origin: malformed IPv6 literal".to_string());
                 }
             }
         } else if rest.contains(':') {
@@ -1176,9 +1178,7 @@ pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderVa
         if let Some(port) = port_part
             && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
         {
-            return Err(format!(
-                "invalid CORS origin `{origin}`: port must be numeric"
-            ));
+            return Err("invalid CORS origin: port must be numeric".to_string());
         }
         // Normalize to lowercase so the layer compares against the
         // lowercase origin browsers actually send (E04). Duplicates are
@@ -1187,7 +1187,7 @@ pub(crate) fn parse_cors_origins(cors_origins: &[String]) -> Result<Vec<HeaderVa
         // (E04).
         let normalized = lower
             .parse::<HeaderValue>()
-            .map_err(|error| format!("invalid CORS origin `{origin}`: {error}"))?;
+            .map_err(|_| "invalid CORS origin: invalid header syntax".to_string())?;
         if !validated.contains(&normalized) {
             validated.push(normalized);
         }
@@ -1627,6 +1627,78 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    #[cfg(feature = "server-cors")]
+    fn cors_errors_redact_origin_values() {
+        // Startup refusals must never echo configured origin material
+        // (credentials, paths, query tokens, or header bytes) nor the
+        // header parser detail; each refusal stays a static category.
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "https://sentinel-user:sentinel-pass-9f3k@example.com",
+                "userinfo is not allowed",
+                &["sentinel-user", "sentinel-pass-9f3k"],
+            ),
+            (
+                "https://example.com/sentinel-path-abc123",
+                "path, query, fragment",
+                &["sentinel-path-abc123"],
+            ),
+            (
+                "https://example.com?token=sentinel-query-token-xyz789",
+                "path, query, fragment",
+                &["sentinel-query-token-xyz789"],
+            ),
+            (
+                "https://example.com#sentinel-fragment-qrs456",
+                "path, query, fragment",
+                &["sentinel-fragment-qrs456"],
+            ),
+            (
+                "https://example.com/sentinel-header-abc\n",
+                "invalid header syntax",
+                &["sentinel-header-abc"],
+            ),
+            (
+                "ftp://sentinel-scheme-abc.example.com",
+                "unsupported scheme",
+                &["sentinel-scheme-abc"],
+            ),
+            (
+                "https://[::1sentinel-ipv6-xyz",
+                "malformed IPv6 literal",
+                &["sentinel-ipv6-xyz"],
+            ),
+            (
+                "https://example.com:sentinel-port-abc",
+                "port must be numeric",
+                &["sentinel-port-abc"],
+            ),
+        ];
+        for (origin, category, sentinels) in cases {
+            let error = parse_cors_origins(&[(*origin).to_string()])
+                .expect_err("sentinel origin must be refused");
+            assert!(
+                error.contains(category),
+                "safe category `{category}` must remain for {origin:?}: {error}"
+            );
+            assert!(
+                error.starts_with("invalid CORS origin:"),
+                "refusal must stay a static category: {error}"
+            );
+            assert!(
+                !error.contains(origin),
+                "refusal must not echo the configured origin: {error}"
+            );
+            for sentinel in *sentinels {
+                assert!(
+                    !error.contains(sentinel),
+                    "refusal must not leak `{sentinel}`: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
