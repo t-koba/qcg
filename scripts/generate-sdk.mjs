@@ -242,18 +242,21 @@ function pyResponseKind(entry) {
 //
 // The generator emits a compact, deterministic model section covering the
 // transitive closure of component schemas reachable from JSON success
-// responses. JSON-scalar enums, consts, and oneOf/anyOf scalar unions become
-// `Literal` aliases (strings, numbers, booleans and null map to Python
-// `Literal[...]` with `True`/`False`/`None`); objects become
+// responses. Python `Literal`-supported enums, consts, and oneOf/anyOf
+// scalar unions become `Literal` aliases (strings, integers, booleans and
+// null map to Python `Literal[...]` with `True`/`False`/`None`); objects
+// become
 // Required/optional `TypedDict` pairs; oneOf/anyOf object unions (for example
 // ContainerNetwork) become named variant `TypedDict`s plus a union alias.
 // `dict[str, X]` follows schema-directed `additionalProperties`; `Any` is
 // reserved for genuinely open schemas (schemaless JSON bodies, free-form
 // `meta`/`ui` maps, the opaque `ConfirmSpec.details` field and the
 // JSON-Schema `InputField.schema` field). Mixed objects (properties plus a
-// map `additionalProperties`), non-scalar enum/const values, closed empty
+// map `additionalProperties`), enum/const values without a Python `Literal`
+// form (objects, arrays, floats and unsafe integers), closed empty
 // objects, unknown types and unmodelled
-// combinators (`allOf`/`not`/`if`) fail generation instead of widening, so a
+// combinators (`allOf`/`not`/`if`/`then`/`else`) fail generation instead of
+// widening, so a
 // future spec shape without a faithful stdlib form cannot land as a wrong
 // type. Runtime wire behavior is unchanged: annotations are strings under
 // `from __future__ import annotations`.
@@ -286,13 +289,16 @@ function pyLiteralValues(schema, seen = new Set()) {
   return null;
 }
 
-// Python literal for one JSON scalar (str/number/boolean/null); null for
-// non-scalars (objects/arrays) which have no faithful `Literal` form.
+// Python literal for one value with a faithful `Literal` form
+// (str/integer/boolean/null); null for floats (including unsafe integers),
+// objects and arrays which have no faithful `Literal` form
+// (`typing.Literal` does not support floats).
 function pyScalarLiteral(value) {
   if (value === null) return "None";
   if (typeof value === "string") return JSON.stringify(value);
   if (typeof value === "boolean") return value ? "True" : "False";
-  if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
+  if (typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value))
+    return JSON.stringify(value);
   return null;
 }
 
@@ -300,13 +306,6 @@ function pyLiteralExpr(values) {
   const parts = values.map(pyScalarLiteral);
   if (parts.some((part) => part === null)) return null;
   return `Literal[${parts.join(", ")}]`;
-}
-
-// Any JSON-scalar enum/const (str/number/boolean/null) has a faithful
-// `Literal` form; objects/arrays do not and must fail generation.
-function pyIsScalarLiteral(schema) {
-  const values = pyLiteralValues(schema);
-  return Array.isArray(values) && values.length > 0 && values.every((value) => pyScalarLiteral(value) !== null);
 }
 
 // Follows $ref through properties, items, additionalProperties and
@@ -360,7 +359,7 @@ function pyReachableModels() {
 // synthetic `TypedDict`s for inline objects with properties; every
 // synthesized definition is recorded in `synths` for emission. Fail-closed:
 // shapes without a faithful stdlib form (mixed objects,
-// non-scalar/empty literals, closed empty objects, unknown types, unmodelled
+// literals without a Python-`Literal` form/empty literals, closed empty objects, unknown types, unmodelled
 // combinators) throw instead of widening to `Any`/`dict[str, Any]`/primitives.
 function pyTypeOf(schema, owner, field, synths) {
   const label = `${owner}.${field}`;
@@ -384,7 +383,7 @@ function pyTypeOf(schema, owner, field, synths) {
   const literal = pyLiteralValues(schema);
   if (Array.isArray(literal) && literal.length > 0) {
     const expr = pyLiteralExpr(literal);
-    if (expr === null) throw new Error(`unsupported non-scalar enum/const for ${label}`);
+    if (expr === null) throw new Error(`unsupported Python Literal value for ${label}`);
     return expr;
   }
   for (const key of ["oneOf", "anyOf"]) {
@@ -452,6 +451,43 @@ function pyTypeOf(schema, owner, field, synths) {
   return `dict[str, ${pyTypeOf(ap, owner, field, synths)}]`;
 }
 
+// Deterministic dependency order for union/array/map aliases: an alias
+// assignment (`Alpha = list[Zeta]`) executes at import time, so each
+// dependency must be defined first. Alphabetical emission put `Alpha`
+// before `Zeta` and raised `NameError` at import. Dependencies are the
+// alias names referenced as whole words outside string literals, so a value
+// like `Literal["Zeta"]` does not count as a reference to `Zeta`;
+// self-references count too, so `Alpha = list[Alpha]` fails as circular.
+// `Literal` aliases and `TypedDict`s are already emitted before aliases, so
+// only alias-to-alias edges constrain the order. Cycles (for example
+// mutually recursive arrays) have no safe order and fail generation instead
+// of emitting a module that cannot import.
+function pyOrderUnionAliases(unions) {
+  const stripStrings = (text) => text.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, '""');
+  const names = new Set(unions.keys());
+  const deps = new Map();
+  for (const [name, expr] of unions) {
+    const tokens = stripStrings(expr).match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [];
+    deps.set(name, new Set(tokens.filter((token) => names.has(token))));
+  }
+  const ordered = [];
+  const remaining = new Map(deps);
+  while (remaining.size > 0) {
+    const ready = [...remaining.keys()]
+      .filter((name) => [...remaining.get(name)].every((dep) => !remaining.has(dep)))
+      .sort();
+    if (ready.length === 0) {
+      throw new Error(
+        `unsupported circular alias dependency: ${[...remaining.keys()].sort().join(", ")}`,
+      );
+    }
+    const next = ready[0];
+    ordered.push(next);
+    remaining.delete(next);
+  }
+  return ordered;
+}
+
 function pyModelTypes() {
   const schemas = spec.components.schemas;
   const literals = new Map();
@@ -461,9 +497,30 @@ function pyModelTypes() {
   for (const name of pyReachableModels()) {
     const schema = schemas[name];
     if (!schema || typeof schema !== "object") throw new Error(`unresolved response schema: ${name}`);
-    if (pyIsScalarLiteral(schema)) {
-      literals.set(name, pyLiteralValues(schema));
+    if (
+      schema.allOf !== undefined ||
+      schema.not !== undefined ||
+      schema.if !== undefined ||
+      schema.then !== undefined ||
+      schema.else !== undefined
+    ) {
+      throw new Error(`unsupported schema combinator for ${name}`);
+    }
+    if (Array.isArray(schema.enum) && schema.enum.length === 0) {
+      throw new Error(`unsupported empty enum: ${name}`);
+    }
+    for (const key of ["oneOf", "anyOf"]) {
+      if (Array.isArray(schema[key]) && schema[key].length === 0) {
+        throw new Error(`unsupported empty ${key} for ${name}`);
+      }
+    }
+    const literal = pyLiteralValues(schema);
+    if (Array.isArray(literal) && literal.length > 0) {
+      if (pyLiteralExpr(literal) === null) throw new Error(`unsupported Python Literal value: ${name}`);
+      literals.set(name, literal);
     } else if (Array.isArray(schema.oneOf) || Array.isArray(schema.anyOf)) {
+      unions.set(name, schema);
+    } else if (Array.isArray(schema.type)) {
       unions.set(name, schema);
     } else if (schema.properties || schema.type === "object") {
       const propertyCount = Object.keys(schema.properties ?? {}).length;
@@ -499,6 +556,10 @@ function pyModelTypes() {
   // instead of dropping the map half.
   for (const [name, schema] of [...unions]) {
     if (typeof schema === "string") continue;
+    if (Array.isArray(schema.type)) {
+      unions.set(name, pyTypeOf(schema, name, "value", synths));
+      continue;
+    }
     const key = Array.isArray(schema.oneOf) ? "oneOf" : "anyOf";
     const parts = schema[key].map((branch, index) => {
       if (branch && typeof branch === "object" && !branch.$ref && branch.properties) {
@@ -558,7 +619,7 @@ function pyModelTypes() {
   const lines = [];
   for (const name of [...literals.keys()].sort()) {
     const expr = pyLiteralExpr(literals.get(name));
-    if (expr === null) throw new Error(`unsupported non-scalar enum/const: ${name}`);
+    if (expr === null) throw new Error(`unsupported Python Literal value: ${name}`);
     lines.push(`${name} = ${expr}`);
   }
   for (const typeName of [...new Set([...objects.keys(), ...synths.keys()])].sort()) {
@@ -577,7 +638,7 @@ function pyModelTypes() {
       lines.push(`class ${typeName}(TypedDict, total=False):\n    pass`);
     }
   }
-  for (const name of [...unions.keys()].sort()) {
+  for (const name of pyOrderUnionAliases(unions)) {
     lines.push(`${name} = ${unions.get(name)}`);
   }
   return lines.join("\n\n\n");
@@ -1468,22 +1529,25 @@ schemaless JSON bodies (\`health\`, \`openapi\`) return \`Any | None\`. Text
 operations return \`str | None\`, byte operations \`bytes | None\`, empty (204)
 operations \`None\`, and the NDJSON journal \`list[Any] | None\`. Object
 schemas become \`TypedDict\`s split into required (\`_NameRequired\`) and
-optional halves; JSON-scalar enums, consts, and oneOf/anyOf scalar unions
-become \`Literal\` aliases (strings, numbers, booleans and null map to
-\`Literal[...]\` with \`True\`/\`False\`/\`None\`); oneOf/anyOf object unions
-become named variant \`TypedDict\`s plus a union alias. \`dict[str, X]\`
+optional halves; Python \`Literal\`-compatible enums, consts, and oneOf/anyOf
+scalar unions become \`Literal\` aliases (strings, integers, booleans and
+null map to \`Literal[...]\` with \`True\`/\`False\`/\`None\`); oneOf/anyOf
+object unions become named variant \`TypedDict\`s plus a union alias.
+\`dict[str, X]\`
 follows schema-directed \`additionalProperties\` (\`labels\` is
 \`dict[str, str]\`, \`step_summaries\` is \`dict[str, StepSummary]\`);
 free-form maps and opaque fields (\`AssetSpec.meta\`, \`InputField.ui\`,
 \`ConfirmSpec.details\`) stay \`dict[str, Any]\`/\`Any\`. \`RunSnapshot\` and
 \`StepSummary\` keep their existing names and required/optional split. Mixed
-objects (properties plus a map \`additionalProperties\`), non-scalar
-enum/const values, and other shapes without a faithful
-stdlib form fail generation instead of widening. \`scripts/check-sdk.sh\`
-runs \`python3 scripts/check-sdk-typing.py\`, which re-derives the expected
-annotations from \`docs/openapi.json\` and checks them against the generated
-client, plus \`node scripts/check-sdk-fail-closed.mjs\`, which proves
-fail-closed generation for those shapes.
+objects (properties plus a map \`additionalProperties\`) and enum/const
+values without a Python \`Literal\` form (objects, arrays, floats and unsafe
+integers) fail generation instead of widening; \`typing.Literal\` has no
+float form. \`scripts/check-sdk.sh\` runs
+\`python3 scripts/check-sdk-typing.py\`,
+which re-derives the expected annotations from \`docs/openapi.json\` and
+checks them against the generated client, plus
+\`node scripts/check-sdk-fail-closed.mjs\`, which proves fail-closed
+generation for those shapes.
 `,
 );
 console.log(`generated ${pinned.length} SDK operations`);

@@ -70,19 +70,22 @@ schemaless JSON bodies (`health`, `openapi`) return `Any | None`. Text
 operations return `str | None`, byte operations `bytes | None`, empty (204)
 operations `None`, and the NDJSON journal `list[Any] | None`. Object
 schemas become `TypedDict`s split into required (`_NameRequired`) and
-optional halves; JSON-scalar enums, consts, and oneOf/anyOf scalar unions
-become `Literal` aliases (strings, numbers, booleans and null map to
-`Literal[...]` with `True`/`False`/`None`); oneOf/anyOf object unions
-become named variant `TypedDict`s plus a union alias. `dict[str, X]`
+optional halves; Python `Literal`-compatible enums, consts, and oneOf/anyOf
+scalar unions become `Literal` aliases (strings, integers, booleans and
+null map to `Literal[...]` with `True`/`False`/`None`); oneOf/anyOf
+object unions become named variant `TypedDict`s plus a union alias.
+`dict[str, X]`
 follows schema-directed `additionalProperties` (`labels` is
 `dict[str, str]`, `step_summaries` is `dict[str, StepSummary]`);
 free-form maps and opaque fields (`AssetSpec.meta`, `InputField.ui`,
 `ConfirmSpec.details`) stay `dict[str, Any]`/`Any`. `RunSnapshot` and
 `StepSummary` keep their existing names and required/optional split. Mixed
-objects (properties plus a map `additionalProperties`), non-scalar
-enum/const values, and other shapes without a faithful
-stdlib form fail generation instead of widening. `scripts/check-sdk.sh`
-runs `python3 scripts/check-sdk-typing.py`, which re-derives the expected
-annotations from `docs/openapi.json` and checks them against the generated
-client, plus `node scripts/check-sdk-fail-closed.mjs`, which proves
-fail-closed generation for those shapes.
+objects (properties plus a map `additionalProperties`) and enum/const
+values without a Python `Literal` form (objects, arrays, floats and unsafe
+integers) fail generation instead of widening; `typing.Literal` has no
+float form. `scripts/check-sdk.sh` runs
+`python3 scripts/check-sdk-typing.py`,
+which re-derives the expected annotations from `docs/openapi.json` and
+checks them against the generated client, plus
+`node scripts/check-sdk-fail-closed.mjs`, which proves fail-closed
+generation for those shapes.
