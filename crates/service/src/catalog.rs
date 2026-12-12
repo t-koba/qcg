@@ -1,6 +1,6 @@
-use crate::artifacts::api_internal;
 use crate::package::{PackageLimits, package_identity_sha256};
-use crate::types::LocalService;
+use crate::types::{LocalService, ServiceError};
+use api::GeneratorFailure as Failure;
 use api::{
     ApiError, GeneratorDetail, GeneratorSummary, LlmCatalogCapabilities, LlmCatalogCostTier,
     LlmCatalogModel, LlmCatalogProvider, LlmCatalogResponse, LlmCatalogSource,
@@ -27,26 +27,26 @@ impl OpenGeneratorAsset {
     /// Read exactly the opened file's admitted length and reject shrink/growth.
     /// The caller can reserve `size_bytes()` before calling this method.
     pub async fn read_stable(self) -> Result<Vec<u8>, ApiError> {
-        let capacity = usize::try_from(self.len)
-            .map_err(|_| api_internal("generator asset size exceeds address space"))?;
+        let fail = |failure| generator_error(&self.path, failure);
+        let capacity = usize::try_from(self.len).map_err(|_| fail(Failure::AssetSizeOverflow))?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(api_internal)?;
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|_| fail(Failure::AssetAllocation))?;
         bytes.resize(capacity, 0);
         let mut file = self.file;
-        file.read_exact(&mut bytes).await.map_err(|error| {
-            api_internal(format!(
-                "generator asset `{}` changed during read: expected {} bytes: {error}",
-                self.path, self.len
-            ))
-        })?;
+        file.read_exact(&mut bytes)
+            .await
+            .map_err(|e| fail(Failure::AssetRead(e)))?;
         // Probe separately so growth detection never reallocates beyond the
         // admitted response length.
-        let mut extra = [0_u8; 1];
-        if file.read(&mut extra).await.map_err(api_internal)? != 0 {
-            return Err(api_internal(format!(
-                "generator asset `{}` changed during read: more than {} bytes",
-                self.path, self.len
-            )));
+        if file
+            .read(&mut [0])
+            .await
+            .map_err(|e| fail(Failure::AssetProbe(e)))?
+            != 0
+        {
+            return Err(fail(Failure::AssetGrowth(self.len)));
         }
         Ok(bytes)
     }
@@ -101,10 +101,29 @@ pub(crate) fn load_contract(root: &camino::Utf8Path) -> Result<Contract, ApiErro
     })
 }
 
-fn generator_io(path: &camino::Utf8Path) -> impl FnOnce(std::io::Error) -> ApiError + '_ {
-    |error| ApiError::Generator {
+fn generator_error(path: impl ToString, failure: Failure) -> ApiError {
+    ApiError::Generator {
         path: path.to_string(),
-        failure: api::GeneratorFailure::Io(error),
+        failure,
+    }
+}
+
+// A regular file alongside generators is not a package. Check the candidate
+// itself so a non-directory *root* or a failed lookup is not silently skipped.
+pub(crate) fn has_manifest(path: &std::path::Path) -> Result<bool, ApiError> {
+    match path.metadata() {
+        Ok(info) if info.is_dir() => {
+            let manifest = path.join(contract::MANIFEST_FILE);
+            manifest
+                .try_exists()
+                .map_err(|e| generator_error(manifest.display(), Failure::ManifestLookup(e)))
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(generator_error(
+            path.display(),
+            Failure::CandidateMetadata(e),
+        )),
     }
 }
 
@@ -113,29 +132,23 @@ impl LocalService {
         let mut generators = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for root in &self.inner.generator_roots {
-            if !root.exists() {
-                continue;
-            }
+            let entries = match std::fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(generator_error(root, Failure::DirectoryOpen(e))),
+            };
             let limit = self.inner.deployment_policy.max_directory_scan_entries;
-            let entries = std::fs::read_dir(root).map_err(generator_io(root))?;
-            let mut entry_count = 0_usize;
-            for entry in entries {
-                entry_count = entry_count.saturating_add(1);
-                if entry_count > limit {
-                    return Err(api_internal(format!(
-                        "generator directory `{root}` contains more than {limit} entries"
-                    )));
+            for (index, entry) in entries.enumerate() {
+                let entry = entry.map_err(|e| generator_error(root, Failure::DirectoryEntry(e)))?;
+                if index >= limit {
+                    return Err(generator_error(root, Failure::DirectoryLimit(limit)));
                 }
-                let entry = entry.map_err(generator_io(root))?;
-                let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
-                    api_internal(format!(
-                        "generator path is not valid UTF-8: {}",
-                        path.display()
-                    ))
-                })?;
-                if !path.join(contract::MANIFEST_FILE).exists() {
+                let path = entry.path();
+                if !has_manifest(&path)? {
                     continue;
                 }
+                let path = Utf8PathBuf::from_path_buf(path)
+                    .map_err(|path| generator_error(path.display(), Failure::DirectoryNonUtf8))?;
                 let contract = load_contract(&path)?;
                 if seen.insert(contract.manifest.generator.id.clone()) {
                     generators.push(GeneratorSummary {
@@ -153,7 +166,16 @@ impl LocalService {
     pub async fn describe(&self, id: &str) -> Result<GeneratorDetail, ApiError> {
         let contract = self.load_generator(id)?;
         let package_sha256 = package_identity_sha256(&contract.root, &PackageLimits::default())
-            .map_err(|_| api_internal("failed to compute generator package identity"))?;
+            .map_err(|error| {
+                generator_error(
+                    &contract.root,
+                    match error {
+                        ServiceError::Io(e) => Failure::IdentityIo(e),
+                        ServiceError::TooLarge { .. } => Failure::IdentityTooLarge,
+                        _ => Failure::IdentityInvalid,
+                    },
+                )
+            })?;
         Ok(GeneratorDetail {
             generator: contract.manifest.generator,
             package_sha256,
@@ -201,42 +223,56 @@ impl LocalService {
                 "generator asset `{path}` was not declared"
             )));
         }
-        let requested = match contract.resolve_package_path(path) {
-            Ok(path) => path,
-            Err(PackagePathError::Path { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Err(ApiError::not_found(format!(
-                    "generator asset `{path}` was not found"
-                )));
+        let missing = || ApiError::not_found(format!("generator asset `{path}` was not found"));
+        let requested = contract
+            .resolve_package_path(path)
+            .map_err(|error| match error {
+                PackagePathError::Path { source, .. }
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    missing()
+                }
+                PackagePathError::Escapes { .. } => missing(),
+                PackagePathError::Root { root, source } => {
+                    generator_error(root, Failure::RootResolve(source))
+                }
+                PackagePathError::Path { path, source } => {
+                    generator_error(path, Failure::AssetResolve(source))
+                }
+                PackagePathError::NonUtf8 { path } => {
+                    generator_error(path.display(), Failure::AssetNonUtf8)
+                }
+                PackagePathError::Unsafe { path } => {
+                    generator_error(contract.root.join(path), Failure::AssetUnsafe)
+                }
+            })?;
+        let resolved = &requested;
+        let before_open = |failure: fn(std::io::Error) -> Failure| {
+            move |e: std::io::Error| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    missing()
+                } else {
+                    generator_error(resolved, failure(e))
+                }
             }
-            Err(PackagePathError::Escapes { .. }) => {
-                return Err(ApiError::not_found(format!(
-                    "generator asset `{path}` was not found"
-                )));
-            }
-            Err(error) => return Err(api_internal(error)),
         };
-        // Keep the pre-open regular-file check: opening a FIFO can block
-        // before metadata is available. Recheck the already-open handle below
-        // to bind the reported type and length to the file we read.
-        if !requested.is_file() {
-            return Err(ApiError::not_found(format!(
-                "generator asset `{path}` was not found"
-            )));
+        // Reject FIFOs before opening; then bind type and length to the handle.
+        if !requested
+            .metadata()
+            .map_err(before_open(Failure::AssetMetadata))?
+            .is_file()
+        {
+            return Err(missing());
         }
-        let file = tokio::fs::File::open(&requested).await.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ApiError::not_found(format!("generator asset `{path}` was not found"))
-            } else {
-                generator_io(&requested)(error)
-            }
-        })?;
-        let metadata = file.metadata().await.map_err(generator_io(&requested))?;
+        let file = tokio::fs::File::open(&requested)
+            .await
+            .map_err(before_open(Failure::AssetOpen))?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|e| generator_error(&requested, Failure::AssetHandleMetadata(e)))?;
         if !metadata.is_file() {
-            return Err(ApiError::not_found(format!(
-                "generator asset `{path}` was not found"
-            )));
+            return Err(missing());
         }
         let len = metadata.len();
         // An unset operator limit is not "unbounded": a package asset is read
@@ -251,7 +287,7 @@ impl LocalService {
         Ok(OpenGeneratorAsset {
             file,
             len,
-            path: path.to_string(),
+            path: requested.into_string(),
         })
     }
 

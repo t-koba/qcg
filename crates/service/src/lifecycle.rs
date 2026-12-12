@@ -1590,7 +1590,7 @@ impl LocalService {
         }
         for root in &self.inner.generator_roots {
             let path = root.join(id);
-            if path.join(contract::MANIFEST_FILE).exists() {
+            if crate::catalog::has_manifest(path.as_std_path())? {
                 let mut contract = crate::catalog::load_contract(&path)?;
                 contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
                 return Ok(contract);

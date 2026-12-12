@@ -320,6 +320,102 @@ mod generators_list_response_tests {
             .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
     }
 
+    fn check_failure(
+        runtime: &tokio::runtime::Runtime,
+        request: impl Future<Output = Result<Response, ApiHttpError>>,
+        code: &str,
+        suffix: &str,
+        cause: &str,
+    ) {
+        let (result, logs) = crate::server::error::capture_logs(|| runtime.block_on(request));
+        let error = result.unwrap_err();
+        assert_eq!(error.problem.status, 500);
+        assert_eq!(error.problem.detail, "An internal error occurred.");
+        assert_eq!(logs.matches("diagnostic_code").count(), 1, "{logs}");
+        for field in [code, suffix, cause] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        assert!(!logs.contains("PRIVATE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generator_lookup_distinguishes_absence_from_io_and_package_failures() {
+        use std::{fs, os::unix::fs::symlink};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let root = temp_runs_dir("generator-lookup");
+        let generators = root.join("credential-PRIVATE");
+        let package = generators.join("assets-demo");
+        let manifest = package.join("qcg.toml");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(generators.join("README"), "PRIVATE").unwrap();
+        let runs = root.join("runs");
+        let service = crate::test_service(generators, runs.clone(), None).unwrap();
+        let state = Arc::new(crate::test_state(service, runs, None, Default::default()));
+        let list = || list_generators(State(state.clone()));
+        let detail = |id: &str| {
+            describe_generator(State(state.clone()), Path(id.to_owned()), HeaderMap::new())
+        };
+        let asset = || {
+            read_generator_asset(
+                State(state.clone()),
+                Path(("assets-demo".into(), "ui/index.html".into())),
+            )
+        };
+        assert_eq!(runtime.block_on(list()).unwrap().status(), 200);
+        for id in ["README", "assets-demo"] {
+            assert_eq!(
+                runtime.block_on(detail(id)).unwrap_err().problem.status,
+                404
+            );
+        }
+        symlink("qcg.toml", &manifest).unwrap();
+        check_failure(
+            &runtime,
+            list(),
+            "generator_manifest_lookup_error",
+            "[REDACTED]/assets-demo/qcg.toml",
+            "os error",
+        );
+        check_failure(
+            &runtime,
+            detail("assets-demo"),
+            "generator_manifest_lookup_error",
+            "[REDACTED]/assets-demo/qcg.toml",
+            "os error",
+        );
+        fs::remove_file(&manifest).unwrap();
+        fs::create_dir(package.join("ui")).unwrap();
+        fs::write(package.join("index.html"), "PRIVATE").unwrap();
+        fs::copy(
+            test_workspace_root().join("fixtures/generators/assets-demo/qcg.toml"),
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(runtime.block_on(asset()).unwrap_err().problem.status, 404);
+        symlink("index.html", package.join("ui/index.html")).unwrap();
+        check_failure(
+            &runtime,
+            asset(),
+            "generator_asset_resolve_error",
+            "[REDACTED]/assets-demo/ui/index.html",
+            "os error",
+        );
+        check_failure(
+            &runtime,
+            detail("assets-demo"),
+            "generator_package_identity_error",
+            "[REDACTED]/assets-demo",
+            "invalid",
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn generator_failures_log_one_safe_source_and_keep_generic_response() {
         use std::fs;
@@ -358,8 +454,9 @@ mod generators_list_response_tests {
             if let Some(source) = source {
                 fs::write(&manifest, source).unwrap();
             }
-            let (result, logs) = crate::server::error::capture_logs(|| {
-                runtime.block_on(async {
+            check_failure(
+                &runtime,
+                async {
                     if source.is_none() {
                         describe_generator(
                             State(state.clone()),
@@ -370,16 +467,11 @@ mod generators_list_response_tests {
                     } else {
                         list_generators(State(state.clone())).await
                     }
-                })
-            });
-            let error = result.unwrap_err();
-            assert_eq!(error.problem.status, 500);
-            assert_eq!(error.problem.detail, "An internal error occurred.");
-            assert_eq!(logs.matches("diagnostic_code").count(), 1, "{logs}");
-            for field in [code, reason, "[REDACTED]/daily-report/qcg.toml"] {
-                assert!(logs.contains(field), "{logs}");
-            }
-            assert!(!logs.contains("PRIVATE"));
+                },
+                code,
+                "[REDACTED]/daily-report/qcg.toml",
+                reason,
+            );
             if source.is_none() {
                 fs::remove_dir(&manifest).unwrap();
             }

@@ -318,7 +318,37 @@ impl ApiHttpError {
                     ),
                     Manifest(rule) => ("generator_manifest_validation_error", format!("{rule:?}")),
                     Graph(rule) => ("generator_graph_validation_error", format!("{rule:?}")),
-                    Io(error) => ("internal_error", io_cause(&error)),
+                    DirectoryOpen(e) => ("generator_directory_open_error", io_cause(&e)),
+                    DirectoryEntry(e) => ("generator_directory_entry_error", io_cause(&e)),
+                    CandidateMetadata(e) => ("generator_candidate_metadata_error", io_cause(&e)),
+                    ManifestLookup(e) => ("generator_manifest_lookup_error", io_cause(&e)),
+                    IdentityIo(e) => ("generator_package_identity_error", io_cause(&e)),
+                    RootResolve(e) => ("generator_root_resolve_error", io_cause(&e)),
+                    AssetResolve(e) => ("generator_asset_resolve_error", io_cause(&e)),
+                    AssetMetadata(e) => ("generator_asset_metadata_error", io_cause(&e)),
+                    AssetOpen(e) => ("generator_asset_open_error", io_cause(&e)),
+                    AssetHandleMetadata(e) => {
+                        ("generator_asset_handle_metadata_error", io_cause(&e))
+                    }
+                    AssetRead(e) => ("generator_asset_read_error", io_cause(&e)),
+                    AssetProbe(e) => ("generator_asset_probe_error", io_cause(&e)),
+                    DirectoryLimit(limit) => (
+                        "generator_directory_scan_error",
+                        format!("entry limit {limit} exceeded"),
+                    ),
+                    DirectoryNonUtf8 => ("generator_directory_scan_error", "non_utf8_path".into()),
+                    IdentityInvalid => ("generator_package_identity_error", "invalid".into()),
+                    IdentityTooLarge => ("generator_package_identity_error", "too_large".into()),
+                    AssetNonUtf8 => ("generator_asset_resolve_error", "non_utf8_path".into()),
+                    AssetUnsafe => ("generator_asset_resolve_error", "unsafe_path".into()),
+                    AssetSizeOverflow => ("generator_asset_allocate_error", "size_overflow".into()),
+                    AssetAllocation => {
+                        ("generator_asset_allocate_error", "allocation_failed".into())
+                    }
+                    AssetGrowth(len) => (
+                        "generator_asset_probe_error",
+                        format!("grew beyond {len} bytes"),
+                    ),
                 };
                 Self::report(operation, code, &cause, Some(&sanitized(&path)))
             }
