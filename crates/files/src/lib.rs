@@ -1150,14 +1150,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stage_file_at_reports_failed_cleanup() {
-        // A failed `write` closure still stages a file; revoking parent write
-        // permission makes the best-effort `unlinkat` reclaim fail with
-        // `EACCES`. The primary error must survive and the cleanup failure
-        // must be reported as a `stage_cleanup_failed` warning.
+        // A failed `write` closure still stages a file; swapping the staging
+        // file for a directory makes the best-effort `unlinkat` reclaim fail
+        // (`EISDIR`/`EPERM`) for every user including root, which bypasses
+        // permission checks. The primary error must survive and the cleanup
+        // failure must be reported as a `stage_cleanup_failed` warning.
         use std::ffi::CString;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::{Arc, Mutex};
 
         struct Capture {
@@ -1216,23 +1216,19 @@ mod tests {
                 use std::io::Write as _;
                 file.write_all(b"staged")?;
                 file.flush()?;
-                // Revoke parent write permission so the reclaim `unlinkat`
-                // fails with `EACCES` while the staging file still exists.
-                let mut permissions = std::fs::metadata(&dir)
-                    .expect("test dir should be statable")
-                    .permissions();
-                permissions.set_mode(0o555);
-                std::fs::set_permissions(&dir, permissions).expect("test dir should be chmodable");
+                // Swap the staging file for a directory with the same name so
+                // the reclaim `unlinkat` fails (`EISDIR`/`EPERM`) for every
+                // user, including root which bypasses permission checks.
+                let staging = staging_files(&dir)
+                    .into_iter()
+                    .next()
+                    .expect("staging file should exist while the write runs");
+                std::fs::remove_file(&staging).expect("staging file should be removable");
+                std::fs::create_dir(&staging)
+                    .expect("staging path should be replaceable with a directory");
                 Err(std::io::Error::other("synthetic stage failure"))
             })
         });
-        // Restore write permission immediately so later cleanup succeeds even
-        // when an assertion below fails.
-        let mut permissions = std::fs::metadata(&dir)
-            .expect("test dir should be statable")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&dir, permissions).expect("test dir should be chmodable");
         let error = outcome.expect_err("failing write must fail");
         assert!(
             error.to_string().contains("synthetic stage failure"),
@@ -1254,15 +1250,15 @@ mod tests {
             logged.contains("output.bin"),
             "warning must name the target file, got: {logged}"
         );
-        // The failed reclaim leaves the staging file behind; now that the
-        // directory is writable again, removing it proves cleanup can succeed.
+        // The failed reclaim leaves the staging directory behind; removing
+        // it restores the temporary directory.
         let leftover = staging_files(&dir);
         assert!(
             !leftover.is_empty(),
-            "a failed reclaim must leave the staging file behind"
+            "a failed reclaim must leave the staging entry behind"
         );
         for staging in &leftover {
-            std::fs::remove_file(staging).expect("cleanup must succeed after restore");
+            std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
         }
         assert!(
             staging_files(&dir).is_empty(),
