@@ -3905,7 +3905,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn verified_rename_fails_closed_when_staging_parent_is_swapped_for_symlink() {
+    fn publication_and_cleanup_require_original_parent_and_leaf() {
         let runs_dir = temp_runs_dir("rename-race");
         let _guard = TempGuard(runs_dir.clone());
         drop(acquire_idempotency_lock(&runs_dir).unwrap());
@@ -3927,6 +3927,17 @@ mod tests {
         assert!(backup.join(staged.file_name().unwrap()).exists());
         std::fs::remove_file(&staged_dir).unwrap();
         std::fs::rename(&backup, &staged_dir).unwrap();
+
+        // Keep the leaf identity but replace its parent with a plain directory.
+        let tmp = staged_dir.join("same-leaf");
+        let stage = write_stage(create_stage(&tmp).unwrap(), &tmp, b"original").unwrap();
+        std::fs::rename(&staged_dir, &backup).unwrap();
+        std::fs::create_dir(&staged_dir).unwrap();
+        std::fs::rename(backup.join("same-leaf"), &tmp).unwrap();
+        std::fs::write(&dest, b"prior").unwrap();
+        assert!(publish_stage(stage, &tmp, &dest, "rename").is_err());
+        assert_eq!(std::fs::read(tmp).unwrap(), b"original");
+        assert_eq!(std::fs::read(dest).unwrap(), b"prior");
 
         // Even with the original parent, cleanup must not unlink a new leaf.
         let tmp = staged_dir.join("sync-failure");
