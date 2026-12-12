@@ -67,7 +67,7 @@ pub(crate) async fn list_runs(
             descending: matches!(query.order, Some(api::RunListOrder::Desc)),
         })
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("list_runs", e))?;
     // Count and reserve the exact JSON bytes before buffering this page; the
     // same aggregate budget covers concurrent list bodies. The reserved
     // conditional responder preserves the exact-body ETag/304 contract (E16).
@@ -85,7 +85,7 @@ pub(crate) async fn start_run(
     Json(req): Json<StartRun>,
 ) -> Result<Response, ApiHttpError> {
     let package_sha256 = reviewed_package_sha256(&headers)?;
-    let body = serde_json::to_vec(&req).map_err(ApiHttpError::internal)?;
+    let body = serde_json::to_vec(&req).map_err(|e| ApiHttpError::internal("start_run", e))?;
     let generator_id = req.generator_id.clone();
     let service = state.service.clone();
     let service_package_sha256 = package_sha256.clone();
@@ -134,10 +134,10 @@ pub(crate) async fn start_run(
                     StartIdempotencyLookup::Pending => {}
                     StartIdempotencyLookup::Absent => {
                         return match preflight {
-                            Ok(_) => Err(ApiHttpError::from_api(api::ApiError::Conflict {
+                            Ok(_) => Err(ApiHttpError::from_api("start_run", api::ApiError::Conflict {
                                 detail: "generator package identity does not match the reviewed identity".into(),
                             })),
-                            Err(error) => Err(ApiHttpError::from_api(error)),
+                            Err(error) => Err(ApiHttpError::from_api("start_run", error)),
                         };
                     }
                 }
@@ -150,7 +150,7 @@ pub(crate) async fn start_run(
         state
             .service
             .reserve_start_run_id(&generator_id)
-            .map_err(ApiHttpError::from_api)?,
+            .map_err(|e| ApiHttpError::from_api("start_run", e))?,
     );
     with_idempotency(call).await
 }
@@ -166,7 +166,7 @@ pub(crate) async fn continue_run(
         .service
         .reserve_fork_run_id(&source_id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("continue_run", e))?;
     let service = state.service.clone();
     let source_id_query = source_id.clone();
     with_idempotency(IdempotentCall {
@@ -241,12 +241,12 @@ pub(crate) async fn fork_run(
     Path(source_id): Path<String>,
     Json(request): Json<ForkRun>,
 ) -> Result<Response, ApiHttpError> {
-    let body = serde_json::to_vec(&request).map_err(ApiHttpError::internal)?;
+    let body = serde_json::to_vec(&request).map_err(|e| ApiHttpError::internal("fork_run", e))?;
     let reserved = state
         .service
         .reserve_fork_run_id(&source_id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("fork_run", e))?;
     let service = state.service.clone();
     let source_id_query = source_id.clone();
     with_idempotency(IdempotentCall {

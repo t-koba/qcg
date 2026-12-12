@@ -98,15 +98,13 @@ impl Drop for IdempotencyLock {
     }
 }
 /// Metadata lock makes owner/generation checks and conditional mutations indivisible.
-fn acquire_idempotency_lock(runs_dir: &Utf8PathBuf) -> Result<IdempotencyLock, String> {
-    std::fs::create_dir_all(idempotency_dir(runs_dir).as_std_path())
-        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
-    let lock_path = idempotency_dir(runs_dir).join(".idempotency.lock");
-    let lock_file = open_no_follow(&lock_path, true, true, true, false)
-        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
-    lock_file
-        .lock()
-        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
+fn acquire_idempotency_lock(runs_dir: &Utf8PathBuf) -> Result<IdempotencyLock, StoreError> {
+    let dir = idempotency_dir(runs_dir);
+    std::fs::create_dir_all(&dir).at("create_directory", &dir)?;
+    let lock_path = dir.join(".idempotency.lock");
+    let lock_file =
+        open_no_follow(&lock_path, true, true, true, false).at("open_lock", &lock_path)?;
+    lock_file.lock().at("lock", &lock_path)?;
     Ok(IdempotencyLock(lock_file))
 }
 /// No-follow leaf opens relative to pinned immediate parents on Unix/Windows.
@@ -359,11 +357,14 @@ struct KeyFilesSnapshot {
     ready: Option<Vec<u8>>,
     pending: Option<Vec<u8>>,
 }
-fn read_key_files_snapshot(runs_dir: &Utf8PathBuf, key: &str) -> Result<KeyFilesSnapshot, String> {
+fn read_key_files_snapshot(
+    runs_dir: &Utf8PathBuf,
+    key: &str,
+) -> Result<KeyFilesSnapshot, StoreError> {
     let snapshot_of = |path: camino::Utf8PathBuf| match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => Ok(Some(bytes)),
         BoundedRead::Absent => Ok(None),
-        BoundedRead::Unreadable(error) => Err(error.to_string()),
+        BoundedRead::Unreadable(error) => Err(error),
     };
     Ok(KeyFilesSnapshot {
         ready: snapshot_of(idempotency_path(runs_dir, key))?,
@@ -496,7 +497,8 @@ pub(crate) fn claim_durable_pending(
     ttl: std::time::Duration,
     _sweep: &IdempotencySweep,
 ) -> Result<ClaimOutcome, ApiHttpError> {
-    let gate = test_gate(runs_dir, key).map_err(ApiHttpError::internal)?;
+    let gate = test_gate(runs_dir, key)
+        .map_err(|_| ApiHttpError::internal("acquire_test_gate", "gate_unavailable"))?;
     claim_durable_pending_gated(&gate, key, digest, reserved_run_id, ttl, _sweep)
 }
 #[cfg(test)]
@@ -551,27 +553,23 @@ pub(crate) fn claim_pending_bound(
     binding: Option<&ForkPlanBinding>,
 ) -> Result<ClaimOutcome, ApiHttpError> {
     let runs_dir = &gate.runs_dir;
-    gate.validate(key).map_err(ApiHttpError::internal)?;
+    gate.validate(key)
+        .map_err(|_| ApiHttpError::internal("validate_execution_gate", "wrong_gate"))?;
     // Do not wait for maintenance while holding the key gate. GC snapshots
     // associations under this lease, then releases metadata before run locks.
     let _maintenance = service::try_lock_store_maintenance(runs_dir)
-        .map_err(|e| ApiHttpError::internal(e.to_string()))?
+        .map_err(|e| ApiHttpError::internal("lock_store_maintenance", e))?
         .ok_or_else(|| {
             ApiHttpError::service_unavailable(
                 "run store maintenance is busy; retry with the same key",
             )
         })?;
-    let _lock_held = acquire_idempotency_lock(runs_dir).map_err(ApiHttpError::internal)?;
-    let mut snapshot = read_key_files_snapshot(runs_dir, key).map_err(ApiHttpError::internal)?;
+    let _lock_held = acquire_idempotency_lock(runs_dir).map_err(StoreError::record_http)?;
+    let mut snapshot = read_key_files_snapshot(runs_dir, key).map_err(StoreError::record_http)?;
     let (committed_opt, ready_generation) =
-        match reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl) {
-            Ok(result) => result,
-            Err(error) => {
-                return Err(ApiHttpError::internal(format!(
-                    "failed to load idempotency record: {error}"
-                )));
-            }
-        };
+        reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl).map_err(|_| {
+            ApiHttpError::internal("reap_expired_ready", "failed to load idempotency record")
+        })?;
     if let Some(committed) = committed_opt {
         if committed.digest != digest || committed.binding.as_ref() != binding {
             return Ok(ClaimOutcome::Conflict);
@@ -602,10 +600,11 @@ pub(crate) fn claim_pending_bound(
                 return Ok(ClaimOutcome::Conflict);
             }
             let accepted_id = record.operation_id.as_deref().ok_or_else(|| {
-                ApiHttpError::internal("expired legacy idempotency claim has no operation identity; quiescence and reconciliation required")
+                ApiHttpError::internal("claim_pending", "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required")
             })?;
             if !uuid::Uuid::parse_str(accepted_id).is_ok_and(|id| id.to_string() == accepted_id) {
                 return Err(ApiHttpError::internal(
+                    "claim_pending",
                     "invalid idempotency operation identity",
                 ));
             }
@@ -617,9 +616,7 @@ pub(crate) fn claim_pending_bound(
         }
         PendingRead::Absent => 0,
         PendingRead::Unusable(detail) => {
-            return Err(ApiHttpError::internal(format!(
-                "failed to persist idempotency record: {detail}"
-            )));
+            return Err(detail.record_http());
         }
     };
     let path = pending_path(runs_dir, key);
@@ -628,18 +625,24 @@ pub(crate) fn claim_pending_bound(
         let id = run_id
             .as_deref()
             .filter(|id| policy::is_safe_path_component(id))
-            .ok_or_else(|| ApiHttpError::internal("mutation claim lacks target"))?;
+            .ok_or_else(|| {
+                ApiHttpError::internal("claim_pending", "mutation claim lacks target")
+            })?;
         let run_dir = runs_dir.join(id);
-        service::require_run_directory(&run_dir).map_err(ApiHttpError::from_api)?;
+        service::require_run_directory(&run_dir)
+            .map_err(|e| ApiHttpError::from_api("claim_pending", e))?;
         let journal = run_dir.join("meta/journal.jsonl");
         // Revalidate under maintenance: a target deleted after route preflight
         // must not acquire a dangling Pending association. No run lock needed.
         open_no_follow(&journal, true, false, false, false).map_err(|e| {
-            ApiHttpError::from_api(if e.kind() == io::ErrorKind::NotFound {
-                api::ApiError::not_found(format!("run `{id}` was not found"))
+            if e.kind() == io::ErrorKind::NotFound {
+                ApiHttpError::from_api(
+                    "open_target_journal",
+                    api::ApiError::not_found(format!("run `{id}` was not found")),
+                )
             } else {
-                api::ApiError::internal(e.to_string())
-            })
+                ApiHttpError::internal("open_target_journal", e)
+            }
         })?;
     }
     let owner = uuid::Uuid::now_v7().to_string();
@@ -651,23 +654,24 @@ pub(crate) fn claim_pending_bound(
         run_id: run_id.clone(),
         operation_id: Some(operation_id.clone()),
         owner: owner.clone(),
-        created_at_unix: now_unix().map_err(ApiHttpError::internal)?,
+        created_at_unix: now_unix()
+            .map_err(|_| ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch"))?,
         generation,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|error| {
-        ApiHttpError::internal(format!("failed to persist idempotency record: {error}"))
-    })?;
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|error| ApiHttpError::internal("serialize_pending", error))?;
     // Exclusive staging preserves the predecessor; resident maintenance owns leftovers.
     let mut attempts = 0;
     let tmp = loop {
         if attempts >= 3 {
             return Err(ApiHttpError::internal(
-                "failed to persist idempotency record: claim temp collided repeatedly; refusing to overwrite".to_string(),
+                "claim_pending",
+                "failed to persist idempotency record: claim temp collided repeatedly; refusing to overwrite",
             ));
         }
         attempts += 1;
         let tmp = expiry::temp_dir(runs_dir)
-            .map_err(ApiHttpError::internal)?
+            .map_err(StoreError::record_http)?
             .join(
                 path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
                     .file_name()
@@ -684,24 +688,18 @@ pub(crate) fn claim_pending_bound(
                 continue;
             }
             Err(error) => {
-                return Err(ApiHttpError::internal(format!(
-                    "failed to persist idempotency record: {error}"
-                )));
+                return Err(ApiHttpError::internal("stage_pending", error));
             }
         }
     };
     // Only failed rename leaves a temp; sync failure is still a persistence error.
     if let Err(error) = rename_verified(&tmp, &path) {
-        return Err(ApiHttpError::internal(
-            match std::fs::remove_file(tmp.as_std_path()) {
-                Ok(()) => format!("failed to persist idempotency record: {error}"),
-                Err(cleanup_error) => format!(
-                    "failed to persist idempotency record: {error}; leftover staging file `{tmp}` could not be removed: {cleanup_error}"
-                ),
-            },
-        ));
+        if let Err(cleanup) = std::fs::remove_file(tmp.as_std_path()) {
+            tracing::warn!(operation="remove_pending_stage",cause=%io_cause(&cleanup),"claim staging cleanup failed");
+        }
+        return Err(ApiHttpError::internal("rename_pending", error));
     }
-    match ready_sync(runs_dir) {
+    match sync_ready_directory(runs_dir) {
         Ok(()) => {
             // The locked predecessor is expired/absent; live claims returned Peer.
             Ok(ClaimOutcome::Owner {
@@ -711,9 +709,7 @@ pub(crate) fn claim_pending_bound(
                 generation,
             })
         }
-        Err(error) => Err(ApiHttpError::internal(format!(
-            "failed to persist idempotency record: {error}"
-        ))),
+        Err(error) => Err(ApiHttpError::internal("sync_pending_directory", error)),
     }
 }
 /// Stage with exclusive no-follow creation; until rename the
@@ -860,7 +856,7 @@ pub(crate) fn bind_pending_gated(
 ) -> Result<(), BindPendingError> {
     gate.validate(key)?;
     let runs = &gate.runs_dir;
-    let _metadata = acquire_idempotency_lock(runs)?;
+    let _metadata = acquire_idempotency_lock(runs).map_err(String::from)?;
     let mut current = match read_durable_pending(runs, key, u64::MAX) {
         PendingRead::Valid(record) | PendingRead::Expired(record) => record,
         _ => {
@@ -1112,8 +1108,14 @@ fn parse_pending_bytes(
             cause,
         ))
     };
-    let Ok(record) = serde_json::from_slice::<DurablePendingRecord>(bytes) else {
-        return invalid("parse_pending", "invalid_json_record");
+    let record = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
+        Ok(record) => record,
+        Err(e) => {
+            return PendingRead::Unusable(StoreError::pending_json(
+                &pending_path(runs_dir, key),
+                e,
+            ));
+        }
     };
     if record.key != key {
         return invalid("validate_pending", "key_hash_mismatch");
@@ -1259,7 +1261,7 @@ pub(crate) async fn wait_for_peer_bound(
         let (ready, pending) = {
             let runs_dir = runs_dir.clone();
             let key = key.to_string();
-            super::storage(move || {
+            super::storage("observe_peer_claim", move || {
                 Ok((
                     load_durable_ready_result(&runs_dir, &key, ttl)
                         .map_err(|e| format!("failed to load idempotency record: {e}"))?,
@@ -1297,9 +1299,7 @@ pub(crate) async fn wait_for_peer_bound(
                 adopted_run_id: None,
             }),
             PendingRead::Unusable(detail) => {
-                return Err(ApiHttpError::internal(format!(
-                    "failed to load idempotency record: {detail}"
-                )));
+                return Err(detail.record_http());
             }
         };
         if retry.is_some() || started.elapsed() >= timing.peer_wait {
@@ -2496,6 +2496,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_digest_failure_preserves_context_not_record_values() {
+        let root = TempGuard(temp_runs_dir("pending-log"));
+        let key = "PRIVATE_KEY";
+        let path = pending_path(&root.0, key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, br#"{"generation":"PRIVATE_VALUE"}"#).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (error, logs) = capture_logs(|| {
+            runtime
+                .block_on(super::super::load_pending_digest_async(
+                    root.0.clone(),
+                    key.into(),
+                    60,
+                ))
+                .unwrap_err()
+        });
+        assert_eq!(error.problem.detail, "An internal error occurred.");
+        for field in [
+            "parse_pending",
+            "json_Data at 1:",
+            path.file_name().unwrap(),
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        assert!(!logs.contains("PRIVATE_"));
+    }
+
+    #[test]
     fn ready_publication_and_exact_convergence_retire_pending() {
         let runs = temp_runs_dir("ready-retirement");
         let _guard = TempGuard(runs.clone());
@@ -2784,11 +2814,29 @@ mod tests {
     fn internal_logs_report_os_failure_without_custom_error_text() {
         let sentinel = "PRIVATE_CUSTOM_IO_DETAIL";
         let (_, logs) = capture_logs(|| {
-            ApiHttpError::internal(io::Error::from_raw_os_error(2));
-            ApiHttpError::internal(io::Error::other(sentinel));
+            ApiHttpError::internal("open_artifact", io::Error::from_raw_os_error(2));
+            ApiHttpError::internal(
+                "list_mcp_servers",
+                service::ServiceError::Io(io::Error::other(sentinel)),
+            );
+            ApiHttpError::from_api("read_generator_asset", api::ApiError::internal(sentinel));
+            use crate::server::artifact_response::{ArtifactResponseBudget, serialize_json};
+            let invalid = std::collections::BTreeMap::from([((1, 2), sentinel)]);
+            let err = serialize_json(&invalid, 1024, &ArtifactResponseBudget::new(None).unwrap())
+                .unwrap_err();
+            assert_eq!(err.problem.detail, "An internal error occurred.");
         });
-        assert!(logs.contains("handle_http_request") && logs.contains("os error 2"));
-        assert!(logs.contains("Other") && !logs.contains(sentinel));
+        assert!(logs.contains("open_artifact") && logs.contains("os error 2"));
+        for field in [
+            "Other",
+            "api_internal",
+            "measure_json_response",
+            "artifact_response.rs:",
+            "json_Syntax",
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        assert!(!logs.contains("core/src") && !logs.contains(sentinel));
     }
 
     #[test]

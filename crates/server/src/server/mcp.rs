@@ -18,7 +18,7 @@ fn mcp_json_response(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .body(reservation.into_body(body))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("mcp_json_response", e))
 }
 
 const MCP_OAUTH_CALLBACK_PREFIX: &str =
@@ -33,8 +33,14 @@ fn mcp_oauth_callback_response(
         .len()
         .checked_add(server_id.len())
         .and_then(|len| len.checked_add(MCP_OAUTH_CALLBACK_SUFFIX.len()))
-        .ok_or_else(|| ApiHttpError::internal("MCP OAuth callback body size overflow"))?;
-    let reserved_bytes = u64::try_from(body_len).map_err(ApiHttpError::internal)?;
+        .ok_or_else(|| {
+            ApiHttpError::internal(
+                "mcp_oauth_callback_response",
+                "MCP OAuth callback body size overflow",
+            )
+        })?;
+    let reserved_bytes = u64::try_from(body_len)
+        .map_err(|_| ApiHttpError::internal("mcp_oauth_callback_response", "size_overflow"))?;
     let reservation = budget.reserve(reserved_bytes)?;
 
     let mut body = Vec::with_capacity(body_len);
@@ -48,7 +54,7 @@ fn mcp_oauth_callback_response(
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .body(reservation.into_body(body))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("mcp_oauth_callback_response", e))
 }
 
 pub(crate) async fn list_mcp_servers(
@@ -58,7 +64,7 @@ pub(crate) async fn list_mcp_servers(
         .service
         .list_mcp_servers()
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("list_mcp_servers", e))?;
     mcp_json_response(&servers, &state.artifact_response_budget)
 }
 
@@ -138,6 +144,7 @@ pub(crate) async fn complete_mcp_authorization(
         .map_err(|error| ApiHttpError::bad_request(error.to_string()))?;
     if completed_server_id != server_id {
         return Err(ApiHttpError::internal(
+            "complete_mcp_authorization",
             "MCP OAuth callback completed for a different server than prepared",
         ));
     }

@@ -113,15 +113,20 @@ pub(crate) fn serialize_json(
         }
     }
     let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value).map_err(ApiHttpError::internal)?;
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|e| ApiHttpError::internal("measure_json_response", e))?;
     if counter.0 > limit {
-        return Err(ApiHttpError::from_api(api::ApiError::TooLarge {
-            actual_bytes: counter.0 as usize,
-            limit_bytes: limit as usize,
-        }));
+        return Err(ApiHttpError::from_api(
+            "measure_json_response",
+            api::ApiError::TooLarge {
+                actual_bytes: counter.0 as usize,
+                limit_bytes: limit as usize,
+            },
+        ));
     }
     let reservation = budget.reserve(counter.0)?;
-    let body = serde_json::to_vec(value).map_err(ApiHttpError::internal)?;
+    let body = serde_json::to_vec(value)
+        .map_err(|e| ApiHttpError::internal("serialize_json_response", e))?;
     Ok((body, reservation))
 }
 

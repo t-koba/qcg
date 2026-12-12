@@ -21,6 +21,10 @@ impl StoreError {
     pub(super) fn invalid(operation: &'static str, path: &Utf8Path, reason: &'static str) -> Self {
         Self::new(operation, path, reason.into())
     }
+    pub(super) fn pending_json(path: &Utf8Path, error: serde_json::Error) -> Self {
+        use crate::server::error::HttpCause;
+        Self::new("parse_pending", path, error.safe_cause())
+    }
     pub(super) fn too_large(path: &Utf8Path) -> Self {
         Self::new(
             "read_file",
@@ -41,6 +45,11 @@ impl StoreError {
     pub(super) fn summary(mut self, message: &'static str) -> Self {
         self.summary = Some(message);
         self
+    }
+    pub(crate) fn record_http(self) -> ApiHttpError {
+        tracing::error!(diagnostic_code = "idempotency_record_load_error", operation = self.operation,
+            path = %self.path, cause = %self.cause, "idempotency record access failed");
+        ApiHttpError::internal_response()
     }
     pub(crate) fn gate_http(self) -> ApiHttpError {
         tracing::error!(diagnostic_code = "idempotency_execution_gate_failed", operation = self.operation,

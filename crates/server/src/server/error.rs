@@ -20,7 +20,7 @@ pub(super) fn service_cause(error: &service::ServiceError) -> String {
     use service::ServiceError::*;
     match error {
         Io(error) => return io_cause(error),
-        Json(error) => return format!("json_{:?}", error.classify()),
+        Json(error) => return error.safe_cause(),
         Zip(error) => {
             if let Some(io) = std::error::Error::source(error).and_then(|e| e.downcast_ref()) {
                 return io_cause(io);
@@ -42,21 +42,43 @@ tokio::task_local! {
     pub(super) static ROUTE: axum::extract::MatchedPath;
 }
 
-fn internal_cause(error: &impl std::any::Any) -> String {
-    let typed = error as &dyn std::any::Any;
-    if let Some(io) = typed.downcast_ref::<std::io::Error>() {
-        io_cause(io)
-    } else if let Some(json) = typed.downcast_ref::<serde_json::Error>() {
+// Only fixed classifications or explicitly redacted typed errors cross this boundary.
+pub(super) trait HttpCause {
+    fn safe_cause(&self) -> String;
+}
+impl HttpCause for &'static str {
+    fn safe_cause(&self) -> String {
+        (*self).into()
+    }
+}
+impl HttpCause for std::io::Error {
+    fn safe_cause(&self) -> String {
+        io_cause(self)
+    }
+}
+impl HttpCause for serde_json::Error {
+    fn safe_cause(&self) -> String {
         format!(
             "json_{:?} at {}:{}",
-            json.classify(),
-            json.line(),
-            json.column()
+            self.classify(),
+            self.line(),
+            self.column()
         )
-    } else if let Some(join) = typed.downcast_ref::<tokio::task::JoinError>() {
-        join_cause(join).into()
-    } else {
-        std::any::type_name_of_val(error).into()
+    }
+}
+impl HttpCause for service::ServiceError {
+    fn safe_cause(&self) -> String {
+        service_cause(self)
+    }
+}
+impl HttpCause for tokio::task::JoinError {
+    fn safe_cause(&self) -> String {
+        join_cause(self).into()
+    }
+}
+impl HttpCause for axum::http::Error {
+    fn safe_cause(&self) -> String {
+        "invalid_http_response".into()
     }
 }
 
@@ -96,14 +118,35 @@ impl ApiHttpError {
     }
 
     #[track_caller]
-    pub(crate) fn internal(error: impl std::fmt::Display + 'static) -> Self {
-        // Never log arbitrary Display text: parser errors can contain user
-        // source. A fixed code preserves safe operator context without it.
+    pub(super) fn internal(operation: &'static str, error: impl HttpCause) -> Self {
+        let cause = error.safe_cause();
+        Self::report(operation, internal_diagnostic_code(&cause), &cause)
+    }
+
+    #[track_caller]
+    pub(super) fn classified(
+        operation: &'static str,
+        detail: &str,
+        fallback: &'static str,
+    ) -> Self {
+        let code = internal_diagnostic_code(detail);
+        Self::report(
+            operation,
+            code,
+            if code == "internal_error" {
+                fallback
+            } else {
+                code
+            },
+        )
+    }
+
+    #[track_caller]
+    fn report(operation: &'static str, diagnostic_code: &'static str, cause: &str) -> Self {
         tracing::error!(
-            diagnostic_code = internal_diagnostic_code(&error),
-            operation = "handle_http_request",
+            diagnostic_code, operation,
             route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
-            site = %std::panic::Location::caller(), cause = %internal_cause(&error),
+            site = %std::panic::Location::caller(), cause,
             "internal HTTP error"
         );
         Self::internal_response()
@@ -165,7 +208,7 @@ impl ApiHttpError {
     }
 
     #[track_caller]
-    pub(crate) fn from_api(error: ApiError) -> Self {
+    pub(crate) fn from_api(operation: &'static str, error: ApiError) -> Self {
         match error {
             ApiError::NotFound { detail } => Self::new(
                 StatusCode::NOT_FOUND,
@@ -229,7 +272,7 @@ impl ApiHttpError {
                 Vec::new(),
             ),
             ApiError::Unavailable { detail } => Self::service_unavailable(detail),
-            ApiError::Internal { detail } => Self::internal(detail),
+            ApiError::Internal { detail } => Self::classified(operation, &detail, "api_internal"),
         }
     }
 
@@ -279,39 +322,9 @@ impl axum::response::IntoResponse for ApiHttpError {
     }
 }
 
-// Classification uses only these fixed prefixes; cap formatting so raw error
-// source is never copied wholesale just to choose a safe log code.
-const INTERNAL_DIAGNOSTIC_PREFIX_BYTES: usize = 128;
 pub(crate) const ARTIFACT_INTEGRITY_MISMATCH: &str = "artifact integrity mismatch";
 
-struct DiagnosticPrefix {
-    text: String,
-}
-
-impl std::fmt::Write for DiagnosticPrefix {
-    fn write_str(&mut self, value: &str) -> std::fmt::Result {
-        let remaining = INTERNAL_DIAGNOSTIC_PREFIX_BYTES.saturating_sub(self.text.len());
-        let mut end = value.len().min(remaining);
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.text.push_str(&value[..end]);
-        if end == value.len() {
-            Ok(())
-        } else {
-            Err(std::fmt::Error)
-        }
-    }
-}
-
-fn internal_diagnostic_code(error: &impl std::fmt::Display) -> &'static str {
-    use std::fmt::Write as _;
-
-    let mut prefix = DiagnosticPrefix {
-        text: String::new(),
-    };
-    let _ = write!(&mut prefix, "{error}");
-    let prefix = prefix.text.as_str();
+fn internal_diagnostic_code(prefix: &str) -> &'static str {
     if prefix.starts_with("expired legacy idempotency claim has no operation identity") {
         "idempotency_reconciliation_required"
     } else if prefix.starts_with("failed to load idempotency record") {
@@ -339,7 +352,7 @@ mod internal_diagnostic_tests {
     fn manifest_parse_code_hides_path_and_arbitrary_source_text() {
         let raw = "failed to parse manifest `/private/root/qcg.toml`: TOML parse error\nprompt = \"confidential customer text\"";
         assert_eq!(
-            internal_diagnostic_code(&raw),
+            internal_diagnostic_code(raw),
             "generator_manifest_parse_error"
         );
     }
@@ -360,7 +373,7 @@ mod internal_diagnostic_tests {
                 "generator_graph_validation_error",
             ),
         ] {
-            assert_eq!(internal_diagnostic_code(&raw), expected);
+            assert_eq!(internal_diagnostic_code(raw), expected);
         }
     }
 
@@ -369,7 +382,7 @@ mod internal_diagnostic_tests {
         let raw =
             "failed to load idempotency record: /private/runs/record.json contains secret=canary";
         assert_eq!(
-            internal_diagnostic_code(&raw),
+            internal_diagnostic_code(raw),
             "idempotency_record_load_error"
         );
     }
@@ -388,7 +401,7 @@ mod internal_diagnostic_tests {
     fn manual_reconciliation_has_a_distinguishable_static_code() {
         let raw = "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required";
         assert_eq!(
-            internal_diagnostic_code(&raw),
+            internal_diagnostic_code(raw),
             "idempotency_reconciliation_required"
         );
     }
@@ -397,10 +410,6 @@ mod internal_diagnostic_tests {
     fn unknown_diagnostics_never_reach_the_log_code() {
         let raw =
             "internal failure with token=secret and https://example.invalid/path?api_key=secret";
-        assert_eq!(internal_diagnostic_code(&raw), "internal_error");
-        assert_eq!(
-            internal_diagnostic_code(&"x".repeat(INTERNAL_DIAGNOSTIC_PREFIX_BYTES * 10)),
-            "internal_error"
-        );
+        assert_eq!(internal_diagnostic_code(raw), "internal_error");
     }
 }

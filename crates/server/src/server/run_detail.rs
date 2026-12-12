@@ -27,7 +27,7 @@ pub(crate) async fn run_snapshot(
         .service
         .snapshot_with_limits(id, &state.artifact_limits)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("run_snapshot", e))?;
     reserved_json_response(&state, &headers, &snapshot)
 }
 pub(crate) async fn invalidate_run(
@@ -40,7 +40,7 @@ pub(crate) async fn invalidate_run(
             .service
             .invalidate_run(&id, request)
             .await
-            .map_err(ApiHttpError::from_api)?,
+            .map_err(|e| ApiHttpError::from_api("invalidate_run", e))?,
     ))
 }
 pub(crate) async fn delete_run(
@@ -51,7 +51,7 @@ pub(crate) async fn delete_run(
         .service
         .delete_run(&id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("delete_run", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub(crate) async fn read_run_bundle(
@@ -63,7 +63,7 @@ pub(crate) async fn read_run_bundle(
         .service
         .run_bundle_parts(&id, &limits)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_run_bundle", e))?;
     let (sender, receiver) = mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
     // No ETag: streaming archives cannot validate without hashing the full
     // body upfront (defeating streaming); clients condition on the snapshot
@@ -107,7 +107,7 @@ pub(crate) async fn read_run_bundle(
         )
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("read_run_bundle", e))
 }
 pub(crate) async fn answer_run(
     State(state): State<Arc<AppState>>,
@@ -118,7 +118,9 @@ pub(crate) async fn answer_run(
     let mut body = Vec::with_capacity(question_id.len() + 1);
     body.extend_from_slice(question_id.as_bytes());
     body.push(0);
-    body.extend_from_slice(&serde_json::to_vec(&payload).map_err(ApiHttpError::internal)?);
+    body.extend_from_slice(
+        &serde_json::to_vec(&payload).map_err(|e| ApiHttpError::internal("answer_run", e))?,
+    );
     with_idempotency(IdempotentCall {
         state: &state,
         headers: &headers,
@@ -156,7 +158,9 @@ pub(crate) async fn confirm_run(
     let mut body = Vec::with_capacity(confirmation_id.len() + 1);
     body.extend_from_slice(confirmation_id.as_bytes());
     body.push(0);
-    body.extend_from_slice(&serde_json::to_vec(&decision).map_err(ApiHttpError::internal)?);
+    body.extend_from_slice(
+        &serde_json::to_vec(&decision).map_err(|e| ApiHttpError::internal("confirm_run", e))?,
+    );
     with_idempotency(IdempotentCall {
         state: &state,
         headers: &headers,
@@ -343,7 +347,7 @@ pub(crate) async fn run_events(
             .service
             .history_events(&id, after_seq)
             .await
-            .map_err(ApiHttpError::from_api)?;
+            .map_err(|e| ApiHttpError::from_api("run_events", e))?;
         let terminal_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(terminal_seen));
         let terminal_for_history = terminal_flag.clone();
         let history_stream = history.map(move |event| {
@@ -390,7 +394,7 @@ pub(crate) async fn run_events(
         .service
         .subscribe_with_cursor(id.clone(), after_seq)
         .await
-        .map_err(ApiHttpError::from_api)?
+        .map_err(|e| ApiHttpError::from_api("run_events", e))?
         // A long-lived SSE connection must not hold graceful drain open:
         // closing the token ends every stream at shutdown (E05).
         .take_until(async move { shutdown_for_stream.cancelled().await })
@@ -510,7 +514,7 @@ pub(crate) async fn run_artifacts(
         .service
         .artifact_manifest_with_limits(&id, Some(&state.artifact_limits))
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("run_artifacts", e))?;
     reserved_json_response(&state, &headers, &manifest)
 }
 fn reserved_json_response(
@@ -691,7 +695,7 @@ fn conditional_response_with_etag(
             .header(header::ETAG, served)
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
-            .map_err(ApiHttpError::internal);
+            .map_err(|e| ApiHttpError::internal("conditional_response_with_etag", e));
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -699,7 +703,7 @@ fn conditional_response_with_etag(
         .header(header::ETAG, served)
         .header(header::CACHE_CONTROL, "no-store")
         .body(body.into())
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("conditional_response_with_etag", e))
 }
 /// Budget-guarded conditional JSON body (generator detail): the caller has
 /// already counted and reserved the exact serialized size from the aggregate
@@ -741,7 +745,7 @@ pub(crate) fn json_response_with_etag(
             Some(reservation) => reservation.into_body(body),
             None => Body::from(body),
         })
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("json_response_with_etag", e))
 }
 /// HTTP range decimals are unbounded; saturation preserves comparisons with the
 /// u64 representation size without accepting signs or overflowing.
@@ -823,24 +827,33 @@ pub(crate) async fn read_artifact(
         .service
         .read_artifact_with_limits(id, path, &state.artifact_limits)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_artifact", e))?;
     let strong_etag = format!("\"{}\"", artifact.sha256);
     let precondition = parse_if_none_match(&headers)?;
     let not_modified = if_none_match_matches(&precondition, &artifact.sha256);
     // Read and verify one bounded snapshot from an open file; its strong ETag
     // names the served bytes, not a later path read.
     let mut file = tokio::fs::File::from_std(file);
-    let metadata = file.metadata().await.map_err(ApiHttpError::internal)?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|e| ApiHttpError::internal("artifact_metadata", e))?;
     if let Some(limit) = state.artifact_limits.effective().max_bytes
         && metadata.len() > limit
     {
-        return Err(ApiHttpError::from_api(api::ApiError::TooLarge {
-            actual_bytes: metadata.len() as usize,
-            limit_bytes: limit as usize,
-        }));
+        return Err(ApiHttpError::from_api(
+            "read_artifact",
+            api::ApiError::TooLarge {
+                actual_bytes: metadata.len() as usize,
+                limit_bytes: limit as usize,
+            },
+        ));
     }
     if metadata.len() != artifact.bytes {
-        return Err(ApiHttpError::internal(ARTIFACT_INTEGRITY_MISMATCH));
+        return Err(ApiHttpError::internal(
+            "read_artifact",
+            ARTIFACT_INTEGRITY_MISMATCH,
+        ));
     }
     // Conditional responses verify without retaining a snapshot. All other
     // responses reserve the full manifest size before allocation or reading.
@@ -849,12 +862,13 @@ pub(crate) async fn read_artifact(
     } else {
         Some(state.artifact_response_budget.reserve(artifact.bytes)?)
     };
-    let expected_capacity = usize::try_from(artifact.bytes).map_err(ApiHttpError::internal)?;
+    let expected_capacity = usize::try_from(artifact.bytes)
+        .map_err(|_| ApiHttpError::internal("size_artifact_buffer", "size_overflow"))?;
     let mut verified_bytes = Vec::new();
     if !not_modified {
         verified_bytes
             .try_reserve_exact(expected_capacity)
-            .map_err(ApiHttpError::internal)?;
+            .map_err(|_| ApiHttpError::internal("reserve_artifact_buffer", "allocation_failed"))?;
     }
     {
         use sha2::Digest as _;
@@ -872,7 +886,7 @@ pub(crate) async fn read_artifact(
             let read = file
                 .read(&mut chunk[..limit])
                 .await
-                .map_err(ApiHttpError::internal)?;
+                .map_err(|e| ApiHttpError::internal("read_artifact", e))?;
             if read == 0 {
                 break;
             }
@@ -885,7 +899,7 @@ pub(crate) async fn read_artifact(
             remaining = remaining.saturating_sub(read as u64);
         }
         verify_artifact_measurement(&artifact, seen, &hex::encode(hasher.finalize()))
-            .map_err(ApiHttpError::internal)?;
+            .map_err(|e| ApiHttpError::internal("verify_artifact", e))?;
     }
     drop(file);
     if not_modified {
@@ -894,7 +908,7 @@ pub(crate) async fn read_artifact(
             .header(header::ETAG, strong_etag)
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
-            .map_err(ApiHttpError::internal);
+            .map_err(|e| ApiHttpError::internal("read_artifact", e));
     }
     let range = artifact_range(&headers, &strong_etag, artifact.bytes);
     let (start, length, partial) = match range {
@@ -906,7 +920,7 @@ pub(crate) async fn read_artifact(
                 .header(header::CONTENT_RANGE, format!("bytes */{}", artifact.bytes))
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(Body::empty())
-                .map_err(ApiHttpError::internal);
+                .map_err(|e| ApiHttpError::internal("read_artifact", e));
         }
     };
     let content_type = artifact
@@ -943,7 +957,7 @@ pub(crate) async fn read_artifact(
     }
     response
         .body(Body::from_stream(stream))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("read_artifact", e))
 }
 pub(crate) async fn read_artifacts_zip(
     State(state): State<Arc<AppState>>,
@@ -953,7 +967,7 @@ pub(crate) async fn read_artifacts_zip(
         .service
         .run_dir_for(&id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_artifacts_zip", e))?;
     let limits = state.artifact_limits.effective();
     let (sender, receiver) = mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
     // No ETag for the same streaming reason as the bundle path:
@@ -1004,7 +1018,7 @@ pub(crate) async fn read_artifacts_zip(
         )
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(stream))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("read_artifacts_zip", e))
 }
 // The body is the sole strong receiver owner: disconnect drops it. The watcher
 // closes it on shutdown even if Hyper stops polling under socket backpressure.
@@ -1116,7 +1130,7 @@ async fn count_journal_response_bytes(
 
     file.seek(std::io::SeekFrom::Start(0))
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("measure_journal", e))?;
     let mut remaining = len;
     let mut chunk = [0; 8192];
     let mut line_len = 0_u64;
@@ -1127,20 +1141,20 @@ async fn count_journal_response_bytes(
         let read = file
             .read(&mut chunk[..chunk_len])
             .await
-            .map_err(ApiHttpError::internal)?;
+            .map_err(|e| ApiHttpError::internal("measure_journal", e))?;
         if read == 0 {
-            return Err(ApiHttpError::internal("journal changed while measuring"));
+            return Err(ApiHttpError::internal("measure_journal", "journal_changed"));
         }
         remaining -= read as u64;
         for byte in &chunk[..read] {
             line_len = line_len
                 .checked_add(1)
-                .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                .ok_or_else(|| ApiHttpError::internal("measure_journal", "size_overflow"))?;
             if *byte == b'\n' {
                 if line_has_content {
-                    output_len = output_len
-                        .checked_add(line_len)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                    output_len = output_len.checked_add(line_len).ok_or_else(|| {
+                        ApiHttpError::internal("measure_journal", "size_overflow")
+                    })?;
                 }
                 line_len = 0;
                 line_has_content = false;
@@ -1152,14 +1166,14 @@ async fn count_journal_response_bytes(
     if line_len != 0 && line_has_content {
         let final_len = line_len
             .checked_add(1)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("measure_journal", "size_overflow"))?;
         output_len = output_len
             .checked_add(final_len)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("measure_journal", "size_overflow"))?;
     }
     file.seek(std::io::SeekFrom::Start(0))
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("measure_journal", e))?;
     Ok(output_len)
 }
 
@@ -1178,10 +1192,10 @@ async fn read_nonblank_pinned_journal(
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
     let expected_output_len = usize::try_from(expected_output_len)
-        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
+        .map_err(|_| ApiHttpError::internal("filter_journal", "size_overflow"))?;
     file.seek(std::io::SeekFrom::Start(0))
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("filter_journal", e))?;
     let mut output = Vec::with_capacity(expected_output_len);
     let mut remaining = len;
     let mut offset = 0_u64;
@@ -1196,28 +1210,28 @@ async fn read_nonblank_pinned_journal(
         let read = file
             .read(&mut chunk[..chunk_len])
             .await
-            .map_err(ApiHttpError::internal)?;
+            .map_err(|e| ApiHttpError::internal("filter_journal", e))?;
         if read == 0 {
-            return Err(ApiHttpError::internal("journal changed while filtering"));
+            return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
         }
         remaining -= read as u64;
         let chunk_end = offset
             .checked_add(read as u64)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
 
         for (index, byte) in chunk[..read].iter().enumerate() {
             let absolute = offset + index as u64;
             line_len = line_len
                 .checked_add(1)
-                .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
             if *byte == b'\n' {
                 if line_has_content {
                     let next_len = output
                         .len()
                         .checked_add(1)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                        .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
                     if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                        return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
                     }
                     output.push(*byte);
                 }
@@ -1229,15 +1243,15 @@ async fn read_nonblank_pinned_journal(
                     let next_len = output
                         .len()
                         .checked_add(1)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                        .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
                     if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                        return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
                     }
                     output.push(*byte);
                 }
             } else {
                 if line_len > expected_output_len as u64 {
-                    return Err(ApiHttpError::internal("journal changed while filtering"));
+                    return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
                 }
                 if !line_has_content {
                     // The first content byte proves the withheld line is
@@ -1246,49 +1260,54 @@ async fn read_nonblank_pinned_journal(
                     // buffer.
                     let total = (output.len() as u64)
                         .checked_add(line_len)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                        .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
                     if total > expected_output_len as u64 {
-                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                        return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
                     }
                     let mut prefix_remaining = line_len
                         .checked_sub(1)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                        .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
                     if prefix_remaining != 0 {
                         file.seek(std::io::SeekFrom::Start(line_start))
                             .await
-                            .map_err(ApiHttpError::internal)?;
+                            .map_err(|e| ApiHttpError::internal("filter_journal", e))?;
                         while prefix_remaining != 0 {
                             let want = prefix_remaining.min(prefix_buf.len() as u64) as usize;
                             let got = file
                                 .read(&mut prefix_buf[..want])
                                 .await
-                                .map_err(ApiHttpError::internal)?;
+                                .map_err(|e| ApiHttpError::internal("filter_journal", e))?;
                             if got == 0 {
                                 return Err(ApiHttpError::internal(
-                                    "journal changed while filtering",
+                                    "filter_journal",
+                                    "journal_changed",
                                 ));
                             }
                             prefix_remaining -= got as u64;
                             let next_len = output.len().checked_add(got).ok_or_else(|| {
-                                ApiHttpError::internal("journal response size overflow")
+                                ApiHttpError::internal("filter_journal", "size_overflow")
                             })?;
                             if next_len > expected_output_len {
                                 return Err(ApiHttpError::internal(
-                                    "journal changed while filtering",
+                                    "filter_journal",
+                                    "journal_changed",
                                 ));
                             }
                             output.extend_from_slice(&prefix_buf[..got]);
                         }
                         file.seek(std::io::SeekFrom::Start(chunk_end))
                             .await
-                            .map_err(ApiHttpError::internal)?;
+                            .map_err(|e| ApiHttpError::internal("filter_journal", e))?;
                     }
                     {
                         let next_len = output.len().checked_add(1).ok_or_else(|| {
-                            ApiHttpError::internal("journal response size overflow")
+                            ApiHttpError::internal("filter_journal", "size_overflow")
                         })?;
                         if next_len > expected_output_len {
-                            return Err(ApiHttpError::internal("journal changed while filtering"));
+                            return Err(ApiHttpError::internal(
+                                "filter_journal",
+                                "journal_changed",
+                            ));
                         }
                         output.push(*byte);
                     }
@@ -1297,9 +1316,9 @@ async fn read_nonblank_pinned_journal(
                     let next_len = output
                         .len()
                         .checked_add(1)
-                        .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+                        .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
                     if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal("journal changed while filtering"));
+                        return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
                     }
                     output.push(*byte);
                 }
@@ -1312,14 +1331,14 @@ async fn read_nonblank_pinned_journal(
         let next_len = output
             .len()
             .checked_add(1)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("filter_journal", "size_overflow"))?;
         if next_len > expected_output_len {
-            return Err(ApiHttpError::internal("journal changed while filtering"));
+            return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
         }
         output.push(b'\n');
     }
     if output.len() != expected_output_len {
-        return Err(ApiHttpError::internal("journal changed while filtering"));
+        return Err(ApiHttpError::internal("filter_journal", "journal_changed"));
     }
     Ok(output)
 }
@@ -1332,13 +1351,13 @@ async fn read_pinned_journal(
 
     file.seek(std::io::SeekFrom::Start(0))
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("read_pinned_journal", e))?;
     let len = usize::try_from(len)
-        .map_err(|_| ApiHttpError::internal("journal exceeds addressable memory"))?;
+        .map_err(|_| ApiHttpError::internal("read_pinned_journal", "size_overflow"))?;
     let mut bytes = vec![0; len];
     file.read_exact(&mut bytes)
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("read_pinned_journal", e))?;
     Ok(bytes)
 }
 
@@ -1565,12 +1584,15 @@ fn decode_journal_records(
         let terminated = line.ends_with(b"\n");
         if !line.iter().all(u8::is_ascii_whitespace) {
             if !journal_json_within_value_limits(line) {
-                return Err(ApiHttpError::internal("journal line carries no seq"));
+                return Err(ApiHttpError::internal(
+                    "decode_journal_records",
+                    "missing_seq",
+                ));
             }
             let seq = serde_json::from_slice::<JournalSeq>(line)
                 .ok()
                 .and_then(|record| record.seq)
-                .ok_or_else(|| ApiHttpError::internal("journal line carries no seq"))?;
+                .ok_or_else(|| ApiHttpError::internal("decode_journal_records", "missing_seq"))?;
             decoded.push(MergedJournalRecord {
                 seq,
                 source,
@@ -1581,7 +1603,7 @@ fn decode_journal_records(
         }
         offset = offset
             .checked_add(len)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("decode_journal_records", "size_overflow"))?;
     }
     Ok(decoded)
 }
@@ -1704,13 +1726,16 @@ fn merged_journal_response(
     for record in &records {
         let line_len = (record.len as u64)
             .checked_add(u64::from(!record.terminated))
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("merged_journal_response", "size_overflow"))?;
         total = total
             .checked_add(line_len)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("merged_journal_response", "size_overflow"))?;
     }
     if total != output_len {
-        return Err(ApiHttpError::internal("journal changed while merging"));
+        return Err(ApiHttpError::internal(
+            "merged_journal_response",
+            "journal_changed",
+        ));
     }
     let served = merged_journal_etag(&durable, &observed, &records);
     let precondition = parse_if_none_match(headers)?;
@@ -1720,7 +1745,7 @@ fn merged_journal_response(
             .header(header::ETAG, served)
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
-            .map_err(ApiHttpError::internal);
+            .map_err(|e| ApiHttpError::internal("merged_journal_response", e));
     }
     let stream = MergedJournalStream {
         durable,
@@ -1737,7 +1762,7 @@ fn merged_journal_response(
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_LENGTH, output_len)
         .body(Body::from_stream(stream))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("merged_journal_response", e))
 }
 pub(crate) async fn read_journal(
     State(state): State<Arc<AppState>>,
@@ -1755,7 +1780,7 @@ pub(crate) async fn read_journal(
         .service
         .open_journal_stream(id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_journal", e))?;
     // Merged view (ADR 0001): observation records live in the sibling
     // `audit.jsonl`, so the public journal view interleaves both streams by
     // seq. Count exact output bytes with a fixed-size buffer, then reserve
@@ -1766,7 +1791,7 @@ pub(crate) async fn read_journal(
         let audit_len = count_journal_response_bytes(&mut audit, stream.audit_len).await?;
         let output_len = durable_len
             .checked_add(audit_len)
-            .ok_or_else(|| ApiHttpError::internal("journal response size overflow"))?;
+            .ok_or_else(|| ApiHttpError::internal("read_journal", "size_overflow"))?;
         let reservation = state.artifact_response_budget.reserve(output_len)?;
         let durable =
             read_nonblank_pinned_journal(&mut stream.file, stream.len, durable_len).await?;
@@ -1788,7 +1813,10 @@ pub(crate) async fn read_journal(
     // validator yield 304 without streaming.
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let mut file = stream.file;
-    let metadata = file.metadata().await.map_err(ApiHttpError::internal)?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|e| ApiHttpError::internal("journal_metadata", e))?;
     let size_at_open = metadata.len();
     // Nanosecond mtime with fail-closed metadata (E05/E16): second
     // granularity aliases distinct revisions within one second, and a
@@ -1797,9 +1825,9 @@ pub(crate) async fn read_journal(
     // of serving a colliding weak validator.
     let mtime_nanos = metadata
         .modified()
-        .map_err(ApiHttpError::internal)?
+        .map_err(|e| ApiHttpError::internal("journal_modified", e))?
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(ApiHttpError::internal)?
+        .map_err(|_| ApiHttpError::internal("journal_modified", "before_unix_epoch"))?
         .as_nanos();
     let revision_etag = weak_etag(&format!("{size_at_open}-{mtime_nanos}"));
     // Weak comparison for the revision validator (same parser as exact-body
@@ -1812,7 +1840,7 @@ pub(crate) async fn read_journal(
                 .header(header::ETAG, revision_etag)
                 .header(header::CACHE_CONTROL, "no-store")
                 .body(Body::empty())
-                .map_err(ApiHttpError::internal);
+                .map_err(|e| ApiHttpError::internal("read_journal", e));
         }
         IfNoneMatch::Tags(tags) => {
             if tag_list_matches(&tags, &current_opaque_tag(&revision_etag)) {
@@ -1821,7 +1849,7 @@ pub(crate) async fn read_journal(
                     .header(header::ETAG, revision_etag)
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(Body::empty())
-                    .map_err(ApiHttpError::internal);
+                    .map_err(|e| ApiHttpError::internal("read_journal", e));
             }
         }
     }
@@ -1830,7 +1858,7 @@ pub(crate) async fn read_journal(
     // closed instead of streaming from a wrong offset with 200 OK (E05).
     file.seek(std::io::SeekFrom::Start(0))
         .await
-        .map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::internal("read_journal", e))?;
     let body = Body::from_stream(
         tokio_util::io::ReaderStream::new(file.take(size_at_open)).take_until(async move {
             shutdown.cancelled().await;
@@ -1842,7 +1870,7 @@ pub(crate) async fn read_journal(
         .header(header::ETAG, revision_etag)
         .header(header::CACHE_CONTROL, "no-store")
         .body(body)
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("read_journal", e))
 }
 /// Current display-only queue position for one run. The response is never
 /// cached: callers use it to observe peer queue changes while the run stays
@@ -1855,8 +1883,9 @@ pub(crate) async fn run_queue_position(
         .service
         .run_queue_position(id)
         .await
-        .map_err(ApiHttpError::from_api)?;
-    let body = serde_json::to_vec(&position).map_err(ApiHttpError::internal)?;
+        .map_err(|e| ApiHttpError::from_api("run_queue_position", e))?;
+    let body = serde_json::to_vec(&position)
+        .map_err(|e| ApiHttpError::internal("run_queue_position", e))?;
     json_response_with_etag(StatusCode::OK, body, None, None)
 }
 
@@ -1874,17 +1903,16 @@ pub(crate) async fn run_diagnostics(
     Path(id): Path<String>,
 ) -> Result<Json<api::RunDiagnostics>, ApiHttpError> {
     if state.api_token_digest.is_none() {
-        return Err(ApiHttpError::from_api(api::ApiError::NotFound {
-            detail: "not found".into(),
-        }));
+        return Err(ApiHttpError::from_api(
+            "run_diagnostics",
+            api::ApiError::NotFound {
+                detail: "not found".into(),
+            },
+        ));
     }
-    Ok(Json(
-        state
-            .service
-            .run_diagnostics(&id)
-            .await
-            .map_err(ApiHttpError::from_api)?,
-    ))
+    Ok(Json(state.service.run_diagnostics(&id).await.map_err(
+        |e| ApiHttpError::from_api("run_diagnostics", e),
+    )?))
 }
 
 pub(crate) async fn read_cost_metrics(
@@ -1896,11 +1924,12 @@ pub(crate) async fn read_cost_metrics(
         .service
         .run_cost_metrics(id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_cost_metrics", e))?;
     // Exact-body validator like snapshots and artifact lists (E16): cost
     // totals move without the run seq moving, so a seq-only ETag would
     // return a stale 304. Single entry point computes the digest once.
-    let body = serde_json::to_vec(&metrics).map_err(ApiHttpError::internal)?;
+    let body =
+        serde_json::to_vec(&metrics).map_err(|e| ApiHttpError::internal("read_cost_metrics", e))?;
     conditional_response(&headers, body, "application/json")
 }
 pub(crate) fn content_type_for_name(path: &str) -> &'static str {
@@ -1945,18 +1974,12 @@ pub(crate) fn verify_artifact_measurement(
     artifact: &model::OutputArtifact,
     actual_len: u64,
     actual_sha256: &str,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     if actual_len != artifact.bytes {
-        return Err(format!(
-            "artifact `{}` bytes mismatch: manifest={}, actual={}",
-            artifact.path, artifact.bytes, actual_len
-        ));
+        return Err("artifact integrity mismatch: bytes mismatch");
     }
     if actual_sha256 != artifact.sha256 {
-        return Err(format!(
-            "artifact `{}` content mismatch: manifest sha256 does not match file",
-            artifact.path,
-        ));
+        return Err("artifact integrity mismatch: content mismatch");
     }
     Ok(())
 }

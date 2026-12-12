@@ -210,7 +210,8 @@ fn metrics_response(
         export_failures,
         rejected_spans,
     )?;
-    let capacity = usize::try_from(body_len).map_err(ApiHttpError::internal)?;
+    let capacity = usize::try_from(body_len)
+        .map_err(|_| ApiHttpError::internal("metrics_response", "size_overflow"))?;
     // Reserve before allocating the body: oversize fails 413 and concurrent
     // aggregate exhaustion fails 503 without retaining response bytes.
     let reservation = budget.reserve(body_len)?;
@@ -225,9 +226,10 @@ fn metrics_response(
         export_failures,
         rejected_spans,
     )
-    .map_err(ApiHttpError::internal)?;
+    .map_err(|_| ApiHttpError::internal("metrics_response", "format_failed"))?;
     if body.len() as u64 != body_len {
         return Err(ApiHttpError::internal(
+            "metrics_response",
             "metrics body length mismatch after reservation",
         ));
     }
@@ -238,7 +240,7 @@ fn metrics_response(
             "text/plain; version=0.0.4; charset=utf-8",
         )
         .body(reservation.into_body(body.into_bytes()))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("metrics_response", e))
 }
 
 #[derive(Default)]
@@ -272,7 +274,7 @@ fn metrics_body_len(
         export_failures,
         rejected_spans,
     )
-    .map_err(|_| ApiHttpError::internal("metrics body size overflow"))?;
+    .map_err(|_| ApiHttpError::internal("metrics_body_len", "metrics body size overflow"))?;
     Ok(counter.0)
 }
 

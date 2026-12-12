@@ -45,7 +45,7 @@ pub(crate) async fn openapi() -> Result<Response, ApiHttpError> {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(openapi_response_bytes()))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("openapi", e))
 }
 
 pub(crate) async fn list_generators(
@@ -55,7 +55,7 @@ pub(crate) async fn list_generators(
         .service
         .list_generators()
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("list_generators", e))?;
     // Output-bound: count the list JSON without retaining it, then reserve
     // the exact size from the aggregate response budget. Responses within
     // the configured `max_artifact_response_bytes` budget keep the normal
@@ -71,7 +71,7 @@ pub(crate) async fn list_generators(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .body(reservation.into_body(body))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("list_generators", e))
 }
 
 pub(crate) async fn llm_catalog(
@@ -82,7 +82,7 @@ pub(crate) async fn llm_catalog(
         .service
         .llm_catalog(query.refresh)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("llm_catalog", e))?;
     // Output-bound: count the catalog JSON without retaining it, then reserve
     // the exact size from the aggregate response budget. Responses within the
     // configured `max_artifact_response_bytes` budget keep the normal plain
@@ -99,7 +99,7 @@ pub(crate) async fn llm_catalog(
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .body(reservation.into_body(body))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("llm_catalog", e))
 }
 
 pub(crate) async fn describe_generator(
@@ -111,7 +111,7 @@ pub(crate) async fn describe_generator(
         .service
         .describe(&id)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("describe_generator", e))?;
     // Output-bound like the list/catalog JSON: count without retaining, then
     // reserve the exact size from the aggregate `max_artifact_response_bytes`
     // budget; oversize fails 413 before a large body is retained. Unlike the
@@ -147,16 +147,19 @@ pub(crate) async fn read_generator_asset(
         .service
         .open_generator_asset_with_limit(&id, &path, state.asset_limit)
         .await
-        .map_err(ApiHttpError::from_api)?;
+        .map_err(|e| ApiHttpError::from_api("read_generator_asset", e))?;
     let reservation = state.artifact_response_budget.reserve(open.size_bytes())?;
-    let bytes = open.read_stable().await.map_err(ApiHttpError::from_api)?;
+    let bytes = open
+        .read_stable()
+        .await
+        .map_err(|e| ApiHttpError::from_api("read_generator_asset", e))?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type_for_name(&path))
         .header(header::CONTENT_DISPOSITION, "inline")
         .header(header::CACHE_CONTROL, "no-store")
         .body(reservation.into_body(bytes))
-        .map_err(ApiHttpError::internal)
+        .map_err(|e| ApiHttpError::internal("read_generator_asset", e))
 }
 
 #[cfg(test)]
