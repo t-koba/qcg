@@ -464,10 +464,26 @@ fn resource_selected_byte_limit(
     Ok(Some(limit))
 }
 
-pub(crate) fn validate_resource_files(
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub(super) struct ResourceError {
+    pub(super) error: ContractError,
+    pub(super) rule: LoadRule,
+}
+
+impl From<ContractError> for ResourceError {
+    fn from(error: ContractError) -> Self {
+        Self {
+            error,
+            rule: LoadRule::ResourceFiles,
+        }
+    }
+}
+
+pub(super) fn validate_resource_files(
     root: &Utf8Path,
     resources: &BTreeMap<String, ResourceDef>,
-) -> Result<(), ContractError> {
+) -> Result<(), ResourceError> {
     for (name, resource) in resources {
         let selected_byte_limit = resource_selected_byte_limit(name, resource)?;
         let Some(path) = resource.path.as_deref() else {
@@ -493,7 +509,8 @@ pub(crate) fn validate_resource_files(
             return Err(ContractError::Invalid(format!(
                 "resource `{name}` path `{path}` for type `{}` must be {expected}",
                 resource.kind
-            )));
+            ))
+            .into());
         }
         match resource.kind.as_str() {
             "skill" => validate_skill_resource(name, &resolved, selected_byte_limit)?,
@@ -508,14 +525,32 @@ fn validate_skill_resource(
     name: &str,
     root: &Utf8Path,
     selected_byte_limit: Option<usize>,
-) -> Result<(), ContractError> {
+) -> Result<(), ResourceError> {
     let skill_path = root.join("SKILL.md");
     if !skill_path.is_file() {
-        return Err(ContractError::Invalid(format!(
-            "skill resource `{name}` must contain SKILL.md at `{skill_path}`"
-        )));
+        return Err(ResourceError {
+            error: ContractError::Invalid(format!(
+                "skill resource `{name}` must contain SKILL.md at `{skill_path}`"
+            )),
+            rule: LoadRule::SkillFile,
+        });
     }
-    read_and_validate_skill(name, &skill_path, root.file_name(), selected_byte_limit)
+    let source = read_skill_source(name, &skill_path, selected_byte_limit)?;
+    let frontmatter_error = |message| ResourceError {
+        error: ContractError::Invalid(message),
+        rule: LoadRule::SkillFrontmatter,
+    };
+    let doc = parse_skill_doc(&source).map_err(|error| {
+        frontmatter_error(format!(
+            "skill resource `{name}` has invalid frontmatter in `{skill_path}`: {error}"
+        ))
+    })?;
+    validate_skill_doc(&doc, root.file_name()).map_err(|error| {
+        frontmatter_error(format!(
+            "skill resource `{name}` is invalid in `{skill_path}`: {error}"
+        ))
+    })?;
+    Ok(())
 }
 
 /// Counts every directory and file below `root`, matching the engine's
@@ -659,35 +694,6 @@ fn read_skill_source(
     }
     String::from_utf8(bytes)
         .map_err(|error| read_error(std::io::Error::new(std::io::ErrorKind::InvalidData, error)))
-}
-
-/// Content-only check, kept separate from the read so a library can skip one
-/// malformed SKILL.md without hiding a filesystem failure. The explicit
-/// `skill` resource maps the same errors to a hard contract error.
-fn validate_skill_content(
-    resource: &str,
-    skill_path: &Utf8Path,
-    expected_name: Option<&str>,
-    source: &str,
-) -> Result<(), String> {
-    let doc = parse_skill_doc(source).map_err(|error| {
-        format!("skill resource `{resource}` has invalid frontmatter in `{skill_path}`: {error}")
-    })?;
-    validate_skill_doc(&doc, expected_name).map_err(|error| {
-        format!("skill resource `{resource}` is invalid in `{skill_path}`: {error}")
-    })?;
-    Ok(())
-}
-
-fn read_and_validate_skill(
-    resource: &str,
-    skill_path: &Utf8Path,
-    expected_name: Option<&str>,
-    selected_byte_limit: Option<usize>,
-) -> Result<(), ContractError> {
-    let source = read_skill_source(resource, skill_path, selected_byte_limit)?;
-    validate_skill_content(resource, skill_path, expected_name, &source)
-        .map_err(ContractError::Invalid)
 }
 
 pub fn validate_form_values(

@@ -20,7 +20,7 @@ pub enum ApiError {
     Unavailable { detail: String },
     #[error("{detail}")]
     Internal { detail: String },
-    #[error("generator load failed")]
+    #[error("{}", failure.safe_message())]
     Generator {
         path: String,
         failure: GeneratorFailure,
@@ -52,6 +52,20 @@ pub enum GeneratorFailure {
     AssetRead(std::io::Error),
     AssetProbe(std::io::Error),
     AssetGrowth(u64),
+}
+
+impl GeneratorFailure {
+    fn safe_message(&self) -> &'static str {
+        match self {
+            Self::Manifest(contract::LoadRule::SkillFile) => {
+                "skill resource must contain a SKILL.md file"
+            }
+            Self::Manifest(contract::LoadRule::SkillFrontmatter) => {
+                "invalid SKILL.md frontmatter: use --- delimiters and provide a name and description"
+            }
+            _ => "generator load failed",
+        }
+    }
 }
 
 #[derive(Debug)]

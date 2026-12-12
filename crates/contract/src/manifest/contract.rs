@@ -13,6 +13,8 @@ pub enum LoadRule {
     Toml,
     AssetFiles,
     ResourceFiles,
+    SkillFile,
+    SkillFrontmatter,
     Audit,
     GeneratorMetadata,
     Inputs,
@@ -133,8 +135,7 @@ impl Contract {
             .validate_classified()
             .map_err(|(error, rule)| (error.with_line_hint(&source), rule))?;
         validate_asset_files(&root, &manifest.assets).map_err(|e| (e, LoadRule::AssetFiles))?;
-        validate_resource_files(&root, &manifest.resources)
-            .map_err(|e| (e, LoadRule::ResourceFiles))?;
+        validate_resource_files(&root, &manifest.resources).map_err(|e| (e.error, e.rule))?;
         let sha256 = hex::encode(Sha256::digest(source.as_bytes()));
         Ok(Self {
             root,
