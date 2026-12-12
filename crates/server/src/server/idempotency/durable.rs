@@ -510,7 +510,7 @@ fn verified_source(
         if id(parent.metadata()?) != id(stage.parent.metadata()?)
             || id(stage.file.metadata()?) != (stat.st_dev as u64, stat.st_ino as u64)
         {
-            return Err(io::Error::other("staging identity changed"));
+            return Err(io::Error::other(InvalidFile("staging identity changed")));
         }
     }
     Ok((parent, name))
@@ -546,7 +546,7 @@ fn verified_source(src: &Utf8Path, stage: Option<&AnchoredFile>) -> io::Result<F
         && (identity(&parent)? != identity(&stage.parent)?
             || identity(&source)? != identity(&stage.file)?)
     {
-        return Err(io::Error::other("staging identity changed"));
+        return Err(io::Error::other(InvalidFile("staging identity changed")));
     }
     Ok(source)
 }
@@ -3909,7 +3909,8 @@ mod tests {
         std::fs::create_dir(&staged_dir).unwrap();
         std::fs::rename(backup.join("same-leaf"), &tmp).unwrap();
         std::fs::write(&dest, b"prior").unwrap();
-        assert!(publish_stage(stage, &tmp, &dest, "rename").is_err());
+        let error = publish_stage(stage, &tmp, &dest, "rename").unwrap_err();
+        assert_eq!(error.to_string(), "staging identity changed");
         assert_eq!(std::fs::read(tmp).unwrap(), b"original");
         assert_eq!(std::fs::read(dest).unwrap(), b"prior");
 
