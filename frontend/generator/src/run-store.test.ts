@@ -115,7 +115,7 @@ it("terminal notification settles immediately and recovers snapshot failure; rea
   expect(store.api.events).toHaveBeenCalledTimes(1);
 });
 
-it.each(["success", "failure", "newer error", "leave", "destroy"])(
+it.each(["success", "stale", "failure", "newer error", "leave", "destroy"])(
   "resyncs once for stream_error plus EOF: %s", async (outcome) => {
     vi.useFakeTimers();
     const store = new RunStore(currentMessages("ja"));
@@ -132,10 +132,13 @@ it.each(["success", "failure", "newer error", "leave", "destroy"])(
     const overlap = outcome === "failure";
     const get = vi.fn().mockImplementation(async () => {
       await pending;
+      if (outcome === "stale") return initial;
       if (outcome !== "success" && outcome !== "newer error") throw failure;
       return snapshot(2, "running");
     });
-    if (!overlap) get.mockResolvedValueOnce(initial);
+    if (outcome === "success") {
+      get.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(initial), 1)));
+    } else if (!overlap) get.mockResolvedValueOnce(initial);
     store.api.get = get;
     store.ensureSubscribed("test");
     await vi.advanceTimersByTimeAsync(0);
@@ -144,6 +147,12 @@ it.each(["success", "failure", "newer error", "leave", "destroy"])(
     await vi.advanceTimersByTimeAsync(0);
     expect(store.errorText).toContain("同期しています");
     expect(store.tabs.test.lastStreamSeq).toBe(0);
+    if (outcome === "success") {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(store.errorText).toContain("同期しています");
+    }
+    if (outcome === "stale") store.tabs.test.lastSnapshotSeq = 2;
     if (outcome === "newer error") store.errorText = "newer";
     if (outcome === "leave") store.showForm();
     if (outcome === "destroy") store.destroy();

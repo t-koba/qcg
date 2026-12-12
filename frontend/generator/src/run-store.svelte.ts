@@ -935,7 +935,7 @@ export class RunStore {
     tab.queuedAt = snapshot.queued_at ?? null;
     this.tabs = { ...this.tabs };
     if (snapshot.run_id === this.currentRun) {
-      if (this.#feedback.snapshot) this.dismissError();
+      if (this.#feedback.snapshot === "failed") this.dismissError();
       // Even at the same sequence a requeue supersedes an outstanding poll.
       this.#queuePollGeneration++;
       this.restoreView(tab);
@@ -1095,13 +1095,13 @@ export class RunStore {
   async #refreshView(runId: string, interrupted = false): Promise<void> {
     const signal = this.#sources[runId]?.controller.signal;
     const current = () => !this.#destroyed && !signal?.aborted && this.currentRun === runId;
-    if (interrupted && current()) {
-      this.#feedback = { snapshot: "pending", text: this.messages.streamResync };
-    }
+    const pending = interrupted && current() ? { snapshot: "pending" as const, text: this.messages.streamResync } : null;
+    if (pending) this.#feedback = pending;
     try {
       await this.refreshRun(runId);
+      if (current() && this.#feedback === pending) this.dismissError();
     } catch (error) {
-      if (current() && (interrupted ? this.#feedback.snapshot === "pending" : !this.errorText)) {
+      if (current() && (interrupted ? this.#feedback === pending : !this.errorText)) {
         this.#snapshotFailed(httpStatus(error));
       }
     }
