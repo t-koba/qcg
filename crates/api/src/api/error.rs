@@ -23,6 +23,19 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// A stable cause label without potentially sensitive detail.
+    pub fn diagnostic_cause(&self) -> &'static str {
+        match self {
+            Self::NotFound { .. } => "not_found",
+            Self::Invalid { .. } => "invalid",
+            Self::TooLarge { .. } => "too_large",
+            Self::Conflict { .. } => "conflict",
+            Self::Unsupported { .. } => "unsupported",
+            Self::Unavailable { .. } => "unavailable",
+            Self::Internal { .. } => "internal",
+        }
+    }
+
     pub fn invalid(reason: impl Into<String>) -> Self {
         Self::Invalid {
             field: None,

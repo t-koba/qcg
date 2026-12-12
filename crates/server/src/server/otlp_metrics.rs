@@ -11,8 +11,8 @@ use service::{EventCursor, LocalService, MetricsIndexLease, MetricsPendingRuns};
 
 use super::config::AppState;
 use super::otlp::{
-    EXPORT_FAILURES, OtlpConfig, PostError, api_cause, collector, http_cause, parse_rejections,
-    post_json, string_attribute,
+    EXPORT_FAILURES, OtlpConfig, PostError, collector, http_cause, parse_rejections, post_json,
+    string_attribute,
 };
 
 const BOUNDS: [f64; 12] = [
@@ -190,7 +190,7 @@ impl Metrics {
                     tracing::warn!(
                         run_id = %policy::sanitize_diagnostic_value(&run),
                         diagnostic_code = "otlp_metrics_run_read_error",
-                        operation = "read_metrics_events", cause = api_cause(error),
+                        operation = "read_metrics_events", cause = error.diagnostic_cause(),
                         "OTLP metrics could not read an indexed run"
                     );
                     index_errors += 1;

@@ -377,19 +377,6 @@ pub(super) fn collector(endpoint: &str) -> String {
     )
 }
 
-pub(super) fn api_cause(error: api::ApiError) -> &'static str {
-    use api::ApiError::*;
-    match error {
-        NotFound { .. } => "not_found",
-        Invalid { .. } => "invalid",
-        TooLarge { .. } => "too_large",
-        Conflict { .. } => "conflict",
-        Unsupported { .. } => "unsupported",
-        Unavailable { .. } => "unavailable",
-        Internal { .. } => "internal",
-    }
-}
-
 pub(super) fn http_cause(error: &reqwest::Error) -> String {
     use std::error::Error;
     let kind = if error.is_timeout() {
@@ -435,7 +422,7 @@ pub(super) async fn export_cycle(
                 diagnostic_code = "otlp_trace_run_list_error",
                 operation = "list_runs",
                 object = "run_store",
-                cause = api_cause(error),
+                cause = error.diagnostic_cause(),
                 "OTLP exporter could not list runs"
             );
             return;
@@ -460,7 +447,7 @@ pub(super) async fn export_cycle(
                     let batch = service
                         .read_event_batch(&run, cursor)
                         .await
-                        .map_err(|error| CycleError::Read(api_cause(error)))?;
+                        .map_err(|error| CycleError::Read(error.diagnostic_cause()))?;
                     if !batch.events.is_empty() {
                         export_batch(client, endpoint, &run, &batch.events)
                             .await

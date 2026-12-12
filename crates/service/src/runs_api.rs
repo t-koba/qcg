@@ -63,7 +63,7 @@ impl RunFailure {
         Self {
             operation,
             object: object.into(),
-            fields: (api_error_cause(&api), None, None),
+            fields: (api.diagnostic_cause(), None, None),
             api,
         }
     }
@@ -72,18 +72,6 @@ impl RunFailure {
 impl From<RunFailure> for ApiError {
     fn from(failure: RunFailure) -> Self {
         failure.api
-    }
-}
-
-fn api_error_cause(error: &ApiError) -> &'static str {
-    match error {
-        ApiError::NotFound { .. } => "not_found",
-        ApiError::Invalid { .. } => "invalid",
-        ApiError::TooLarge { .. } => "too_large",
-        ApiError::Conflict { .. } => "conflict",
-        ApiError::Unsupported { .. } => "unsupported",
-        ApiError::Unavailable { .. } => "unavailable",
-        ApiError::Internal { .. } => "internal",
     }
 }
 
