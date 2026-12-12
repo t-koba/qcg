@@ -446,7 +446,22 @@ impl<'a> LlmGateway<'a> {
                 if continuation {
                     return Err(error);
                 }
-                tracing::warn!(node = %node.id, %error, "model response was not recorded for reuse");
+                let (failure_kind, os_code) = match error {
+                    StepError::Io(e) => {
+                        (crate::engine::io_failure_kind(e.kind()), e.raw_os_error())
+                    }
+                    StepError::Json(_) => ("serialization", None),
+                    _ => ("memo_journal_append", None),
+                };
+                tracing::warn!(
+                    diagnostic_code = "model_response_record_failed",
+                    operation = "record_response",
+                    run_id = %policy::sanitize_diagnostic_value(&self.journal.run_id),
+                    journal_path = %policy::sanitize_diagnostic_value(self.journal.journal_path.as_str()),
+                    node = %policy::sanitize_diagnostic_value(node.id.as_str()),
+                    failure_kind, os_code = ?os_code,
+                    "model response was not recorded for reuse"
+                );
             }
         }
         complete_result

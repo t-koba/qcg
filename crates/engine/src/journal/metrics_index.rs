@@ -21,7 +21,7 @@ fn open_lease_file(root: &Utf8Path) -> io::Result<File> {
 
 /// The exclusive lock stays alive until the last in-flight index read ends,
 /// even when the async exporter is canceled during a blocking journal read.
-pub struct Lease(File);
+pub struct Lease(File, Utf8PathBuf);
 
 impl Lease {
     pub fn acquire(runs_dir: &Utf8Path) -> Result<Self, String> {
@@ -40,7 +40,7 @@ impl Lease {
         for attempt in 0..=10 {
             match file.try_lock() {
                 Ok(()) => {
-                    return Ok(Self(file));
+                    return Ok(Self(file, runs_dir.to_owned()));
                 }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(lock_error(error)),
@@ -70,7 +70,14 @@ impl Drop for Lease {
     fn drop(&mut self) {
         // A concurrent fork can keep the descriptor alive until exec.
         if let Err(error) = self.0.unlock() {
-            tracing::warn!(%error, "could not explicitly release OTLP metrics store lock");
+            tracing::warn!(
+                diagnostic_code = "otlp_metrics_unlock_failed",
+                operation = "unlock_metrics_store",
+                runs_dir = %policy::sanitize_diagnostic_value(self.1.as_str()),
+                failure_kind = crate::engine::io_failure_kind(error.kind()),
+                os_code = ?error.raw_os_error(),
+                "could not explicitly release OTLP metrics store lock"
+            );
         }
     }
 }

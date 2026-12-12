@@ -737,7 +737,11 @@ impl Engine {
                     )));
                 }
                 tracing::warn!(
-                    run_id = %run_id,
+                    diagnostic_code = "fresh_journal_inputs_missing",
+                    operation = "restore_run_inputs",
+                    failure_kind = "missing_durable_inputs",
+                    run_id = %policy::sanitize_diagnostic_value(run_id.as_str()),
+                    journal_path = %policy::sanitize_diagnostic_value(journal.journal_path.as_str()),
                     "fresh journal has no durable inputs; using admission inputs for a new run"
                 );
                 inputs

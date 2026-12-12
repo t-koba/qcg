@@ -52,9 +52,7 @@ impl ResourceLoader for SkillResourceLoader {
             .iter()
             .map(|diagnostic| diagnostic.message.clone())
             .collect();
-        for diagnostic in &diagnostics {
-            tracing::warn!("skill resource `{name}`: {diagnostic}");
-        }
+        warn_skill_validation(&full_path, diagnostics.len());
         let bytes = files.iter().map(|file| file.bytes).sum();
         Ok(ResourceSnapshot {
             name: name.to_string(),
@@ -136,10 +134,7 @@ impl ResourceLoader for SkillLibraryResourceLoader {
         validate_resource_pin(name, resource, &sha256)?;
         let scan = scan_skill_library(name, &full_path, limits, &files)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
-        let diagnostics = library_diagnostics(&scan);
-        for diagnostic in &diagnostics {
-            tracing::warn!("skill_library resource `{name}`: {diagnostic}");
-        }
+        let diagnostics = library_diagnostics(&full_path, &scan);
         let bytes = files.iter().map(|file| file.bytes).sum();
         Ok(ResourceSnapshot {
             name: name.to_string(),
@@ -311,16 +306,38 @@ fn scan_skill_library(
     Ok(LibraryScan { skills, skipped })
 }
 
+// Parser diagnostics can quote arbitrary frontmatter. Keep them in the snapshot only.
+fn warn_skill_validation(root: &Utf8Path, count: usize) {
+    if count > 0 {
+        tracing::warn!(
+            diagnostic_code = "skill_validation_warning",
+            operation = "snapshot_skill",
+            path = %policy::sanitize_diagnostic_value(root.as_str()),
+            failure_kind = "skill_metadata_validation",
+            count,
+            "check SKILL.md metadata against the snapshot diagnostics"
+        );
+    }
+}
+
 /// Snapshot diagnostics: soft skill warnings plus isolated content faults,
 /// both prefixed with the library member directory.
-fn library_diagnostics(scan: &LibraryScan) -> Vec<String> {
+fn library_diagnostics(root: &Utf8Path, scan: &LibraryScan) -> Vec<String> {
     let mut diagnostics = Vec::new();
     for (dir, doc) in &scan.skills {
+        warn_skill_validation(&root.join(dir), doc.diagnostics.len());
         for diagnostic in &doc.diagnostics {
             diagnostics.push(format!("{dir}: {}", diagnostic.message));
         }
     }
     for skipped in &scan.skipped {
+        tracing::warn!(
+            diagnostic_code = "skill_library_member_skipped",
+            operation = "snapshot_skill_library",
+            path = %policy::sanitize_diagnostic_value(root.join(&skipped.dir).as_str()),
+            failure_kind = "malformed_skill",
+            "skipped malformed SKILL.md; check the snapshot diagnostics"
+        );
         diagnostics.push(format!("{}: {}", skipped.dir, skipped.diagnostic()));
     }
     diagnostics
@@ -707,6 +724,30 @@ mod tests {
     }
 
     #[test]
+    fn skill_warning_identifies_member_without_manifest_content() {
+        let scan = LibraryScan {
+            skills: vec![],
+            skipped: vec![SkippedSkill {
+                dir: "broken".into(),
+                reason: "manifest-marker".into(),
+            }],
+        };
+        let logs = crate::test_support::capture_warns(|| {
+            let diagnostics = library_diagnostics(Utf8Path::new("library"), &scan);
+            assert!(diagnostics[0].contains("manifest-marker"));
+        });
+        for field in [
+            "skill_library_member_skipped",
+            "snapshot_skill_library",
+            "broken",
+            "malformed_skill",
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        assert!(!logs.contains("manifest-marker"));
+    }
+
+    #[test]
     fn scan_skill_library_isolates_a_malformed_member_and_keeps_it_unselectable() {
         let root = temp_dir("malformed-member");
         write_skill(
@@ -734,7 +775,7 @@ mod tests {
             scan.skipped[0].reason
         );
 
-        let diagnostics = library_diagnostics(&scan);
+        let diagnostics = library_diagnostics(&root, &scan);
         assert!(
             diagnostics
                 .iter()

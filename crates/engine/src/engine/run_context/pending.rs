@@ -111,9 +111,13 @@ impl RunContext {
             .metadata
             .join("pending-payloads")
             .join(pending_payload_name(operation_id));
-        if files::remove_reporting(&path).is_err() {
+        if let Err(error) = files::remove_reporting(&path) {
             tracing::warn!(
                 diagnostic_code = "pending_payload_cleanup_failed",
+                operation = "remove_pending_payload",
+                path = %policy::sanitize_diagnostic_value(path.as_str()),
+                failure_kind = crate::engine::io_failure_kind(error.kind()),
+                os_code = ?error.raw_os_error(),
                 "pending payload cleanup failed"
             );
         }
@@ -124,16 +128,24 @@ pub(crate) fn prune_pending_payloads(metadata: &camino::Utf8Path) {
     let dir = metadata.join("pending-payloads");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {
-            if crate::journal::sync_parent_dir(&dir).is_err() {
+            if let Err(error) = crate::journal::sync_parent_dir(&dir) {
                 tracing::warn!(
                     diagnostic_code = "pending_payload_directory_sync_failed",
+                    operation = "sync_pending_payload_parent",
+                    path = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    failure_kind = error.failure_kind(),
+                    os_code = ?error.os_code(),
                     "pending payload directory sync failed"
                 );
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => tracing::warn!(
+        Err(error) => tracing::warn!(
             diagnostic_code = "pending_payload_cleanup_failed",
+            operation = "prune_pending_payloads",
+            path = %policy::sanitize_diagnostic_value(dir.as_str()),
+            failure_kind = crate::engine::io_failure_kind(error.kind()),
+            os_code = ?error.raw_os_error(),
             "pending payload cleanup failed"
         ),
     }

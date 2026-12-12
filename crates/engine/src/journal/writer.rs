@@ -628,7 +628,15 @@ impl JournalWriter {
         // can leave unreferenced entries. Reads still verify the exact pin.
         let metadata = path.parent().unwrap_or(Utf8Path::new(""));
         if let Err(error) = mcp_url_pending::recover(metadata, &state) {
-            tracing::warn!(%error, "could not reconcile private MCP URL metadata");
+            tracing::warn!(
+                diagnostic_code = "mcp_url_metadata_recovery_failed",
+                operation = "recover_pending_mcp_urls",
+                run_id = %policy::sanitize_diagnostic_value(run_id.as_str()),
+                metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
+                failure_kind = error.failure_kind(),
+                os_code = ?error.os_code(),
+                "could not reconcile private MCP URL metadata"
+            );
         }
         if !matches!(state.terminal, Some(crate::TerminalState::Interrupted))
             && state.terminal.is_some()
@@ -924,8 +932,16 @@ impl JournalWriter {
                 Ok(metrics) => {
                     object.insert("metrics".into(), serde_json::to_value(metrics)?);
                 }
-                Err(error) => {
-                    tracing::warn!("terminal event without metrics: {error}");
+                Err(cause) => {
+                    tracing::warn!(
+                        diagnostic_code = "terminal_metrics_failed",
+                        operation = "compute_journal_metrics",
+                        run_id = %policy::sanitize_diagnostic_value(&self.run_id),
+                        journal_path = %policy::sanitize_diagnostic_value(self.journal_path.as_str()),
+                        failure_kind = "invalid_budget_metrics",
+                        cause,
+                        "terminal event without metrics"
+                    );
                 }
             }
         }

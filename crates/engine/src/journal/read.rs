@@ -176,21 +176,20 @@ pub(super) fn read_journal_file(
     Ok(JournalScan { events, stats })
 }
 
-pub(crate) fn journal_metrics(budget: &crate::BudgetState) -> Result<JournalMetrics, JournalError> {
-    let steps_executed = u64::try_from(budget.steps_executed).map_err(|_| {
-        JournalError::InvalidEvent("executed step count exceeds journal metric range".into())
-    })?;
-    let started_at = budget.started_at.as_deref().ok_or_else(|| {
-        JournalError::InvalidEvent("run start time is required before finishing a run".into())
-    })?;
+pub(crate) fn journal_metrics(budget: &crate::BudgetState) -> Result<JournalMetrics, &'static str> {
+    let steps_executed = u64::try_from(budget.steps_executed)
+        .map_err(|_| "executed step count exceeds journal metric range")?;
+    let started_at = budget
+        .started_at
+        .as_deref()
+        .ok_or("run start time is required before finishing a run")?;
     let started_at = chrono::DateTime::parse_from_rfc3339(started_at)
-        .map_err(|error| JournalError::InvalidEvent(format!("invalid run start time: {error}")))?;
+        .map_err(|_| "run start time is not RFC 3339")?;
     let duration_ms = Utc::now()
         .signed_duration_since(started_at)
         .num_milliseconds();
-    let duration_ms = u64::try_from(duration_ms).map_err(|_| {
-        JournalError::InvalidEvent("run start time is later than its finish time".into())
-    })?;
+    let duration_ms =
+        u64::try_from(duration_ms).map_err(|_| "run start time is later than its finish time")?;
     Ok(JournalMetrics {
         steps_total: steps_executed,
         steps_succeeded: budget.steps_succeeded,
@@ -204,13 +203,12 @@ pub(crate) fn journal_metrics(budget: &crate::BudgetState) -> Result<JournalMetr
         tokens_cached_input: budget.tokens_cached_input,
         tokens_cache_creation_input: budget.tokens_cache_creation_input,
         steps_executed,
-        budget_charged: u64::try_from(budget.budget_charged).map_err(|_| {
-            JournalError::InvalidEvent("budget charge count exceeds journal metric range".into())
-        })?,
+        budget_charged: u64::try_from(budget.budget_charged)
+            .map_err(|_| "budget charge count exceeds journal metric range")?,
         tokens_total: budget
             .tokens_input
             .checked_add(budget.tokens_output)
-            .ok_or(JournalError::InvalidEvent("token total overflowed".into()))?,
+            .ok_or("token total overflowed")?,
         cost_microusd: budget.cost_microusd,
         duration_ms,
     })

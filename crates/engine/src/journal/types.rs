@@ -98,6 +98,32 @@ pub enum JournalError {
     InvalidLimit { resource: &'static str },
 }
 
+impl JournalError {
+    /// Typed local diagnostic category; never includes payload or error text.
+    pub(crate) fn failure_kind(&self) -> &'static str {
+        match self {
+            Self::Io(error) => crate::engine::io_failure_kind(error.kind()),
+            Self::Json(_) => "serialization",
+            Self::InvalidLine { .. } => "invalid",
+            Self::InvalidPayload => "invalid",
+            Self::InvalidEvent(_) => "invalid",
+            Self::PreconditionFailed(_) => "precondition_failed",
+            Self::InvalidAnswer(_) => "invalid",
+            Self::LimitExceeded { .. } => "limit_exceeded",
+            Self::EventCountExceeded { .. } => "event_count_exceeded",
+            Self::InvalidLimit { .. } => "invalid_limit",
+        }
+    }
+
+    /// Numeric OS code only; never formats the error display.
+    pub(crate) fn os_code(&self) -> Option<i32> {
+        match self {
+            Self::Io(error) => error.raw_os_error(),
+            _ => None,
+        }
+    }
+}
+
 pub struct JournalWriter {
     pub(crate) trace_journal: Arc<Mutex<super::traces::TraceJournal>>,
     pub(crate) read_recorder: Option<contract::ReadRecorder>,

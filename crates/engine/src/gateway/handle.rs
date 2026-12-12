@@ -863,10 +863,10 @@ impl ParentHandle {
                 if let Ok(name) = cstr(staging) {
                     // SAFETY: the parent fd is open and `name` is valid.
                     if unsafe { libc::unlinkat(self.fd, name.as_ptr(), 0) } != 0 {
-                        tracing::warn!(
-                            staging = %staging,
-                            error = %std::io::Error::last_os_error(),
-                            "failed to reclaim staging file after a producer error"
+                        warn_staging_unlink(
+                            staging,
+                            "cleanup_after_producer_error",
+                            std::io::Error::last_os_error(),
                         );
                     }
                 }
@@ -909,10 +909,10 @@ impl ParentHandle {
             let error = std::io::Error::last_os_error();
             // SAFETY: the parent fd is open and `name` is valid.
             if unsafe { libc::unlinkat(self.fd, name.as_ptr(), 0) } != 0 {
-                tracing::warn!(
-                    staging = %staging,
-                    error = %std::io::Error::last_os_error(),
-                    "failed to reclaim staging file after a failed replace"
+                warn_staging_unlink(
+                    staging,
+                    "cleanup_after_replace_error",
+                    std::io::Error::last_os_error(),
                 );
             }
             return Err(error);
@@ -933,6 +933,17 @@ impl Drop for ParentHandle {
     }
 }
 
+fn warn_staging_unlink(staging: &str, operation: &'static str, error: std::io::Error) {
+    tracing::warn!(
+        diagnostic_code = "staging_unlink_failed",
+        operation,
+        staging = %policy::sanitize_diagnostic_value(staging),
+        failure_kind = crate::engine::io_failure_kind(error.kind()),
+        os_code = ?error.raw_os_error(),
+        "staging reclaim failed; startup sweep will retry"
+    );
+}
+
 /// Removes a named staging file, ignoring absence. Used by the async
 /// owner to reclaim after abort (E13b). The parent identity is pinned
 /// at open and re-verified before the reclaim, mirroring the unlink
@@ -942,7 +953,15 @@ impl Drop for ParentHandle {
 /// staging name the startup sweep reaps by age.
 pub(crate) fn remove_named_staging(workspace: &Utf8Path, resolved: &Utf8Path, staging: &str) {
     let Ok(relative) = resolved.strip_prefix(workspace) else {
-        tracing::warn!("staging reclaim skipped: target escapes the workspace");
+        tracing::warn!(
+            diagnostic_code = "staging_target_outside_workspace",
+            operation = "reclaim_staging",
+            staging = %policy::sanitize_diagnostic_value(staging),
+            path = %policy::sanitize_diagnostic_value(resolved.as_str()),
+            workspace = %policy::sanitize_diagnostic_value(workspace.as_str()),
+            failure_kind = "outside_workspace",
+            "staging reclaim skipped: target escapes the workspace"
+        );
         return;
     };
     let Ok((parent, _)) = open_parent(workspace, relative.as_str(), false) else {
@@ -952,8 +971,16 @@ pub(crate) fn remove_named_staging(workspace: &Utf8Path, resolved: &Utf8Path, st
         close(parent);
         return;
     };
-    if verify_parent_dev_ino(parent, dev, ino).is_err() {
-        tracing::warn!(staging = %staging, "staging reclaim skipped: parent was replaced");
+    if let Err(error) = verify_parent_dev_ino(parent, dev, ino) {
+        tracing::warn!(
+            diagnostic_code = "staging_parent_check_failed",
+            operation = "reclaim_staging",
+            staging = %policy::sanitize_diagnostic_value(staging),
+            path = %policy::sanitize_diagnostic_value(resolved.as_str()),
+            failure_kind = crate::engine::io_failure_kind(error.kind()),
+            os_code = ?error.raw_os_error(),
+            "staging reclaim skipped: parent identity changed or could not be verified"
+        );
         close(parent);
         return;
     }
@@ -964,7 +991,7 @@ pub(crate) fn remove_named_staging(workspace: &Utf8Path, resolved: &Utf8Path, st
         if unsafe { libc::unlinkat(parent, name.as_ptr(), 0) } < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(staging = %staging, %error, "staging reclaim failed; startup sweep will retry");
+                warn_staging_unlink(staging, "reclaim_staging", error);
             }
         }
     }

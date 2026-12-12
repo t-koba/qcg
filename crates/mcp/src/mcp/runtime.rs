@@ -10,8 +10,8 @@ use rmcp::service::{NotificationContext, RoleClient};
 use rmcp::transport::StreamableHttpClientTransport;
 #[cfg(feature = "mcp-oauth")]
 use rmcp::transport::auth::{
-    AuthClient, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore,
-    InMemoryCredentialStore, OAuthState,
+    AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
+    CredentialStore, InMemoryCredentialStore, OAuthState,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -633,17 +633,27 @@ impl McpRuntime {
         let (completion, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _lifecycle = lifecycle;
+            let mut failure_kind = "incomplete_authorization";
             let callback_result = async {
                 authorization
                     .state
                     .handle_callback_url(&callback_url)
                     .await
-                    .map_err(auth_error)?;
+                    .map_err(|error| {
+                        failure_kind = match &error {
+                            AuthError::CredentialStoreError(_) => "credential_store",
+                            AuthError::AuthorizationRequired => "authorization_required",
+                            AuthError::TokenRefreshRejected(_) => "refresh_rejected",
+                            _ => "oauth_protocol",
+                        };
+                        auth_error(error)
+                    })?;
                 let OAuthState::Authorized(manager) = authorization.state else {
                     return Err(McpError::Authorization(
                         "OAuth callback did not complete authorization".into(),
                     ));
                 };
+                failure_kind = "http_client_configuration";
                 runtime.inner.authorized_clients.lock().await.insert(
                     server_id.clone(),
                     AuthClient::new(mcp_http_client(&profile)?, manager),
@@ -651,10 +661,12 @@ impl McpRuntime {
                 Ok(server_id)
             }
             .await;
-            if let Err(Err(error)) = completion.send(callback_result) {
+            if let Err(Err(_)) = completion.send(callback_result) {
                 tracing::warn!(
-                    server_id = %server_id_for_log,
-                    error = %error,
+                    diagnostic_code = "mcp_oauth_callback_failed",
+                    operation = "complete_oauth_callback",
+                    server_id = %policy::sanitize_diagnostic_value(&server_id_for_log),
+                    failure_kind,
                     "MCP OAuth callback failed after the caller stopped waiting"
                 );
             }
@@ -747,10 +759,12 @@ impl McpRuntime {
                     .await
                     .retain(|_, pending| pending.server_id != server_id);
             }
-            if let Err(Err(error)) = completion.send(clear_result) {
+            if let Err(Err(_)) = completion.send(clear_result) {
                 tracing::warn!(
-                    server_id = %server_id,
-                    error = %error,
+                    diagnostic_code = "mcp_oauth_clear_failed",
+                    operation = "clear_oauth_credentials",
+                    server_id = %policy::sanitize_diagnostic_value(&server_id),
+                    failure_kind = "credential_store_delete",
                     "MCP OAuth credential clear failed after the caller stopped waiting"
                 );
             }

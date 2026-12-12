@@ -706,8 +706,11 @@ impl FsGateway {
                         // stays authoritative (E13).
                         if let Err(error) = std::fs::remove_dir(&canonical) {
                             tracing::warn!(
-                                path = %canonical.as_str(),
-                                %error,
+                                diagnostic_code = "rejected_directory_reclaim_failed",
+                                operation = "remove_rejected_directory",
+                                path = %policy::sanitize_diagnostic_value(canonical.as_str()),
+                                failure_kind = crate::engine::io_failure_kind(error.kind()),
+                                os_code = ?error.raw_os_error(),
                                 "failed to reclaim a directory created inside a rejected location"
                             );
                         }

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Maps typed OS failure kinds to fixed diagnostic values; never formats the
 /// error display, which may contain a path or other untrusted text.
-pub(super) fn io_failure_kind(kind: std::io::ErrorKind) -> &'static str {
+pub(crate) fn io_failure_kind(kind: std::io::ErrorKind) -> &'static str {
     match kind {
         std::io::ErrorKind::NotFound => "not_found",
         std::io::ErrorKind::PermissionDenied => "permission_denied",

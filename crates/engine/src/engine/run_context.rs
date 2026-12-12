@@ -9,7 +9,7 @@ use contract::RetryOnIndeterminate;
 use contract::SideEffects;
 use serde_json::{Value, json};
 
-use super::types::{EngineError, RunContext, io_failure_kind};
+use super::types::{EngineError, RunContext};
 
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
@@ -793,8 +793,8 @@ impl RunContext {
         journal
             .event("operation_finished", payload)
             .map_err(|error| {
-                let kind = Self::journal_failure_kind(&error);
-                let os_code = Self::journal_failure_os_code(&error);
+                let kind = error.failure_kind();
+                let os_code = error.os_code();
                 let step = StepError::failed(&node.id, error.to_string());
                 (Box::new(step), kind, os_code)
             })
@@ -898,33 +898,6 @@ impl RunContext {
                 "operation `{operation_id}` spilled result `{name}` is corrupt: {error}; manual recovery required"
             ))
         })
-    }
-
-    /// Static failure category for operation-completion warnings: the typed
-    /// [`crate::JournalError`] variant only, never the error display (which can
-    /// name nodes, operations, or journal paths). Pre-journal result-cache
-    /// failures use the fixed `result_cache` category at the call site.
-    fn journal_failure_kind(error: &crate::JournalError) -> &'static str {
-        match error {
-            crate::JournalError::Io(error) => io_failure_kind(error.kind()),
-            crate::JournalError::Json(_) => "serialization",
-            crate::JournalError::InvalidLine { .. } => "invalid",
-            crate::JournalError::InvalidPayload => "invalid",
-            crate::JournalError::InvalidEvent(_) => "invalid",
-            crate::JournalError::PreconditionFailed(_) => "precondition_failed",
-            crate::JournalError::InvalidAnswer(_) => "invalid",
-            crate::JournalError::LimitExceeded { .. } => "limit_exceeded",
-            crate::JournalError::EventCountExceeded { .. } => "event_count_exceeded",
-            crate::JournalError::InvalidLimit { .. } => "invalid_limit",
-        }
-    }
-
-    /// Numeric OS code only; never formats the error display.
-    fn journal_failure_os_code(error: &crate::JournalError) -> Option<i32> {
-        match error {
-            crate::JournalError::Io(error) => error.raw_os_error(),
-            _ => None,
-        }
     }
 
     /// Warns with local-only operation, sanitized run/node, journal-path and
@@ -3064,7 +3037,7 @@ mod tests {
     #[test]
     fn journal_failure_kind_uses_safe_io_categories() {
         let error = crate::JournalError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
-        assert_eq!(RunContext::journal_failure_kind(&error), "storage_full");
+        assert_eq!(error.failure_kind(), "storage_full");
     }
 
     #[test]
