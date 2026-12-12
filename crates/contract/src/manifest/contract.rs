@@ -8,6 +8,7 @@ use super::validate::{Manifest, validate_asset_files, validate_resource_files};
 /// Source-free classification of a failing generator load check.
 #[derive(Debug, Clone, Copy)]
 pub enum LoadRule {
+    ManifestRead,
     ManifestSize,
     Toml,
     AssetFiles,
@@ -112,8 +113,10 @@ impl Contract {
     ) -> Result<Self, (ContractError, LoadRule)> {
         let root = root.as_ref().to_path_buf();
         let manifest_path = root.join(crate::MANIFEST_FILE);
-        let source = read_manifest_with_limit(&manifest_path, max_bytes)
-            .map_err(|e| (e, LoadRule::ManifestSize))?;
+        let source = read_manifest_with_limit(&manifest_path, max_bytes).map_err(|e| match e {
+            ContractError::Read { .. } => (e, LoadRule::ManifestRead),
+            _ => (e, LoadRule::ManifestSize),
+        })?;
         let manifest: Manifest = toml::from_str(&source).map_err(|source| {
             (
                 ContractError::Parse {

@@ -1753,10 +1753,17 @@ failure = { default = "clarify", by_kind = { out_of_contract = "reject" } }
         let path = directory.join(crate::MANIFEST_FILE);
         std::fs::write(&path, "0123456789").expect("temporary manifest must be written");
         let path = Utf8PathBuf::from_path_buf(path).expect("temporary path must be UTF-8");
-        let error = read_manifest_with_limit(&path, Some(8))
+        let root = path.parent().unwrap();
+        let (error, rule) = Contract::load_classified(root, Some(8))
             .expect_err("a manifest larger than the read limit must fail");
+        assert!(matches!(rule, LoadRule::ManifestSize));
         assert!(error.to_string().contains("exceeds 8 bytes"));
         read_manifest_with_limit(&path, None).expect("unlimited manifest read must succeed");
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            Contract::load_classified(root, None),
+            Err((ContractError::Read { .. }, LoadRule::ManifestRead))
+        ));
         std::fs::remove_dir_all(&directory).expect("temporary directory must be removed");
     }
 }
