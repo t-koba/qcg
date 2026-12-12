@@ -1,3 +1,4 @@
+use super::cancel_observation::ObservationDiagnostics;
 use super::support::{TempGuard, temp_run_dir};
 use crate::{LocalService, RunStoreMode, ServiceDeploymentPolicy};
 use camino::Utf8PathBuf;
@@ -28,7 +29,7 @@ async fn public_catalog_diagnostics_redact_local_paths_and_errors() {
     let _cleanup = TempGuard(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     let cache = dir.join("private-cache-path-sentinel.json");
-    let source = dir.join("private-source-path-sentinel.json");
+    let source = dir.join("password=private-source-path-sentinel.json");
     let providers = dir.join("providers.toml");
     std::fs::write(&cache, b"private-cache-content-sentinel").unwrap();
     std::fs::write(
@@ -77,6 +78,8 @@ base_url = "https://example.test/v1"
         "public cache status leaked a path or cache content: {cache_json}"
     );
 
+    let diagnostics = ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
     let source_response = service.llm_catalog(true).await.unwrap();
     assert_eq!(source_response.sources[0].location, "<local file>");
     assert_eq!(
@@ -89,6 +92,39 @@ base_url = "https://example.test/v1"
             && !source_json.contains("could not be read"),
         "public source status leaked a path or dynamic error: {source_json}"
     );
+    // A usable source with a bad tier still reaches cache publication.
+    std::fs::write(
+        &source,
+        r#"{"provider_MARKER":{"models":{"model_MARKER":{"cost":{"tiers":[{}]}}}}}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    service.llm_catalog(true).await.unwrap();
+    let events = diagnostics.0.lock().unwrap();
+    assert_eq!(events.len(), 3, "{events:?}");
+    for field in [
+        "model_catalog_refresh_failed",
+        "operation=\"refresh_catalog\"",
+        "source_index=0",
+        "object=",
+        "read_file",
+        "failure_kind=Some(NotFound)",
+        "os_code=Some(",
+    ] {
+        assert!(events[0].contains(field), "{events:?}");
+    }
+    assert!(
+        events[1].contains("catalog_model_metadata_unusable")
+            && events[1].contains("invalid_context_tier_schedule")
+            && events[1].contains("affected_models=1")
+    );
+    assert!(
+        events[2].contains("rename_cache")
+            && events[2].contains("private-cache-path-sentinel.json")
+    );
+    assert!(!events.join(" ").contains("private-source-path-sentinel"));
+    assert!(!events.join(" ").contains("_MARKER"));
 }
 
 #[tokio::test]
@@ -129,7 +165,7 @@ cache = {:?}
 
 [[catalog.source]]
 kind = "models_dev"
-url = "http://{address}/models.json"
+url = "http://USER_MARKER@{address}/PATH_MARKER?key=QUERY_MARKER"
 
 [[provider]]
 id = "openai"
@@ -153,6 +189,8 @@ capabilities = {{ tool_use = true }}
     )
     .unwrap();
     let shutdown = CancellationToken::new();
+    let diagnostics = ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
     let mut refresh = service
         .start_catalog_refresh_with_retry_signal(shutdown.clone(), retry_armed_tx)
         .expect("configured catalog starts a refresh task");
@@ -176,6 +214,16 @@ capabilities = {{ tool_use = true }}
     })
     .await
     .expect("initial failure remains visible and leaves the cache stale");
+
+    {
+        let events = diagnostics.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains("http_status=503")
+                && events[0].contains(&format!("http://{address}"))
+        );
+        assert!(!events[0].contains("_MARKER"));
+    }
 
     // Wait until the periodic ticker's next deadline is established while
     // the clock is running. Advance only that armed interval, then resume

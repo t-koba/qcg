@@ -135,6 +135,62 @@ fn redact_catalog_url(value: &str) -> String {
     format!("{origin}/<path-redacted>")
 }
 
+// Only sanitized locations and structured causes belong in local diagnostics.
+struct RefreshTarget {
+    source_index: Option<usize>,
+    object: String,
+    http_status: Option<u16>,
+}
+
+impl RefreshTarget {
+    fn file(path: &Path, source_index: Option<usize>) -> Self {
+        Self {
+            source_index,
+            object: policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+            http_status: None,
+        }
+    }
+
+    fn warn(&self, cause: &'static str, io: Option<&std::io::Error>) -> &'static str {
+        tracing::warn!(
+            diagnostic_code = "model_catalog_refresh_failed",
+            operation = "refresh_catalog",
+            target_kind = if self.source_index.is_some() { "source" } else { "cache" },
+            source_index = self.source_index,
+            object = %self.object,
+            cause,
+            failure_kind = ?io.map(std::io::Error::kind),
+            os_code = ?io.and_then(std::io::Error::raw_os_error),
+            http_status = self.http_status,
+            "model catalog refresh failed; keeping cached metadata"
+        );
+        cause
+    }
+
+    fn http_error(&mut self, error: reqwest::Error) -> &'static str {
+        let cause = if error.is_timeout() {
+            "http_timeout"
+        } else if error.is_connect() {
+            "http_connect"
+        } else if self.http_status.is_some() {
+            "http_body"
+        } else {
+            "http_request"
+        };
+        if let Some(status) = error.status() {
+            self.http_status = Some(status.as_u16());
+        }
+        let mut source = std::error::Error::source(&error);
+        while let Some(inner) = source {
+            if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+                return self.warn(cause, Some(io));
+            }
+            source = inner.source();
+        }
+        self.warn(cause, None)
+    }
+}
+
 impl CatalogConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.refresh_seconds == 0 {
@@ -486,14 +542,10 @@ impl CatalogService {
         let mut merged = ExternalCatalog::default();
         let mut statuses = Vec::new();
         let mut first_error: Option<String> = None;
-        for source in &self.config.source {
-            let (fetched_at, error) = match self.fetch_source(source).await {
+        for (index, source) in self.config.source.iter().enumerate() {
+            let (fetched_at, error) = match self.fetch_source(index, source).await {
                 Ok(catalog) => {
                     for (provider, errors) in catalog.model_errors {
-                        tracing::warn!(
-                            diagnostic_code = "catalog_model_metadata_unusable",
-                            "external catalog model metadata is unusable"
-                        );
                         let entry = merged.model_errors.entry(provider).or_default();
                         for (model, warnings) in errors {
                             entry.entry(model).or_default().extend(warnings);
@@ -550,59 +602,81 @@ impl CatalogService {
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn fetch_source(&self, source: &CatalogSourceSpec) -> Result<ExternalCatalog, String> {
+    async fn fetch_source(
+        &self,
+        index: usize,
+        source: &CatalogSourceSpec,
+    ) -> Result<ExternalCatalog, &'static str> {
+        let mut target = RefreshTarget {
+            source_index: Some(index),
+            object: source.display_location(),
+            http_status: None,
+        };
         let bytes = match (&source.url, &source.file) {
-            (Some(url), None) => self.fetch_url(url).await?,
-            (None, Some(file)) => read_catalog_file(Path::new(&expand_home(file)))
-                .map_err(|_| "catalog file could not be read".to_string())?,
-            _ => return Err("[catalog.source] must declare exactly one of url or file".into()),
+            (Some(url), None) => {
+                let response = self
+                    .client
+                    .get(url)
+                    .timeout(policy::catalog_fetch_timeout(policy::operational_limits()))
+                    .send()
+                    .await
+                    .map_err(|error| target.http_error(error))?;
+                target.http_status = Some(response.status().as_u16());
+                if !response.status().is_success() {
+                    return Err(target.warn("http_status", None));
+                }
+                read_body_bounded(response, MODELS_DEV_BODY_LIMIT_BYTES)
+                    .await
+                    .map_err(|error| match error {
+                        BodyReadError::Http(error) => target.http_error(error),
+                        BodyReadError::Limit | BodyReadError::Overflow => {
+                            target.warn("body_limit", None)
+                        }
+                    })?
+            }
+            (None, Some(file)) => {
+                let path = PathBuf::from(expand_home(file));
+                target = RefreshTarget::file(&path, Some(index));
+                read_catalog_file(&path).map_err(|error| match error {
+                    CatalogReadError::Io(io) => target.warn("read_file", Some(&io)),
+                    CatalogReadError::NotRegular => target.warn("not_regular_file", None),
+                    CatalogReadError::TooLarge => target.warn("body_limit", None),
+                })?
+            }
+            _ => return Err(target.warn("invalid_source", None)),
         };
         if let Some(expected) = source.sha256.as_deref() {
             use sha2::{Digest, Sha256};
             let actual = hex::encode(Sha256::digest(&bytes));
             if !actual.eq_ignore_ascii_case(expected) {
-                return Err(format!(
-                    "catalog source `{}` sha256 mismatch: expected {expected}, got {actual}",
-                    source.display_location()
-                ));
+                return Err(target.warn("sha256_mismatch", None));
             }
         }
-        let text = String::from_utf8(bytes).map_err(|error| {
-            format!(
-                "catalog source `{}` is not UTF-8: {error}",
-                source.display_location()
-            )
-        })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| target.warn("invalid_utf8", None))?;
         let mut catalog = match source.kind {
-            CatalogSourceKind::ModelsDev => map_models_dev(&text)?,
+            CatalogSourceKind::ModelsDev => map_models_dev(text).map_err(|error| {
+                let cause = if error.is_data() {
+                    "invalid_models_dev_schema"
+                } else {
+                    "invalid_models_dev_json"
+                };
+                target.warn(cause, None)
+            })?,
         };
+        if !catalog.model_errors.is_empty() {
+            tracing::warn!(
+                diagnostic_code = "catalog_model_metadata_unusable",
+                operation = "refresh_catalog",
+                source_index = index,
+                object = %target.object,
+                http_status = target.http_status,
+                cause = "invalid_context_tier_schedule",
+                affected_models = catalog.model_errors.values().map(BTreeMap::len).sum::<usize>(),
+                "external catalog model metadata is unusable"
+            );
+        }
         catalog.fetched_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(catalog)
-    }
-
-    async fn fetch_url(&self, url: &str) -> Result<Vec<u8>, String> {
-        let display_url = redact_catalog_url(url);
-        let response = self
-            .client
-            .get(url)
-            .timeout(policy::catalog_fetch_timeout(policy::operational_limits()))
-            .send()
-            .await
-            .map_err(|error| {
-                format!(
-                    "catalog fetch `{display_url}` failed: {}",
-                    error.without_url()
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "catalog fetch `{display_url}` returned HTTP {}",
-                response.status().as_u16()
-            ));
-        }
-        read_bounded(response, MODELS_DEV_BODY_LIMIT_BYTES)
-            .await
-            .map_err(|error| format!("catalog fetch `{display_url}` failed: {error}"))
     }
 
     /// Builds the view; discovery overlays explicit/cached metadata on demand
@@ -1052,10 +1126,20 @@ fn expand_home(path: &str) -> String {
     path.to_string()
 }
 
+#[derive(Debug, thiserror::Error)]
+enum CatalogReadError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("catalog must be a regular file")]
+    NotRegular,
+    #[error("catalog exceeds {MODELS_DEV_BODY_LIMIT_BYTES} bytes")]
+    TooLarge,
+}
+
 /// Local sources and cache files obey the same cap as remote catalogs.
 /// Ordinary file sources may be symlinks; the opened handle must be regular
 /// and Unix opens nonblocking so FIFOs cannot stall the request/runtime.
-fn read_catalog_file(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_catalog_file(path: &Path) -> Result<Vec<u8>, CatalogReadError> {
     use std::io::Read as _;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -1066,15 +1150,13 @@ fn read_catalog_file(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("catalog must be a regular file"));
+        return Err(CatalogReadError::NotRegular);
     }
     let mut bytes = Vec::new();
     file.take(MODELS_DEV_BODY_LIMIT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MODELS_DEV_BODY_LIMIT_BYTES {
-        return Err(std::io::Error::other(format!(
-            "catalog exceeds {MODELS_DEV_BODY_LIMIT_BYTES} bytes"
-        )));
+        return Err(CatalogReadError::TooLarge);
     }
     Ok(bytes)
 }
@@ -1085,7 +1167,7 @@ fn load_cached_external(config: &CatalogConfig) -> (ExternalCatalog, Option<Stri
     };
     let bytes = match read_catalog_file(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(CatalogReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return (ExternalCatalog::default(), None);
         }
         Err(error) => {
@@ -1149,26 +1231,6 @@ fn cache_path_identity(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn ensure_cache_path_does_not_replace_source(
-    config: &CatalogConfig,
-    cache: &Path,
-) -> Result<(), &'static str> {
-    let cache_identity = cache_path_identity(cache)
-        .map_err(|_| "catalog cache path could not be checked for source conflicts")?;
-    for source in &config.source {
-        let Some(file) = source.file.as_deref() else {
-            continue;
-        };
-        let source_path = PathBuf::from(expand_home(file));
-        let source_identity = cache_path_identity(&source_path)
-            .map_err(|_| "catalog source path could not be checked for cache conflicts")?;
-        if cache_identity == source_identity {
-            return Err("catalog cache path must not replace a configured file source");
-        }
-    }
-    Ok(())
-}
-
 /// Durability sync for the temp cache file before it is renamed over the
 /// cache. Unix only; other platforms have no `sync_all` step.
 fn sync_temp_file(file: &std::fs::File) -> std::io::Result<()> {
@@ -1211,18 +1273,43 @@ fn write_cache(
     let Some(path) = cache_path(config) else {
         return Ok(());
     };
+    let target = RefreshTarget::file(&path, None);
     let Some(parent) = path.parent() else {
+        target.warn("no_parent", None);
         return Err("catalog cache path has no parent directory");
     };
-    std::fs::create_dir_all(parent).map_err(|_| "catalog cache directory could not be created")?;
-    ensure_cache_path_does_not_replace_source(config, &path)?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        target.warn("create_directory", Some(&e));
+        "catalog cache directory could not be created"
+    })?;
+    let cache_identity = cache_path_identity(&path).map_err(|e| {
+        target.warn("check_cache_path", Some(&e));
+        "catalog cache path could not be checked for source conflicts"
+    })?;
+    for (index, source) in config.source.iter().enumerate() {
+        let Some(file) = source.file.as_deref() else {
+            continue;
+        };
+        let source_path = PathBuf::from(expand_home(file));
+        let source_identity = cache_path_identity(&source_path).map_err(|e| {
+            RefreshTarget::file(&source_path, Some(index)).warn("check_source_path", Some(&e));
+            "catalog source path could not be checked for cache conflicts"
+        })?;
+        if cache_identity == source_identity {
+            RefreshTarget::file(&path, Some(index)).warn("cache_source_conflict", None);
+            return Err("catalog cache path must not replace a configured file source");
+        }
+    }
     let mut cached = catalog.clone();
     if cached.fingerprint.is_none() {
         cached.fingerprint = Some(config_fingerprint(config));
     }
-    let bytes =
-        serde_json::to_vec_pretty(&cached).map_err(|_| "catalog cache is not serializable")?;
+    let bytes = serde_json::to_vec_pretty(&cached).map_err(|_| {
+        target.warn("serialize_cache", None);
+        "catalog cache is not serializable"
+    })?;
     if bytes.len() > MODELS_DEV_BODY_LIMIT_BYTES {
+        target.warn("cache_limit", None);
         return Err("catalog cache exceeds the configured size limit");
     }
     // Unique temp name (F09-03): concurrent refreshes must not share one
@@ -1248,6 +1335,10 @@ fn write_cache(
     let pid = std::process::id();
     // A colliding unique name is retried with a per-attempt suffix instead
     // of overwriting; no dependencies, no symlink following.
+    let write_error = |cause, e| {
+        target.warn(cause, Some(&e));
+        "catalog cache could not be written"
+    };
     let mut attempt: u32 = 0;
     loop {
         let tmp = parent.join(format!(".llm-catalog-{pid}-{nanos}-{attempt}.tmp"));
@@ -1261,7 +1352,7 @@ fn write_cache(
                 attempt += 1;
                 continue;
             }
-            Err(_) => return Err("catalog cache could not be written"),
+            Err(e) => return Err(write_error("create_temp", e)),
         };
         let mut guard = OwnedTemp {
             path: tmp.clone(),
@@ -1270,28 +1361,23 @@ fn write_cache(
         {
             use std::io::Write as _;
             let mut file = file;
-            if file.write_all(&bytes).is_err() {
-                return Err("catalog cache could not be written");
-            }
-            // A failed file sync must stop before the rename so the previous
-            // cache stays in place; the error is static to avoid leaking
-            // OS details into the catalog view.
-            if sync_file(&file).is_err() {
-                return Err("catalog cache could not be written");
-            }
+            file.write_all(&bytes)
+                .map_err(|e| write_error("write_temp", e))?;
+            sync_file(&file).map_err(|e| write_error("sync_temp", e))?;
         }
-        if std::fs::rename(&tmp, &path).is_err() {
-            return Err("catalog cache could not be published");
-        }
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            target.warn("rename_cache", Some(&e));
+            "catalog cache could not be published"
+        })?;
         guard.published = true;
         // The rename already published the complete new cache, so a parent
         // directory sync failure must not roll the file back and must not
         // claim the previous file remained. Report a static durability error;
         // `refresh` keeps its previous in-memory snapshot on any such error.
-        if sync_parent(parent).is_err() {
-            return Err("catalog cache could not be made durable");
-        }
-        return Ok(());
+        return sync_parent(parent).map_err(|e| {
+            target.warn("sync_parent", Some(&e));
+            "catalog cache could not be made durable"
+        });
     }
 }
 
@@ -1399,9 +1485,8 @@ struct ModelsDevProvider {
 
 /// Maps models.dev `api.json` to metadata; unknown fields are ignored and
 /// malformed JSON fails closed instead of silently emptying the model list.
-pub(crate) fn map_models_dev(text: &str) -> Result<ExternalCatalog, String> {
-    let providers: BTreeMap<String, ModelsDevProvider> = serde_json::from_str(text)
-        .map_err(|error| format!("models.dev catalog is not valid JSON: {error}"))?;
+fn map_models_dev(text: &str) -> serde_json::Result<ExternalCatalog> {
+    let providers: BTreeMap<String, ModelsDevProvider> = serde_json::from_str(text)?;
     let mut mapped = ExternalCatalog::default();
     for (provider_id, provider) in providers {
         let mut models = BTreeMap::new();
@@ -3101,12 +3186,10 @@ base_url = "https://example.test/v1"
             ..Default::default()
         };
         let service = CatalogService::new(vec![], Some(config.clone())).expect("catalog service");
-        let error = service
-            .fetch_source(&config.source[0])
-            .await
-            .expect_err("oversized source must fail");
-        assert_eq!(error, "catalog file could not be read");
-        assert!(!error.contains(path.to_string_lossy().as_ref()));
+        assert_eq!(
+            service.refresh().await.unwrap_err(),
+            "catalog source unavailable or invalid"
+        );
         let (cached, error) = load_cached_external(&config);
         assert!(cached.providers.is_empty());
         assert!(

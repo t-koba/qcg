@@ -111,20 +111,6 @@ fn log_gc_failure(runs_dir: &Utf8Path, error: &ServiceError) {
     );
 }
 
-fn warn_catalog_refresh(error: &str) {
-    let cause = match error {
-        "catalog source unavailable or invalid" => "source_unavailable_or_invalid",
-        message if message.starts_with("catalog cache ") => "cache_update_failed",
-        _ => "catalog_update_failed",
-    };
-    tracing::warn!(
-        diagnostic_code = "model_catalog_refresh_failed",
-        operation = "refresh_catalog",
-        object = "model_catalog",
-        cause,
-        "model catalog refresh failed; keeping cached metadata"
-    );
-}
 /// OAuth state held until its response has been successfully prepared.
 pub struct PreparedMcpAuthorization {
     prepared: llm::PreparedMcpAuthorization,
@@ -579,12 +565,9 @@ impl LocalService {
             // tick: a stop racing service boot grace-aborts instead of
             // blocking teardown on catalog I/O (E05).
             if catalog.is_stale() {
-                let refreshed = tokio::select! {
+                tokio::select! {
                     _ = shutdown.cancelled() => return Ok(()),
-                    result = catalog.refresh() => result,
-                };
-                if let Err(error) = refreshed {
-                    warn_catalog_refresh(&error);
+                    _ = catalog.refresh() => {},
                 }
             }
             let mut ticker = tokio::time::interval(interval);
@@ -597,12 +580,9 @@ impl LocalService {
                     _ = shutdown.cancelled() => return Ok(()),
                     _ = ticker.tick() => {
                         if catalog.is_stale() {
-                            let refreshed = tokio::select! {
+                            tokio::select! {
                                 _ = shutdown.cancelled() => return Ok(()),
-                                result = catalog.refresh() => result,
-                            };
-                            if let Err(error) = refreshed {
-                                warn_catalog_refresh(&error);
+                                _ = catalog.refresh() => {},
                             }
                         }
                     }
@@ -3361,9 +3341,8 @@ mod settlement_log_tests {
             Utf8Path::new("runs/password=PATH_MARKER"),
             &ServiceError::invalid("ERROR_MARKER"),
         );
-        warn_catalog_refresh("https://USER_MARKER@example.invalid/?key=QUERY_MARKER");
         let events = diagnostics.0.lock().unwrap();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 2);
         for field in [
             "diagnostic_code=\"run_execution_lease_acquire_failed\"",
             "operation=\"try_lock_run_execution\"",
@@ -3375,7 +3354,6 @@ mod settlement_log_tests {
             assert!(events[0].contains(field), "{events:?}");
         }
         assert!(events[1].contains("object=runs/"));
-        assert!(events[2].contains("model_catalog_refresh_failed"));
         assert!(!events.join("\n").contains("_MARKER"));
     }
 
