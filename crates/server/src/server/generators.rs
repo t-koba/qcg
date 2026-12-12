@@ -426,7 +426,9 @@ mod generators_list_response_tests {
         let _guard = runtime.enter();
         let root = temp_runs_dir("generator-log");
         let generators = root.join("credential-PRIVATE");
-        let manifest = generators.join("daily-report/qcg.toml");
+        let relative = camino::Utf8Path::new("daily-report").join("qcg.toml");
+        let manifest = generators.join(&relative);
+        let logged = camino::Utf8Path::new("[REDACTED]").join(relative);
         fs::create_dir_all(&manifest).unwrap();
         let runs = root.join("runs");
         let service = crate::test_service(generators, runs.clone(), None).unwrap();
@@ -469,7 +471,7 @@ mod generators_list_response_tests {
                     }
                 },
                 code,
-                "[REDACTED]/daily-report/qcg.toml",
+                logged.as_str(),
                 reason,
             );
             if source.is_none() {
