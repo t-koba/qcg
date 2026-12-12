@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::gc::run_identity_event;
-use super::reads::{read_durable_run_events, read_journal_events};
+use super::reads::{journal_values, read_durable_run_events};
 use super::state::read_optional_output_manifest;
 use super::summary::RunSummary;
 use api::RunEvent;
@@ -74,7 +74,7 @@ pub(super) fn run_summary_core_with_state(
 fn read_summary_state(
     run_dir: &Utf8Path,
 ) -> Result<(Vec<RunEvent>, engine::RunState), ServiceError> {
-    let values = read_journal_events(run_dir)?;
+    let values = journal_values(&super::run_meta_dir(run_dir)).map_err(ServiceError::journal)?;
     let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
     let events = values
         .iter()
@@ -99,13 +99,7 @@ pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, S
             "fork admission is not yet visible".into(),
         ));
     }
-    let values = super::reads::journal_values(&super::run_meta_dir(run_dir))
-        .map_err(ServiceError::journal)?;
-    let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
-    let events = values
-        .iter()
-        .map(|event| RunEvent::from_flat(event).map_err(ServiceError::Invalid))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (events, state) = read_summary_state(run_dir)?;
     let (started_event, started) = run_identity_event(run_dir, &events)?;
     let run_id = run_dir
         .file_name()

@@ -1193,3 +1193,35 @@ fn cancel_warns_redact_credential_path_segment() {
         "credential marker must never reach the log: {events:?}"
     );
 }
+
+#[test]
+fn unreadable_retention_directories_have_distinct_paths_and_os_causes() {
+    let root = TempGuard(temp_run_dir("gc-read"));
+    let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+    let journals = ["first", "second"].map(|id| {
+        let run = root.0.join(id);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("meta"), "not a directory").unwrap();
+        run.join("meta/journal.jsonl")
+    });
+    assert!(
+        crate::gc_run_directories(&root.0, 0, 0, false, 2)
+            .unwrap()
+            .is_empty()
+    );
+    let events = diagnostics.0.lock().unwrap();
+    for journal in journals {
+        let error = std::fs::metadata(&journal).unwrap_err();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("retention_gc_journal_unreadable")
+                    && e.contains("inspect_run_journal")
+                    && e.contains(journal.as_str())
+                    && e.contains(&format!("failure_kind=Some({:?})", error.kind()))
+                    && e.contains(&format!("os_code={:?}", error.raw_os_error()))),
+            "{events:?}"
+        );
+    }
+}

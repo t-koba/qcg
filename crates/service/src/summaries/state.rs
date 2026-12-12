@@ -27,14 +27,19 @@ pub(crate) fn fold_run_journal(run_dir: &Utf8Path) -> Result<RunState, engine::J
 /// all derive from this single source so requeue order survives restarts
 /// without per-process re-stamping (C04).
 pub(crate) fn read_last_queued_at(run_dir: &Utf8Path) -> Option<chrono::DateTime<chrono::Utc>> {
-    match crate::summaries::read_journal_events(run_dir) {
+    let meta = run_meta_dir(run_dir);
+    match super::reads::journal_values(&meta) {
         Ok(events) => read_last_queued_at_from_values(&events),
         // Callers treat absence as "no recorded instant" with a memory
         // fallback; an unreadable journal is therefore logged, never
         // silently equated with absence.
-        Err(_) => {
-            tracing::warn!(
-                diagnostic_code = "queued_at_scan_failed",
+        Err(error) => {
+            crate::lifecycle::lifecycle_failure!(
+                warn,
+                "queued_at_scan_failed",
+                "read_last_queued_at",
+                object = meta.join("journal.jsonl").as_str(),
+                crate::lifecycle::journal_fields(&error),
                 "queued-at scan failed; no durable instant"
             );
             None
@@ -278,10 +283,14 @@ fn scan_runs(
                 records.insert(run_id, record);
             }
             Ok(None) => {}
-            Err(_) if tolerate_entry_errors => {
+            Err(error) if tolerate_entry_errors => {
                 failures += 1;
-                tracing::warn!(
-                    diagnostic_code = "shared_recovery_run_unreadable",
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "shared_recovery_run_unreadable",
+                    "rehydrate_run",
+                    object = entry.path().to_string_lossy(),
+                    error.diagnostic_fields(),
                     "shared recovery skipped unreadable run; keeping any tracked state"
                 );
             }
@@ -313,15 +322,17 @@ fn rehydrate_run(
     if !state.effects.is_empty() {
         effects.insert(run_dir.to_owned(), EffectProvenance::ConfirmedEffects);
     }
-    if engine::JournalWriter::reconcile_mcp_url_pending(
+    if let Err(error) = engine::JournalWriter::reconcile_mcp_url_pending(
         &run_meta_dir(run_dir).join("journal.jsonl"),
         &state,
         engine::JournalLimits::default(),
-    )
-    .is_err()
-    {
-        tracing::warn!(
-            diagnostic_code = "private_mcp_url_metadata_reconciliation_failed",
+    ) {
+        crate::lifecycle::lifecycle_failure!(
+            warn,
+            "private_mcp_url_metadata_reconciliation_failed",
+            "reconcile_mcp_url_pending",
+            object = run_meta_dir(run_dir).as_str(),
+            crate::lifecycle::journal_fields(&error),
             "could not reconcile private MCP URL metadata"
         );
     }
@@ -431,7 +442,7 @@ pub(crate) fn read_recovery_state(
     // One bounded journal read serves the fold and every derivation
     // below (identity, scheduling, HITL maps, queue key): a restart
     // never pays a scan per field per run.
-    let journal_values = read_journal_events(run_dir)?;
+    let journal_values = super::reads::journal_values(&meta_dir).map_err(ServiceError::journal)?;
     let state = RunState::fold_values(&journal_values).map_err(ServiceError::invalid)?;
     let run_id = run_dir
         .file_name()

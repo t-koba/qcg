@@ -436,17 +436,12 @@ fn stage_file_path(
                 return Err(ServiceError::Io(error));
             }
         }
-        let mut permissions = std::fs::metadata(&staging)
-            .map_err(ServiceError::Io)?
-            .permissions();
-        if mode & 0o111 != 0 {
-            tracing::warn!(
-                diagnostic_code = "package_staging_mode_degraded",
-                "non-Unix staging cannot preserve POSIX executability; degrading to the read-only flag"
-            );
-        }
-        permissions.set_readonly(mode & 0o222 == 0);
-        std::fs::set_permissions(&staging, permissions).map_err(ServiceError::Io)?;
+        apply_package_mode(
+            &staging,
+            mode,
+            "package_staging_mode_degraded",
+            "stage_file_mode",
+        )?;
         // Re-probe the leaf immediately before the rename; a symlink is
         // refused, never replaced (E15).
         match std::fs::symlink_metadata(dest) {
@@ -915,11 +910,26 @@ fn sanitize_restored_mode(mode: u32) -> u32 {
 /// fd-relative path closes, hence only the non-Unix variant exists (E15).
 #[cfg(not(unix))]
 fn apply_restored_mode(path: &Utf8Path, mode: u32) -> Result<(), ServiceError> {
-    let mode = sanitize_restored_mode(mode);
+    apply_package_mode(
+        path,
+        sanitize_restored_mode(mode),
+        "package_restore_mode_degraded",
+        "restore_file_mode",
+    )
+}
+
+#[cfg(not(unix))]
+fn apply_package_mode(
+    path: &Utf8Path,
+    mode: u32,
+    code: &'static str,
+    operation: &'static str,
+) -> Result<(), ServiceError> {
     if mode & 0o111 != 0 {
         tracing::warn!(
-            diagnostic_code = "package_restore_mode_degraded",
-            "non-Unix restore cannot preserve POSIX executability; degrading to the read-only flag"
+            diagnostic_code = code, operation, cause = "posix_executability_unsupported",
+            object = %policy::sanitize_diagnostic_value(path.as_str()),
+            "non-Unix package permissions cannot preserve POSIX executability; degrading to the read-only flag"
         );
     }
     let mut permissions = std::fs::metadata(path)?.permissions();

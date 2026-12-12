@@ -686,7 +686,7 @@ impl LocalService {
         &self,
         id: &str,
         target: &RunState,
-    ) -> Result<(Option<usize>, api::QueuePositionQuality), ApiError> {
+    ) -> Result<(Option<usize>, api::QueuePositionQuality), ServiceError> {
         // One read lock serves both sets so an admission interleaving
         // between two locks cannot shift followers (E16).
         let (memory_queued, memory_all_ids) = {
@@ -771,7 +771,7 @@ impl LocalService {
     pub(super) async fn queued_disk_candidates(
         &self,
         exclude: &std::collections::BTreeSet<String>,
-    ) -> Result<(Vec<QueueOrderEntry>, bool), ApiError> {
+    ) -> Result<(Vec<QueueOrderEntry>, bool), ServiceError> {
         // The async guard coalesces concurrent refreshes for this service.
         // The filesystem work runs in the bounded blocking pool.
         let mut cache = self.inner.queue_cache.lock().await;
@@ -783,10 +783,7 @@ impl LocalService {
             let cap = self.inner.deployment_policy.max_directory_scan_entries;
             let store = self.inner.read_store.clone();
             let scanned = self
-                .blocking_read(move || {
-                    Self::scan_queue_disk_candidates(&directory, cap, &store)
-                        .map_err(crate::ServiceError::invalid)
-                })
+                .blocking_work(move || Self::scan_queue_disk_candidates(&directory, cap, &store))
                 .await?;
             *cache = Some(scanned);
         }
@@ -817,10 +814,10 @@ impl LocalService {
         runs_dir: &Utf8Path,
         max_entries: usize,
         store: &crate::read_store::ReadStore,
-    ) -> Result<QueueCache, ApiError> {
+    ) -> Result<QueueCache, ServiceError> {
         let mut entries = Vec::new();
         let mut scanned = 0_usize;
-        let mut truncated = false;
+        let mut incomplete = None;
         let read_dir = match std::fs::read_dir(runs_dir) {
             Ok(read_dir) => read_dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -830,10 +827,10 @@ impl LocalService {
                     incomplete: false,
                 });
             }
-            Err(error) => return Err(ApiError::internal(error.to_string())),
+            Err(error) => return Err(error.into()),
         };
         for entry in read_dir {
-            let entry = entry.map_err(|error| ApiError::internal(error.to_string()))?;
+            let entry = entry?;
             if crate::run_dirs::is_coordination_entry(&entry) {
                 continue;
             }
@@ -841,7 +838,7 @@ impl LocalService {
             if scanned > max_entries {
                 // Graceful degrade: stop scanning, keep capped peers, flag
                 // truncation explicitly instead of failing the snapshot.
-                truncated = true;
+                incomplete = Some("scan_limit");
                 break;
             }
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -849,19 +846,23 @@ impl LocalService {
                 continue;
             };
             let run_dir = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
-                ApiError::internal(format!("run path is not UTF-8: {}", path.display()))
+                ServiceError::Invalid(format!("run path is not UTF-8: {}", path.display()))
             })?;
-            if !is_regular_directory(&run_dir).map_err(api_internal)? {
+            if !is_regular_directory(&run_dir)? {
                 continue;
             }
             let journal_path = crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl");
             let symlink_meta = match std::fs::symlink_metadata(&journal_path) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    truncated = true;
-                    tracing::warn!(
-                        diagnostic_code = "queue_scan_peer_journal_uninspectable",
+                Err(error) => {
+                    incomplete = Some("peer_skipped");
+                    crate::lifecycle::lifecycle_failure!(
+                        warn,
+                        "queue_scan_peer_journal_uninspectable",
+                        "inspect_peer_journal",
+                        object = journal_path.as_str(),
+                        crate::lifecycle::io_fields(&error),
                         "skipping uninspectable peer journal in queue scan"
                     );
                     continue;
@@ -872,10 +873,14 @@ impl LocalService {
             }
             let view = match store.read(&run_dir) {
                 Ok(view) => view,
-                Err(_) => {
-                    truncated = true;
-                    tracing::warn!(
-                        diagnostic_code = "queue_scan_peer_journal_unreadable",
+                Err(error) => {
+                    incomplete = Some("peer_skipped");
+                    crate::lifecycle::lifecycle_failure!(
+                        warn,
+                        "queue_scan_peer_journal_unreadable",
+                        "read_peer_journal",
+                        object = journal_path.as_str(),
+                        error.diagnostic_fields(),
                         "skipping unreadable peer journal in queue scan"
                     );
                     continue;
@@ -903,18 +908,22 @@ impl LocalService {
                 .map(|at| at.with_timezone(&chrono::Utc));
             entries.push((file_name, state.priority, queued_at));
         }
-        if truncated {
+        if let Some(cause) = incomplete {
             // The API marks this position estimated; operators also receive
             // the scan diagnostics.
-            tracing::warn!(
-                diagnostic_code = "queue_scan_incomplete",
+            crate::lifecycle::lifecycle_failure!(
+                warn,
+                "queue_scan_incomplete",
+                "scan_queue_disk_candidates",
+                object = runs_dir.as_str(),
+                (cause, None, None),
                 "queue scan is incomplete; snapshot positions are estimates"
             );
         }
         Ok(QueueCache {
             at: std::time::Instant::now(),
             entries,
-            incomplete: truncated,
+            incomplete: incomplete.is_some(),
         })
     }
     async fn queue_position_for_status(
@@ -928,9 +937,13 @@ impl LocalService {
         }
         match self.queued_position_for_snapshot(id, disk_state).await {
             Ok(position) => position,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "queue_position_unavailable",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "queue_position_unavailable",
+                    "queued_position_for_snapshot",
+                    run_id = id,
+                    error.diagnostic_fields(),
                     "queue position is unavailable"
                 );
                 (None, api::QueuePositionQuality::Unavailable)
@@ -1099,6 +1112,47 @@ fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, RunFailure>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn queue_scan_diagnostics_distinguish_skipped_peer_from_scan_limit() {
+        use crate::tests::support::{TempGuard, temp_run_dir};
+        let root = TempGuard(temp_run_dir("queue-scan"));
+        let meta = root.0.join("credential-SENTINEL_PATH/meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("journal.jsonl"), "SENTINEL_PAYLOAD\n").unwrap();
+        let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+        let store = crate::read_store::ReadStore::new(1, 4096);
+        for cap in [1, 0] {
+            let scan = LocalService::scan_queue_disk_candidates(&root.0, cap, &store).unwrap();
+            assert!(scan.incomplete && scan.entries.is_empty());
+        }
+        assert!(crate::summaries::read_last_queued_at(meta.parent().unwrap()).is_none());
+        let events = diagnostics.0.lock().unwrap();
+        assert!(events.iter().all(|e| !e.contains("SENTINEL")), "{events:?}");
+        for (code, operation) in [
+            ("queue_scan_peer_journal_unreadable", "read_peer_journal"),
+            ("queued_at_scan_failed", "read_last_queued_at"),
+        ] {
+            assert!(
+                events.iter().any(|e| e.contains(code)
+                    && e.contains(operation)
+                    && e.contains("cause=")
+                    && e.contains(root.0.as_str())
+                    && e.contains("[REDACTED]")
+                    && e.contains("journal.jsonl")),
+                "{events:?}"
+            );
+        }
+        for cause in ["peer_skipped", "scan_limit"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.contains("queue_scan_incomplete") && e.contains(cause)),
+                "{events:?}"
+            );
+        }
+    }
 
     #[test]
     fn pricing_coverage_fallback_logs_no_contract_error_details() {

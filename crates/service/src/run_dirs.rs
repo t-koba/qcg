@@ -190,7 +190,7 @@ pub(crate) fn try_interrupt_admission(
             )]
         })
     })
-    .map_err(ServiceError::invalid)?;
+    .map_err(ServiceError::journal)?;
     Ok(true)
 }
 
@@ -235,7 +235,7 @@ pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), Service
             )]
         })
     })
-    .map_err(ServiceError::invalid)?;
+    .map_err(ServiceError::journal)?;
     Ok(())
 }
 

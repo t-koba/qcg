@@ -69,10 +69,14 @@ fn sweep(
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(_) => {
+            Err(error) => {
                 crate::run_dirs::bump_scan_count(&mut scanned, max_scan_entries)?;
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_directory_entry_unreadable",
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_directory_entry_unreadable",
+                    "read_directory_entry",
+                    object = runs_dir.as_str(),
+                    crate::lifecycle::io_fields(&error),
                     "skipping unreadable runs-directory entry during retention GC"
                 );
                 continue;
@@ -84,9 +88,13 @@ fn sweep(
         crate::run_dirs::bump_scan_count(&mut scanned, max_scan_entries)?;
         let path = match Utf8PathBuf::from_path_buf(entry.path()) {
             Ok(path) => path,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_non_utf8_run_path",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_non_utf8_run_path",
+                    "decode_run_path",
+                    object = error.to_string_lossy(),
+                    ("non_utf8", None, None),
                     "skipping run with non-UTF-8 path during retention GC"
                 );
                 continue;
@@ -94,9 +102,13 @@ fn sweep(
         };
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_run_candidate_unreadable",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_run_candidate_unreadable",
+                    "inspect_run_candidate",
+                    object = path.as_str(),
+                    crate::lifecycle::io_fields(&error),
                     "skipping unreadable run candidate during retention GC"
                 );
                 continue;
@@ -109,9 +121,13 @@ fn sweep(
         let journal_metadata = match std::fs::metadata(&journal_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_journal_unreadable",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_journal_unreadable",
+                    "inspect_run_journal",
+                    object = journal_path.as_str(),
+                    crate::lifecycle::io_fields(&error),
                     "skipping run with unreadable journal during retention GC"
                 );
                 continue;
@@ -122,9 +138,13 @@ fn sweep(
         }
         let (summary, _) = match run_summary_core_with_state(&path) {
             Ok(summary) => summary,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_journal_invalid",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_journal_invalid",
+                    "read_run_summary",
+                    object = journal_path.as_str(),
+                    error.diagnostic_fields(),
                     "skipping run with unreadable or corrupt journal during retention GC"
                 );
                 continue;
@@ -139,8 +159,12 @@ fn sweep(
         let started_at = match chrono::DateTime::parse_from_rfc3339(&summary.started_at) {
             Ok(started_at) => started_at.with_timezone(&chrono::Utc),
             Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_started_at_invalid",
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_started_at_invalid",
+                    "parse_started_at",
+                    object = journal_path.as_str(),
+                    ("invalid_rfc3339", None, None),
                     "skipping run with invalid started_at during retention GC"
                 );
                 continue;
@@ -159,41 +183,49 @@ fn sweep(
         // Probe admission/handoff/execution before charging keep slots.
         // This excludes preemption gaps and same-ID recreation; never wait under maintenance.
         let protection = (|| {
-            let Some(admission) = crate::run_dirs::try_lock_run_admission(&path)? else {
+            let fields = |error: ServiceError| error.diagnostic_fields();
+            let Some(admission) = crate::run_dirs::try_lock_run_admission(&path).map_err(fields)?
+            else {
                 return Ok(None);
             };
-            let Some(handoff) = crate::run_dirs::try_lock_run_handoff(&path)? else {
+            let Some(handoff) = crate::run_dirs::try_lock_run_handoff(&path).map_err(fields)?
+            else {
                 return Ok(None);
             };
-            let Some(execution) = crate::run_dirs::try_lock_existing_run_execution(&path)? else {
+            let Some(execution) =
+                crate::run_dirs::try_lock_existing_run_execution(&path).map_err(fields)?
+            else {
                 return Ok(None);
             };
             // Reconcile host cgroups under the run leases before the `Started` gate;
             // failures preserve evidence, and previews must remain read-only.
             if delete {
                 let config = engine::host_cgroup::host_cgroup_config_from_env()
-                    .map_err(ServiceError::invalid)?;
+                    .map_err(|e| crate::lifecycle::cgroup_fields(&e))?;
                 let meta = run_meta_dir(&path);
                 engine::host_cgroup::reconcile_host_cgroup(
                     &meta,
                     &config,
-                    path.file_name()
-                        .ok_or_else(|| ServiceError::Invalid("run directory lacks id".into()))?,
+                    path.file_name().ok_or(("missing_run_id", None, None))?,
                 )
-                .map_err(ServiceError::invalid)?;
+                .map_err(|e| crate::lifecycle::cgroup_fields(&e))?;
             }
-            let (summary, state) = run_summary_core_with_state(&path)?;
+            let (summary, state) = run_summary_core_with_state(&path).map_err(fields)?;
             state
                 .ensure_no_inflight_operations()
-                .map_err(ServiceError::Invalid)?;
-            Ok::<_, ServiceError>(Some((admission, handoff, execution, summary)))
+                .map_err(|_| ("inflight_operations", None, None))?;
+            Ok::<_, crate::lifecycle::FailureFields>(Some((admission, handoff, execution, summary)))
         })();
         let (_admission, _handoff, _execution, summary) = match protection {
             Ok(Some(protection)) => protection,
             Ok(None) => continue,
-            Err(_) => {
-                tracing::warn!(
-                    diagnostic_code = "retention_gc_run_changed",
+            Err(error) => {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "retention_gc_run_changed",
+                    "revalidate_run",
+                    object = path.as_str(),
+                    error,
                     "skipping unprotected or changed run during retention GC"
                 );
                 continue;

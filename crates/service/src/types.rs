@@ -136,7 +136,7 @@ impl ServiceError {
     ) -> (&'static str, Option<std::io::ErrorKind>, Option<i32>) {
         let cause = match self {
             Self::Io(io) | Self::Zip(zip::result::ZipError::Io(io)) => {
-                return ("io", Some(io.kind()), io.raw_os_error());
+                return crate::lifecycle::io_fields(io);
             }
             Self::Json(error) => return ("json", error.io_error_kind(), None),
             Self::Zip(_) => "zip",

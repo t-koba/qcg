@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 macro_rules! lifecycle_failure {
     ($level:ident, $code:literal, $operation:expr, $field:ident = $id:expr,
      $fields:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
-        let (cause, failure_kind, os_code) = $fields;
+        let (cause, failure_kind, os_code): $crate::lifecycle::FailureFields = $fields;
         tracing::$level!(
             diagnostic_code = $code,
             operation = $operation,
@@ -58,23 +58,27 @@ pub(crate) use lifecycle_failure;
 
 pub(crate) type FailureFields = (&'static str, Option<std::io::ErrorKind>, Option<i32>);
 
-fn cgroup_fields(error: &engine::host_cgroup::HostCgroupError) -> FailureFields {
+pub(crate) fn io_fields(error: &std::io::Error) -> FailureFields {
+    ("io", Some(error.kind()), error.raw_os_error())
+}
+
+pub(crate) fn cgroup_fields(error: &engine::host_cgroup::HostCgroupError) -> FailureFields {
     use engine::host_cgroup::HostCgroupError::*;
     let cause = match error {
         Config(_) => "config",
         Bind(_) => "bind",
         Identity(_) => "identity",
         Cleanup(_) => "cleanup",
-        Io(io) => return ("io", Some(io.kind()), io.raw_os_error()),
+        Io(io) => return io_fields(io),
         Json(e) => return ("json", e.io_error_kind(), None),
     };
     (cause, None, None)
 }
 
-fn journal_fields(error: &engine::JournalError) -> FailureFields {
+pub(crate) fn journal_fields(error: &engine::JournalError) -> FailureFields {
     use engine::JournalError::*;
     let cause = match error {
-        Io(io) => return ("io", Some(io.kind()), io.raw_os_error()),
+        Io(io) => return io_fields(io),
         Json(e) | InvalidLine { source: e, .. } => return ("json", e.io_error_kind(), None),
         InvalidPayload => "invalid_payload",
         InvalidEvent(_) => "invalid_event",

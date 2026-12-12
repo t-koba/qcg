@@ -276,9 +276,13 @@ impl LocalService {
             {
                 Ok(true) => self.converge_settled_effect_run(&run_dir).await,
                 Ok(false) => retry.push((run_dir, provenance)),
-                Err(_) => {
-                    tracing::error!(
-                        diagnostic_code = "container_effect_reconciliation_incomplete",
+                Err(error) => {
+                    crate::lifecycle::lifecycle_failure!(
+                        error,
+                        "container_effect_reconciliation_incomplete",
+                        "reconcile_effect_candidate",
+                        object = run_dir.as_str(),
+                        error.diagnostic_fields(),
                         "container effect discovery/reconciliation incomplete"
                     );
                     retry.push((run_dir, provenance.max(EffectProvenance::PreserveEvidence)));
