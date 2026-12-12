@@ -950,10 +950,12 @@ impl LocalService {
     pub async fn run_queue_position(&self, id: String) -> Result<api::RunQueuePosition, ApiError> {
         let run_dir = self.run_dir_for(&id).await?;
         let view = self.read_view(run_dir).await?;
-        let memory = self.inner.runs.read().await.get(&id).cloned();
-        let (has_question, has_confirm) =
-            pending_interaction_presence(&view.state, memory.as_ref());
-        let state = project_run_status(&view.state, memory.as_ref(), has_question, has_confirm);
+        let state = {
+            let runs = self.inner.runs.read().await;
+            let memory = runs.get(&id);
+            let (has_question, has_confirm) = pending_interaction_presence(&view.state, memory);
+            project_run_status(&view.state, memory, has_question, has_confirm)
+        };
         let (queue_position, queue_position_quality) = self
             .queue_position_for_status(&id, &view.state, state)
             .await;
