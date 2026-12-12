@@ -213,6 +213,9 @@ async fn eleventh_agent_tool_call_dispatches_under_raised_deployment_ceiling() {
         reuse: None,
         cancellation: Default::default(),
         shutdown: None,
+        operation_completion_record_failed: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ),
         scheduler_yield: Default::default(),
     };
     let progress = Engine::new(registry)

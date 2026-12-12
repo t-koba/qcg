@@ -223,16 +223,19 @@ pub struct StepSummary {
 ///
 /// Every variant is a fixed category derived from the originating error
 /// variant or typed `io::ErrorKind`, never from its display text: engine
-/// variants name the `EngineError` variant that completed the run, and
-/// admission variants name the service run-directory cleanup the admission
-/// snapshot observed. `AdmissionStaleIncompleteWiped` records that admission
-/// cleared a stale incomplete run's contents while preserving the cancel
-/// mailbox (empty directories are removed only when the mailbox is already
-/// gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}` variants
-/// record typed empty-directory removal failures at that same wipe site,
-/// classified by `io::ErrorKind` without carrying kind displays. No variant
-/// carries paths, URLs, secrets, error displays, or user text, so a cause is
-/// safe to retain in memory and to serve to an authenticated operator.
+/// variants name the `EngineError` variant that completed the run,
+/// `EngineOperationCompletionRecordFailed` records that an external-operation
+/// completion append failed while the original step error and settlement were
+/// left unchanged, and admission variants name the service run-directory
+/// cleanup the admission snapshot observed. `AdmissionStaleIncompleteWiped`
+/// records that admission cleared a stale incomplete run's contents while
+/// preserving the cancel mailbox (empty directories are removed only when the
+/// mailbox is already gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}`
+/// variants record typed empty-directory removal failures at that same wipe
+/// site, classified by `io::ErrorKind` without carrying kind displays. No
+/// variant carries paths, operation or node ids, URLs, secrets, error
+/// displays, outcome content, or user text, so a cause is safe to retain in
+/// memory and to serve to an authenticated operator.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -248,6 +251,7 @@ pub enum RunDiagnosticCause {
     EngineSettled,
     EngineRewound,
     EngineCanceled,
+    EngineOperationCompletionRecordFailed,
     AdmissionStaleIncompleteWiped,
     AdmissionMetaCleanupNotEmpty,
     AdmissionMetaCleanupDenied,

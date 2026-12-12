@@ -1670,6 +1670,9 @@ arguments = {{ task = true, blocked = true }}
                 scheduler_yield: Default::default(),
                 cancellation: run.cancellation.clone(),
                 shutdown: None,
+                operation_completion_record_failed: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
             },
         ));
         let attempts = if elapsed { 1 } else { 2 };

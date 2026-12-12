@@ -130,6 +130,9 @@ async fn local_prompt_context_limits_reach_terminal_failures_without_dispatch() 
             reuse: None,
             cancellation: Default::default(),
             shutdown: None,
+            operation_completion_record_failed: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
             scheduler_yield: Default::default(),
         };
         let mut registry = StepRegistry::new();

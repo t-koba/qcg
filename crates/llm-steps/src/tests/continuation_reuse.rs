@@ -221,6 +221,9 @@ async fn run(
         reuse,
         cancellation: Default::default(),
         shutdown: None,
+        operation_completion_record_failed: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ),
         scheduler_yield: Default::default(),
     };
     Engine::new(registry)

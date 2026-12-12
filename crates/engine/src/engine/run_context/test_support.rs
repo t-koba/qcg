@@ -15,6 +15,7 @@ impl RunContext {
         confirmations: std::collections::BTreeMap<String, bool>,
         answers: std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<Self, String> {
+        use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
         let runtime = contract.manifest.runtime.clone();
         let fs = crate::FsGateway::new(workspace.clone(), &contract.manifest.permissions);
@@ -56,6 +57,7 @@ impl RunContext {
             checkpoint_accounting: Arc::new(Mutex::new(
                 crate::engine::checkpoint::CheckpointAccounting::default(),
             )),
+            operation_completion_record_failed: Arc::new(AtomicBool::new(false)),
             host_cgroup: None,
         })
     }

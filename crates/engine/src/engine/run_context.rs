@@ -14,6 +14,59 @@ use super::types::{EngineError, RunContext, io_failure_kind};
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 
+/// Deterministic test-only fault injection for the external-operation
+/// completion record: when armed for a run id, the next
+/// `finish_external_operation_with_warn` for that run simulates a journal
+/// `limit_exceeded` append failure (sets the same run-scoped boolean and
+/// emits the same redacted warn) without touching the journal. One-shot and
+/// scoped by run id so concurrent tests cannot consume another test's
+/// failure; no filesystem or network tricks are used. Only available with
+/// `test-support`, never in production builds.
+#[cfg(any(test, feature = "test-support"))]
+static OPERATION_COMPLETION_RECORD_FAILURES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(test, feature = "test-support"))]
+struct OperationCompletionRecordFailureGuard {
+    run_id: String,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for OperationCompletionRecordFailureGuard {
+    fn drop(&mut self) {
+        OPERATION_COMPLETION_RECORD_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.run_id);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::types::RunContext {
+    /// Arms a one-shot completion-record append failure for `run_id`. The
+    /// next `finish_external_operation_with_warn` for that run sets the
+    /// run-scoped signal and warns with the static `limit_exceeded`
+    /// category, exactly as a real journal rejection would. The returned
+    /// guard removes an unconsumed injection when its test ends.
+    #[must_use = "keep the guard alive until the injected operation runs"]
+    pub fn inject_operation_completion_record_failure_for_test(run_id: &str) -> impl Drop {
+        OPERATION_COMPLETION_RECORD_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.to_owned());
+        OperationCompletionRecordFailureGuard {
+            run_id: run_id.to_owned(),
+        }
+    }
+
+    fn take_operation_completion_record_failure_for_test(run_id: &str) -> bool {
+        OPERATION_COMPLETION_RECORD_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id)
+    }
+}
+
 /// What the operation guard decides for one invocation. Invocation identity
 /// and content digest are separate dimensions: a new invocation always
 /// proceeds (possibly duplicating a remote call the guard cannot see),
@@ -885,9 +938,36 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) {
+        #[cfg(any(test, feature = "test-support"))]
+        if Self::take_operation_completion_record_failure_for_test(&self.run_id) {
+            // Test-only one-shot: simulate a journal `limit_exceeded`
+            // rejection for this completion record. Sets the same
+            // run-scoped boolean and emits the same redacted warn as a real
+            // failure, without touching the journal. The step error,
+            // settlement, journal, events, and warning shape are unchanged.
+            self.operation_completion_record_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                diagnostic_code = "operation_completion_record_failed",
+                failure_kind = "limit_exceeded",
+                operation = "operation_finished",
+                run_id = %policy::sanitize_diagnostic_value(self.run_id.as_str()),
+                node = %policy::sanitize_diagnostic_value(node.id.as_str()),
+                operation_id = %policy::sanitize_diagnostic_value(operation_id),
+                journal_path = %policy::sanitize_diagnostic_value(journal.journal_path.as_str()),
+                os_code = ?None::<i32>,
+                "operation completion record failed; the original step error is returned"
+            );
+            return;
+        }
         if let Err((_, failure_kind, os_code)) =
             self.finish_external_operation_classified(journal, node, operation_id, outcome)
         {
+            // Bounded run-scoped signal for the owner: one boolean, no paths,
+            // ids, displays, or outcome content. The step error, settlement,
+            // journal, events, and warning below are unchanged.
+            self.operation_completion_record_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
                 diagnostic_code = "operation_completion_record_failed",
                 failure_kind = failure_kind,
@@ -1719,6 +1799,7 @@ mod tests {
             AssetSpec, Contract, FailurePolicy, GeneratorMeta, Graph, InputSpec, Manifest, OnDeps,
             OutputSpec, Permissions, RetentionPolicy, StepType,
         };
+        use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
@@ -1807,6 +1888,7 @@ mod tests {
             replay_through: 0,
             replayed_steps: Arc::new(std::collections::BTreeMap::new()),
             checkpoint_accounting: Arc::new(Mutex::new(CheckpointAccounting::default())),
+            operation_completion_record_failed: Arc::new(AtomicBool::new(false)),
             host_cgroup: None,
         };
         (dir, metadata, ctx, node)
@@ -3028,6 +3110,11 @@ mod tests {
                 },
             );
         });
+        assert!(
+            ctx.operation_completion_record_failed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "a real completion append failure must set the run-scoped signal"
+        );
         let logs_b = capture_warns(|| {
             ctx.finish_external_operation_with_warn(
                 &journal,

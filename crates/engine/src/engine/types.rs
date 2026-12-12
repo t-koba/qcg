@@ -13,6 +13,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -312,6 +313,12 @@ pub struct RunOptions {
     /// Interrupted. `None` means no shutdown state (direct runs), which
     /// keeps settling as Canceled.
     pub shutdown: Option<CancellationToken>,
+    /// Run-scoped completion-record failure signal, shared with the run
+    /// owner. Set once when an external-operation completion append fails;
+    /// never carries paths, ids, displays, or outcome content. Bounded by
+    /// the run (one boolean, no growth) and preserved with the `RunRecord`
+    /// as a static diagnostic cause.
+    pub operation_completion_record_failed: Arc<AtomicBool>,
 }
 
 impl RunOptions {
@@ -367,6 +374,12 @@ pub struct RunContext {
     pub(crate) replay_through: u64,
     pub(crate) replayed_steps: Arc<BTreeMap<String, ReplayedStep>>,
     pub(crate) checkpoint_accounting: Arc<Mutex<CheckpointAccounting>>,
+    /// Run-scoped completion-record failure signal, shared with the run
+    /// owner. Set once when `finish_external_operation_with_warn` observes a
+    /// completion-append failure; carries no paths, ids, displays, or outcome
+    /// content. The owner retains the corresponding static diagnostic cause
+    /// with the `RunRecord`.
+    pub operation_completion_record_failed: Arc<AtomicBool>,
 }
 
 /// Provides other runs' states to `await` nodes without coupling the

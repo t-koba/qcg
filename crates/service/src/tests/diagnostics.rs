@@ -42,6 +42,51 @@ content = {content}
     .expect("manifest should be written");
 }
 
+/// Writes a generator whose only node is an `http` POST denied by
+/// `network = []`. The denied request settles as the joined generic
+/// `EngineError::Failed` completion (`engine_failed`), same as a `fail`
+/// step, but it exercises the external-operation completion path
+/// (`finish_external_operation_with_warn`) that carries the run-scoped
+/// completion-record signal. URL query values are redacted and the body is
+/// hashed in the journal, so `url`/`body` carrying the sentinel never reach
+/// durable or public surfaces.
+fn write_http_denied_generator(root: &Utf8PathBuf, id: &str, url: &str, body: &str) {
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).expect("package directory should be created");
+    std::fs::write(
+        dir.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+
+[permissions]
+fs_read = ["workspace"]
+fs_write = ["workspace"]
+network = []
+commands = []
+side_effects = "allowed"
+side_effects_scope = "invocation"
+
+[permissions.containers]
+enabled = false
+
+[[flow]]
+id = "boom"
+type = "http"
+
+[flow.params]
+url = "{url}"
+method = "POST"
+body_text = "{body}"
+"#,
+        ),
+    )
+    .expect("manifest should be written");
+}
+
 /// Writes a generator whose `llm.generate` node exhausts a one-token
 /// budget against the fake provider. Budget exhaustion keeps its
 /// `EngineError::Step` classification at completion (unlike ordinary step
@@ -758,5 +803,165 @@ async fn same_cleanup_site_failures_distinguish_kinds_per_run() {
         assert!(!snapshot_json.contains("admission_meta_cleanup"));
         assert!(!snapshot_json.contains("admission_stale_incomplete_wiped"));
         assert!(!snapshot_json.contains("diagnostics"));
+    }
+}
+
+/// External-operation completion-record append failures are a static,
+/// run-scoped cause: the same underlying step outcome with a failing append
+/// gains `engine_operation_completion_record_failed` on the authenticated
+/// diagnostics route, while a normal append does not. Step error,
+/// settlement, journal, snapshot, and event surfaces are unchanged and stay
+/// redacted (no paths, ids, displays, outcome content, or user text).
+#[tokio::test]
+async fn operation_completion_record_failure_is_static_run_scoped_cause() {
+    let root = temp_run_dir("diagnostics-completion-record");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let sentinel = format!("diag-completion-{}-token", uuid::Uuid::now_v7().simple());
+    let tag = uuid::Uuid::now_v7().simple().to_string();
+    let secret_url =
+        format!("https://example.test/search?token=SENTINEL-SECRET-{tag}&trace={sentinel}");
+    let body = format!("generator-body-{tag} {sentinel} {secret_url}");
+    write_http_denied_generator(&generators, "diag-http", &secret_url, &body);
+    let service = test_service(vec![generators], root.join("runs"));
+    let control_id = format!("diag-completion-control-{}", uuid::Uuid::now_v7().simple());
+    let injected_id = format!("diag-completion-injected-{}", uuid::Uuid::now_v7().simple());
+    let _injection =
+        engine::RunContext::inject_operation_completion_record_failure_for_test(&injected_id);
+    let http_start = || StartRun {
+        generator_id: "diag-http".into(),
+        inputs: BTreeMap::new(),
+        ..Default::default()
+    };
+    let control = service
+        .start_run_with_id(http_start(), Some(control_id.clone()))
+        .await
+        .expect("control run should start");
+    assert_eq!(control, control_id);
+    let injected = service
+        .start_run_with_id(http_start(), Some(injected_id.clone()))
+        .await
+        .expect("injected run should start");
+    assert_eq!(injected, injected_id);
+    let control_snapshot = wait_for_terminal_snapshot(&service, &control).await;
+    assert_eq!(control_snapshot.state, RunStatus::Failed);
+    let injected_snapshot = wait_for_terminal_snapshot(&service, &injected).await;
+    assert_eq!(injected_snapshot.state, RunStatus::Failed);
+    assert_eq!(
+        control_snapshot.state, injected_snapshot.state,
+        "fault injection must not change settlement"
+    );
+    assert_eq!(
+        control_snapshot.step_summaries, injected_snapshot.step_summaries,
+        "completion-record failure must not change the step-level error"
+    );
+    let control_diag =
+        wait_for_causes(&service, &control, &[RunDiagnosticCause::EngineFailed]).await;
+    assert_eq!(control_diag.causes, vec![RunDiagnosticCause::EngineFailed]);
+    let injected_after = wait_for_causes(
+        &service,
+        &injected,
+        &[
+            RunDiagnosticCause::EngineOperationCompletionRecordFailed,
+            RunDiagnosticCause::EngineFailed,
+        ],
+    )
+    .await;
+    assert_eq!(
+        injected_after.run_id, injected,
+        "diagnostics must correlate with the authenticated run"
+    );
+    assert!(
+        injected_after
+            .causes
+            .contains(&RunDiagnosticCause::EngineOperationCompletionRecordFailed),
+        "append failure must be visible as a distinct static cause: {injected_after:?}"
+    );
+    let control_after = service
+        .run_diagnostics(&control)
+        .await
+        .expect("control diagnostics should load");
+    assert_eq!(
+        control_after.causes,
+        vec![RunDiagnosticCause::EngineFailed],
+        "normal append must stay without the completion-record cause: {control_after:?}"
+    );
+    assert_ne!(
+        control_after.causes, injected_after.causes,
+        "same step outcome must differ only by the injected cause"
+    );
+    let rendered = serde_json::to_string(&injected_after).expect("diagnostics must serialize");
+    assert!(
+        rendered.contains("engine_operation_completion_record_failed"),
+        "diagnostics must carry the static cause: {rendered}"
+    );
+    for leaked in [
+        sentinel.as_str(),
+        tag.as_str(),
+        "boom",
+        secret_url.as_str(),
+        "SENTINEL-SECRET",
+        body.as_str(),
+    ] {
+        assert!(
+            !rendered.contains(leaked),
+            "diagnostics must not repeat untrusted text {leaked:?}: {rendered}"
+        );
+    }
+    assert_eq!(control_snapshot.state, RunStatus::Failed);
+    assert_eq!(injected_snapshot.state, RunStatus::Failed);
+    for (id, snapshot) in [
+        (&control, &control_snapshot),
+        (&injected, &injected_snapshot),
+    ] {
+        let journal = read_journal_string(&service, (*id).clone()).await;
+        assert!(
+            !journal.contains("engine_operation_completion_record_failed"),
+            "journal must not carry the diagnostic cause for {id}: {journal}"
+        );
+        assert!(
+            !journal.contains(&sentinel),
+            "journal must not echo generator-controlled failure content for {id}"
+        );
+        assert!(
+            !journal.contains("SENTINEL-SECRET"),
+            "journal must not echo credential content for {id}: {journal}"
+        );
+        let snapshot_json = serde_json::to_string(snapshot).expect("snapshot must serialize");
+        assert!(
+            !snapshot_json.contains("engine_operation_completion_record_failed"),
+            "snapshot must not carry the diagnostic cause for {id}"
+        );
+        assert!(!snapshot_json.contains(&sentinel));
+        assert!(!snapshot_json.contains("SENTINEL-SECRET"));
+        assert!(!snapshot_json.contains("diagnostics"));
+        let mut stream = service
+            .subscribe((*id).clone())
+            .await
+            .expect("events should subscribe");
+        let mut frames = Vec::new();
+        while let Some(event) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut stream),
+        )
+        .await
+        .expect("event stream must terminate")
+        {
+            frames.push(serde_json::to_string(&event).expect("event must serialize"));
+        }
+        assert!(!frames.is_empty(), "a failed run must have events");
+        let events = frames.join("\n");
+        assert!(
+            !events.contains("engine_operation_completion_record_failed"),
+            "events must not carry the diagnostic cause for {id}: {events}"
+        );
+        assert!(
+            !events.contains(&sentinel),
+            "event stream must not echo generator-controlled failure content for {id}"
+        );
+        assert!(
+            !events.contains("SENTINEL-SECRET"),
+            "event stream must not echo credential content for {id}"
+        );
     }
 }

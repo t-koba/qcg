@@ -342,17 +342,19 @@ pub(crate) struct RunRecord {
     pub(crate) ephemeral: bool,
     /// Static operator-diagnostic causes retained only in memory for this
     /// run: the variant-derived engine completion cause recorded at terminal
-    /// settlement plus any admission-snapshot cleanup evidence. Bounded by
-    /// this record's lifetime (evicted with the run); never journaled,
-    /// logged, emitted as an event, or included in any other API response.
-    /// Served only through the bearer-protected diagnostics route.
+    /// settlement, any admission-snapshot cleanup evidence, and the
+    /// external-operation completion-record failure signaled by the engine.
+    /// Bounded by this record's lifetime (evicted with the run); never
+    /// journaled, logged, emitted as an event, or included in any other API
+    /// response. Served only through the bearer-protected diagnostics route.
     pub(crate) diagnostics: Vec<api::RunDiagnosticCause>,
 }
 
 impl RunRecord {
     /// Records one static diagnostic cause, deduplicated. The vocabulary is
-    /// fixed (engine completion classes plus admission cleanup evidence), so
-    /// a run retains at most one entry per distinct cause.
+    /// fixed (engine completion classes, the completion-record failure, plus
+    /// admission cleanup evidence), so a run retains at most one entry per
+    /// distinct cause.
     pub(crate) fn push_diagnostic(&mut self, cause: api::RunDiagnosticCause) {
         if !self.diagnostics.contains(&cause) {
             self.diagnostics.push(cause);
@@ -371,6 +373,19 @@ impl RunRecord {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+}
+
+/// Records an engine-signaled external-operation completion-record append
+/// failure as the static, redacted cause on the run-scoped record. The
+/// boolean carries no paths, ids, displays, or outcome content; the cause
+/// itself is a fixed category. No journal, event, snapshot, log, or error
+/// surface is touched: the record is the only destination, and its lifetime
+/// bounds the signal.
+pub(crate) async fn note_operation_completion_record_failed(service: &LocalService, run_id: &str) {
+    let mut runs = service.inner.runs.write().await;
+    if let Some(record) = runs.get_mut(run_id) {
+        record.push_diagnostic(api::RunDiagnosticCause::EngineOperationCompletionRecordFailed);
     }
 }
 

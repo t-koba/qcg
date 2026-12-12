@@ -3267,7 +3267,7 @@
       },
       "RunDiagnosticCause": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Static operator-diagnostic cause for one run.\n\nEvery variant is a fixed category derived from the originating error\nvariant or typed `io::ErrorKind`, never from its display text: engine\nvariants name the `EngineError` variant that completed the run, and\nadmission variants name the service run-directory cleanup the admission\nsnapshot observed. `AdmissionStaleIncompleteWiped` records that admission\ncleared a stale incomplete run's contents while preserving the cancel\nmailbox (empty directories are removed only when the mailbox is already\ngone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}` variants\nrecord typed empty-directory removal failures at that same wipe site,\nclassified by `io::ErrorKind` without carrying kind displays. No variant\ncarries paths, URLs, secrets, error displays, or user text, so a cause is\nsafe to retain in memory and to serve to an authenticated operator.",
+        "description": "Static operator-diagnostic cause for one run.\n\nEvery variant is a fixed category derived from the originating error\nvariant or typed `io::ErrorKind`, never from its display text: engine\nvariants name the `EngineError` variant that completed the run,\n`EngineOperationCompletionRecordFailed` records that an external-operation\ncompletion append failed while the original step error and settlement were\nleft unchanged, and admission variants name the service run-directory\ncleanup the admission snapshot observed. `AdmissionStaleIncompleteWiped`\nrecords that admission cleared a stale incomplete run's contents while\npreserving the cancel mailbox (empty directories are removed only when the\nmailbox is already gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}`\nvariants record typed empty-directory removal failures at that same wipe\nsite, classified by `io::ErrorKind` without carrying kind displays. No\nvariant carries paths, operation or node ids, URLs, secrets, error\ndisplays, outcome content, or user text, so a cause is safe to retain in\nmemory and to serve to an authenticated operator.",
         "enum": [
           "engine_contract",
           "engine_step",
@@ -3279,6 +3279,7 @@
           "engine_settled",
           "engine_rewound",
           "engine_canceled",
+          "engine_operation_completion_record_failed",
           "admission_stale_incomplete_wiped",
           "admission_meta_cleanup_not_empty",
           "admission_meta_cleanup_denied",

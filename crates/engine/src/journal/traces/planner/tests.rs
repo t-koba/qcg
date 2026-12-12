@@ -165,6 +165,9 @@ fn probe_options(output_dir: Utf8PathBuf) -> RunOptions {
         reuse: None,
         cancellation: CancellationToken::new(),
         shutdown: None,
+        operation_completion_record_failed: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ),
         scheduler_yield: CancellationToken::new(),
     }
 }

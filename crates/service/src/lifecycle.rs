@@ -28,7 +28,10 @@ use engine::{Engine, EngineError, Interaction, Progress, RunFailureKind, RunOpti
 use model::{FailureCode, FailureDetail, OutputManifest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -2065,6 +2068,11 @@ impl LocalService {
                     .map(|record| record.scheduler_yield.clone())
                     .unwrap_or_default();
                 let parallel_compatibility = self.inner.deployment_policy.parallel_compatibility;
+                // Bounded run-scoped completion-record failure signal: one
+                // boolean shared with the engine, preserved with the
+                // `RunRecord` as a static cause. Carries no paths, ids,
+                // displays, or outcome content.
+                let operation_completion_record_failed = Arc::new(AtomicBool::new(false));
                 let progress = engine
                     .advance_with_id(
                         run_id.clone(),
@@ -2089,9 +2097,19 @@ impl LocalService {
                             reuse,
                             shutdown: Some(service.shutdown_token()),
                             scheduler_yield,
+                            operation_completion_record_failed: Arc::clone(
+                                &operation_completion_record_failed,
+                            ),
                         },
                     )
                     .await;
+                // Record a completion-record append failure as a static,
+                // redacted cause in the same run-scoped record that holds the
+                // engine completion cause. Journal, events, snapshot, step
+                // error, and settlement are untouched.
+                if operation_completion_record_failed.load(Ordering::Relaxed) {
+                    crate::types::note_operation_completion_record_failed(&service, &run_id).await;
+                }
                 drop(_permit);
                 let preempted = service
                     .inner
@@ -2470,6 +2488,10 @@ impl LocalService {
             cancellation: run.cancellation.clone(),
             shutdown: Some(shutdown.clone()),
             scheduler_yield: tokio_util::sync::CancellationToken::new(),
+            // Direct ephemeral runs never report operator diagnostics (no API
+            // admission); the flag is still required by `RunOptions` but its
+            // signal is discarded with the ephemeral record.
+            operation_completion_record_failed: Arc::new(AtomicBool::new(false)),
         };
         let form_limit = journal_limits
             .max_event_bytes

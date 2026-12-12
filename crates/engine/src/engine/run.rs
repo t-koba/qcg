@@ -697,6 +697,9 @@ impl Engine {
             secrets: SecretStore::try_from_env(&contract.manifest.secrets)
                 .map_err(EngineError::Failed)?,
             interactive: options.interactive,
+            operation_completion_record_failed: Arc::clone(
+                &options.operation_completion_record_failed,
+            ),
             answers: {
                 let mut answers = options.answers;
                 answers.extend(replay.state.mcp_url_answers.clone());

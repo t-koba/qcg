@@ -130,6 +130,9 @@ output_file = "out.txt"
             reuse: None,
             cancellation: Default::default(),
             shutdown: None,
+            operation_completion_record_failed: std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
             scheduler_yield: Default::default(),
         };
         let progress = Engine::new(registry)

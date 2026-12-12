@@ -1123,18 +1123,21 @@ type QcgModel110 = {
  *
  * Every variant is a fixed category derived from the originating error
  * variant or typed `io::ErrorKind`, never from its display text: engine
- * variants name the `EngineError` variant that completed the run, and
- * admission variants name the service run-directory cleanup the admission
- * snapshot observed. `AdmissionStaleIncompleteWiped` records that admission
- * cleared a stale incomplete run's contents while preserving the cancel
- * mailbox (empty directories are removed only when the mailbox is already
- * gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}` variants
- * record typed empty-directory removal failures at that same wipe site,
- * classified by `io::ErrorKind` without carrying kind displays. No variant
- * carries paths, URLs, secrets, error displays, or user text, so a cause is
- * safe to retain in memory and to serve to an authenticated operator.
+ * variants name the `EngineError` variant that completed the run,
+ * `EngineOperationCompletionRecordFailed` records that an external-operation
+ * completion append failed while the original step error and settlement were
+ * left unchanged, and admission variants name the service run-directory
+ * cleanup the admission snapshot observed. `AdmissionStaleIncompleteWiped`
+ * records that admission cleared a stale incomplete run's contents while
+ * preserving the cancel mailbox (empty directories are removed only when the
+ * mailbox is already gone); the `Admission{Meta,Run}Cleanup{NotEmpty,Denied,Failed}`
+ * variants record typed empty-directory removal failures at that same wipe
+ * site, classified by `io::ErrorKind` without carrying kind displays. No
+ * variant carries paths, operation or node ids, URLs, secrets, error
+ * displays, outcome content, or user text, so a cause is safe to retain in
+ * memory and to serve to an authenticated operator.
  */
-type QcgModel111 = 'engine_contract' | 'engine_step' | 'engine_gateway' | 'engine_io' | 'engine_journal' | 'engine_expression' | 'engine_failed' | 'engine_settled' | 'engine_rewound' | 'engine_canceled' | 'admission_stale_incomplete_wiped' | 'admission_meta_cleanup_not_empty' | 'admission_meta_cleanup_denied' | 'admission_meta_cleanup_failed' | 'admission_run_cleanup_not_empty' | 'admission_run_cleanup_denied' | 'admission_run_cleanup_failed';
+type QcgModel111 = 'engine_contract' | 'engine_step' | 'engine_gateway' | 'engine_io' | 'engine_journal' | 'engine_expression' | 'engine_failed' | 'engine_settled' | 'engine_rewound' | 'engine_canceled' | 'engine_operation_completion_record_failed' | 'admission_stale_incomplete_wiped' | 'admission_meta_cleanup_not_empty' | 'admission_meta_cleanup_denied' | 'admission_meta_cleanup_failed' | 'admission_run_cleanup_not_empty' | 'admission_run_cleanup_denied' | 'admission_run_cleanup_failed';
 
 /**
  * RunDiagnostics

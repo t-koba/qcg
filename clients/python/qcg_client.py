@@ -31,7 +31,7 @@ FailureCode = Literal["when_false", "dependency_unsatisfied", "no_dependency_suc
 QueuePositionQuality = Literal["exact", "estimated", "unavailable"]
 
 
-RunDiagnosticCause = Literal["engine_contract", "engine_step", "engine_gateway", "engine_io", "engine_journal", "engine_expression", "engine_failed", "engine_settled", "engine_rewound", "engine_canceled", "admission_stale_incomplete_wiped", "admission_meta_cleanup_not_empty", "admission_meta_cleanup_denied", "admission_meta_cleanup_failed", "admission_run_cleanup_not_empty", "admission_run_cleanup_denied", "admission_run_cleanup_failed"]
+RunDiagnosticCause = Literal["engine_contract", "engine_step", "engine_gateway", "engine_io", "engine_journal", "engine_expression", "engine_failed", "engine_settled", "engine_rewound", "engine_canceled", "engine_operation_completion_record_failed", "admission_stale_incomplete_wiped", "admission_meta_cleanup_not_empty", "admission_meta_cleanup_denied", "admission_meta_cleanup_failed", "admission_run_cleanup_not_empty", "admission_run_cleanup_denied", "admission_run_cleanup_failed"]
 
 
 RunStatus = Literal["queued", "running", "waiting", "confirming", "succeeded", "failed", "canceled", "interrupted", "cancel_requested"]

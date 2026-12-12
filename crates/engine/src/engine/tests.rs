@@ -39,6 +39,9 @@ pub(super) fn run_options(output_dir: Utf8PathBuf) -> RunOptions {
         reuse: None,
         cancellation: CancellationToken::new(),
         shutdown: None,
+        operation_completion_record_failed: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ),
         scheduler_yield: tokio_util::sync::CancellationToken::new(),
     }
 }
