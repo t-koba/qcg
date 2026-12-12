@@ -164,31 +164,32 @@ pub(crate) fn read_manifest_with_limit(
     path: &Utf8Path,
     max_bytes: Option<usize>,
 ) -> Result<String, ContractError> {
-    if let Some(max_bytes) = max_bytes {
-        let file = std::fs::File::open(path).map_err(|source| ContractError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let limit = u64::try_from(max_bytes)
-            .expect("manifest byte limit must fit in u64")
-            .saturating_add(1);
-        let mut source = String::new();
-        file.take(limit)
-            .read_to_string(&mut source)
-            .map_err(|source| ContractError::Read {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if source.len() > max_bytes {
-            return Err(ContractError::Invalid(format!(
-                "manifest `{path}` exceeds {max_bytes} bytes"
-            )));
-        }
-        return Ok(source);
-    }
-    std::fs::read_to_string(path).map_err(|source| ContractError::Read {
+    let read_error = |source| ContractError::Read {
         path: path.to_path_buf(),
         source,
+    };
+    let Some(max_bytes) = max_bytes else {
+        return std::fs::read_to_string(path).map_err(read_error);
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let limit = u64::try_from(max_bytes)
+        .expect("manifest byte limit must fit in u64")
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    // The extra byte can be the start of a multibyte character.
+    if bytes.len() > max_bytes {
+        return Err(ContractError::Invalid(format!(
+            "manifest `{path}` exceeds {max_bytes} bytes"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        read_error(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            e.utf8_error(),
+        ))
     })
 }
 
