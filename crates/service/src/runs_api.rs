@@ -32,6 +32,28 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
+fn api_error_cause(error: &ApiError) -> &'static str {
+    match error {
+        ApiError::NotFound { .. } => "not_found",
+        ApiError::Invalid { .. } => "invalid",
+        ApiError::TooLarge { .. } => "too_large",
+        ApiError::Conflict { .. } => "conflict",
+        ApiError::Unsupported { .. } => "unsupported",
+        ApiError::Unavailable { .. } => "unavailable",
+        ApiError::Internal { .. } => "internal",
+    }
+}
+
+fn warn_stop_timeout(id: &str, operation: &'static str) {
+    tracing::warn!(
+        diagnostic_code = "run_stop_deadline_exceeded",
+        operation,
+        run_id = %policy::sanitize_diagnostic_value(id),
+        cause = "timeout",
+        "run did not stop within deadline; aborting task"
+    );
+}
+
 pub(crate) fn reject_preprovisioned_mcp_url_answers(
     answers: &BTreeMap<String, Value>,
 ) -> Result<(), ApiError> {

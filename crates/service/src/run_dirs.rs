@@ -3399,7 +3399,10 @@ pub(crate) fn warn_if_shared_runs_dir_owned(
         Ok(_) => false,
         Err(std::fs::TryLockError::WouldBlock) => {
             tracing::warn!(
-                workspace = %workspace,
+                diagnostic_code = "direct_runs_directory_owned",
+                operation = "check_shared_runs_directory",
+                object = %policy::sanitize_diagnostic_value(lock_path.as_str()),
+                cause = "would_block",
                 "runs directory is owned by a running server; direct execution bypasses its max_active_runs limit"
             );
             true

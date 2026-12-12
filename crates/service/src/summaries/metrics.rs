@@ -34,7 +34,7 @@ pub fn read_run_metrics_from_view(
     if state.last_seq == 0 {
         return Ok(None);
     }
-    Ok(Some(live_metrics(&state.budget)))
+    Ok(Some(live_metrics(state)))
 }
 
 /// Metrics on the latest terminal event. Missing metrics on that event are
@@ -60,7 +60,8 @@ pub fn terminal_metrics(events: &[RunEvent]) -> Option<RunMetrics> {
 /// conditional request could never return 304. Second precision still
 /// reflects live progress while letting the validator hold within a second
 /// (E16).
-fn live_metrics(budget: &engine::BudgetState) -> RunMetrics {
+fn live_metrics(state: &engine::RunState) -> RunMetrics {
+    let budget = &state.budget;
     // A corrupt start instant (never written by this service) must never
     // silently read as zero duration: the failure is logged and the
     // display-only snapshot reports zero, while settlement never consults
@@ -76,7 +77,14 @@ fn live_metrics(budget: &engine::BudgetState) -> RunMetrics {
                 raw - (raw % 1000)
             }
             Err(error) => {
-                tracing::warn!(started_at = %started, %error, "run start instant is unparseable; reporting zero live duration");
+                tracing::warn!(
+                    diagnostic_code = "live_duration_start_invalid",
+                    operation = "parse_live_duration_start",
+                    run_id = state.run_id.as_deref().map(policy::sanitize_diagnostic_value).as_deref(),
+                    object = "budget.started_at",
+                    cause = ?error.kind(),
+                    "run start instant is unparseable; reporting zero live duration"
+                );
                 0
             }
         },

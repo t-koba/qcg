@@ -1061,10 +1061,12 @@ impl LocalService {
 fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, ApiError>) -> bool {
     match coverage {
         Ok(priced) => priced,
-        Err(_error) => {
+        Err(error) => {
             tracing::warn!(
-                run_id = %run_id,
-                diagnostic_category = "pricing_coverage_failed",
+                diagnostic_code = "pricing_coverage_failed",
+                operation = "check_pricing_coverage",
+                run_id = %policy::sanitize_diagnostic_value(run_id),
+                cause = api_error_cause(&error),
                 "pricing coverage check failed; reporting unpriced"
             );
             false
@@ -1111,7 +1113,13 @@ mod tests {
             "fallback warning should be captured: {events:?}"
         );
         let warning = &events[0];
-        assert!(warning.contains("pricing_coverage_failed"), "{warning}");
+        for field in [
+            r#"diagnostic_code="pricing_coverage_failed""#,
+            r#"operation="check_pricing_coverage""#,
+            r#"cause="internal""#,
+        ] {
+            assert!(warning.contains(field), "{warning}");
+        }
         assert!(
             warning.contains("pricing-run"),
             "run context missing: {warning}"

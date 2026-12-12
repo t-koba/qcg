@@ -130,6 +130,26 @@ pub enum ServiceError {
     Zip(#[from] zip::result::ZipError),
 }
 impl ServiceError {
+    /// Keep operator context typed: error text can contain arbitrary input.
+    pub(crate) fn diagnostic_fields(
+        &self,
+    ) -> (&'static str, Option<std::io::ErrorKind>, Option<i32>) {
+        let cause = match self {
+            Self::Io(io) | Self::Zip(zip::result::ZipError::Io(io)) => {
+                return ("io", Some(io.kind()), io.raw_os_error());
+            }
+            Self::Json(error) => return ("json", error.io_error_kind(), None),
+            Self::Zip(_) => "zip",
+            Self::Invalid(_) => "invalid",
+            Self::ForkTreeCommitUnavailable(_) => "fork_tree_commit_unavailable",
+            Self::ArtifactEntries => "artifact_entries",
+            Self::TooLarge { .. } => "too_large",
+            Self::PreconditionFailed(_) => "precondition_failed",
+            Self::InvalidAnswer(_) => "invalid_answer",
+        };
+        (cause, None, None)
+    }
+
     pub(crate) fn invalid(error: impl std::fmt::Display) -> Self {
         Self::Invalid(error.to_string())
     }
@@ -482,6 +502,10 @@ impl ResolvedExecutionPolicy {
         };
         if effective < contract_max_steps {
             tracing::warn!(
+                diagnostic_code = "contract_step_budget_capped",
+                operation = "resolve_execution_policy",
+                object = "max_total_steps",
+                cause = "contract_exceeds_ceiling",
                 ceiling,
                 contract_max_steps,
                 "deployment ceiling caps the contract step budget; effective value is reported, not silently applied"

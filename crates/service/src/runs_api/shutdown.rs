@@ -88,7 +88,13 @@ impl LocalService {
                 Ok(Some(_)) => accepted_targets.push((id, run_dir)),
                 Ok(None) => {} // Earlier denial settled Failed, not Interrupted.
                 Err(error) => {
-                    tracing::error!(%error, run_id = %id, "failed to record shutdown cancel signal");
+                    tracing::error!(
+                        diagnostic_code = "shutdown_cancel_signal_failed",
+                        operation = "publish_cancel_control",
+                        run_id = %policy::sanitize_diagnostic_value(&id),
+                        cause = api_error_cause(&error),
+                        "failed to record shutdown cancel signal"
+                    );
                     publication_error = Some(error);
                 }
             }
@@ -120,7 +126,9 @@ impl LocalService {
             async move {
                 let handle_opt = record.take_task_slot();
                 let Some(handle) = handle_opt else {
-                    service.settle_shutdown_without_task(&id, &record, "service shutdown").await?;
+                    service
+                        .settle_shutdown_without_task(&id, &record, "service shutdown")
+                        .await?;
                     return Ok::<(), ApiError>(());
                 };
                 let mut handle = handle;
@@ -138,12 +146,21 @@ impl LocalService {
                             && let Err(error) =
                                 service.drain_cancel_controls(&id, &record.run_dir).await
                         {
-                            tracing::warn!(run_id = %id, %error, "cancel drain failed during shutdown; mailbox retained");
+                            let (cause, failure_kind, os_code) = error.diagnostic_fields();
+                            tracing::warn!(
+                                diagnostic_code = "shutdown_cancel_drain_failed",
+                                operation = "drain_cancel_controls",
+                                run_id = %policy::sanitize_diagnostic_value(&id),
+                                cause,
+                                failure_kind = ?failure_kind,
+                                os_code = ?os_code,
+                                "cancel drain failed during shutdown; mailbox retained"
+                            );
                         }
                         Ok::<(), ApiError>(())
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                        tracing::warn!(run_id = %id, "run did not stop within shutdown deadline; aborting task");
+                        warn_stop_timeout(&id, "shutdown");
                         // Join the aborted writer before taking its execution lease.
                         handle.abort();
                         let _ = handle.await;

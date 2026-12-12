@@ -166,15 +166,13 @@ pub fn write_artifacts_zip_stream_with_limits<W: Write>(
             // bundle path. Reading directory metadata from a pathname here
             // could follow a symlink installed after verification and leak
             // the outside directory's mode/mtime.
-            zip.add_directory(format!("{directory}/"), bundle_entry_options(true))
-                .map_err(artifact_zip_error)?;
+            zip.add_directory(format!("{directory}/"), bundle_entry_options(true))?;
         }
         for artifact in verified {
             let file = artifact.reader()?;
             let metadata = file.metadata()?;
             let mut file = file.take(artifact.bytes.saturating_add(1));
-            zip.start_file(&artifact.path, artifact_zip_options(&metadata)?)
-                .map_err(artifact_zip_error)?;
+            zip.start_file(&artifact.path, artifact_zip_options(&metadata)?)?;
             copy_verified_artifact(&mut file, zip, &artifact)?;
         }
         Ok(())
@@ -191,12 +189,24 @@ fn write_artifact_archive<W: Write>(
     ) -> Result<(), ServiceError>,
 ) -> Result<(), ServiceError> {
     let mut zip = zip::ZipWriter::new_stream(CountingWriter::new(writer, limits.max_bytes));
-    write(&mut zip).inspect_err(|_| {
+    if let Err(error) = write(&mut zip) {
         if let Some(writer) = zip.get_ref() {
             writer.get_ref().aborted.set(true);
         }
-        tracing::warn!("streamed archive write failed; archive aborted");
-    })?;
+        let (cause, failure_kind, os_code) = error.diagnostic_fields();
+        tracing::warn!(
+            diagnostic_code = "streamed_archive_write_failed",
+            operation = "write_archive_entries",
+            object = label,
+            cause, failure_kind = ?failure_kind, os_code = ?os_code,
+            "streamed archive write failed; archive aborted"
+        );
+        // Convert ZIP I/O only after capturing the original kind and OS code.
+        return Err(match error {
+            ServiceError::Zip(error) => artifact_zip_error(error),
+            other => other,
+        });
+    }
     let writer = zip.finish().map_err(artifact_zip_error)?.into_inner();
     if let Some(limit) = writer.limit.filter(|_| writer.exceeded) {
         return Err(ServiceError::Invalid(format!(
@@ -255,8 +265,7 @@ pub fn write_run_bundle_stream_with_limits<W: Write>(
             metas.push(("outputs.json", bytes));
         }
         for (name, bytes) in metas {
-            zip.start_file(name, bundle_entry_options(false))
-                .map_err(artifact_zip_error)?;
+            zip.start_file(name, bundle_entry_options(false))?;
             zip.write_all(bytes)?;
         }
         for (name, path, len) in
@@ -266,24 +275,21 @@ pub fn write_run_bundle_stream_with_limits<W: Write>(
                     .map(|len| ("audit", parts.journal.with_file_name("audit.jsonl"), len)),
             )
         {
-            zip.start_file(format!("{name}.jsonl"), bundle_entry_options(false))
-                .map_err(artifact_zip_error)?;
+            zip.start_file(format!("{name}.jsonl"), bundle_entry_options(false))?;
             let mut src = File::open(path)?.take(len);
             if std::io::copy(&mut src, zip)? != len {
                 return Err(short_archive_source(name));
             }
         }
         for dir in &parts.directories {
-            zip.add_directory(format!("{dir}/"), bundle_entry_options(true))
-                .map_err(artifact_zip_error)?;
+            zip.add_directory(format!("{dir}/"), bundle_entry_options(true))?;
         }
         for artifact in &parts.verified {
             let mut src = artifact.reader()?.take(artifact.bytes);
             zip.start_file(
                 format!("artifacts/{}", artifact.path),
                 bundle_entry_options(false),
-            )
-            .map_err(artifact_zip_error)?;
+            )?;
             copy_verified_artifact(&mut src, zip, artifact)?;
         }
         Ok(())
@@ -498,6 +504,29 @@ pub(crate) fn accepted_direct_events(
         || collected.iter().any(|event| event.kind == "lagged")
         || event_stream_matches_journal(&collected, &journal);
     converged.then_some(journal)
+}
+
+#[test]
+fn archive_zip_io_diagnostic_precedes_public_error_conversion() {
+    let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+    let io = std::io::Error::from_raw_os_error(5);
+    let kind = io.kind();
+    let detail = io.to_string();
+    let error = write_artifact_archive(
+        std::io::sink(),
+        &ArtifactZipLimits::default(),
+        "artifact zip",
+        |_| Err(zip::result::ZipError::Io(io).into()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ServiceError::Invalid(message) if message == detail));
+    let events = diagnostics.0.lock().unwrap();
+    let warning = &events[0];
+    assert!(warning.contains("streamed_archive_write_failed"));
+    assert!(warning.contains(&format!("failure_kind=Some({kind:?})")));
+    assert!(warning.contains("os_code=Some(5)"));
+    assert!(!warning.contains(&detail));
 }
 
 #[cfg(test)]

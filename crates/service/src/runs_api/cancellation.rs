@@ -119,19 +119,27 @@ impl LocalService {
                 // The peer owner's mailbox is sufficient acceptance here.
                 return Ok(());
             };
+            let withdraw = |operation: &'static str| {
+                if !crate::run_dirs::consume_cancel_control(&run_dir, &operation_id) {
+                    // The consumer records the matching operation ID and I/O cause.
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_retained",
+                        operation,
+                        run_id = %policy::sanitize_diagnostic_value(&id),
+                        cause = "cancel_control_consumption_failed",
+                        "failed to withdraw phantom cancel control"
+                    );
+                }
+            };
             if record.state.is_terminal() {
                 // Settlement won; no engine remains to consume the mailbox.
-                if !crate::run_dirs::consume_cancel_control(&run_dir, &operation_id) {
-                    tracing::warn!(run_id = %id, "terminal cancel left a phantom cancel control");
-                }
+                withdraw("terminal_cancel");
                 return Ok(());
             }
             // Shutdown may withdraw only this call's newly published evidence.
             if self.is_shutting_down() {
-                if newly_published
-                    && !crate::run_dirs::consume_cancel_control(&run_dir, &operation_id)
-                {
-                    tracing::warn!(run_id = %id, "shutdown refusal left a phantom cancel control");
+                if newly_published {
+                    withdraw("shutdown_refusal");
                 }
                 return Err(ApiError::Unavailable {
                     detail: "server is shutting down".into(),
@@ -220,7 +228,7 @@ impl LocalService {
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    tracing::warn!(run_id = %id, "run did not stop within cancel deadline; aborting task");
+                    warn_stop_timeout(&id, "cancel");
                     task.abort();
                     let _ = task.await;
                     // The aborted task never reaches its own settlement, so

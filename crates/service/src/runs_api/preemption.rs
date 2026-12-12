@@ -34,14 +34,27 @@ impl LocalService {
             let service = self.clone();
             // The rendezvous must survive an arriving client's disconnect;
             // otherwise a yielded victim could be left without a requeue owner.
+            let run_id = victim.clone();
             let result = tokio::spawn(async move {
                 if let Err(error) = service.preempt_run(&victim).await {
-                    tracing::warn!(%error, run_id = %victim, "priority preemption failed");
+                    tracing::warn!(
+                        diagnostic_code = "priority_preemption_failed",
+                        operation = "preempt_run",
+                        run_id = %policy::sanitize_diagnostic_value(&victim),
+                        cause = api_error_cause(&error),
+                        "priority preemption failed"
+                    );
                 }
             })
             .await;
             if let Err(error) = result {
-                tracing::error!(%error, "priority preemption rendezvous task failed");
+                tracing::error!(
+                    diagnostic_code = "preemption_rendezvous_failed",
+                    operation = "join_preemption_rendezvous",
+                    run_id = %policy::sanitize_diagnostic_value(&run_id),
+                    cause = if error.is_panic() { "panic" } else { "cancelled" },
+                    "priority preemption rendezvous task failed"
+                );
             }
         }
     }
@@ -193,7 +206,7 @@ impl LocalService {
                     })?;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    tracing::warn!(run_id = %id, "run did not stop within preemption deadline; aborting task");
+                    warn_stop_timeout(id, "preemption");
                     handle.abort();
                     let _ = handle.await;
                 }
