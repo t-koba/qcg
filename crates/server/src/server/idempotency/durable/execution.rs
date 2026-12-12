@@ -227,15 +227,8 @@ mod tests {
         });
         acquired_rx.recv().unwrap();
 
-        let (tick_tx, tick_rx) = tokio::sync::oneshot::channel();
-        let ticker = tokio::spawn(async move {
-            let mut tick_tx = Some(tick_tx);
-            for _ in 0..100 {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                if let Some(tick_tx) = tick_tx.take() {
-                    let _ = tick_tx.send(());
-                }
-            }
+        let tick = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         });
         let drop_started = std::time::Instant::now();
         drop(gate);
@@ -247,14 +240,11 @@ mod tests {
             drop_elapsed < std::time::Duration::from_millis(200),
             "final reclamation must return promptly under contention: {drop_elapsed:?}"
         );
-        // The registry is still held: require an explicit ticker signal
-        // before release, but allow normal runner scheduling variance.
-        tokio::time::timeout(std::time::Duration::from_secs(1), tick_rx)
+        tokio::time::timeout(std::time::Duration::from_secs(1), tick)
             .await
             .expect("the async worker should run while the registry remains held")
-            .expect("the ticker should report its first progress");
+            .expect("the timer task should complete");
         release_tx.send(()).unwrap();
-        ticker.await.unwrap();
         holder.join().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while path.exists() {
