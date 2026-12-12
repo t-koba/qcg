@@ -11,12 +11,12 @@
   import RunTabs from "./components/RunTabs.svelte";
   import { setStoredApiToken, storedApiToken } from "./api/client";
   import { queueStatus } from "./format";
-  import { currentMessages } from "./messages";
+  import { appLanguage, currentMessages } from "./messages";
   import { RunStore } from "./run-store.svelte";
 
-  const store = new RunStore();
-  const language = navigator.language.toLowerCase().startsWith("ja") ? "ja" : "en";
+  const language = appLanguage();
   const messages = currentMessages(language);
+  const store = new RunStore(messages);
   const queue = $derived(store.currentRun && queueStatus(store, messages));
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let apiTokenInput = $state(storedApiToken());

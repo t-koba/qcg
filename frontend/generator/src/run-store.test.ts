@@ -1,3 +1,4 @@
+import { currentMessages } from "./messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunStore } from "./run-store.svelte";
 import type { FormSpec, RunSnapshot } from "./api/client";
@@ -486,8 +487,8 @@ describe("queue position polling", () => {
     queued_at: "2026-12-01T00:00:00Z",
   });
 
-  function queuedStore(runId = "test") {
-    const store = new RunStore();
+  function queuedStore(runId = "test", language = "en") {
+    const store = new RunStore(currentMessages(language));
     store.ensureSubscribed = vi.fn();
     store.refreshRun = vi.fn().mockResolvedValue(undefined);
     store.applySnapshot(queuedSnapshot(runId, 1, 2));
@@ -524,9 +525,14 @@ describe("queue position polling", () => {
     }
   });
 
-  it.each([401, 403])("stops on HTTP %i until explicit selection", async status => {
+  it.each([
+    [401, "en", /API token.*sidebar/],
+    [401, "ja", /API トークン.*サイドバー/],
+    [403, "en", /403.*retry/],
+    [403, "ja", /キュー.*403.*再試行/],
+  ] as const)("stops on HTTP %i until explicit selection (%s)", async (status, language, guidance) => {
     vi.useFakeTimers();
-    const store = queuedStore();
+    const store = queuedStore("test", language);
     store.api.queuePosition = vi.fn()
       .mockRejectedValueOnce({ status, message: "private details" })
       .mockResolvedValue(queuedSnapshot("test", 1, 1));
@@ -535,7 +541,7 @@ describe("queue position polling", () => {
       expect(view.queuePosition).toBeNull();
       expect(view.queuePositionQuality).toBe("unavailable");
     }
-    expect(store.errorText).toEqual(status === 401 ? store.tokenRequiredMessage() : expect.stringMatching(/403.*retry/));
+    expect(store.errorText).toMatch(guidance);
     expect(store.errorText).not.toContain("private details");
     store.applySnapshot(queuedSnapshot("other", 1, 3));
     await vi.advanceTimersByTimeAsync(10_000);
@@ -602,9 +608,9 @@ describe("queue position polling", () => {
     store.destroy();
   });
 
-  function waitingDequeue() {
+  function waitingDequeue(language = "en") {
     vi.useFakeTimers();
-    const store = queuedStore();
+    const store = queuedStore("test", language);
     store.api.queuePosition = vi.fn().mockResolvedValue(snapshot(2, "waiting"));
     store.refreshRun = RunStore.prototype.refreshRun.bind(store);
     return store;
@@ -635,11 +641,11 @@ describe("queue position polling", () => {
   });
 
   it.each([[403, 1], [503, 5]])("reports snapshot HTTP %i safely after %i attempts", async (status, attempts) => {
-    const store = waitingDequeue();
+    const store = waitingDequeue(status === 403 ? "ja" : "en");
     store.api.get = vi.fn().mockRejectedValue({ status, message: "private" });
     await vi.advanceTimersByTimeAsync(20_000);
     expect(store.api.get).toHaveBeenCalledTimes(attempts);
-    expect(store.errorText).toMatch(/snapshot.*retry/);
+    expect(store.errorText).toMatch(status === 403 ? /スナップショット.*403.*再試行/ : /snapshot refresh failed\. .*retry/);
     expect(store.errorText).not.toContain("private");
     expect(store.tabs.test.queuePollRefused).toBeUndefined();
     store.destroy();

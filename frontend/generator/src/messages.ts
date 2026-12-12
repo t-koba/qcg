@@ -123,6 +123,9 @@ const messages = {
     themeLight: "Light",
     themeDark: "Dark",
     themeSystem: "System",
+    queueRefused: "Queue position request refused{status}. Select this run tab again to retry.",
+    snapshotFailed: "Run snapshot refresh failed{status}. Select this run tab again to retry.",
+    tokenRequired: "A valid API token is required. Enter one in the sidebar.",
     apiToken: "API token",
     apiTokenPlaceholder: "Bearer token",
     apiTokenSave: "Save token",
@@ -253,6 +256,9 @@ const messages = {
     themeLight: "ライト",
     themeDark: "ダーク",
     themeSystem: "システム",
+    queueRefused: "キュー内の順番の取得が拒否されました{status}。再試行するには、この実行のタブをもう一度選択してください。",
+    snapshotFailed: "実行のスナップショットの更新に失敗しました{status}。再試行するには、この実行のタブをもう一度選択してください。",
+    tokenRequired: "有効な API トークンが必要です。サイドバーで入力してください。",
     apiToken: "API トークン",
     apiTokenPlaceholder: "Bearer トークン",
     apiTokenSave: "トークンを保存",
@@ -263,6 +269,10 @@ const messages = {
 
 export type Messages = { [Key in keyof typeof messages.en]: string };
 
-export function currentMessages(language = navigator.language): Messages {
-  return language.toLowerCase().startsWith("ja") ? messages.ja : messages.en;
+export function appLanguage(language = globalThis.navigator?.language ?? "en") {
+  return language.toLowerCase().startsWith("ja") ? "ja" : "en";
+}
+
+export function currentMessages(language?: string): Messages {
+  return messages[appLanguage(language)];
 }

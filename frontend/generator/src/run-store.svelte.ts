@@ -1,3 +1,4 @@
+import { currentMessages } from "./messages";
 import { ApiClient, type ConfirmSpec, type FormSpec, type GeneratorDetail, type GeneratorSummary, type InputField, type OutputArtifact, type RunEvent, type RunListResponse, type RunQueuePosition, type RunSnapshot, type RunStatus } from "./api/client";
 import { SseParser } from "./api/sse";
 import { loadPendingStarts, removePendingStart, savePendingStart } from "./pending-starts";
@@ -107,6 +108,8 @@ function emptyTab(runId: string, generatorId: string, generatorName: string): Ru
 }
 
 export class RunStore {
+  constructor(private readonly messages = currentMessages()) {}
+
   api = $state(new ApiClient());
   generators = $state<GeneratorSummary[]>([]);
   selected = $state("");
@@ -261,8 +264,7 @@ export class RunStore {
       current.queuePollRefused = true;
       this.queuePosition = current.queuePosition = null;
       this.queuePositionQuality = current.queuePositionQuality = "unavailable";
-      this.errorText = status === 401 ? this.tokenRequiredMessage()
-        : `Queue position request refused (${status}). Select this run tab again to retry.`;
+      this.errorText = this.retryMessage(this.messages.queueRefused, status);
     } finally {
       this.#queuePollInflight = false;
     }
@@ -995,7 +997,7 @@ export class RunStore {
           // dropped connection reconnects silently from the last stream position.
           const status = refusalStatus(error);
           if (status === 401) {
-            if (runId === this.currentRun) this.errorText = this.tokenRequiredMessage();
+            if (runId === this.currentRun) this.errorText = this.messages.tokenRequired;
             return;
           }
           if (status !== undefined) {
@@ -1018,9 +1020,9 @@ export class RunStore {
     }
   }
 
-  /** Prompt text shown when the server rejects requests without a token. */
-  tokenRequiredMessage(): string {
-    return "A valid API token is required. Enter one in the sidebar.";
+  private retryMessage(template: string, status?: number): string {
+    return status === 401 ? this.messages.tokenRequired
+      : template.replace("{status}", status === undefined ? "" : ` (${status})`);
   }
 
   currentTab(): RunTab | null {
@@ -1086,8 +1088,7 @@ export class RunStore {
         if (!current()) return;
         const status = refusalStatus(error);
         if (status !== undefined || attempt === 4) {
-          this.errorText = status === 401 ? this.tokenRequiredMessage()
-            : `Run snapshot refresh failed${status === undefined ? "" : ` (${status})`}. Select this run tab again to retry.`;
+          this.errorText = this.retryMessage(this.messages.snapshotFailed, status);
           return;
         }
       }
