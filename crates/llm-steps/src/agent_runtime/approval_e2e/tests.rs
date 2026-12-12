@@ -42,6 +42,7 @@ struct CountingTool {
     expected_echo: &'static str,
     task_events: Arc<Mutex<Vec<&'static str>>>,
     task_phase: Arc<Mutex<&'static str>>,
+    task_created: Arc<Notify>,
     task_polled: Arc<Notify>,
     task_cancelled: Arc<Notify>,
     task_sidecars: Option<camino::Utf8PathBuf>,
@@ -119,6 +120,7 @@ impl ServerHandler for CountingTool {
                 events.push("pre_input_restart");
             }
             drop(events);
+            self.task_created.notify_one();
             return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
         }
         if args["no_state"] == true {
@@ -359,6 +361,7 @@ struct MockMcp {
     catalog_changed: Arc<AtomicBool>,
     task_events: Arc<Mutex<Vec<&'static str>>>,
     task_phase: Arc<Mutex<&'static str>>,
+    task_created: Arc<Notify>,
     task_polled: Arc<Notify>,
     task_cancelled: Arc<Notify>,
     hits: Arc<Mutex<Vec<Value>>>,
@@ -399,6 +402,7 @@ impl MockMcp {
         let hits = Arc::new(Mutex::new(vec![]));
         let task_events = Arc::new(Mutex::new(vec![]));
         let task_phase = Arc::new(Mutex::new("setup/pre-dispatch"));
+        let task_created = Arc::new(Notify::new());
         let task_polled = Arc::new(Notify::new());
         let task_cancelled = Arc::new(Notify::new());
         let catalog_changed = Arc::new(AtomicBool::new(false));
@@ -408,6 +412,7 @@ impl MockMcp {
             expected_echo,
             task_events: task_events.clone(),
             task_phase: task_phase.clone(),
+            task_created: task_created.clone(),
             task_polled: task_polled.clone(),
             task_cancelled: task_cancelled.clone(),
             task_sidecars,
@@ -439,6 +444,7 @@ impl MockMcp {
             hits,
             task_events,
             task_phase,
+            task_created,
             task_polled,
             task_cancelled,
             task,
@@ -3212,10 +3218,19 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
         let mut execution = Box::pin(agent.execute(&mut ctx, &node));
         phase.0 = mock.task_phase.clone();
         *phase.0.lock().unwrap() = "waiting-for-call";
-        tokio::select! {
-            _result = &mut execution => panic!("agent ended before task-poll phase"),
-            polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
-                polled.unwrap_or_else(|_| panic!("task-poll timeout")),
+        // Checkpoint replay and discovery precede tools/call. Its response still
+        // has to cross HTTP and the handle must be persisted before tasks/get.
+        // Bound each setup leg independently of the cancellation deadlines.
+        // Separate Notify permits retain both milestones even if we wake late.
+        for (ready, stage) in [
+            (&mock.task_created, "task-creation"),
+            (&mock.task_polled, "task-poll"),
+        ] {
+            tokio::select! {
+                _ = &mut execution => panic!("agent ended before {stage} phase"),
+                result = tokio::time::timeout(Duration::from_secs(15), ready.notified()) =>
+                    result.unwrap_or_else(|_| panic!("{stage} timeout")),
+            }
         }
         *phase.0.lock().unwrap() = "task-poll-observed";
         run.cancellation.cancel();
