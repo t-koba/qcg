@@ -242,6 +242,34 @@ pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), Service
     Ok(())
 }
 
+/// Preserve a cancel-mailbox scan failure inside journal-locked closures
+/// without stringification: I/O (OS kind/code) stays `Io`, JSON stays `Json`,
+/// and the string-carrying rejections keep their details in their typed
+/// variants instead of collapsing to `InvalidEvent` text.
+pub(crate) fn cancel_scan_as_journal(error: ServiceError) -> JournalError {
+    match error {
+        ServiceError::Io(io) => JournalError::Io(io),
+        ServiceError::Json(json) => JournalError::Json(json),
+        ServiceError::Invalid(detail) => JournalError::InvalidEvent(detail),
+        ServiceError::PreconditionFailed(detail) => JournalError::PreconditionFailed(detail),
+        ServiceError::InvalidAnswer(detail) => JournalError::InvalidAnswer(detail),
+        other => JournalError::InvalidEvent(other.diagnostic_fields().0.into()),
+    }
+}
+
+/// Preserve a denial-settlement journal failure without stringification: the
+/// ambiguous-settlement race stays `PreconditionFailed`, an invalid answer
+/// stays `InvalidAnswer`, and I/O/JSON keep their typed sources through
+/// `ServiceError::journal` instead of collapsing to `Invalid` text. Display
+/// text is unchanged, so the public `ApiError` mapping is unchanged.
+fn map_settle_denial_error(error: JournalError) -> ServiceError {
+    match error {
+        JournalError::PreconditionFailed(detail) => ServiceError::PreconditionFailed(detail),
+        JournalError::InvalidAnswer(detail) => ServiceError::InvalidAnswer(detail),
+        error => ServiceError::journal(error),
+    }
+}
+
 /// Complete only an unambiguous accepted denial. Selection and both appends
 /// share the journal lock; every surviving prefix is retryable. This is process
 /// crash reconciliation, not a power-loss transaction.
@@ -262,7 +290,7 @@ pub(crate) fn settle_confirmed_denial(
             )
         };
         if !list_pending_cancel_controls(run_dir)
-            .map_err(|error| JournalError::InvalidEvent(error.to_string()))?
+            .map_err(cancel_scan_as_journal)?
             .is_empty()
             || state.confirmations.get(confirmation_id) != Some(&false)
         {
@@ -335,7 +363,7 @@ pub(crate) fn settle_confirmed_denial(
         }
         Ok(settlement.into_iter().skip(suffix.len()).collect())
     })
-    .map_err(ServiceError::invalid)?;
+    .map_err(map_settle_denial_error)?;
     Ok(())
 }
 
@@ -4602,5 +4630,84 @@ mod tests {
                 .effects
                 .contains_key("fixture-effect")
         );
+    }
+
+    /// Cancel-scan I/O must survive as typed `JournalError::Io` without
+    /// message-text matching: OS kind/code and (when present) `JournalIo`
+    /// operation/path are asserted through typed accessors only.
+    #[test]
+    fn cancel_scan_io_stays_typed_without_message_text() {
+        let path = Utf8PathBuf::from("/fixture/run/meta/control");
+        let source = std::io::Error::from_raw_os_error(2);
+        let kind = source.kind();
+        let os_code = source.raw_os_error();
+        let io = std::io::Error::new(
+            kind,
+            engine::JournalIo {
+                operation: "cancel_scan_directory",
+                path: path.clone(),
+                source,
+            },
+        );
+        let error = cancel_scan_as_journal(ServiceError::Io(io));
+        let JournalError::Io(io) = &error else {
+            panic!("cancel scan I/O must stay typed, got {error:?}");
+        };
+        let context = engine::JournalIo::context(io).expect("I/O must carry operation and path");
+        assert_eq!(context.operation, "cancel_scan_directory");
+        assert_eq!(context.path, path);
+        let (cause, failure_kind, code) = crate::lifecycle::journal_fields(&error);
+        assert_eq!(cause, "io");
+        assert_eq!(failure_kind, Some(kind));
+        assert_eq!(code, os_code);
+        assert_eq!(engine::JournalIo::os_code(io), os_code);
+    }
+
+    #[test]
+    fn cancel_scan_invalid_detail_stays_invalid_event() {
+        let error = cancel_scan_as_journal(ServiceError::Invalid("fixture-detail".into()));
+        assert!(matches!(&error, JournalError::InvalidEvent(detail) if detail == "fixture-detail"));
+        let (cause, failure_kind, os_code) = crate::lifecycle::journal_fields(&error);
+        assert_eq!(cause, "invalid_event");
+        assert_eq!(failure_kind, None);
+        assert_eq!(os_code, None);
+    }
+
+    /// Denial-settlement failures must survive without stringification:
+    /// the ambiguous-settlement race stays `PreconditionFailed`, and journal
+    /// I/O keeps its `JournalIo` operation/path, cause, and OS kind/code.
+    #[test]
+    fn settle_denial_errors_stay_typed_without_message_text() {
+        let race =
+            map_settle_denial_error(JournalError::PreconditionFailed("fixture-ambiguous".into()));
+        assert!(matches!(race, ServiceError::PreconditionFailed(_)));
+        let (cause, failure_kind, os_code) = race.diagnostic_fields();
+        assert_eq!(cause, "precondition_failed");
+        assert_eq!(failure_kind, None);
+        assert_eq!(os_code, None);
+
+        let path = Utf8PathBuf::from("/fixture/run/meta/journal.jsonl");
+        let source = std::io::Error::from_raw_os_error(2);
+        let kind = source.kind();
+        let os_code = source.raw_os_error();
+        let io = std::io::Error::new(
+            kind,
+            engine::JournalIo {
+                operation: "read_journal",
+                path: path.clone(),
+                source,
+            },
+        );
+        let error = map_settle_denial_error(JournalError::Io(io));
+        let ServiceError::Io(io) = &error else {
+            panic!("settle I/O must stay typed, got {error:?}");
+        };
+        let context = engine::JournalIo::context(io).expect("I/O must carry operation and path");
+        assert_eq!(context.operation, "read_journal");
+        assert_eq!(context.path, path);
+        let (cause, failure_kind, code) = error.diagnostic_fields();
+        assert_eq!(cause, "io");
+        assert_eq!(failure_kind, Some(kind));
+        assert_eq!(code, os_code);
     }
 }

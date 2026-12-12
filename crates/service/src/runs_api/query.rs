@@ -73,6 +73,33 @@ fn pending_interaction_presence(disk_state: &RunState, memory: Option<&RunRecord
     }
 }
 
+/// Map a snapshot journal read failure without stringifying typed I/O.
+/// The bundle-limit probe stays `TooLarge`; every other journal failure keeps
+/// its typed source through `ServiceError::journal` (I/O with `JournalIo`
+/// operation/path context and OS kind/code, JSON with its kind) instead of
+/// collapsing to `Invalid` text.
+fn map_snapshot_journal_error(error: engine::JournalError, max_bytes: Option<u64>) -> ServiceError {
+    if let engine::JournalError::LimitExceeded {
+        resource: "total journal",
+        actual,
+        limit,
+    } = &error
+        && max_bytes == Some(*limit as u64)
+    {
+        return ServiceError::TooLarge {
+            actual: *actual,
+            limit: *limit,
+        };
+    }
+    match error {
+        engine::JournalError::PreconditionFailed(detail) => {
+            ServiceError::PreconditionFailed(detail)
+        }
+        engine::JournalError::InvalidAnswer(detail) => ServiceError::InvalidAnswer(detail),
+        error => ServiceError::journal(error),
+    }
+}
+
 impl LocalService {
     /// Reconcile a replay source only while owning all destructive-operation leases.
     /// This does not authorize repeating an indeterminate operation.
@@ -297,21 +324,8 @@ impl LocalService {
                     journal_limits.max_total_bytes =
                         Some(journal_limits.max_total_bytes.map_or(cap, |l| l.min(cap)));
                 }
-                let scan = engine::read_journal_values(&j_path, journal_limits).map_err(|e| {
-                    if let engine::JournalError::LimitExceeded {
-                        resource: "total journal",
-                        actual,
-                        limit,
-                    } = &e
-                        && limits.max_bytes == Some(*limit as u64)
-                    {
-                        return ServiceError::TooLarge {
-                            actual: *actual,
-                            limit: *limit,
-                        };
-                    }
-                    ServiceError::Invalid(e.to_string())
-                })?;
+                let scan = engine::read_journal_values(&j_path, journal_limits)
+                    .map_err(|error| map_snapshot_journal_error(error, limits.max_bytes))?;
                 let j_len = scan.stats.bytes as u64;
                 let vals = scan.events;
                 let disk_state = RunState::fold_values(&vals).map_err(ServiceError::invalid)?;
@@ -1318,5 +1332,72 @@ mod tests {
             2,
             "each canonical foreach child path must occupy its own map entry"
         );
+    }
+
+    /// Typed journal I/O must survive the snapshot read mapping without
+    /// message-text matching: `JournalIo` operation/path, diagnostic cause,
+    /// and OS kind/code are asserted through typed accessors only.
+    #[test]
+    fn snapshot_journal_io_stays_typed_without_message_text() {
+        use camino::Utf8PathBuf;
+        let path = Utf8PathBuf::from("/fixture/snapshot/journal.jsonl");
+        let source = std::io::Error::from_raw_os_error(2);
+        let kind = source.kind();
+        let os_code = source.raw_os_error();
+        let io = std::io::Error::new(
+            kind,
+            engine::JournalIo {
+                operation: "read_journal",
+                path: path.clone(),
+                source,
+            },
+        );
+        let error = map_snapshot_journal_error(engine::JournalError::Io(io), None);
+        let crate::types::ServiceError::Io(io) = &error else {
+            panic!("snapshot I/O must stay typed, got {error:?}");
+        };
+        let context = engine::JournalIo::context(io).expect("I/O must carry operation and path");
+        assert_eq!(context.operation, "read_journal");
+        assert_eq!(context.path, path);
+        let (cause, failure_kind, code) = error.diagnostic_fields();
+        assert_eq!(cause, "io");
+        assert_eq!(failure_kind, Some(kind));
+        assert_eq!(code, os_code);
+        assert_eq!(engine::JournalIo::os_code(io), os_code);
+    }
+
+    #[test]
+    fn snapshot_journal_bundle_limit_stays_too_large() {
+        let error = map_snapshot_journal_error(
+            engine::JournalError::LimitExceeded {
+                resource: "total journal",
+                actual: 9,
+                limit: 7,
+            },
+            Some(7),
+        );
+        assert!(matches!(
+            error,
+            crate::types::ServiceError::TooLarge {
+                actual: 9,
+                limit: 7
+            }
+        ));
+    }
+
+    #[test]
+    fn snapshot_journal_race_stays_precondition_failed() {
+        let error = map_snapshot_journal_error(
+            engine::JournalError::PreconditionFailed("fixture-race".into()),
+            None,
+        );
+        assert!(matches!(
+            error,
+            crate::types::ServiceError::PreconditionFailed(_)
+        ));
+        let (cause, failure_kind, os_code) = error.diagnostic_fields();
+        assert_eq!(cause, "precondition_failed");
+        assert_eq!(failure_kind, None);
+        assert_eq!(os_code, None);
     }
 }

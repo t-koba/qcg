@@ -29,7 +29,7 @@ fn prompt_precondition<'a>(
         }
         if state.cancel_requested
             || !crate::run_dirs::list_pending_cancel_controls(&run_dir)
-                .map_err(|error| engine::JournalError::InvalidEvent(error.to_string()))?
+                .map_err(crate::run_dirs::cancel_scan_as_journal)?
                 .is_empty()
         {
             return refuse("a cancel was accepted");
