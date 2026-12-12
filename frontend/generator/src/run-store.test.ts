@@ -441,6 +441,45 @@ describe("queue position polling", () => {
     }
   });
 
+  it.each([401, 403])("stops on HTTP %i until explicit selection", async status => {
+    vi.useFakeTimers();
+    const store = queuedStore();
+    store.api.queuePosition = vi.fn()
+      .mockRejectedValueOnce({ status, message: "private details" })
+      .mockResolvedValue(queuedSnapshot("test", 1, 1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (const view of [store, store.tabs.test]) {
+      expect(view.queuePosition).toBeNull();
+      expect(view.queuePositionQuality).toBe("unavailable");
+    }
+    expect(store.errorText).toEqual(status === 401 ? store.tokenRequiredMessage() : expect.stringMatching(/403.*retry/));
+    expect(store.errorText).not.toContain("private details");
+    store.applySnapshot(queuedSnapshot("other", 1, 3));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.api.queuePosition).toHaveBeenCalledOnce();
+    store.selectTab("test");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store.queuePosition).toBe(1);
+    store.destroy();
+  });
+
+  it("ignores superseded refusals and retries transient failures", async () => {
+    vi.useFakeTimers();
+    const store = queuedStore();
+    store.api.queuePosition = vi.fn().mockRejectedValueOnce({ status: 401 })
+      .mockRejectedValueOnce({ status: 429 }).mockRejectedValueOnce(new Error())
+      .mockResolvedValue(queuedSnapshot("test", 1, 1));
+    const stale = store.pollQueuePosition("test");
+    store.applySnapshot(queuedSnapshot("test", 1, 4));
+    await stale;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.errorText).toBe("");
+    expect(store.queuePosition).toBe(4);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store.queuePosition).toBe(1);
+    store.destroy();
+  });
+
   it("does not restart polling or events when a selection refresh settles after destroy", async () => {
     vi.useFakeTimers();
     const store = new RunStore();
@@ -491,8 +530,9 @@ describe("queue position polling", () => {
         queue_position_quality: "unavailable",
       });
       store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
-      vi.mocked(store.refreshRun).mockClear();
+      vi.mocked(store.refreshRun).mockClear().mockRejectedValueOnce({ status: 403 });
       await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.errorText).toBe("");
       expect(queuePosition).toHaveBeenCalledTimes(1);
       expect(store.tabs.test.runState).toBe("running");
       expect(store.tabs.test.queuePosition).toBeNull();

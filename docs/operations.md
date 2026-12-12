@@ -1641,6 +1641,10 @@ for staleness polling; the scheduler never consults it. The SPA polls only
 the selected visible queued run every 5 seconds (single-flight, paused while
 hidden with an immediate refresh on visible) and stops on tab switch,
 destruction, or dequeue, refreshing the full snapshot once on dequeue.
+Network errors and HTTP 408, 425, 429, 500, 502, 503 and 504 retry on the
+next tick. Other HTTP errors clear the stale position and stop polling.
+Correct the problem (for 401, enter a valid API token in the sidebar), then
+select the run tab again to retry.
 
 ### Queue position quality and preemption
 

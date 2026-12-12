@@ -34,7 +34,12 @@ const SNAPSHOT_REFRESH_EVENT_KINDS = new Set([
   "run_waiting", // MCP URL questions are redacted on the stream; fetch the authorized snapshot.
   "confirm_request",
 ]);
-const RETRYABLE_STREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+function refusalStatus(error: unknown): number | undefined {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && !RETRYABLE_HTTP_STATUSES.has(status)
+    ? status : undefined;
+}
 // Events retained per tab for the technical detail list. Trimming is
 // display-only: node progress is a separate aggregate and stream resumption
 // uses `lastStreamSeq`, so nothing observable is lost.
@@ -61,6 +66,7 @@ export interface RunTab {
   confirm: ConfirmSpec | null;
   /** `question:*` answer values owned by this run. */
   answers: Record<string, unknown>;
+  queuePollRefused?: boolean;
   queuePosition: number | null;
   queuePositionQuality: "exact" | "estimated" | "unavailable";
   queuedAt: string | null;
@@ -230,7 +236,7 @@ export class RunStore {
     if (this.#destroyed || this.#queuePollInflight) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const tab = this.tabs[runId];
-    if (!tab || runId !== this.currentRun || tab.runState !== "queued") {
+    if (!tab || tab.queuePollRefused || runId !== this.currentRun || tab.runState !== "queued") {
       if (this.#queuePollRunId === runId) this.stopQueuePoll();
       return;
     }
@@ -261,8 +267,18 @@ export class RunStore {
         this.queuePosition = current.queuePosition;
         this.queuePositionQuality = current.queuePositionQuality;
       }
-    } catch {
-      // Keep the stale display; the next cadence retries.
+    } catch (error) {
+      // Dequeue stops this generation before the separate snapshot request.
+      if (generation !== this.#queuePollGeneration || runId !== this.currentRun) return;
+      const status = refusalStatus(error);
+      const current = this.tabs[runId];
+      if (status === undefined || current?.runState !== "queued") return;
+      this.stopQueuePoll();
+      current.queuePollRefused = true;
+      this.queuePosition = current.queuePosition = null;
+      this.queuePositionQuality = current.queuePositionQuality = "unavailable";
+      this.errorText = status === 401 ? this.tokenRequiredMessage()
+        : `Queue position request refused (${status}). Select this run tab again to retry.`;
     } finally {
       this.#queuePollInflight = false;
     }
@@ -286,7 +302,7 @@ export class RunStore {
   private syncQueuePoll(): void {
     if (this.#destroyed) return;
     const current = this.currentRun ? this.tabs[this.currentRun] : undefined;
-    if (!current || current.runState !== "queued" || current.runId.startsWith("pending-")) {
+    if (!current || current.queuePollRefused || current.runState !== "queued" || current.runId.startsWith("pending-")) {
       this.stopQueuePoll();
       return;
     }
@@ -551,6 +567,7 @@ export class RunStore {
     const previous = this.currentRun;
     this.saveCurrentView();
     this.currentRun = runId;
+    delete this.tabs[runId].queuePollRefused;
     this.restoreView(this.tabs[runId]);
     if (previous && previous !== runId) {
       this.#closeEventSource(previous);
@@ -982,12 +999,12 @@ export class RunStore {
           if (controller.signal.aborted) return;
           // A refusal the server keeps returning stops the loop and says why; a
           // dropped connection reconnects silently from the last stream position.
-          const status = (error as { status?: number }).status;
+          const status = refusalStatus(error);
           if (status === 401) {
             if (runId === this.currentRun) this.errorText = this.tokenRequiredMessage();
             return;
           }
-          if (status !== undefined && !RETRYABLE_STREAM_STATUSES.has(status)) {
+          if (status !== undefined) {
             if (runId === this.currentRun) {
               this.errorText = `The event stream was refused (${status}) and will not reconnect.`;
             }
