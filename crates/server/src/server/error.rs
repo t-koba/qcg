@@ -106,6 +106,10 @@ impl ApiHttpError {
             site = %std::panic::Location::caller(), cause = %internal_cause(&error),
             "internal HTTP error"
         );
+        Self::internal_response()
+    }
+
+    pub(super) fn internal_response() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error",

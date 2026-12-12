@@ -29,13 +29,13 @@ pub(crate) struct ExecutionGate {
     path: Utf8PathBuf,
 }
 impl ExecutionGate {
-    pub(crate) fn try_acquire(runs: &Utf8PathBuf, key: &str) -> Result<Option<Self>, String> {
+    pub(crate) fn try_acquire(runs: &Utf8PathBuf, key: &str) -> Result<Option<Self>, StoreError> {
         let Some(_registry) = registry(runs)? else {
             return Ok(None);
         };
         let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
         let file = try_lock(
-            open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?,
+            open_no_follow(&path, true, true, true, false).at("open_lock", &path)?,
             &path,
         )?;
         Ok(file.map(|file| Self {
@@ -58,7 +58,7 @@ impl Drop for ExecutionGate {
         if let Err(error) = reclaim_after_drop(&self.runs_dir, &self.path) {
             tracing::warn!(
                 diagnostic_code = "idempotency_gate_cleanup_deferred",
-                operation = "reclaim_gate", file = self.path.file_name(), cause = %error,
+                operation = error.operation, path = %error.path, cause = %error,
                 "idempotency execution gate cleanup deferred"
             );
         }
@@ -77,21 +77,22 @@ impl Drop for Lock {
         }
     }
 }
-fn try_lock(file: File, path: &camino::Utf8Path) -> Result<Option<Lock>, String> {
+fn try_lock(file: File, path: &camino::Utf8Path) -> Result<Option<Lock>, StoreError> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(
             file,
             path.file_name().unwrap_or_default().into(),
         ))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(io_cause(&e)),
+        Err(std::fs::TryLockError::Error(e)) => Err(StoreError::io("try_lock", path, e)),
     }
 }
-fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, String> {
-    std::fs::create_dir_all(directory(runs)).map_err(|e| io_cause(&e))?;
+fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, StoreError> {
+    let dir = directory(runs);
+    std::fs::create_dir_all(&dir).at("create_dir_all", &dir)?;
     let path = idempotency_dir(runs).join(".execution-registry.lock");
     try_lock(
-        open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?,
+        open_no_follow(&path, true, true, true, false).at("open_lock", &path)?,
         &path,
     )
 }
@@ -102,9 +103,9 @@ fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, String> {
 /// registry is briefly busy". Opening the key's lock directly makes the result
 /// definitive: `true` means another owner really holds this key.
 #[cfg(test)]
-pub(crate) fn key_lock_is_held(runs: &Utf8PathBuf, key: &str) -> Result<bool, String> {
+pub(crate) fn key_lock_is_held(runs: &Utf8PathBuf, key: &str) -> Result<bool, StoreError> {
     let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-    let file = open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?;
+    let file = open_no_follow(&path, true, true, true, false).at("open_lock", &path)?;
     Ok(try_lock(file, &path)?.is_none())
 }
 pub(super) fn directory(runs: &Utf8PathBuf) -> Utf8PathBuf {
@@ -123,7 +124,7 @@ enum ReclaimOutcome {
 /// The last owner may drop while another gate briefly holds the registry.
 /// Try once inline so an uncontended close stays prompt; hand a busy registry
 /// to a non-async worker rather than sleeping on an executor thread.
-fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(), String> {
+fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(), StoreError> {
     if reclaim_outcome(runs, path)? != ReclaimOutcome::RegistryBusy {
         return Ok(());
     }
@@ -160,24 +161,27 @@ fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(),
     Ok(())
 }
 
-pub(super) fn reclaim(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(), String> {
+pub(super) fn reclaim(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(), StoreError> {
     reclaim_outcome(runs, path).map(|_| ())
 }
 
-fn reclaim_outcome(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<ReclaimOutcome, String> {
+fn reclaim_outcome(
+    runs: &Utf8PathBuf,
+    path: &camino::Utf8Path,
+) -> Result<ReclaimOutcome, StoreError> {
     let Some(_registry) = registry(runs)? else {
         return Ok(ReclaimOutcome::RegistryBusy);
     };
     let file = match open_no_follow(path, true, true, false, false) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReclaimOutcome::Absent),
-        Err(e) => return Err(io_cause(&e)),
+        Err(e) => return Err(StoreError::io("open_lock", path, e)),
     };
     if let Some(file) = try_lock(file, path)? {
         // Close before unlink (also on Windows). Registry excludes new opens;
         // a live owner would have made try_lock fail. Pollers retain no file.
         drop(file);
-        std::fs::remove_file(path).map_err(|e| io_cause(&e))?;
+        std::fs::remove_file(path).at("remove_file", path)?;
         return Ok(ReclaimOutcome::Removed);
     }
     Ok(ReclaimOutcome::Held)

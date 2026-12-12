@@ -233,18 +233,22 @@ fn open_no_follow_once(
             .truncate(false)
             .open(path)?;
         if !std::fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::other("idempotency path is not a regular file"));
+            return Err(io::Error::other(InvalidFile(
+                "idempotency path is not a regular file",
+            )));
         }
         file
     };
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("idempotency handle is not a regular file"));
+        return Err(io::Error::other(InvalidFile(
+            "idempotency handle is not a regular file",
+        )));
     }
     Ok(file)
 }
 #[cfg(windows)]
 mod windows_io {
-    use super::{File, io};
+    use super::{File, InvalidFile, io};
     use std::os::windows::{
         fs::{MetadataExt as _, OpenOptionsExt as _},
         io::{AsRawHandle as _, FromRawHandle as _},
@@ -274,14 +278,16 @@ mod windows_io {
             .open(dir)?;
         let meta = file.metadata()?;
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("parent is not a plain directory"));
+            return Err(io::Error::other(InvalidFile(
+                "parent is not a plain directory",
+            )));
         }
         Ok(file)
     }
     pub(super) fn open_at(dir: &File, name: &str, access: u32, creation: u32) -> io::Result<File> {
         let mut name: Vec<u16> = name.encode_utf16().collect();
-        let bytes =
-            u16::try_from(name.len() * 2).map_err(|_| io::Error::other("NT name too long"))?;
+        let bytes = u16::try_from(name.len() * 2)
+            .map_err(|_| io::Error::other(InvalidFile("NT name too long")))?;
         let mut name = UNICODE_STRING {
             Length: bytes,
             MaximumLength: bytes,
@@ -315,7 +321,9 @@ mod windows_io {
         let file = unsafe { File::from_raw_handle(handle) };
         let meta = file.metadata()?;
         if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::other("idempotency leaf is not a plain file"));
+            return Err(io::Error::other(InvalidFile(
+                "idempotency leaf is not a plain file",
+            )));
         }
         Ok(file)
     }
@@ -355,7 +363,7 @@ fn read_key_files_snapshot(runs_dir: &Utf8PathBuf, key: &str) -> Result<KeyFiles
     let snapshot_of = |path: camino::Utf8PathBuf| match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => Ok(Some(bytes)),
         BoundedRead::Absent => Ok(None),
-        BoundedRead::Unreadable(error) => Err(error),
+        BoundedRead::Unreadable(error) => Err(error.to_string()),
     };
     Ok(KeyFilesSnapshot {
         ready: snapshot_of(idempotency_path(runs_dir, key))?,
@@ -439,12 +447,12 @@ fn rename_verified(src: &camino::Utf8Path, dst: &camino::Utf8Path) -> io::Result
 fn acquire_maintenance_lock(
     runs_dir: &Utf8PathBuf,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<IdempotencyLock, String> {
-    std::fs::create_dir_all(idempotency_dir(runs_dir).as_std_path())
-        .map_err(|error| format!("failed to persist idempotency record: {error}"))?;
-    let lock_path = idempotency_dir(runs_dir).join(".idempotency.lock");
-    let lock_file = open_no_follow(&lock_path, true, true, true, false)
-        .map_err(|error| format!("failed to persist idempotency record: {error}"))?;
+) -> Result<IdempotencyLock, StoreError> {
+    let dir = idempotency_dir(runs_dir);
+    std::fs::create_dir_all(&dir).at("create_dir_all", &dir)?;
+    let lock_path = dir.join(".idempotency.lock");
+    let lock_file =
+        open_no_follow(&lock_path, true, true, true, false).at("open_lock", &lock_path)?;
     loop {
         match lock_file.try_lock() {
             Ok(()) => return Ok(IdempotencyLock(lock_file)),
@@ -452,10 +460,10 @@ fn acquire_maintenance_lock(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("idempotency maintenance cancelled".into());
+                return Err(StoreError::invalid("try_lock", &lock_path, "shutdown"));
             }
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(format!("failed to persist idempotency record: {error}"));
+                return Err(StoreError::io("try_lock", &lock_path, error));
             }
         }
     }
@@ -576,7 +584,7 @@ pub(crate) fn claim_pending_bound(
     let mut adopted: Option<String> = None;
     let mut operation_id = uuid::Uuid::now_v7().to_string();
     let pending_generation: u64 = match match snapshot.pending.as_deref() {
-        Some(bytes) => parse_pending_bytes(key, bytes, timing.pending_lease_secs),
+        Some(bytes) => parse_pending_bytes(runs_dir, key, bytes, timing.pending_lease_secs),
         None => PendingRead::Absent,
     } {
         PendingRead::Valid(record) => {
@@ -715,6 +723,12 @@ fn stage_pending(tmp: &camino::Utf8Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
 }
+fn sync_store_dir(dir: &camino::Utf8Path) -> Result<(), StoreError> {
+    sync_dir(dir).at("sync_directory", dir)
+}
+mod diagnostic;
+pub(super) use diagnostic::StoreError;
+use diagnostic::{InvalidFile, StoreIo};
 mod expiry;
 pub(crate) use expiry::IdempotencySweep;
 fn canonical_key_hash(name: &str) -> bool {
@@ -734,36 +748,29 @@ fn generated_temp(name: &str) -> bool {
                 && id.to_string() == suffix
         })
 }
-fn clean_temp(entry: std::fs::DirEntry, now: u64) -> Result<(), String> {
-    let name = entry.file_name();
-    let Some(name) = name.to_str() else {
-        return Ok(());
-    };
-    let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|_| "non-UTF8 temp path")?;
-    if generated_temp(name) {
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        // Preserve the existing rule: unlink exact staging symlinks, never
-        // follow them. Regular staging files require verified stale mtime.
-        if !meta.file_type().is_symlink() {
-            if !meta.is_file() {
-                return Ok(());
-            }
-            let modified = meta
-                .modified()
-                .map_err(|e| e.to_string())?
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            if now.saturating_sub(modified) < TEMP_GRACE_SECS {
-                return Ok(());
-            }
-        }
-    } else {
-        // In particular, never reclaim pending claims, even expired ones.
+fn clean_temp(path: &camino::Utf8Path, now: u64) -> Result<(), StoreError> {
+    if !path.file_name().is_some_and(generated_temp) {
         return Ok(());
     }
-    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-    sync_dir(&path.parent().unwrap().to_path_buf()).map_err(|e| e.to_string())
+    let meta = std::fs::symlink_metadata(path).at("symlink_metadata", path)?;
+    // Preserve the existing rule: unlink exact staging symlinks, never
+    // follow them. Regular staging files require verified stale mtime.
+    if !meta.file_type().is_symlink() {
+        if !meta.is_file() {
+            return Ok(());
+        }
+        let modified = meta
+            .modified()
+            .at("modified", path)?
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| StoreError::invalid("modified", path, "before_unix_epoch"))?
+            .as_secs();
+        if now.saturating_sub(modified) < TEMP_GRACE_SECS {
+            return Ok(());
+        }
+    }
+    std::fs::remove_file(path).at("remove_file", path)?;
+    sync_store_dir(path.parent().unwrap())
 }
 #[derive(Debug)]
 pub(crate) enum ClaimOutcome {
@@ -877,26 +884,29 @@ pub(crate) fn bind_pending_gated(
     if current.binding.is_none() {
         current.binding = Some(binding.clone());
         let bytes = serde_json::to_vec(&current).map_err(|e| e.to_string())?;
-        return replace_pending(runs, key, &bytes).map_err(Into::into);
+        return replace_pending(runs, key, &bytes)
+            .map_err(|e| BindPendingError::Storage(e.to_string()));
     }
     // Exact replay retries the same directory sync if the original was unresolved.
     sync_dir(&idempotency_dir(runs)).map_err(|e| BindPendingError::Storage(e.to_string()))
 }
 
 /// Caller owns the metadata lock; failed staging never replaces the predecessor.
-fn replace_pending(runs: &Utf8PathBuf, key: &str, bytes: &[u8]) -> Result<(), String> {
+fn replace_pending(runs: &Utf8PathBuf, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
     let tmp = expiry::temp_dir(runs)?.join(format!(
         "{}.pending.tmp-{}",
         hex::encode(Sha256::digest(key)),
         uuid::Uuid::now_v7()
     ));
-    if let Err(error) =
-        stage_pending(&tmp, bytes).and_then(|()| rename_verified(&tmp, &pending_path(runs, key)))
+    let path = pending_path(runs, key);
+    if let Err(error) = stage_pending(&tmp, bytes)
+        .at("stage_pending", &tmp)
+        .and_then(|()| rename_verified(&tmp, &path).at("rename", &path))
     {
         let _ = std::fs::remove_file(tmp);
-        return Err(error.to_string());
+        return Err(error);
     }
-    sync_dir(&idempotency_dir(runs)).map_err(|e| e.to_string())
+    sync_store_dir(&idempotency_dir(runs))
 }
 
 /// What a pre-execution ownership recheck found (E02).
@@ -940,7 +950,7 @@ pub(crate) fn check_pending_owner_gated(
         }
     };
     // A matching identity stays current while gated, even past the pending lease.
-    match parse_pending_bytes(key, &bytes, u64::MAX) {
+    match parse_pending_bytes(runs_dir, key, &bytes, u64::MAX) {
         PendingRead::Valid(current) | PendingRead::Expired(current) => {
             if current.owner == owner
                 && current.generation == generation
@@ -952,7 +962,7 @@ pub(crate) fn check_pending_owner_gated(
             }
         }
         PendingRead::Absent => Ok(OwnerCheck::Absent),
-        PendingRead::Unusable(detail) => Err(detail),
+        PendingRead::Unusable(detail) => Err(detail.into()),
     }
 }
 enum PendingRead {
@@ -961,14 +971,14 @@ enum PendingRead {
     Expired(DurablePendingRecord),
     Absent,
     /// Unusable evidence: never overwrite or wait over potentially live ownership.
-    Unusable(String),
+    Unusable(StoreError),
 }
 use service::MAX_IDEMPOTENCY_FILE_BYTES;
 /// Bounded reads distinguish absence (including concurrent release) from damage.
 enum BoundedRead {
     Present(Vec<u8>),
     Absent,
-    Unreadable(String),
+    Unreadable(StoreError),
 }
 fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedRead {
     use io::Read as _;
@@ -979,20 +989,17 @@ fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedRead {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return BoundedRead::Absent;
         }
-        Err(error) => return BoundedRead::Unreadable(io_cause(&error)),
+        Err(error) => return BoundedRead::Unreadable(StoreError::io("open_file", path, error)),
     };
     let mut bytes = Vec::new();
     if let Err(error) = file
         .take(MAX_IDEMPOTENCY_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
     {
-        return BoundedRead::Unreadable(io_cause(&error));
+        return BoundedRead::Unreadable(StoreError::io("read_file", path, error));
     }
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
-        // Callers may log this diagnostic; do not attach the store path.
-        return BoundedRead::Unreadable(format!(
-            "idempotency file exceeds {MAX_IDEMPOTENCY_FILE_BYTES} bytes"
-        ));
+        return BoundedRead::Unreadable(StoreError::too_large(path));
     }
     BoundedRead::Present(bytes)
 }
@@ -1001,13 +1008,9 @@ fn read_durable_pending(runs_dir: &Utf8PathBuf, key: &str, lease_secs: u64) -> P
     let bytes = match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return PendingRead::Absent,
-        BoundedRead::Unreadable(error) => {
-            return PendingRead::Unusable(format!(
-                "pending claim for key `{key}` is unreadable: {error}"
-            ));
-        }
+        BoundedRead::Unreadable(error) => return PendingRead::Unusable(error),
     };
-    parse_pending_bytes(key, &bytes, lease_secs)
+    parse_pending_bytes(runs_dir, key, &bytes, lease_secs)
 }
 /// Retire only a Pending resolved by the complete Ready identity; caller holds
 /// the metadata lock, and publication also checks the claim owner.
@@ -1018,17 +1021,16 @@ fn retire_ready_pending(
     runs_dir: &Utf8PathBuf,
     ready: &DurableIdempotencyRecord,
     owner: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, StoreError> {
+    let sync = || sync_ready_directory(runs_dir).at("sync_directory", &idempotency_dir(runs_dir));
     if ready.binding.is_some() {
-        ready_sync(runs_dir)
-            .map_err(|_| "Idempotency recovery could not synchronize Ready state".to_owned())?;
+        sync().map_err(|e| e.summary(READY_SYNC_FAILURE))?;
     }
     let path = pending_path(runs_dir, &ready.key);
     let bytes = match read_bounded_idempotency_file(&path) {
         // Retry sync when Pending was already unlinked but its sync failed.
         BoundedRead::Absent => {
-            ready_sync(runs_dir)
-                .map_err(|_| "Idempotency recovery could not synchronize Ready state".to_owned())?;
+            sync().map_err(|e| e.summary(READY_SYNC_FAILURE))?;
             return Ok(false);
         }
         BoundedRead::Present(bytes) => bytes,
@@ -1037,7 +1039,7 @@ fn retire_ready_pending(
                 diagnostic_code = "idempotency_ready_pending_unreadable",
                 operation = "read_pending",
                 file = path.file_name(),
-                cause,
+                cause = %cause,
                 "unreadable pending retained after Ready resolution"
             );
             return Ok(false);
@@ -1073,18 +1075,14 @@ fn retire_ready_pending(
         return Ok(false);
     }
     std::fs::remove_file(&path)
-        .map_err(|_| "Idempotency recovery could not retire Pending state".to_owned())?;
-    if ready_sync(runs_dir).is_err() {
+        .at("remove_file", &path)
+        .map_err(|e| e.summary("Idempotency recovery could not retire Pending state"))?;
+    if let Err(error) = sync() {
         if ready.binding.is_some() {
             // Restore exact Pending evidence if its retirement sync is unresolved.
-            if replace_pending(runs_dir, &ready.key, &bytes).is_err() {
-                return Err(
-                    "Idempotency recovery could not synchronize retirement or restore Pending state"
-                        .to_owned(),
-                );
-            }
+            replace_pending(runs_dir, &ready.key, &bytes).map_err(|e| e.summary("Idempotency recovery could not synchronize retirement or restore Pending state"))?;
         }
-        return Err("Idempotency recovery could not synchronize Pending retirement".to_owned());
+        return Err(error.summary("Idempotency recovery could not synchronize Pending retirement"));
     }
     Ok(true)
 }
@@ -1093,7 +1091,7 @@ pub(crate) fn load_durable_pending_digest_result(
     runs_dir: &Utf8PathBuf,
     key: &str,
     lease_secs: u64,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, StoreError> {
     match read_durable_pending(runs_dir, key, lease_secs) {
         PendingRead::Valid(record) => Ok(Some(record.digest)),
         PendingRead::Expired(_) | PendingRead::Absent => Ok(None),
@@ -1101,27 +1099,27 @@ pub(crate) fn load_durable_pending_digest_result(
     }
 }
 /// Shared pending classifier for claim snapshots and waiter observations.
-fn parse_pending_bytes(key: &str, bytes: &[u8], lease_secs: u64) -> PendingRead {
-    let record: DurablePendingRecord = match serde_json::from_slice(bytes) {
-        Ok(record) => record,
-        // Atomic publishers cannot tear reads; corruption must never become Absent.
-        Err(error) => {
-            return PendingRead::Unusable(format!(
-                "corrupt pending claim for key `{key}` ({error}); operator action required"
-            ));
-        }
+fn parse_pending_bytes(
+    runs_dir: &Utf8PathBuf,
+    key: &str,
+    bytes: &[u8],
+    lease_secs: u64,
+) -> PendingRead {
+    let invalid = |operation, cause| {
+        PendingRead::Unusable(StoreError::invalid(
+            operation,
+            &pending_path(runs_dir, key),
+            cause,
+        ))
+    };
+    let Ok(record) = serde_json::from_slice::<DurablePendingRecord>(bytes) else {
+        return invalid("parse_pending", "invalid_json_record");
     };
     if record.key != key {
-        // Never delete another key's file on a hash-path collision:
-        // fail closed instead of breaking its owner.
-        return PendingRead::Unusable(format!(
-            "pending claim at key `{key}` belongs to a different key; operator action required"
-        ));
+        return invalid("validate_pending", "key_hash_mismatch");
     }
-    // Read-only: preserve the claim another caller may be about to adopt.
-    let now = match now_unix() {
-        Ok(now) => now,
-        Err(detail) => return PendingRead::Unusable(detail),
+    let Ok(now) = now_unix() else {
+        return invalid("read_clock", "before_unix_epoch");
     };
     if now.saturating_sub(record.created_at_unix) >= lease_secs {
         return PendingRead::Expired(record);
@@ -1163,13 +1161,13 @@ pub(super) fn read_ready(
     let bytes = match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return Ok(None),
-        BoundedRead::Unreadable(error) => return Err(error),
+        BoundedRead::Unreadable(error) => return Err(error.into()),
     };
     let record = parse_ready(key, &bytes)?;
     let pending = match read_bounded_idempotency_file(&pending_path(runs_dir, key)) {
         BoundedRead::Present(bytes) => Some(bytes),
         BoundedRead::Absent => None,
-        BoundedRead::Unreadable(error) if record.binding.is_some() => return Err(error),
+        BoundedRead::Unreadable(error) if record.binding.is_some() => return Err(error.into()),
         BoundedRead::Unreadable(_) => None,
     };
     validate_bound_pair(&record, pending.as_deref())?;
@@ -1339,6 +1337,11 @@ impl std::fmt::Display for StoreReadyError {
         })
     }
 }
+impl From<StoreError> for StoreReadyError {
+    fn from(error: StoreError) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
 impl From<String> for StoreReadyError {
     fn from(detail: String) -> Self {
         Self::Storage(detail)
@@ -1416,7 +1419,7 @@ pub(crate) fn store_ready_bound(
     let pending_read = snapshot
         .pending
         .as_deref()
-        .map(|bytes| parse_pending_bytes(key, bytes, u64::MAX))
+        .map(|bytes| parse_pending_bytes(runs_dir, key, bytes, u64::MAX))
         .unwrap_or(PendingRead::Absent);
     if let Some(existing) = existing {
         if existing.binding.is_some() {
@@ -1609,7 +1612,7 @@ pub(crate) fn write_orphan_bound(
                 return Ok(());
             }
         }
-        BoundedRead::Unreadable(error) => return Err(error),
+        BoundedRead::Unreadable(error) => return Err(error.into()),
         BoundedRead::Absent => {}
     }
     let record = OrphanIdempotencyRecord {
@@ -1692,7 +1695,7 @@ pub(crate) fn find_orphan_bound(
                     diagnostic_code = "idempotency_orphan_sidecar_unreadable",
                     operation = "read_orphan",
                     run_id = %policy::sanitize_diagnostic_value(&file_name),
-                    path = "meta/idempotency.json", cause,
+                    path = "meta/idempotency.json", cause = %cause,
                     "skipping unreadable orphan sidecar"
                 );
                 continue;
@@ -1919,7 +1922,7 @@ mod tests {
                 assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
                 match read_bounded_idempotency_file(&path) {
                     BoundedRead::Unreadable(error) => {
-                        assert!(error.contains("not a regular file"), "{error}");
+                        assert!(error.to_string().contains("not a regular file"), "{error}");
                     }
                     _ => panic!("FIFO must be unreadable, not absent or a record"),
                 }
@@ -2712,7 +2715,7 @@ mod tests {
         }
     }
 
-    fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+    pub(super) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
         let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
@@ -2732,6 +2735,49 @@ mod tests {
         )
         .expect("log output should be UTF-8");
         (result, logs)
+    }
+
+    #[test]
+    fn execution_error_crosses_worker_with_safe_context_and_generic_response() {
+        let root = TempGuard(temp_runs_dir("gate-log"));
+        let runs = root.0.join("PASSWORD");
+        let key = "PRIVATE_REQUEST_CONTENT";
+        let registry = idempotency_dir(&runs).join(".execution-registry.lock");
+        std::fs::create_dir_all(&registry).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (error, logs) = capture_logs(|| {
+            runtime
+                .block_on(super::super::acquire_execution_gate(
+                    runs,
+                    key.into(),
+                    key.into(),
+                    IdempotencyTiming::DEFAULT,
+                ))
+                .err()
+                .unwrap()
+        });
+        assert_eq!(error.problem.status, 500);
+        assert!(!format!("{error:?}").contains(".execution"));
+        for field in [
+            "idempotency_execution_gate_failed",
+            "open_lock",
+            ".execution-registry.lock",
+            "[REDACTED]",
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        #[cfg(unix)]
+        assert!(
+            logs.contains("IsADirectory") && logs.contains("os error"),
+            "{logs}"
+        );
+        assert!(!logs.contains(key) && !logs.contains("PASSWORD"));
+        let (_, logs) = capture_logs(|| {
+            StoreError::io("open_lock", &registry, io::Error::other(key)).gate_http()
+        });
+        assert!(logs.contains("Other") && !logs.contains(key));
     }
 
     #[test]
@@ -2838,7 +2884,7 @@ mod tests {
             .expect_err("failed retirement sync must remain unresolved");
         FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(0));
         assert_eq!(
-            error,
+            error.to_string(),
             "Idempotency recovery could not synchronize Pending retirement"
         );
         assert_eq!(
@@ -2890,9 +2936,9 @@ mod tests {
         let BoundedRead::Unreadable(read_error) = read_bounded_idempotency_file(&unreadable) else {
             panic!("oversized sidecar should be unreadable");
         };
-        assert!(read_error.contains("exceeds 65536 bytes"));
+        assert!(read_error.to_string().contains("exceeds 65536 bytes"));
         assert!(
-            !read_error.contains(runs_dir.as_str()),
+            !read_error.to_string().contains(runs_dir.as_str()),
             "bounded-read diagnostic leaked the private path: {read_error}"
         );
 

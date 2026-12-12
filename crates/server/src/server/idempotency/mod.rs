@@ -178,6 +178,7 @@ where
     let lease_secs = call.state.idempotency_timing.pending_lease_secs;
     if let Some(pending_digest) = storage(move || {
         durable::load_durable_pending_digest_result(&directory, &pending_key, lease_secs)
+            .map_err(String::from)
     })
     .await?
     {
@@ -916,25 +917,25 @@ async fn acquire_execution_gate(
         let dir = runs_dir.clone();
         let key = key.clone();
         let expected = digest.clone();
-        if let Some(gate) = tokio::task::spawn_blocking(move || {
-            let gate = ExecutionGate::try_acquire(&dir, &key).map_err(ApiHttpError::internal)?;
+        let (gate, conflict) = tokio::task::spawn_blocking(move || {
+            let gate = ExecutionGate::try_acquire(&dir, &key)?;
             // Observation can reject conflicts, never grant ownership.
-            if gate.is_none()
+            let conflict = gate.is_none()
                 && durable::load_durable_pending_digest_result(
                     &dir,
                     &key,
                     timing.pending_lease_secs,
-                )
-                .map_err(ApiHttpError::internal)?
-                .is_some_and(|stored| stored != expected)
-            {
-                return Err(idempotency_conflict());
-            }
-            Ok(gate)
+                )?
+                .is_some_and(|stored| stored != expected);
+            Ok((gate, conflict))
         })
         .await
-        .map_err(|e| ApiHttpError::internal(e.to_string()))??
-        {
+        .map_err(|e| ApiHttpError::internal(e))?
+        .map_err(durable::StoreError::gate_http)?;
+        if conflict {
+            return Err(idempotency_conflict());
+        }
+        if let Some(gate) = gate {
             return Ok(Arc::new(gate));
         }
         if started.elapsed() >= timing.peer_wait {
