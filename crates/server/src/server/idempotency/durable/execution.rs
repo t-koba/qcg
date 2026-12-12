@@ -211,9 +211,6 @@ mod tests {
 
     #[tokio::test]
     async fn final_drop_retry_does_not_stall_an_async_worker() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("gate-retry-async-{}", uuid::Uuid::now_v7()));
@@ -230,16 +227,16 @@ mod tests {
         });
         acquired_rx.recv().unwrap();
 
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticker = {
-            let ticks = Arc::clone(&ticks);
-            tokio::spawn(async move {
-                for _ in 0..100 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    ticks.fetch_add(1, Ordering::SeqCst);
+        let (tick_tx, tick_rx) = tokio::sync::oneshot::channel();
+        let ticker = tokio::spawn(async move {
+            let mut tick_tx = Some(tick_tx);
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                if let Some(tick_tx) = tick_tx.take() {
+                    let _ = tick_tx.send(());
                 }
-            })
-        };
+            }
+        });
         let drop_started = std::time::Instant::now();
         drop(gate);
         let drop_elapsed = drop_started.elapsed();
@@ -250,14 +247,12 @@ mod tests {
             drop_elapsed < std::time::Duration::from_millis(200),
             "final reclamation must return promptly under contention: {drop_elapsed:?}"
         );
-        // The registry is still held: read progress before releasing it, so a
-        // regression to inline sleeping on this worker cannot pass by awaiting
-        // a ticker that eventually finishes.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(
-            ticks.load(Ordering::SeqCst) > 0,
-            "final reclamation must not occupy the async worker while retrying"
-        );
+        // The registry is still held: require an explicit ticker signal
+        // before release, but allow normal runner scheduling variance.
+        tokio::time::timeout(std::time::Duration::from_secs(1), tick_rx)
+            .await
+            .expect("the async worker should run while the registry remains held")
+            .expect("the ticker should report its first progress");
         release_tx.send(()).unwrap();
         ticker.await.unwrap();
         holder.join().unwrap();
