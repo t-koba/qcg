@@ -655,6 +655,19 @@ mod tests {
         assert_no_effect_closure(&dir, "fixture-effect");
         assert!(pending(&service).is_empty());
         let settled = crate::summaries::read_journal_events(&dir).unwrap();
+        assert_eq!(
+            settled
+                .iter()
+                .filter(|event| event["t"] == "effect_unresolved")
+                .count(),
+            1,
+            "exactly one diagnostic in the first settlement"
+        );
+        assert_eq!(settled.last().unwrap()["t"], "effect_unresolved");
+        assert_eq!(settled.last().unwrap()["detail"], GENERIC_REFUSAL);
+        let serialized_diagnostic = serde_json::to_string(settled.last().unwrap()).unwrap();
+        assert!(!serialized_diagnostic.contains(EFFECT_ID_SENTINEL));
+        assert!(!serialized_diagnostic.contains(BACKEND_KEY_SENTINEL));
         assert!(
             reconcile_effect_candidate(
                 &dir,
@@ -666,16 +679,9 @@ mod tests {
         );
         let after_retry = crate::summaries::read_journal_events(&dir).unwrap();
         assert_eq!(
-            &after_retry[..settled.len()],
-            settled,
-            "the terminal result must never be rewritten"
+            after_retry, settled,
+            "the second reconcile leaves the journal unchanged"
         );
-        assert_eq!(after_retry.len(), settled.len() + 1, "one diagnostic");
-        assert_eq!(after_retry.last().unwrap()["t"], "effect_unresolved");
-        assert_eq!(after_retry.last().unwrap()["detail"], GENERIC_REFUSAL);
-        let serialized_diagnostic = serde_json::to_string(after_retry.last().unwrap()).unwrap();
-        assert!(!serialized_diagnostic.contains(EFFECT_ID_SENTINEL));
-        assert!(!serialized_diagnostic.contains(BACKEND_KEY_SENTINEL));
         assert_eq!(
             after_retry
                 .iter()
