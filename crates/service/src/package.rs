@@ -411,62 +411,55 @@ fn stage_file_path(
             .and_then(|()| file.sync_all())
             .map_err(ServiceError::Io);
         drop(file);
-        if let Err(error) = outcome {
-            let _ = std::fs::remove_file(&staging);
-            return Err(error);
-        }
-        // Pre-rename mode on the staging path (never post-rename): the
-        // owner-write bit maps onto the read-only flag (platform
-        // limitation, E15-3). Non-Unix limitation: POSIX executability
-        // cannot round-trip here, so a mode carrying exec bits degrades to
-        // the read-only flag and the loss is warned, never silent. The
-        // staging name was just created exclusively by this call, so the
-        // probe-then-chmod below cannot reach a foreign path except through
-        // the documented residual window.
-        match std::fs::symlink_metadata(&staging) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let _ = std::fs::remove_file(&staging);
-                return Err(ServiceError::Invalid(format!(
-                    "refusing to stage through symbolic link `{staging}`"
-                )));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = std::fs::remove_file(&staging);
-                return Err(ServiceError::Io(error));
-            }
-        }
-        apply_package_mode(
-            &staging,
-            mode,
-            "package_staging_mode_degraded",
-            "stage_file_mode",
-        )?;
-        // Re-probe the leaf immediately before the rename; a symlink is
-        // refused, never replaced (E15).
-        match std::fs::symlink_metadata(dest) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let _ = std::fs::remove_file(&staging);
-                return Err(ServiceError::Invalid(format!(
-                    "refusing to replace symbolic link `{dest}`"
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let _ = std::fs::remove_file(&staging);
-                return Err(ServiceError::Io(error));
-            }
-        }
-        if let Err(error) = std::fs::rename(&staging, dest) {
-            let _ = std::fs::remove_file(&staging);
-            return Err(ServiceError::Io(error));
-        }
-        return Ok(());
+        return finish_owned_stage(&staging, dest, outcome, || {
+            apply_package_mode(
+                &staging,
+                mode,
+                "package_staging_mode_degraded",
+                "stage_file_mode",
+            )
+        });
     }
     Err(ServiceError::Invalid(
         "package staging collided repeatedly; refusing to overwrite".into(),
     ))
+}
+
+// Only after exclusive creation and closing the handle. Keep the original
+// failure even if (for example) the staged file is now read-only.
+#[cfg(any(not(unix), test))]
+fn finish_owned_stage(
+    staging: &Utf8Path,
+    dest: &Utf8Path,
+    written: Result<(), ServiceError>,
+    apply_mode: impl FnOnce() -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
+    written
+        .and_then(|()| {
+            refuse_symlink(staging, false, || {
+                format!("refusing to stage through symbolic link `{staging}`")
+            })?;
+            apply_mode()?;
+            refuse_symlink(dest, true, || {
+                format!("refusing to replace symbolic link `{dest}`")
+            })?;
+            std::fs::rename(staging, dest)?;
+            Ok(())
+        })
+        .inspect_err(|_| {
+            if let Err(error) = std::fs::remove_file(staging)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                crate::lifecycle::lifecycle_failure!(
+                    warn,
+                    "package_stage_cleanup_failed",
+                    "remove_file",
+                    object = staging.as_str(),
+                    crate::lifecycle::io_fields(&error),
+                    "could not remove failed package stage"
+                );
+            }
+        })
 }
 
 fn invalid_zip(error: rawzip::Error) -> ServiceError {
@@ -1719,6 +1712,41 @@ fn hash_opened_file(file: &mut File) -> Result<String, ServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_stage_mode_cleans_up_and_cleanup_never_masks_failure() {
+        let root = temp_dir("stage");
+        let _guard = TempGuard(root.clone());
+        let stage = root.join("credential-PRIVATE").join(".report.part-1");
+        std::fs::create_dir_all(stage.parent().unwrap()).unwrap();
+        let dest = root.join("report");
+        let logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let failure = || Err(ServiceError::Invalid("PRIVATE mode failure".into()));
+        std::fs::write(&stage, "data").unwrap();
+        assert!(finish_owned_stage(&stage, &dest, Ok(()), failure).is_err());
+        assert!(!stage.try_exists().unwrap() && !dest.try_exists().unwrap());
+        for obstruct in [false, true] {
+            if obstruct {
+                std::fs::create_dir(&stage).unwrap();
+            }
+            let error =
+                finish_owned_stage(&stage, &dest, failure(), || unreachable!()).unwrap_err();
+            assert!(matches!(error, ServiceError::Invalid(text) if text == "PRIVATE mode failure"));
+        }
+        let events = logs.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        for field in [
+            "package_stage_cleanup_failed",
+            "remove_file",
+            "[REDACTED]",
+            ".report.part-1",
+            "failure_kind=Some",
+        ] {
+            assert!(events[0].contains(field), "{events:?}");
+        }
+        assert!(!events[0].contains("PRIVATE"));
+    }
 
     #[test]
     fn unpack_path_sets_reject_before_target_mutation() {
