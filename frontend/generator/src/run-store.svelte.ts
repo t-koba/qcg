@@ -56,6 +56,7 @@ export interface RunTab {
   generatorName: string;
   runState: RunStatus | "idle" | "loading";
   events: RunEvent[];
+  eventsTrimmed: boolean;
   /**
    * Node status folded from the whole stream, kept outside `events` so a
    * trimmed display window never loses a node's outcome.
@@ -101,6 +102,7 @@ function emptyTab(runId: string, generatorId: string, generatorName: string): Ru
     generatorName,
     runState: "running",
     events: [],
+    eventsTrimmed: false,
     nodeProgressState: emptyNodeProgress(),
     artifacts: [],
     question: null,
@@ -1117,7 +1119,12 @@ export class RunStore {
     // Progress folds from every event, including the ones the display window
     // later drops, so the aggregate and the window are updated separately.
     applyNodeProgress(tab.nodeProgressState, event);
-    tab.events = [...tab.events, event].slice(-MAX_RETAINED_EVENTS);
+    const events = [...tab.events, event];
+    if (events.length > MAX_RETAINED_EVENTS) {
+      events.shift();
+      tab.eventsTrimmed = true;
+    }
+    tab.events = events;
     tab.lastSnapshotSeq = Math.max(tab.lastSnapshotSeq, event.seq);
     tab.lastStreamSeq = Math.max(tab.lastStreamSeq, event.seq);
     this.tabs = { ...this.tabs };

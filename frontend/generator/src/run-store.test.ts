@@ -849,18 +849,46 @@ describe("queue position polling", () => {
   });
 });
 
+const openStream = () => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+  return { body, stream };
+};
+const encode = (events: object[]) => new TextEncoder().encode(
+  events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+
+it("marks only the tab that evicts an event, not a full window or a replay", async () => {
+  vi.useFakeTimers();
+  const store = new RunStore();
+  store.currentRun = "test";
+  store.applySnapshot(snapshot(1500, "succeeded"));
+  const { body, stream } = openStream();
+  store.api.events = vi.fn(async () => new Response(body));
+  store.ensureSubscribed("test");
+  const events = Array.from({ length: 499 }, (_, i) => ({ seq: 1001 + i, kind: "detail" }));
+  stream.enqueue(encode([{ seq: 1000, kind: "step_started", path: "a" }, ...events, events[498]]));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(store.events).toHaveLength(500);
+  expect(store.tabs.test.eventsTrimmed).toBe(false);
+  stream.enqueue(encode([{ seq: 1500, kind: "detail" }]));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(store.events).toHaveLength(500);
+  expect(store.events[0].seq).toBe(1001);
+  expect(store.tabs.test).toMatchObject({ eventsTrimmed: true, lastStreamSeq: 1500 });
+  expect(store.nodeProgress[0].status).toBe("running");
+  expect(store.logState).toBeNull();
+  store.applySnapshot({ ...snapshot(0, "succeeded"), run_id: "other" });
+  expect(store.tabs.other.eventsTrimmed).toBe(false);
+  store.destroy();
+});
+
 it.each(["settled", "open", "before marker", "repeat", "slow", "marker", "reopen", "silent", "empty", "leave"])(
   "drains history across terminal snapshots: %s", async (scenario) => {
     vi.useFakeTimers();
     const store = new RunStore();
     const initial = snapshot(1, "running");
-    const open = () => {
-      let stream!: ReadableStreamDefaultController<Uint8Array>;
-      const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
-      return { body, stream };
-    };
     const lagged = scenario !== "open" && scenario !== "settled";
-    const first = open(), replay = lagged ? open() : first;
+    const first = openStream(), replay = lagged ? openStream() : first;
     store.api.events = vi.fn().mockResolvedValueOnce(new Response(first.body))
       .mockImplementationOnce(async () => new Response(replay.body));
     const terminal = snapshot(4, "succeeded");
@@ -878,8 +906,6 @@ it.each(["settled", "open", "before marker", "repeat", "slow", "marker", "reopen
       store.ensureSubscribed("test");
     }
     await vi.advanceTimersByTimeAsync(0);
-    const encode = (events: object[]) => new TextEncoder().encode(
-      events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
     const started = { seq: 1, kind: "step_started", path: "a" };
     if (lagged) {
       first.stream.enqueue(encode([started, { seq: 99, kind: "lagged" }]));

@@ -1,8 +1,22 @@
+import { render } from "svelte/server";
+import type { RunEvent } from "./api/client";
+import EventLog from "./components/EventLog.svelte";
 import { describe, expect, it } from "vitest";
 import { mcpCleanupSettledLabel, toolCallLabel } from "./event-log";
 import { currentMessages } from "./messages";
 
 const messages = currentMessages("en-US");
+
+it.each([["en", "Latest 2 received"], ["ja", "受信した最新の2件"]])(
+  "labels only trimmed summaries in %s", (language, label) => {
+    const events = [800, 801].map(seq => ({ seq, kind: "run_started", data: {} } as RunEvent));
+    const summary = (trimmed: boolean) => render(EventLog, {
+      props: { events, trimmed, messages: currentMessages(language) },
+    }).body.split("</summary>")[0].replace(/<[^>]+>/g, "").trim();
+    expect(summary(false)).toMatch(/2$/);
+    expect(summary(true)).toContain(label);
+  },
+);
 
 describe("tool call event labels", () => {
   it("renders a user-input wait as waiting instead of failed", () => {

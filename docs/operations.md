@@ -727,6 +727,10 @@ last real event. If the read ends early or times out, the SPA marks the log
 incomplete even when no events arrived. **Resume loading event log** starts
 one more bounded read from the same cursor without restarting the run.
 History updates the log and node progress without changing the settled state.
+Each run tab displays up to 500 events. Once older entries roll off, **Latest
+500 received** replaces the count. This display limit does not affect node
+progress or the replay cursor. The separate incomplete warning means the
+stream has not caught up.
 
 ## Durability guarantees
 

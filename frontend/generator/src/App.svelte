@@ -223,7 +223,7 @@
               <button class="secondary-btn" type="button" onclick={() => store.resumeLog()}>{messages.resumeLog}</button>
             {/if}
           {/if}
-          <EventLog events={store.events} {messages} />
+          <EventLog events={store.events} trimmed={store.currentTab()?.eventsTrimmed} {messages} />
         </section>
       {/if}
 

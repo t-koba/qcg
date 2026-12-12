@@ -3,7 +3,7 @@
   import type { Messages } from "../messages";
   import { mcpCleanupSettledLabel, toolCallLabel } from "../event-log";
   import { record } from "../progress";
-  let { events, messages }: { events: RunEvent[]; messages: Messages } = $props();
+  let { events, trimmed, messages }: { events: RunEvent[]; trimmed?: boolean; messages: Messages } = $props();
 
   function label(event: RunEvent): string {
     const data = typeof event.data === "object" && event.data !== null ? event.data as Record<string, unknown> : {};
@@ -91,7 +91,10 @@
 
 {#if events.length > 0}
   <details class="run-details">
-    <summary>{messages.technicalDetails}<span>{events.length}</span></summary>
+    <summary>
+      {messages.technicalDetails}
+      <span>{trimmed ? messages.latestEvents.replace("{count}", String(events.length)) : events.length}</span>
+    </summary>
     <ol class="event-log">
       {#each events as event (event.seq)}
         {@const eventSources = sources(event)}
