@@ -1,6 +1,7 @@
 use api::{ApiError, ProblemDetails, ProblemFieldError};
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct ApiHttpError {
@@ -40,6 +41,45 @@ pub(super) fn service_cause(error: &service::ServiceError) -> String {
 tokio::task_local! {
     // Router template only, never the request URI or path parameters.
     pub(super) static ROUTE: axum::extract::MatchedPath;
+    static READ: Arc<ReadContext>;
+}
+
+pub(super) struct ReadContext {
+    pub(super) run_id: String,
+    artifact_path: Option<String>,
+}
+
+impl ReadContext {
+    pub(super) fn new(id: &str, artifact: Option<&str>) -> Self {
+        fn sanitized(value: &str) -> String {
+            // Strip even relative queries and remove controls before checking names.
+            let path = value.split(['?', '#']).next().unwrap_or_default();
+            let safe = if path.contains(char::is_control) {
+                policy::sanitize_diagnostic_value(&path.replace(char::is_control, ""))
+            } else {
+                policy::sanitize_diagnostic_value(path)
+            };
+            // Policy recognizes HTTP(S); fail closed on other URL-like userinfo.
+            if safe.contains("//") && safe.contains('@') {
+                return "[REDACTED]".into();
+            }
+            safe
+        }
+        Self {
+            run_id: sanitized(id),
+            artifact_path: artifact.map(sanitized),
+        }
+    }
+
+    // Nested HTTP conversions share the context; streams and detached tasks
+    // take a handle before leaving the handler's scope.
+    pub(super) async fn scope<F: Future>(self, read: F) -> F::Output {
+        READ.scope(Arc::new(self), read).await
+    }
+
+    pub(super) fn current() -> Arc<Self> {
+        READ.get()
+    }
 }
 
 // Only fixed classifications or explicitly redacted typed errors cross this boundary.
@@ -143,8 +183,11 @@ impl ApiHttpError {
 
     #[track_caller]
     fn report(operation: &'static str, diagnostic_code: &'static str, cause: &str) -> Self {
+        let read = READ.try_with(Arc::clone).ok();
         tracing::error!(
             diagnostic_code, operation,
+            run_id = read.as_ref().map(|r| r.run_id.as_str()),
+            artifact_path = read.as_ref().and_then(|r| r.artifact_path.as_deref()),
             route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
             site = %std::panic::Location::caller(), cause,
             "internal HTTP error"

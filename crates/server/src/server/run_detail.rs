@@ -1,5 +1,5 @@
 use super::config::AppState;
-use super::error::{ARTIFACT_INTEGRITY_MISMATCH, ApiHttpError};
+use super::error::{ARTIFACT_INTEGRITY_MISMATCH, ApiHttpError, ReadContext};
 use super::idempotency::{IdempotentCall, with_idempotency};
 use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
@@ -22,13 +22,17 @@ pub(crate) async fn run_snapshot(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
-    // Bounded snapshot body shares the dedicated 16 MiB/1,000 profile; over-limit fails 413 before ETag/304.
-    let snapshot = state
-        .service
-        .snapshot_with_limits(id, &state.artifact_limits)
+    ReadContext::new(&id, None)
+        .scope(async {
+            // Bounded snapshot body shares the dedicated 16 MiB/1,000 profile; over-limit fails 413 before ETag/304.
+            let snapshot = state
+                .service
+                .snapshot_with_limits(id, &state.artifact_limits)
+                .await
+                .map_err(|e| ApiHttpError::from_api("run_snapshot", e))?;
+            reserved_json_response(&state, &headers, &snapshot)
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("run_snapshot", e))?;
-    reserved_json_response(&state, &headers, &snapshot)
 }
 pub(crate) async fn invalidate_run(
     State(state): State<Arc<AppState>>,
@@ -58,56 +62,32 @@ pub(crate) async fn read_run_bundle(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiHttpError> {
-    let limits = state.artifact_limits.effective();
-    let parts = state
-        .service
-        .run_bundle_parts(&id, &limits)
+    ReadContext::new(&id, None)
+        .scope(async {
+            let limits = state.artifact_limits.effective();
+            let parts = state
+                .service
+                .run_bundle_parts(&id, &limits)
+                .await
+                .map_err(|e| ApiHttpError::from_api("read_run_bundle", e))?;
+            let body = archive_body(
+                state.shutdown.clone(),
+                "bundle",
+                "bundle_stream_failed",
+                move |writer| service::write_run_bundle_stream_with_limits(&parts, writer, &limits),
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/zip")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{id}-bundle.zip\""),
+                )
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(body)
+                .map_err(|e| ApiHttpError::internal("read_run_bundle", e))
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("read_run_bundle", e))?;
-    let (sender, receiver) = mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
-    // No ETag: streaming archives cannot validate without hashing the full
-    // body upfront (defeating streaming); clients condition on the snapshot
-    // or artifact-list ETag as the queue-revision alternative (E16).
-    let disconnect_sender = sender.clone();
-    let run_id = policy::sanitize_diagnostic_value(&id);
-    let blocking = tokio::task::spawn_blocking(move || {
-        let writer = ChannelWriter {
-            sender: sender.clone(),
-        };
-        if let Err(error) = service::write_run_bundle_stream_with_limits(&parts, writer, &limits) {
-            // Best-effort by necessity: the receiver is gone only when the
-            // client disconnected or shutdown closed the stream, so no
-            // consumer remains to observe the error. It is logged, never
-            // silently dropped (E05).
-            if sender.blocking_send(Err(io::Error::other(error))).is_err() {
-                tracing::warn!(
-                    diagnostic_code = "archive_error_delivery_failed",
-                    operation = "send_archive_error",
-                    archive = "bundle",
-                    run_id,
-                    cause = "receiver_closed",
-                    "failed to deliver bundle error; receiver is gone"
-                );
-            }
-        }
-    });
-    let (stream, _watcher) = zip_response_stream(
-        receiver,
-        disconnect_sender,
-        blocking,
-        state.shutdown.clone(),
-        "bundle",
-    );
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{id}-bundle.zip\""),
-        )
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(stream))
-        .map_err(|e| ApiHttpError::internal("read_run_bundle", e))
 }
 pub(crate) async fn answer_run(
     State(state): State<Arc<AppState>>,
@@ -291,7 +271,7 @@ fn sse_event_for_run_event(run_id: &str, event: &api::RunEvent) -> (Event, bool)
             tracing::error!(
                 diagnostic_code = "sse_event_serialization_failed",
                 operation = "serialize_event",
-                run_id = %policy::sanitize_diagnostic_value(run_id), seq,
+                run_id, seq,
                 cause = ?error.classify(),
                 "closing SSE stream after an unserializable event"
             );
@@ -315,6 +295,17 @@ pub(crate) async fn run_events(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
+    ReadContext::new(&id, None)
+        .scope(run_events_response(state, id, headers))
+        .await
+}
+
+async fn run_events_response(
+    state: Arc<AppState>,
+    id: String,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
+    let read = ReadContext::current();
     // `Last-Event-ID` is a plain unsigned journal seq. Surrounding
     // whitespace is trimmed for robustness; multi-value, weak-validator,
     // and `*` forms are not cursors and are rejected (E12).
@@ -359,7 +350,7 @@ pub(crate) async fn run_events(
             ) {
                 terminal_for_history.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            let (frame, serialization_failed) = sse_event_for_run_event(&id, &event);
+            let (frame, serialization_failed) = sse_event_for_run_event(&read.run_id, &event);
             if serialization_failed {
                 terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -392,7 +383,7 @@ pub(crate) async fn run_events(
     let delivered_for_scan = last_delivered.clone();
     let stream = state
         .service
-        .subscribe_with_cursor(id.clone(), after_seq)
+        .subscribe_with_cursor(id, after_seq)
         .await
         .map_err(|e| ApiHttpError::from_api("run_events", e))?
         // A long-lived SSE connection must not hold graceful drain open:
@@ -422,7 +413,7 @@ pub(crate) async fn run_events(
                 terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             delivered_for_scan.store(event.seq, std::sync::atomic::Ordering::SeqCst);
-            let (frame, serialization_failed) = sse_event_for_run_event(&id, &event);
+            let (frame, serialization_failed) = sse_event_for_run_event(&read.run_id, &event);
             if serialization_failed {
                 *done = true;
                 terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -510,12 +501,16 @@ pub(crate) async fn run_artifacts(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
-    let (manifest, _) = state
-        .service
-        .artifact_manifest_with_limits(&id, Some(&state.artifact_limits))
+    ReadContext::new(&id, None)
+        .scope(async {
+            let (manifest, _) = state
+                .service
+                .artifact_manifest_with_limits(&id, Some(&state.artifact_limits))
+                .await
+                .map_err(|e| ApiHttpError::from_api("run_artifacts", e))?;
+            reserved_json_response(&state, &headers, &manifest)
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("run_artifacts", e))?;
-    reserved_json_response(&state, &headers, &manifest)
 }
 fn reserved_json_response(
     state: &AppState,
@@ -822,6 +817,17 @@ pub(crate) async fn read_artifact(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
+    ReadContext::new(&id, Some(&path))
+        .scope(read_artifact_response(state, id, path, headers))
+        .await
+}
+
+async fn read_artifact_response(
+    state: Arc<AppState>,
+    id: String,
+    path: String,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
     let content_disposition = content_disposition_attachment(&path);
     let (artifact, file) = state
         .service
@@ -851,7 +857,7 @@ pub(crate) async fn read_artifact(
     }
     if metadata.len() != artifact.bytes {
         return Err(ApiHttpError::internal(
-            "read_artifact",
+            "artifact_metadata",
             ARTIFACT_INTEGRITY_MISMATCH,
         ));
     }
@@ -963,41 +969,65 @@ pub(crate) async fn read_artifacts_zip(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiHttpError> {
-    let run_dir = state
-        .service
-        .run_dir_for(&id)
+    ReadContext::new(&id, None)
+        .scope(async {
+            let run_dir = state
+                .service
+                .run_dir_for(&id)
+                .await
+                .map_err(|e| ApiHttpError::from_api("read_artifacts_zip", e))?;
+            let limits = state.artifact_limits.effective();
+            let body = archive_body(
+                state.shutdown.clone(),
+                "artifacts",
+                "artifacts_zip_stream_failed",
+                move |writer| {
+                    service::write_artifacts_zip_stream_with_limits(&run_dir, writer, &limits)
+                },
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/zip")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{id}-artifacts.zip\""),
+                )
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(body)
+                .map_err(|e| ApiHttpError::internal("read_artifacts_zip", e))
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("read_artifacts_zip", e))?;
-    let limits = state.artifact_limits.effective();
-    let (sender, receiver) = mpsc::channel::<Result<Vec<u8>, io::Error>>(4);
-    // No ETag for the same streaming reason as the bundle path:
-    // clients use the artifact-list ETag (E16).
+}
+
+// Streaming ZIPs have no ETag: use the snapshot or artifact list as the validator (E16).
+fn archive_body(
+    shutdown: tokio_util::sync::CancellationToken,
+    archive: &'static str,
+    diagnostic_code: &'static str,
+    write: impl FnOnce(ChannelWriter) -> Result<(), service::ServiceError> + Send + 'static,
+) -> Body {
+    let (sender, receiver) = mpsc::channel(4);
     let disconnect_sender = sender.clone();
-    let run_id = policy::sanitize_diagnostic_value(&id);
+    let read = ReadContext::current();
     let blocking = tokio::task::spawn_blocking(move || {
         let writer = ChannelWriter {
             sender: sender.clone(),
         };
-        if let Err(error) =
-            service::write_artifacts_zip_stream_with_limits(&run_dir, writer, &limits)
-        {
+        if let Err(error) = write(writer) {
             tracing::warn!(
-                diagnostic_code = "artifacts_zip_stream_failed",
-                operation = "write_archive", run_id,
+                diagnostic_code, operation = "write_archive", archive, run_id = read.run_id,
                 cause = %super::error::service_cause(&error),
-                "artifacts zip stream failed"
+                "archive stream failed"
             );
-            // Best-effort by necessity: a failed send means the receiver
-            // was dropped (client disconnected or shutdown), so no consumer
-            // remains. Logged, never silently dropped (E05).
+            // Disconnect or shutdown can close the receiver before error delivery (E05).
             if sender.blocking_send(Err(io::Error::other(error))).is_err() {
                 tracing::warn!(
                     diagnostic_code = "archive_error_delivery_failed",
                     operation = "send_archive_error",
-                    archive = "artifacts",
-                    run_id,
+                    archive,
+                    run_id = read.run_id,
                     cause = "receiver_closed",
-                    "failed to deliver artifacts zip error; receiver is gone"
+                    "failed to deliver archive error; receiver is gone"
                 );
             }
         }
@@ -1006,20 +1036,13 @@ pub(crate) async fn read_artifacts_zip(
         receiver,
         disconnect_sender,
         blocking,
-        state.shutdown.clone(),
-        "artifacts",
+        shutdown,
+        ReadContext::current(),
+        archive,
     );
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/zip")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{id}-artifacts.zip\""),
-        )
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from_stream(stream))
-        .map_err(|e| ApiHttpError::internal("read_artifacts_zip", e))
+    Body::from_stream(stream)
 }
+
 // The body is the sole strong receiver owner: disconnect drops it. The watcher
 // closes it on shutdown even if Hyper stops polling under socket backpressure.
 // Abort only prevents queued blocking work; receiver closure stops started sends.
@@ -1031,6 +1054,7 @@ fn zip_response_stream(
     sender: mpsc::Sender<Result<Vec<u8>, io::Error>>,
     mut blocking: tokio::task::JoinHandle<()>,
     shutdown: tokio_util::sync::CancellationToken,
+    read: Arc<ReadContext>,
     archive: &'static str,
 ) -> (
     impl futures_util::Stream<Item = Result<Vec<u8>, io::Error>> + Send + 'static,
@@ -1054,7 +1078,7 @@ fn zip_response_stream(
                 {
                     tracing::warn!(
                         diagnostic_code = "zip_writer_failed",
-                        operation = "shutdown_abort", archive, task_id = %error.id(),
+                        operation = "shutdown_abort", archive, run_id = read.run_id, task_id = %error.id(),
                         cause = "panic",
                         "zip writer failed during shutdown abort"
                     );
@@ -1069,7 +1093,7 @@ fn zip_response_stream(
                 {
                     tracing::warn!(
                         diagnostic_code = "zip_writer_failed",
-                        operation = "disconnect_abort", archive, task_id = %error.id(),
+                        operation = "disconnect_abort", archive, run_id = read.run_id, task_id = %error.id(),
                         cause = "panic",
                         "zip writer failed during disconnect abort"
                     );
@@ -1083,7 +1107,7 @@ fn zip_response_stream(
                 {
                     tracing::warn!(
                         diagnostic_code = "zip_writer_failed",
-                        operation = "join", archive, task_id = %error.id(), cause = "panic",
+                        operation = "join", archive, run_id = read.run_id, task_id = %error.id(), cause = "panic",
                         "zip writer task failed"
                     );
                 }
@@ -1590,8 +1614,8 @@ fn decode_journal_records(
                 ));
             }
             let seq = serde_json::from_slice::<JournalSeq>(line)
-                .ok()
-                .and_then(|record| record.seq)
+                .map_err(|e| ApiHttpError::internal("decode_journal_records", e))?
+                .seq
                 .ok_or_else(|| ApiHttpError::internal("decode_journal_records", "missing_seq"))?;
             decoded.push(MergedJournalRecord {
                 seq,
@@ -1769,6 +1793,16 @@ pub(crate) async fn read_journal(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
+    ReadContext::new(&id, None)
+        .scope(read_journal_response(state, id, headers))
+        .await
+}
+
+async fn read_journal_response(
+    state: Arc<AppState>,
+    id: String,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
     // Bounded journal snapshots are admitted against the aggregate response
     // budget before their body is buffered and use exact-body validators.
     // Unbounded live tails remain constant-memory streams with a weak
@@ -1859,10 +1893,21 @@ pub(crate) async fn read_journal(
     file.seek(std::io::SeekFrom::Start(0))
         .await
         .map_err(|e| ApiHttpError::internal("read_journal", e))?;
+    let read = ReadContext::current();
     let body = Body::from_stream(
-        tokio_util::io::ReaderStream::new(file.take(size_at_open)).take_until(async move {
-            shutdown.cancelled().await;
-        }),
+        tokio_util::io::ReaderStream::new(file.take(size_at_open))
+            .inspect(move |chunk| {
+                if let Err(error) = chunk {
+                    tracing::error!(
+                        diagnostic_code = "journal_stream_failed",
+                        operation = "read_journal",
+                        run_id = read.run_id,
+                        cause = %super::error::io_cause(error),
+                        "journal stream failed"
+                    );
+                }
+            })
+            .take_until(async move { shutdown.cancelled().await }),
     );
     Response::builder()
         .status(StatusCode::OK)
@@ -1879,14 +1924,18 @@ pub(crate) async fn run_queue_position(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiHttpError> {
-    let position = state
-        .service
-        .run_queue_position(id)
+    ReadContext::new(&id, None)
+        .scope(async {
+            let position = state
+                .service
+                .run_queue_position(id)
+                .await
+                .map_err(|e| ApiHttpError::from_api("run_queue_position", e))?;
+            let body = serde_json::to_vec(&position)
+                .map_err(|e| ApiHttpError::internal("run_queue_position", e))?;
+            json_response_with_etag(StatusCode::OK, body, None, None)
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("run_queue_position", e))?;
-    let body = serde_json::to_vec(&position)
-        .map_err(|e| ApiHttpError::internal("run_queue_position", e))?;
-    json_response_with_etag(StatusCode::OK, body, None, None)
 }
 
 /// Per-run operator diagnostics for the authenticated bearer route.
@@ -1902,17 +1951,21 @@ pub(crate) async fn run_diagnostics(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<api::RunDiagnostics>, ApiHttpError> {
-    if state.api_token_digest.is_none() {
-        return Err(ApiHttpError::from_api(
-            "run_diagnostics",
-            api::ApiError::NotFound {
-                detail: "not found".into(),
-            },
-        ));
-    }
-    Ok(Json(state.service.run_diagnostics(&id).await.map_err(
-        |e| ApiHttpError::from_api("run_diagnostics", e),
-    )?))
+    ReadContext::new(&id, None)
+        .scope(async {
+            if state.api_token_digest.is_none() {
+                return Err(ApiHttpError::from_api(
+                    "run_diagnostics",
+                    api::ApiError::NotFound {
+                        detail: "not found".into(),
+                    },
+                ));
+            }
+            Ok(Json(state.service.run_diagnostics(&id).await.map_err(
+                |e| ApiHttpError::from_api("run_diagnostics", e),
+            )?))
+        })
+        .await
 }
 
 pub(crate) async fn read_cost_metrics(
@@ -1920,17 +1973,21 @@ pub(crate) async fn read_cost_metrics(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiHttpError> {
-    let metrics = state
-        .service
-        .run_cost_metrics(id)
+    ReadContext::new(&id, None)
+        .scope(async {
+            let metrics = state
+                .service
+                .run_cost_metrics(id)
+                .await
+                .map_err(|e| ApiHttpError::from_api("read_cost_metrics", e))?;
+            // Exact-body validator like snapshots and artifact lists (E16): cost
+            // totals move without the run seq moving, so a seq-only ETag would
+            // return a stale 304. Single entry point computes the digest once.
+            let body = serde_json::to_vec(&metrics)
+                .map_err(|e| ApiHttpError::internal("read_cost_metrics", e))?;
+            conditional_response(&headers, body, "application/json")
+        })
         .await
-        .map_err(|e| ApiHttpError::from_api("read_cost_metrics", e))?;
-    // Exact-body validator like snapshots and artifact lists (E16): cost
-    // totals move without the run seq moving, so a seq-only ETag would
-    // return a stale 304. Single entry point computes the digest once.
-    let body =
-        serde_json::to_vec(&metrics).map_err(|e| ApiHttpError::internal("read_cost_metrics", e))?;
-    conditional_response(&headers, body, "application/json")
 }
 pub(crate) fn content_type_for_name(path: &str) -> &'static str {
     match path.rsplit('.').next() {
@@ -3355,6 +3412,162 @@ mod tests {
         let _ = std::fs::remove_dir_all(&runs);
     }
 
+    fn started_journal(run_id: &str, generators: &camino::Utf8Path) -> Vec<u8> {
+        let started = serde_json::json!({
+            "t": "run_started",
+            "seq": 1,
+            "run_id": run_id,
+            "trace_id": "ab".repeat(16),
+            "span_id": "cd01",
+            "ts": "2099-01-01T00:00:00Z",
+            "generator": "hello-template@1.0.0",
+            "generator_path": generators.join("hello-template").as_str(),
+            "contract_sha256": "test",
+            "inputs": {},
+            "resource_hashes": [],
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": "wall_clock"
+        });
+        format!("{started}\n").into_bytes()
+    }
+
+    #[tokio::test]
+    async fn read_failures_identify_only_the_affected_run_and_artifact() {
+        use std::fs;
+        use std::sync::Mutex;
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("read-log-{}", uuid::Uuid::now_v7()));
+        let generators = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("fixtures/generators");
+        let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
+        let state = Arc::new(crate::test_state(
+            service,
+            runs.clone(),
+            None,
+            Default::default(),
+        ));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let take_log = || String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        for (id, path, expected) in [
+            ("run-a", "results/report.txt", "results/report.txt"),
+            (
+                "run-b",
+                "credential-private/report.txt",
+                "[REDACTED]/report.txt",
+            ),
+        ] {
+            let root = runs.join(id);
+            fs::create_dir_all(root.join("meta")).unwrap();
+            let file = root.join("workspace").join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(
+                root.join("meta/journal.jsonl"),
+                started_journal(id, &generators),
+            )
+            .unwrap();
+            let mut artifact = artifact_for(b"original");
+            artifact.path = path.into();
+            artifact.description = "private-manifest".into();
+            fs::write(
+                root.join("meta/outputs.json"),
+                serde_json::to_vec(&model::OutputManifest {
+                    artifacts: vec![artifact],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            for (bytes, operation) in [
+                ("private!", "verify_artifact"),
+                ("private", "artifact_metadata"),
+            ] {
+                fs::write(&file, bytes).unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::AUTHORIZATION,
+                    "Bearer private-token".parse().unwrap(),
+                );
+                let error = read_artifact(
+                    State(state.clone()),
+                    Path((id.into(), path.into())),
+                    headers,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.problem.status, 500);
+                assert_eq!(error.problem.detail, "An internal error occurred.");
+                let logs = take_log();
+                for field in [
+                    "artifact_integrity_mismatch",
+                    operation,
+                    &format!(r#"run_id="{id}""#),
+                    &format!(r#"artifact_path="{expected}""#),
+                ] {
+                    assert!(logs.contains(field), "{logs}");
+                }
+                assert!(!logs.contains("private"));
+            }
+            fs::write(
+                root.join("meta/audit.jsonl"),
+                "{\"seq\":\"private-content\"}\n",
+            )
+            .unwrap();
+            let error = read_journal(State(state.clone()), Path(id.into()), HeaderMap::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.problem.status, 500);
+            assert_eq!(error.problem.detail, "An internal error occurred.");
+            let logs = take_log();
+            assert!(
+                logs.contains("decode_journal_records")
+                    && logs.contains(&format!(r#"run_id="{id}""#)),
+                "{logs}"
+            );
+            assert!(!logs.contains("private") && !logs.contains("artifact_path"));
+        }
+        let invalid = std::collections::BTreeMap::from([((1, 2), "private-content")]);
+        ReadContext::new(
+            "run-c\r\n\u{1b}/tok\nen=private-id?q=private-query",
+            Some("https://private-user:private-pass@example.test/out?x=private-value"),
+        )
+        .scope(async {
+            reserved_json_response(&state, &HeaderMap::new(), &invalid).unwrap_err();
+        })
+        .await;
+        let logs = take_log();
+        assert!(
+            logs.contains("measure_json_response")
+                && logs.contains("json_Syntax")
+                && logs.contains(r#"run_id="run-c/[REDACTED]""#)
+                && logs.contains(r#"artifact_path="https://example.test/out""#),
+            "{logs}"
+        );
+        assert!(!logs.contains("private"));
+        drop(state);
+        fs::remove_dir_all(runs).unwrap();
+    }
+
     #[tokio::test]
     async fn single_artifact_strong_etag_names_verified_bytes() {
         // E16: the single-artifact endpoint binds its strong ETag to the
@@ -3688,6 +3901,7 @@ mod tests {
                 disconnect_sender,
                 worker,
                 tokio_util::sync::CancellationToken::new(),
+                Arc::new(ReadContext::new("test", None)),
                 "test",
             );
             let body = Body::from_stream(stream);
@@ -3741,6 +3955,7 @@ mod tests {
             disconnect_sender,
             worker,
             shutdown.clone(),
+            Arc::new(ReadContext::new("test", None)),
             "test",
         );
         // Keep the production body alive but never poll it: this is not an
@@ -3941,22 +4156,7 @@ mod tests {
         let run_id = "budget-journal";
         let run_dir = runs.join(run_id);
         std::fs::create_dir_all(run_dir.join("meta")).unwrap();
-        let started = serde_json::json!({
-            "t": "run_started",
-            "seq": 1,
-            "run_id": run_id,
-            "trace_id": "ab".repeat(16),
-            "span_id": "cd01",
-            "ts": "2099-01-01T00:00:00Z",
-            "generator": "hello-template@1.0.0",
-            "generator_path": generators.join("hello-template").as_str(),
-            "contract_sha256": "test",
-            "inputs": {},
-            "resource_hashes": [],
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": "wall_clock"
-        });
-        let journal = format!("{started}\n").into_bytes();
+        let journal = started_journal(run_id, &generators);
         std::fs::write(run_dir.join("meta/journal.jsonl"), &journal).unwrap();
         let mut state = Arc::new(crate::test_state(
             service,
