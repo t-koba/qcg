@@ -966,33 +966,6 @@ impl JournalWriter {
             value = json!({ "value": value });
         }
         let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
-        // Every terminal event carries the accumulated cost metrics so wasted
-        // spend on failed or canceled runs stays queryable afterwards.
-        // Metrics must never break the event write itself.
-        if api::is_terminal_event_kind(kind) {
-            match journal_metrics(
-                &self
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .budget,
-            ) {
-                Ok(metrics) => {
-                    object.insert("metrics".into(), serde_json::to_value(metrics)?);
-                }
-                Err(cause) => {
-                    tracing::warn!(
-                        diagnostic_code = "terminal_metrics_failed",
-                        operation = "compute_journal_metrics",
-                        run_id = %policy::sanitize_diagnostic_value(&self.run_id),
-                        journal_path = %policy::sanitize_diagnostic_value(self.journal_path.as_str()),
-                        failure_kind = "invalid_budget_metrics",
-                        cause,
-                        "terminal event without metrics"
-                    );
-                }
-            }
-        }
         // Cross-process serialization: hold the journal lock while
         // resynchronizing seq, appending, and persisting state.json.
         let _journal_guard = acquire_journal_lock(&self.journal_path)?;
@@ -1092,6 +1065,26 @@ impl JournalWriter {
                     "journal event run_id mismatch: expected `{}`, found `{payload_run_id}`",
                     self.run_id
                 )));
+            }
+            // Only the resynchronized budget can attest to terminal spend.
+            if api::is_terminal_event_kind(kind) {
+                match journal_metrics(&state.budget) {
+                    Ok(metrics) => {
+                        object.insert("metrics".into(), serde_json::to_value(metrics)?);
+                    }
+                    Err(cause) => {
+                        object.remove("metrics");
+                        tracing::warn!(
+                            diagnostic_code = "terminal_metrics_failed",
+                            operation = "compute_journal_metrics",
+                            run_id = %policy::sanitize_diagnostic_value(&self.run_id),
+                            journal_path = %policy::sanitize_diagnostic_value(self.journal_path.as_str()),
+                            failure_kind = "invalid_budget_metrics",
+                            cause,
+                            "terminal event without metrics"
+                        );
+                    }
+                }
             }
             let event_run_id = self.run_id.clone();
             stamp_event(object, kind, seq, &event_run_id);
@@ -2014,15 +2007,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
-    #[test]
-    fn failed_terminal_marker_fails_the_event_operation() {
-        // Q2: a failed terminal marker is a durability hole, so the event
-        // operation fails instead of warn-only. A directory planted at the
-        // marker path makes the marker write fail on any platform with real
-        // filesystem semantics (no mocks).
-        let (dir, path) = marker_fail_dir("event");
-        let journal = JournalWriter::create(&path, "marker-fail-run", false, None)
-            .expect("journal should open");
+    fn start_run(journal: &JournalWriter) {
         journal
             .event(
                 "run_started",
@@ -2038,6 +2023,52 @@ mod tests {
                 }),
             )
             .expect("run_started should append");
+    }
+
+    #[test]
+    fn terminal_metrics_include_peer_charges() {
+        let (dir, path) = marker_fail_dir("peer-charge");
+        let writer = JournalWriter::create(&path, "run", false, None).unwrap();
+        start_run(&writer);
+        let peer = JournalWriter::create(&path, "run", false, None).unwrap();
+        peer.event("budget_charged", json!({"node":"a", "amount":1}))
+            .unwrap();
+        writer
+            .event("run_finished", json!({"status":"success"}))
+            .unwrap();
+        let journal = std::fs::read_to_string(&path).unwrap();
+        let terminal: serde_json::Value =
+            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+        assert_eq!(terminal["metrics"]["budget_charged"], 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_metrics_omit_caller_values_without_start_time() {
+        let (dir, path) = marker_fail_dir("missing-start");
+        let writer = JournalWriter::create(&path, "run", false, None).unwrap();
+        writer
+            .event(
+                "run_error",
+                json!({"error":"early failure", "metrics":{"budget_charged":42}}),
+            )
+            .unwrap();
+        let terminal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(terminal.get("metrics").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_terminal_marker_fails_the_event_operation() {
+        // Q2: a failed terminal marker is a durability hole, so the event
+        // operation fails instead of warn-only. A directory planted at the
+        // marker path makes the marker write fail on any platform with real
+        // filesystem semantics (no mocks).
+        let (dir, path) = marker_fail_dir("event");
+        let journal = JournalWriter::create(&path, "marker-fail-run", false, None)
+            .expect("journal should open");
+        start_run(&journal);
         std::fs::create_dir(clean_shutdown_marker_path(&path))
             .expect("marker-path directory should be created");
         let error = journal
