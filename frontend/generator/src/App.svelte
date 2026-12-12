@@ -10,12 +10,14 @@
   import RunProgress from "./components/RunProgress.svelte";
   import RunTabs from "./components/RunTabs.svelte";
   import { setStoredApiToken, storedApiToken } from "./api/client";
+  import { queueStatus } from "./format";
   import { currentMessages } from "./messages";
   import { RunStore } from "./run-store.svelte";
 
   const store = new RunStore();
   const language = navigator.language.toLowerCase().startsWith("ja") ? "ja" : "en";
   const messages = currentMessages(language);
+  const queue = $derived(store.currentRun && queueStatus(store, messages));
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let apiTokenInput = $state(storedApiToken());
 
@@ -179,9 +181,9 @@
           {#if store.detail?.generator?.description}
             <p class="generator-description">{store.detail.generator.description}</p>
           {/if}
-          {#if store.runState === "queued" && store.queuePosition !== null}
-            <p class="queue-note">{store.queuePositionQuality === "estimated" ? "≈ " : ""}{messages.queuedPosition.replace("{position}", String(store.queuePosition))}</p>
-          {/if}
+          <div role="status">
+            {#if queue}<p class="queue-note">{queue.label}</p>{/if}
+          </div>
         </div>
       </header>
 

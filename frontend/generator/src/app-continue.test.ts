@@ -4,7 +4,11 @@ import type { GeneratorDetail, RunSnapshot } from "./api/client";
 import App from "./App.svelte";
 import { currentMessages } from "./messages";
 
-const scenario = vi.hoisted(() => ({ state: "failed", pendingAction: null as string | null }));
+const scenario = vi.hoisted(() => ({
+  state: "failed",
+  pendingAction: null as string | null,
+  quality: "unavailable" as RunSnapshot["queue_position_quality"],
+}));
 
 vi.mock("./run-store.svelte", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./run-store.svelte")>();
@@ -21,8 +25,8 @@ vi.mock("./run-store.svelte", async (importOriginal) => {
         seq: 1,
         state: scenario.state as RunSnapshot["state"],
         invalidation: null,
-        queue_position: null,
-        queue_position_quality: "unavailable",
+        queue_position: scenario.state === "queued" ? 3 : null,
+        queue_position_quality: scenario.quality,
         priority: 0,
         labels: {},
         contract_sha256: null,
@@ -61,6 +65,8 @@ describe("terminal continuation action", () => {
     scenario.state = "failed";
     scenario.pendingAction = null;
     const body = render(App).body;
+    expect(body).toContain('role="status"');
+    expect(body).not.toContain("queue-note");
     expect(continueButton(body)).not.toMatch(/\sdisabled(?:[\s=>])/);
     expect(continueButton(body)).toContain(`>${messages.continueRun}</button>`);
   });
@@ -83,5 +89,20 @@ describe("terminal continuation action", () => {
     const body = render(App).body;
     expect(continueButton(body)).toMatch(/\sdisabled(?:[\s=>])/);
     expect(forkButton(body)).toMatch(/\sdisabled(?:[\s=>])/);
+  });
+});
+
+describe("queue status", () => {
+  it.each([
+    ["exact", "Position 3 in queue", "#3"],
+    ["estimated", "Estimated queue position: 3", "≈ #3"],
+    ["unavailable", "Queue position unavailable", "#?"],
+  ] as const)("shares the %s status with the tab without announcing the badge", (quality, label, badge) => {
+    Object.assign(scenario, { state: "queued", pendingAction: null, quality });
+    const body = render(App).body;
+    const status = body.match(/<div role="status">([\s\S]*?)<\/div>/)?.[1];
+    expect(status).toContain(`<p class="queue-note">${label}</p>`);
+    expect(body).toContain(`aria-label="demo test, ${label}"`);
+    expect(body).toContain(`aria-hidden="true">${badge}</small>`);
   });
 });

@@ -1,3 +1,22 @@
+import type { Messages } from "./messages";
+import type { RunTab } from "./run-store.svelte";
+
+export function queueStatus(
+  run: Pick<RunTab, "runState" | "queuePosition" | "queuePositionQuality">,
+  messages: Messages,
+) {
+  if (run.runState !== "queued") return null;
+  const { queuePosition: position, queuePositionQuality: quality } = run;
+  if (position === null || quality === "unavailable") {
+    return { label: messages.positionUnavailable, badge: "#?" };
+  }
+  const estimated = quality === "estimated";
+  return {
+    label: (estimated ? messages.estimatedPosition : messages.queuedPosition).replace("{position}", String(position)),
+    badge: `${estimated ? "≈ " : ""}#${position}`,
+  };
+}
+
 export function humanizeIdentifier(value: string): string {
   return value
     .replace(/[_-]+/g, " ")

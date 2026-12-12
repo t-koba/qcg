@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { queueStatus } from "../format";
   import type { Messages } from "../messages";
   import type { RunStore } from "../run-store.svelte";
   let { store, messages }: { store: RunStore; messages: Messages } = $props();
@@ -13,6 +14,7 @@
 {#if tabs.length > 0}
   <div class="run-tabs" role="tablist" aria-label={messages.openRuns}>
     {#each tabs as tab (tab.runId)}
+      {@const queue = queueStatus(tab, messages)}
       <div
         class="run-tab"
         class:selected={store.currentRun === tab.runId}
@@ -24,13 +26,14 @@
           class="run-tab-open"
           type="button"
           title={tab.runId}
+          aria-label={queue ? `${tab.generatorName} ${shortId(tab.runId)}, ${queue.label}` : undefined}
           onclick={() => store.selectTab(tab.runId)}
         >
           <span class="run-tab-dot run-tab-dot-{tab.runState}" aria-hidden="true"></span>
           <span class="run-tab-name">{tab.generatorName}</span>
           <small class="run-tab-id">{shortId(tab.runId)}</small>
-          {#if tab.runState === "queued" && tab.queuePosition !== null}
-            <small class="run-tab-queue">{tab.queuePositionQuality === "estimated" ? "≈ " : ""}#{tab.queuePosition}</small>
+          {#if queue}
+            <small class="run-tab-queue" title={queue.label} aria-hidden="true">{queue.badge}</small>
           {/if}
           {#if tab.pendingAction}<span class="spinner tiny" aria-hidden="true"></span>{/if}
         </button>
