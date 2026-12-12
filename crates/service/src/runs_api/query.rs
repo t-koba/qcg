@@ -1114,6 +1114,39 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn queued_at_scan_reports_open_errors_but_not_absence() {
+        use crate::tests::support::{TempGuard, temp_run_dir};
+        let root = TempGuard(temp_run_dir("queue-open"));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let meta = root.0.join("meta");
+        let journal = meta.join("journal.jsonl");
+        let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+        assert!(crate::summaries::read_last_queued_at(&root.0).is_none());
+        assert!(diagnostics.0.lock().unwrap().is_empty());
+
+        // Windows can report a file ancestor as NotFound. Opening a directory
+        // as a file there fails instead, without relying on permissions.
+        #[cfg(windows)]
+        std::fs::create_dir_all(&journal).unwrap();
+        #[cfg(not(windows))]
+        std::fs::write(meta, "not a directory").unwrap();
+        let error = std::fs::File::open(&journal).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(crate::summaries::read_last_queued_at(&root.0).is_none());
+        let events = diagnostics.0.lock().unwrap();
+        assert!(
+            events.iter().any(|e| e.contains("queued_at_scan_failed")
+                && e.contains("read_last_queued_at")
+                && e.contains(journal.as_str())
+                && e.contains("cause=\"io\"")
+                && e.contains(&format!("failure_kind=Some({:?})", error.kind()))
+                && e.contains(&format!("os_code={:?}", error.raw_os_error()))),
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn queue_scan_diagnostics_distinguish_skipped_peer_from_scan_limit() {
         use crate::tests::support::{TempGuard, temp_run_dir};
         let root = TempGuard(temp_run_dir("queue-scan"));

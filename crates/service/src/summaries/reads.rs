@@ -212,16 +212,14 @@ pub(crate) fn read_merged_events_from_meta(
 ) -> Result<Vec<Value>, ServiceError> {
     let mut events = read_events_from_meta(meta_dir)?;
     let audit_path = meta_dir.join("audit.jsonl");
-    if audit_path.exists() {
-        let mut observed = read_journal_values(&audit_path, JournalLimits::default())
-            .map(|scan| scan.events)
-            .map_err(ServiceError::invalid)?;
-        if !observed.is_empty() {
-            events.append(&mut observed);
-            // Both streams are append-only and share one seq space, so a
-            // stable sort by seq reproduces the single write order.
-            events.sort_by_key(|event| event.get("seq").and_then(Value::as_u64));
-        }
+    let mut observed = read_journal_values(&audit_path, JournalLimits::default())
+        .map(|scan| scan.events)
+        .map_err(ServiceError::invalid)?;
+    if !observed.is_empty() {
+        events.append(&mut observed);
+        // Both streams are append-only and share one seq space, so a
+        // stable sort by seq reproduces the single write order.
+        events.sort_by_key(|event| event.get("seq").and_then(Value::as_u64));
     }
     events.retain(|event| event["t"] != "child_reset_overlay");
     Ok(events)

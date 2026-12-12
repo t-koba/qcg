@@ -7,6 +7,14 @@ use std::io::{BufRead, BufReader, Read as _};
 use super::types::{JournalError, JournalLimits, JournalMetrics, JournalScan, JournalStats};
 use super::writer::validate_limits;
 
+pub(super) fn open_optional(path: &Utf8Path) -> std::io::Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn read_journal_values(
     path: &Utf8Path,
     limits: JournalLimits,
@@ -20,13 +28,13 @@ pub fn read_journal_values_through(
     limits: JournalLimits,
 ) -> Result<JournalScan, JournalError> {
     validate_limits(limits)?;
-    if !path.exists() {
+    let Some(file) = open_optional(path)? else {
         return Ok(JournalScan {
             events: Vec::new(),
             stats: JournalStats::default(),
         });
-    }
-    read_journal_file(File::open(path)?, through_seq, limits)
+    };
+    read_journal_file(file, through_seq, limits)
 }
 
 /// Shared bounded scanner for a caller that already validated its file handle.

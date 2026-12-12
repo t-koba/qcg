@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 
 use super::metrics_index::{self, WriteGuard};
-use super::read::{journal_metrics, read_journal_values};
+use super::read::{journal_metrics, open_optional, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
 use super::types::{JournalError, JournalLimits, JournalWriter};
 
@@ -254,11 +254,10 @@ pub fn read_last_seq_from_file_tail(
     journal_path: &Utf8Path,
     limits: JournalLimits,
 ) -> Result<u64, JournalError> {
-    if !journal_path.exists() {
+    let Some(mut file) = open_optional(journal_path)? else {
         return Ok(0);
-    }
-    let metadata = std::fs::metadata(journal_path)?;
-    let len = metadata.len();
+    };
+    let len = file.metadata()?.len();
     if len == 0 {
         return Ok(0);
     }
@@ -270,11 +269,10 @@ pub fn read_last_seq_from_file_tail(
     const MAX_LINE: u64 = 1024 * 1024;
     let window = len.min(tail_window + MAX_LINE);
     let start = len.saturating_sub(window);
-    let mut file = File::open(journal_path)?;
     use std::io::{Read as _, Seek as _};
     file.seek(std::io::SeekFrom::Start(start))?;
     let mut bytes = Vec::with_capacity(window as usize);
-    file.take(window).read_to_end(&mut bytes)?;
+    (&mut file).take(window).read_to_end(&mut bytes)?;
     // Skip a possibly partial first line when the window is truncated.
     let mut slice = bytes.as_slice();
     if start > 0 {
@@ -309,7 +307,7 @@ pub fn read_last_seq_from_file_tail(
         // Seq values grow with file order, so any complete line the
         // window scan above found would already be the global max; only
         // the found-nothing case needs this resolution.
-        let huge = match read_huge_tail_seq(journal_path, len, limits) {
+        let huge = match read_huge_tail_seq(file, len, limits) {
             Ok(seq) => seq,
             Err(first) => {
                 let scan = read_journal_values(journal_path, limits).map_err(|second| {
@@ -351,7 +349,7 @@ pub fn read_last_seq_from_file_tail(
 /// Returns an error when no complete line exists or the line carries no
 /// seq; the caller falls back to a bounded full scan.
 fn read_huge_tail_seq(
-    journal_path: &Utf8Path,
+    mut file: File,
     len: u64,
     limits: JournalLimits,
 ) -> Result<u64, JournalError> {
@@ -360,7 +358,6 @@ fn read_huge_tail_seq(
     // No configured bound means the whole tail scans: the cap stays
     // `None` instead of a fake numeric ceiling.
     let cap = limits.max_event_bytes.map(|cap| cap as u64);
-    let mut file = File::open(journal_path)?;
     // Locate the start of the last complete line by walking backwards;
     // then read that one line forward in a single bounded read.
     let mut cursor = len;
@@ -1551,9 +1548,9 @@ pub fn repair_truncated_tail_locked(
     path: &Utf8Path,
     limits: JournalLimits,
 ) -> Result<(), JournalError> {
-    if !path.exists() {
+    let Some(mut file) = open_optional(path)? else {
         return Ok(());
-    }
+    };
     // Bounded tail inspection: only the configured scan window plus one
     // line is read before the configured limits are enforced, so a huge
     // journal never forces a full read here (C05).
@@ -1562,26 +1559,19 @@ pub fn repair_truncated_tail_locked(
         .map(|value| value as u64)
         .unwrap_or(1024 * 1024)
         .max(4 * 1024);
-    let metadata = std::fs::metadata(path)?;
-    let len = metadata.len();
-    if len == 0 {
-        return Ok(());
-    }
-    if len <= scan_window {
-        let bytes = std::fs::read(path)?;
-        if bytes.is_empty() || bytes.last() == Some(&b'\n') {
-            return Ok(());
-        }
-        return repair_tail_bytes(path, &bytes, 0);
-    }
+    let len = file.metadata()?.len();
     let start = len.saturating_sub(scan_window);
-    let mut file = File::open(path)?;
     use std::io::{Read as _, Seek as _};
-    file.seek(std::io::SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity(scan_window as usize);
-    file.take(scan_window).read_to_end(&mut bytes)?;
-    if bytes.last() == Some(&b'\n') {
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))?;
+    }
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    (&mut file).take(scan_window).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         return Ok(());
+    }
+    if start == 0 {
+        return repair_tail_bytes(path, &bytes, 0);
     }
     // When truncated, the last newline in the window bounds the torn tail.
     // Without any newline the tail may extend before the window; backscan
@@ -1592,7 +1582,7 @@ pub fn repair_truncated_tail_locked(
             let tail_start = start + pos as u64 + 1;
             repair_tail_at(path, &tail, tail_start)
         }
-        None => repair_tail_backscan(path, start, bytes, scan_window),
+        None => repair_tail_backscan(path, file, start, bytes, scan_window),
     }
 }
 
@@ -1602,6 +1592,7 @@ pub fn repair_truncated_tail_locked(
 /// fails closed instead of loading an unbounded journal into memory.
 fn repair_tail_backscan(
     path: &Utf8Path,
+    mut file: File,
     mut scan_end: u64,
     mut tail: Vec<u8>,
     scan_window: u64,
@@ -1612,7 +1603,6 @@ fn repair_tail_backscan(
     use std::io::{Read as _, Seek as _};
     loop {
         let scan_start = scan_end.saturating_sub(scan_window);
-        let mut file = File::open(path)?;
         file.seek(std::io::SeekFrom::Start(scan_start))?;
         let mut chunk = vec![0u8; (scan_end - scan_start) as usize];
         file.read_exact(&mut chunk)?;
