@@ -849,8 +849,8 @@ describe("queue position polling", () => {
   });
 });
 
-it.each(["marker", "reopen", "silent", "empty", "leave"])(
-  "resumes lagged history across terminal snapshots: %s", async (scenario) => {
+it.each(["open", "marker", "reopen", "silent", "empty", "leave"])(
+  "drains history across terminal snapshots: %s", async (scenario) => {
     vi.useFakeTimers();
     const store = new RunStore();
     const initial = snapshot(1, "running");
@@ -861,33 +861,39 @@ it.each(["marker", "reopen", "silent", "empty", "leave"])(
       const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
       return { body, stream };
     };
-    const first = open(), replay = open();
+    const lagged = scenario !== "open";
+    const first = open(), replay = lagged ? open() : first;
     store.api.events = vi.fn().mockResolvedValueOnce(new Response(first.body))
-      .mockResolvedValueOnce(new Response(replay.body));
+      .mockImplementationOnce(async () => new Response(replay.body));
     const terminal = snapshot(4, "succeeded");
-    store.api.get = vi.fn().mockResolvedValueOnce(initial)
+    store.api.get = vi.fn().mockResolvedValueOnce(lagged ? initial : terminal)
       .mockResolvedValueOnce(scenario === "reopen" ? initial : terminal).mockResolvedValue(terminal);
     store.ensureSubscribed("test");
     await vi.advanceTimersByTimeAsync(0);
     const encode = (events: object[]) => new TextEncoder().encode(
       events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
-    first.stream.enqueue(encode([{ seq: 1, kind: "step_started", path: "a" }, { seq: 99, kind: "lagged" }]));
-    first.stream.close();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(store.tabs.test.lastStreamSeq).toBe(1);
-    expect(store.api.get).toHaveBeenCalledTimes(2);
-    if (scenario === "leave") {
-      store.showForm();
-      await vi.advanceTimersByTimeAsync(30000);
-      expect(store.api.events).toHaveBeenCalledTimes(1);
-      return;
+    const started = { seq: 1, kind: "step_started", path: "a" };
+    if (lagged) {
+      first.stream.enqueue(encode([started, { seq: 99, kind: "lagged" }]));
+      first.stream.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.tabs.test.lastStreamSeq).toBe(1);
+      expect(store.api.get).toHaveBeenCalledTimes(2);
+      if (scenario === "leave") {
+        store.showForm();
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(store.api.events).toHaveBeenCalledTimes(1);
+        return;
+      }
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(store.api.events).toHaveBeenNthCalledWith(2, "test", 1, expect.any(AbortSignal));
     }
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(store.api.events).toHaveBeenNthCalledWith(2, "test", 1, expect.any(AbortSignal));
     expect(store.runState).toBe("succeeded");
     if (scenario === "empty") replay.stream.close();
     else if (scenario !== "silent") {
+      expect(replay.body.locked).toBe(true);
       replay.stream.enqueue(encode([
+        started,
         { seq: 2, kind: "step_finished", path: "a", data: { status: "success" } },
         { seq: 3, kind: "run_canceled" }, { seq: 4, kind: "detail" },
       ]));
@@ -899,7 +905,7 @@ it.each(["marker", "reopen", "silent", "empty", "leave"])(
     }
     await vi.advanceTimersByTimeAsync(30000);
     expect(replay.body.locked).toBe(false);
-    expect(store.api.events).toHaveBeenCalledTimes(2);
+    expect(store.api.events).toHaveBeenCalledTimes(lagged ? 2 : 1);
     store.destroy();
   },
 );

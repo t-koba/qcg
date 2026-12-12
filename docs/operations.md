@@ -717,10 +717,11 @@ If the client falls behind the live buffer it receives a `lagged` marker
 carrying the last actually-delivered sequence number — never a fabricated
 cursor — and the stream ends. The client must reconnect with that number
 as `Last-Event-ID` to replay the next real event. A stream for an
-already-settled run returns history and ends immediately. If the selected
-run settles during lag recovery, the SPA allows one replay from its last
-real event, bounded by the 15-second run read timeout. Replayed events
-update the log and node progress without changing the settled state.
+already-settled run returns history and ends immediately. If a terminal snapshot
+for the selected run is ahead of the stream, the SPA gives the existing
+reader up to 15 seconds to reach that sequence. Only a pending `lagged`
+replay may reconnect during that window, once from the last real event.
+History updates the log and node progress without changing the settled state.
 
 ## Durability guarantees
 

@@ -22,7 +22,6 @@ import {
 const RUN_READ_TIMEOUT_MS = 15_000;
 interface RunSource {
   controller: AbortController;
-  lagged: boolean;
   deadline?: ReturnType<typeof setTimeout>;
   close(): void;
 }
@@ -949,7 +948,7 @@ export class RunStore {
     }
     const source = this.#sources[snapshot.run_id];
     if (snapshot.run_id === this.currentRun && !isActive(snapshot.state) &&
-        source?.lagged && tab.lastStreamSeq < snapshot.seq) {
+        source && tab.lastStreamSeq < snapshot.seq) {
       // A settled snapshot supplies a target, not the missing journal entries.
       source.deadline ??= setTimeout(source.close, RUN_READ_TIMEOUT_MS);
     } else if (!isActive(snapshot.state) || snapshot.run_id !== this.currentRun) {
@@ -974,7 +973,7 @@ export class RunStore {
     // authenticated instance requires, so the stream is read from the
     // response body and resumes with Last-Event-ID after a reconnect.
     const controller = new AbortController();
-    const source: RunSource = { controller, lagged: false, close: () => {
+    const source: RunSource = { controller, close: () => {
       clearTimeout(source.deadline);
       controller.abort();
       if (this.currentRun === runId && this.#feedback.snapshot === "pending") this.errorText = "";
@@ -985,11 +984,12 @@ export class RunStore {
 
   async #readRunEvents(runId: string, source: RunSource): Promise<void> {
     const { controller } = source;
+    let owesReplay = false;
     try {
       while (!controller.signal.aborted) {
         const tab = this.tabs[runId];
-        if (!tab || (!isActive(tab.runState) && !source.lagged)) break;
-        let owesReplay = false;
+        if (!tab || (!isActive(tab.runState) && !owesReplay)) break;
+        owesReplay = false;
         // Resume from the last stream position, not the last retained event:
         // the window is trimmed for display and its tail is not the cursor.
         const last = tab.lastStreamSeq;
@@ -1016,11 +1016,10 @@ export class RunStore {
                   const event = JSON.parse(frame.data) as RunEvent;
                   // End markers replace EOF; neither is a journal position.
                   if (event.kind === "lagged" || event.kind === "stream_error") {
-                    if (event.kind === "lagged" && isActive(tab.runState)) {
-                      source.lagged = true;
-                      owesReplay = true;
+                    if (isActive(tab.runState)) {
+                      owesReplay = event.kind === "lagged";
+                      resync = this.#refreshView(runId, !owesReplay);
                     }
-                    if (isActive(tab.runState)) resync = this.#refreshView(runId, event.kind === "stream_error");
                     break read;
                   }
                   this.#applyEvent(runId, event);
