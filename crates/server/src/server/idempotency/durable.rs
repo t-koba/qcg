@@ -1,12 +1,15 @@
 //! Cross-process Pending/Ready: gated ownership, conservative reads and locked atomic publication.
 use super::{config::IdempotencyTiming, idempotency_conflict};
-use crate::server::error::ApiHttpError;
+use crate::server::error::{ApiHttpError, io_cause};
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use service::sync_dir_entry as sync_dir;
 // Filesystem errors may contain the private store path; expose only this category.
 const READY_SYNC_FAILURE: &str = "Idempotency recovery could not synchronize Ready state";
 fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), &'static str> {
+    sync_ready_directory(runs_dir).map_err(|_| READY_SYNC_FAILURE)
+}
+fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_READY_SYNC.with(|fail| fail.get())
         || FAIL_READY_SYNC_AFTER.with(|remaining| {
@@ -15,9 +18,9 @@ fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), &'static str> {
             count == 1
         })
     {
-        return Err(READY_SYNC_FAILURE);
+        return Err(io::Error::other(READY_SYNC_FAILURE));
     }
-    sync_dir(&idempotency_dir(runs_dir)).map_err(|_| READY_SYNC_FAILURE)
+    sync_dir(&idempotency_dir(runs_dir))
 }
 #[cfg(test)]
 thread_local! {
@@ -54,8 +57,11 @@ fn idempotency_dir(runs_dir: &Utf8PathBuf) -> Utf8PathBuf {
 fn idempotency_path(runs_dir: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
     idempotency_dir(runs_dir).join(format!("{}.json", hex::encode(Sha256::digest(key))))
 }
+pub(super) fn pending_file(key: &str) -> String {
+    format!("{}.pending.json", hex::encode(Sha256::digest(key)))
+}
 fn pending_path(runs_dir: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
-    idempotency_path(runs_dir, key).with_extension("pending.json")
+    idempotency_dir(runs_dir).join(pending_file(key))
 }
 mod execution;
 pub(crate) use execution::ExecutionGate;
@@ -82,20 +88,25 @@ struct IdempotencyLock(File);
 impl Drop for IdempotencyLock {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
-            tracing::warn!(%error, "idempotency lock unlock failed");
+            tracing::warn!(
+                diagnostic_code = "idempotency_unlock_failed",
+                operation = "unlock", path = "idempotency/.idempotency.lock",
+                cause = %io_cause(&error),
+                "idempotency lock unlock failed"
+            );
         }
     }
 }
 /// Metadata lock makes owner/generation checks and conditional mutations indivisible.
 fn acquire_idempotency_lock(runs_dir: &Utf8PathBuf) -> Result<IdempotencyLock, String> {
     std::fs::create_dir_all(idempotency_dir(runs_dir).as_std_path())
-        .map_err(|error| format!("failed to persist idempotency record: {error}"))?;
+        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
     let lock_path = idempotency_dir(runs_dir).join(".idempotency.lock");
     let lock_file = open_no_follow(&lock_path, true, true, true, false)
-        .map_err(|error| format!("failed to persist idempotency record: {error}"))?;
+        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
     lock_file
         .lock()
-        .map_err(|error| format!("failed to persist idempotency record: {error}"))?;
+        .map_err(|error| format!("failed to persist idempotency record: {}", io_cause(&error)))?;
     Ok(IdempotencyLock(lock_file))
 }
 /// No-follow leaf opens relative to pinned immediate parents on Unix/Windows.
@@ -659,6 +670,7 @@ pub(crate) fn claim_pending_bound(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 tracing::warn!(
                     diagnostic_code = "idempotency_claim_staging_collision",
+                    operation = "stage_claim", file = tmp.file_name(), cause = %io_cause(&error),
                     "claim staging collision; retrying with a fresh id"
                 );
                 continue;
@@ -794,25 +806,26 @@ pub(crate) fn release_durable_pending_gated(
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return Ok(()),
         BoundedRead::Unreadable(error) => {
-            return Err(format!(
-                "idempotency claim for key `{key}` is unreadable: {error}"
-            ));
+            return Err(format!("idempotency claim is unreadable: {error}"));
         }
     };
     let current: DurablePendingRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        format!("idempotency claim for key `{key}` is corrupt ({error}); operator action required")
+        format!(
+            "corrupt claim: {:?} at {}:{}",
+            error.classify(),
+            error.line(),
+            error.column()
+        )
     })?;
     // A foreign-key file must survive for operator reconciliation.
     if current.key != key {
-        return Err(format!(
-            "idempotency claim at key `{key}` belongs to a different key; refusing release; operator action required"
-        ));
+        return Err("claim belongs to a different key; refusing release".into());
     }
     if current.binding.is_some() {
         return Err("bound idempotency claim cannot be released by generic cleanup".into());
     }
     if current.owner == owner && current.generation == generation {
-        std::fs::remove_file(path.as_std_path()).map_err(|error| error.to_string())?;
+        std::fs::remove_file(path.as_std_path()).map_err(|error| io_cause(&error))?;
     }
     Ok(())
 }
@@ -923,9 +936,7 @@ pub(crate) fn check_pending_owner_gated(
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return Ok(OwnerCheck::Absent),
         BoundedRead::Unreadable(error) => {
-            return Err(format!(
-                "idempotency claim for key `{key}` is unreadable: {error}"
-            ));
+            return Err(format!("idempotency claim is unreadable: {error}"));
         }
     };
     // A matching identity stays current while gated, even past the pending lease.
@@ -968,14 +979,14 @@ fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedRead {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return BoundedRead::Absent;
         }
-        Err(error) => return BoundedRead::Unreadable(error.to_string()),
+        Err(error) => return BoundedRead::Unreadable(io_cause(&error)),
     };
     let mut bytes = Vec::new();
     if let Err(error) = file
         .take(MAX_IDEMPOTENCY_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
     {
-        return BoundedRead::Unreadable(error.to_string());
+        return BoundedRead::Unreadable(io_cause(&error));
     }
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
         // Callers may log this diagnostic; do not attach the store path.
@@ -1021,9 +1032,12 @@ fn retire_ready_pending(
             return Ok(false);
         }
         BoundedRead::Present(bytes) => bytes,
-        BoundedRead::Unreadable(_) => {
+        BoundedRead::Unreadable(cause) => {
             tracing::warn!(
                 diagnostic_code = "idempotency_ready_pending_unreadable",
+                operation = "read_pending",
+                file = path.file_name(),
+                cause,
                 "unreadable pending retained after Ready resolution"
             );
             return Ok(false);
@@ -1031,9 +1045,11 @@ fn retire_ready_pending(
     };
     let pending: DurablePendingRecord = match serde_json::from_slice(&bytes) {
         Ok(pending) => pending,
-        Err(_) => {
+        Err(error) => {
             tracing::warn!(
                 diagnostic_code = "idempotency_ready_pending_corrupt",
+                operation = "parse_pending", file = path.file_name(), cause = ?error.classify(),
+                line = error.line(), column = error.column(),
                 "corrupt pending retained after Ready resolution"
             );
             return Ok(false);
@@ -1048,6 +1064,10 @@ fn retire_ready_pending(
     {
         tracing::warn!(
             diagnostic_code = "idempotency_ready_pending_mismatch",
+            operation = "retire_pending",
+            file = path.file_name(),
+            generation = ready.generation,
+            cause = "identity_mismatch",
             "mismatched pending retained after Ready resolution"
         );
         return Ok(false);
@@ -1419,6 +1439,8 @@ pub(crate) fn store_ready_bound(
                     }
                     tracing::warn!(
                         diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+                        operation = "retire_pending", file = pending_file(key), generation,
+                        cause = %error,
                         "Ready committed; pending retirement incomplete"
                     );
                 }
@@ -1490,6 +1512,8 @@ pub(crate) fn store_ready_bound(
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     tracing::warn!(
                         diagnostic_code = "idempotency_ready_staging_collision",
+                        operation = "stage_ready", file = tmp.file_name(),
+                        cause = %io_cause(&error),
                         "ready staging collision; retrying with a fresh id"
                     );
                     continue;
@@ -1505,7 +1529,7 @@ pub(crate) fn store_ready_bound(
     }
     // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
     // until directory sync succeeds, so Pending must remain on this failure.
-    if ready_sync(runs_dir).is_err() {
+    if let Err(error) = sync_ready_directory(runs_dir) {
         if binding.is_some() {
             return Err("Idempotency recovery could not synchronize Ready state"
                 .to_owned()
@@ -1513,6 +1537,8 @@ pub(crate) fn store_ready_bound(
         }
         tracing::warn!(
             diagnostic_code = "idempotency_ready_directory_sync_failed",
+            operation = "sync_directory", path = "idempotency", file = path.file_name(),
+            cause = %io_cause(&error),
             "idempotency ready directory sync failed; file sync already durable"
         );
     }
@@ -1524,6 +1550,7 @@ pub(crate) fn store_ready_bound(
         }
         tracing::warn!(
             diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+            operation = "retire_pending", file = pending_file(key), generation, cause = %error,
             "Ready committed; pending retirement incomplete"
         );
     }
@@ -1560,18 +1587,16 @@ pub(crate) fn write_orphan_bound(
         || run_id == ".."
         || run_id == "idempotency"
     {
-        return Err(format!(
-            "refusing to write orphan record for unsafe run id `{run_id}`"
-        ));
+        return Err("unsafe run id".into());
     }
     let path = orphan_path_for_run(runs_dir, run_id);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent.as_std_path()).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(parent.as_std_path()).map_err(|error| io_cause(&error))?;
     }
     match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => {
             let existing: OrphanIdempotencyRecord =
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("json_{:?}", e.classify()))?;
             if (existing.binding.is_some() || binding.is_some())
                 && (existing.key != key
                     || existing.digest != digest
@@ -1595,23 +1620,23 @@ pub(crate) fn write_orphan_bound(
         // Do not lose the recovery pointer by guessing time zero on clock failure.
         created_at_unix: now_unix()?,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&record).map_err(|e| format!("json_{:?}", e.classify()))?;
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
         return Err("orphan record exceeds size bound".into());
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
     {
         let mut file =
-            open_no_follow(&tmp, false, true, false, true).map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
+            open_no_follow(&tmp, false, true, false, true).map_err(|error| io_cause(&error))?;
+        file.write_all(&bytes).map_err(|error| io_cause(&error))?;
+        file.sync_all().map_err(|error| io_cause(&error))?;
     }
     if let Err(error) = rename_verified(&tmp, &path) {
         let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(error.to_string());
+        return Err(io_cause(&error));
     }
     if let Some(parent) = path.parent() {
-        sync_dir(&parent.to_path_buf()).map_err(|error| error.to_string())?;
+        sync_dir(&parent.to_path_buf()).map_err(|error| io_cause(&error))?;
     }
     Ok(())
 }
@@ -1662,9 +1687,12 @@ pub(crate) fn find_orphan_bound(
         let bytes = match read_bounded_idempotency_file(&orphan_path) {
             BoundedRead::Present(bytes) => bytes,
             BoundedRead::Absent => continue,
-            BoundedRead::Unreadable(_) => {
+            BoundedRead::Unreadable(cause) => {
                 tracing::warn!(
                     diagnostic_code = "idempotency_orphan_sidecar_unreadable",
+                    operation = "read_orphan",
+                    run_id = %policy::sanitize_diagnostic_value(&file_name),
+                    path = "meta/idempotency.json", cause,
                     "skipping unreadable orphan sidecar"
                 );
                 continue;
@@ -1682,6 +1710,10 @@ pub(crate) fn find_orphan_bound(
                 }
                 tracing::warn!(
                     diagnostic_code = "idempotency_orphan_sidecar_corrupt",
+                    operation = "parse_orphan",
+                    run_id = %policy::sanitize_diagnostic_value(&file_name),
+                    path = "meta/idempotency.json", cause = ?error.classify(),
+                    line = error.line(), column = error.column(),
                     "skipping corrupt orphan sidecar"
                 );
                 continue;
@@ -1695,9 +1727,12 @@ pub(crate) fn find_orphan_bound(
         {
             let now = now_unix()?;
             if now.saturating_sub(record.created_at_unix) >= ttl.as_secs().max(1) {
-                if std::fs::remove_file(orphan_path.as_std_path()).is_err() {
+                if let Err(error) = std::fs::remove_file(orphan_path.as_std_path()) {
                     tracing::warn!(
                         diagnostic_code = "idempotency_orphan_sidecar_reap_failed",
+                        operation = "remove_orphan",
+                        run_id = %policy::sanitize_diagnostic_value(&file_name),
+                        path = "meta/idempotency.json", cause = %io_cause(&error),
                         "failed to reap expired orphan sidecar"
                     );
                 }
@@ -2700,6 +2735,17 @@ mod tests {
     }
 
     #[test]
+    fn internal_logs_report_os_failure_without_custom_error_text() {
+        let sentinel = "PRIVATE_CUSTOM_IO_DETAIL";
+        let (_, logs) = capture_logs(|| {
+            ApiHttpError::internal(io::Error::from_raw_os_error(2));
+            ApiHttpError::internal(io::Error::other(sentinel));
+        });
+        assert!(logs.contains("handle_http_request") && logs.contains("os error 2"));
+        assert!(logs.contains("Other") && !logs.contains(sentinel));
+    }
+
+    #[test]
     fn ready_retirement_logs_categories_not_corrupt_pending_values() {
         let runs_dir = temp_runs_dir("ready-retirement-log-private-value");
         let _guard = TempGuard(runs_dir.clone());
@@ -2816,6 +2862,10 @@ mod tests {
             "run"
         );
         assert!(logs.contains("idempotency_ready_directory_sync_failed"));
+        assert!(logs.contains("sync_directory") && logs.contains("Other"));
+        assert!(
+            logs.contains(pending_path(&runs_dir, key).file_name().unwrap()) && !logs.contains(key)
+        );
         assert!(logs.contains("idempotency_ready_pending_retirement_incomplete"));
         assert!(
             !logs.contains(runs_dir.as_str()),
@@ -2869,6 +2919,11 @@ mod tests {
         });
         assert!(found.is_none());
         assert!(logs.contains("idempotency_orphan_sidecar_unreadable"));
+        assert!(
+            logs.contains("read_orphan")
+                && logs.contains("run-oversized")
+                && logs.contains("exceeds 65536 bytes")
+        );
         assert!(logs.contains("idempotency_orphan_sidecar_corrupt"));
         assert!(
             !logs.contains(runs_dir.as_str()),

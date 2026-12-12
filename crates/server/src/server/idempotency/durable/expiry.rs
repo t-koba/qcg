@@ -42,13 +42,30 @@ impl IdempotencySweep {
             let sweep = Arc::clone(&self);
             let directory = runs.clone();
             let stop = shutdown.clone();
-            match tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 sweep.pass_at(&directory, ttl, now_unix, &stop)
             })
-            .await
-            {
-                Ok(Ok(_)) => {}
-                result => tracing::warn!(?result, "idempotency maintenance incomplete; will retry"),
+            .await;
+            let cause = match result {
+                Err(error) if error.is_panic() => Some("panic"),
+                Err(_) => Some("task_cancelled"),
+                Ok(Err(message)) => Some(match message.as_str() {
+                    "cancelled" => "shutdown",
+                    "expiry migration incomplete" => "migration_incomplete",
+                    "expiry migration traversal failed; will rescan" => "migration_traversal",
+                    "invalid expiry migration marker" => "invalid_migration_marker",
+                    _ => "store_error",
+                }),
+                Ok(Ok(_)) => None,
+            };
+            if let Some(cause) = cause {
+                tracing::warn!(
+                    diagnostic_code = "idempotency_maintenance_incomplete",
+                    operation = "sweep_idempotency",
+                    path = %policy::sanitize_diagnostic_value(idempotency_dir(&runs).as_str()),
+                    cause,
+                    "idempotency maintenance incomplete; will retry"
+                );
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,

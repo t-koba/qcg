@@ -69,6 +69,7 @@ pub(crate) async fn read_run_bundle(
     // body upfront (defeating streaming); clients condition on the snapshot
     // or artifact-list ETag as the queue-revision alternative (E16).
     let disconnect_sender = sender.clone();
+    let run_id = policy::sanitize_diagnostic_value(&id);
     let blocking = tokio::task::spawn_blocking(move || {
         let writer = ChannelWriter {
             sender: sender.clone(),
@@ -78,8 +79,15 @@ pub(crate) async fn read_run_bundle(
             // client disconnected or shutdown closed the stream, so no
             // consumer remains to observe the error. It is logged, never
             // silently dropped (E05).
-            if let Err(send_error) = sender.blocking_send(Err(io::Error::other(error))) {
-                tracing::warn!(%send_error, "failed to deliver bundle error; receiver is gone");
+            if sender.blocking_send(Err(io::Error::other(error))).is_err() {
+                tracing::warn!(
+                    diagnostic_code = "archive_error_delivery_failed",
+                    operation = "send_archive_error",
+                    archive = "bundle",
+                    run_id,
+                    cause = "receiver_closed",
+                    "failed to deliver bundle error; receiver is gone"
+                );
             }
         }
     });
@@ -257,7 +265,7 @@ pub(crate) fn unsafe_generator_asset_path(path: &str) -> bool {
 /// Serialize a run event for SSE. Only durable run events establish a
 /// browser reconnection cursor: transport markers can have a diagnostic seq
 /// from a different producer/cursor and must never rewrite Last-Event-ID.
-fn sse_event_for_run_event(event: &api::RunEvent) -> (Event, bool) {
+fn sse_event_for_run_event(run_id: &str, event: &api::RunEvent) -> (Event, bool) {
     let seq = event.seq;
     let is_marker = matches!(
         event.kind.as_str(),
@@ -276,7 +284,13 @@ fn sse_event_for_run_event(event: &api::RunEvent) -> (Event, bool) {
             )
         }
         Err(error) => {
-            tracing::error!(seq, %error, "closing SSE stream after an unserializable event");
+            tracing::error!(
+                diagnostic_code = "sse_event_serialization_failed",
+                operation = "serialize_event",
+                run_id = %policy::sanitize_diagnostic_value(run_id), seq,
+                cause = ?error.classify(),
+                "closing SSE stream after an unserializable event"
+            );
             let marker = serde_json::json!({
                 "seq": seq,
                 "kind": api::STREAM_ERROR_KIND,
@@ -341,7 +355,7 @@ pub(crate) async fn run_events(
             ) {
                 terminal_for_history.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            let (frame, serialization_failed) = sse_event_for_run_event(&event);
+            let (frame, serialization_failed) = sse_event_for_run_event(&id, &event);
             if serialization_failed {
                 terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -374,7 +388,7 @@ pub(crate) async fn run_events(
     let delivered_for_scan = last_delivered.clone();
     let stream = state
         .service
-        .subscribe_with_cursor(id, after_seq)
+        .subscribe_with_cursor(id.clone(), after_seq)
         .await
         .map_err(ApiHttpError::from_api)?
         // A long-lived SSE connection must not hold graceful drain open:
@@ -404,7 +418,7 @@ pub(crate) async fn run_events(
                 terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             delivered_for_scan.store(event.seq, std::sync::atomic::Ordering::SeqCst);
-            let (frame, serialization_failed) = sse_event_for_run_event(&event);
+            let (frame, serialization_failed) = sse_event_for_run_event(&id, &event);
             if serialization_failed {
                 *done = true;
                 terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -945,6 +959,7 @@ pub(crate) async fn read_artifacts_zip(
     // No ETag for the same streaming reason as the bundle path:
     // clients use the artifact-list ETag (E16).
     let disconnect_sender = sender.clone();
+    let run_id = policy::sanitize_diagnostic_value(&id);
     let blocking = tokio::task::spawn_blocking(move || {
         let writer = ChannelWriter {
             sender: sender.clone(),
@@ -952,12 +967,24 @@ pub(crate) async fn read_artifacts_zip(
         if let Err(error) =
             service::write_artifacts_zip_stream_with_limits(&run_dir, writer, &limits)
         {
-            tracing::warn!(%error, "artifacts zip stream failed");
+            tracing::warn!(
+                diagnostic_code = "artifacts_zip_stream_failed",
+                operation = "write_archive", run_id,
+                cause = %super::error::service_cause(&error),
+                "artifacts zip stream failed"
+            );
             // Best-effort by necessity: a failed send means the receiver
             // was dropped (client disconnected or shutdown), so no consumer
             // remains. Logged, never silently dropped (E05).
-            if let Err(send_error) = sender.blocking_send(Err(io::Error::other(error))) {
-                tracing::warn!(%send_error, "failed to deliver artifacts zip error; receiver is gone");
+            if sender.blocking_send(Err(io::Error::other(error))).is_err() {
+                tracing::warn!(
+                    diagnostic_code = "archive_error_delivery_failed",
+                    operation = "send_archive_error",
+                    archive = "artifacts",
+                    run_id,
+                    cause = "receiver_closed",
+                    "failed to deliver artifacts zip error; receiver is gone"
+                );
             }
         }
     });
@@ -1011,7 +1038,12 @@ fn zip_response_stream(
                 if let Err(error) = blocking.await
                     && !error.is_cancelled()
                 {
-                    tracing::warn!(%error, archive, "zip writer failed during shutdown abort");
+                    tracing::warn!(
+                        diagnostic_code = "zip_writer_failed",
+                        operation = "shutdown_abort", archive, task_id = %error.id(),
+                        cause = "panic",
+                        "zip writer failed during shutdown abort"
+                    );
                 }
             }
             // Dropping the body closes the receiver, so blocking_send fails.
@@ -1021,7 +1053,12 @@ fn zip_response_stream(
                 if let Err(error) = blocking.await
                     && !error.is_cancelled()
                 {
-                    tracing::warn!(%error, archive, "zip writer failed during disconnect abort");
+                    tracing::warn!(
+                        diagnostic_code = "zip_writer_failed",
+                        operation = "disconnect_abort", archive, task_id = %error.id(),
+                        cause = "panic",
+                        "zip writer failed during disconnect abort"
+                    );
                 }
             }
             result = &mut blocking => {
@@ -1030,7 +1067,11 @@ fn zip_response_stream(
                 if let Err(error) = result
                     && !error.is_cancelled()
                 {
-                    tracing::warn!(%error, archive, "zip writer task failed");
+                    tracing::warn!(
+                        diagnostic_code = "zip_writer_failed",
+                        operation = "join", archive, task_id = %error.id(), cause = "panic",
+                        "zip writer task failed"
+                    );
                 }
             }
         }
@@ -2808,9 +2849,9 @@ mod tests {
             data: api::RunEventData::Unknown(serde_json::json!({"reason": "poller failure"})),
         };
         let frames = [
-            sse_event_for_run_event(&real_event).0,
-            sse_event_for_run_event(&lagged).0,
-            sse_event_for_run_event(&stream_error).0,
+            sse_event_for_run_event("test", &real_event).0,
+            sse_event_for_run_event("test", &lagged).0,
+            sse_event_for_run_event("test", &stream_error).0,
         ]
         .into_iter()
         .map(Ok::<_, std::convert::Infallible>);

@@ -256,6 +256,10 @@ impl RateLimiter {
                     // established buckets. Occupied buckets never free up
                     // with time, so there is no retry delay to report.
                     tracing::warn!(
+                        diagnostic_code = "rate_limit_identity_reject",
+                        operation = "allocate_bucket",
+                        object = "identity_table",
+                        cause = "capacity_exhausted",
                         capacity = self.policy.max_identities,
                         tracked = buckets.len(),
                         "rate limit identity budget exhausted; rejecting new identity"
@@ -265,6 +269,10 @@ impl RateLimiter {
                 RateLimitOverflow::FoldAnonymous => {
                     if key.is_some() {
                         tracing::warn!(
+                            diagnostic_code = "rate_limit_identity_fold",
+                            operation = "allocate_bucket",
+                            object = "identity_table",
+                            cause = "capacity_exhausted",
                             capacity = self.policy.max_identities,
                             tracked = buckets.len(),
                             "rate limit identity budget exhausted; folding new identity into the anonymous bucket"

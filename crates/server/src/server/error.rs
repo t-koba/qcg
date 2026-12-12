@@ -8,6 +8,66 @@ pub(crate) struct ApiHttpError {
     pub(crate) location: Option<HeaderValue>,
 }
 
+// Even io::Error can wrap arbitrary user text.
+pub(super) fn io_cause(error: &std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(code) => format!("{:?} (os error {code})", error.kind()),
+        None => format!("{:?}", error.kind()),
+    }
+}
+
+pub(super) fn service_cause(error: &service::ServiceError) -> String {
+    use service::ServiceError::*;
+    match error {
+        Io(error) => return io_cause(error),
+        Json(error) => return format!("json_{:?}", error.classify()),
+        Zip(error) => {
+            if let Some(io) = std::error::Error::source(error).and_then(|e| e.downcast_ref()) {
+                return io_cause(io);
+            }
+            "zip"
+        }
+        Invalid(_) => "invalid",
+        ForkTreeCommitUnavailable(_) => "fork_tree_commit_unavailable",
+        ArtifactEntries => "artifact_entries",
+        TooLarge { .. } => "too_large",
+        PreconditionFailed(_) => "precondition_failed",
+        InvalidAnswer(_) => "invalid_answer",
+    }
+    .into()
+}
+
+tokio::task_local! {
+    // Router template only, never the request URI or path parameters.
+    pub(super) static ROUTE: axum::extract::MatchedPath;
+}
+
+fn internal_cause(error: &impl std::any::Any) -> String {
+    let typed = error as &dyn std::any::Any;
+    if let Some(io) = typed.downcast_ref::<std::io::Error>() {
+        io_cause(io)
+    } else if let Some(json) = typed.downcast_ref::<serde_json::Error>() {
+        format!(
+            "json_{:?} at {}:{}",
+            json.classify(),
+            json.line(),
+            json.column()
+        )
+    } else if let Some(join) = typed.downcast_ref::<tokio::task::JoinError>() {
+        join_cause(join).into()
+    } else {
+        std::any::type_name_of_val(error).into()
+    }
+}
+
+pub(super) fn join_cause(error: &tokio::task::JoinError) -> &'static str {
+    if error.is_panic() {
+        "panic"
+    } else {
+        "cancelled"
+    }
+}
+
 impl ApiHttpError {
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(
@@ -35,11 +95,15 @@ impl ApiHttpError {
         )
     }
 
-    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
+    #[track_caller]
+    pub(crate) fn internal(error: impl std::fmt::Display + 'static) -> Self {
         // Never log arbitrary Display text: parser errors can contain user
         // source. A fixed code preserves safe operator context without it.
         tracing::error!(
             diagnostic_code = internal_diagnostic_code(&error),
+            operation = "handle_http_request",
+            route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
+            site = %std::panic::Location::caller(), cause = %internal_cause(&error),
             "internal HTTP error"
         );
         Self::new(
@@ -96,6 +160,7 @@ impl ApiHttpError {
         )
     }
 
+    #[track_caller]
     pub(crate) fn from_api(error: ApiError) -> Self {
         match error {
             ApiError::NotFound { detail } => Self::new(

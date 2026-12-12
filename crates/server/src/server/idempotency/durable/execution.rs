@@ -34,8 +34,10 @@ impl ExecutionGate {
             return Ok(None);
         };
         let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-        let file =
-            try_lock(open_no_follow(&path, true, true, true, false).map_err(|e| e.to_string())?)?;
+        let file = try_lock(
+            open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?,
+            &path,
+        )?;
         Ok(file.map(|file| Self {
             file: Some(file),
             runs_dir: runs.clone(),
@@ -54,30 +56,44 @@ impl Drop for ExecutionGate {
     fn drop(&mut self) {
         drop(self.file.take()); // Unlock and close before registry reclamation.
         if let Err(error) = reclaim_after_drop(&self.runs_dir, &self.path) {
-            tracing::warn!(%error, "idempotency execution gate cleanup deferred");
+            tracing::warn!(
+                diagnostic_code = "idempotency_gate_cleanup_deferred",
+                operation = "reclaim_gate", file = self.path.file_name(), cause = %error,
+                "idempotency execution gate cleanup deferred"
+            );
         }
     }
 }
 // Explicit unlock prevents pre-exec inherited descriptions extending a critical section.
-struct Lock(File);
+struct Lock(File, String);
 impl Drop for Lock {
     fn drop(&mut self) {
         if let Err(error) = self.0.unlock() {
-            tracing::warn!(%error, "idempotency execution lock unlock failed");
+            tracing::warn!(
+                diagnostic_code = "idempotency_execution_unlock_failed",
+                operation = "unlock", file = %self.1, cause = %io_cause(&error),
+                "idempotency execution lock unlock failed"
+            );
         }
     }
 }
-fn try_lock(file: File) -> Result<Option<Lock>, String> {
+fn try_lock(file: File, path: &camino::Utf8Path) -> Result<Option<Lock>, String> {
     match file.try_lock() {
-        Ok(()) => Ok(Some(Lock(file))),
+        Ok(()) => Ok(Some(Lock(
+            file,
+            path.file_name().unwrap_or_default().into(),
+        ))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_cause(&e)),
     }
 }
 fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, String> {
-    std::fs::create_dir_all(directory(runs)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(directory(runs)).map_err(|e| io_cause(&e))?;
     let path = idempotency_dir(runs).join(".execution-registry.lock");
-    try_lock(open_no_follow(&path, true, true, true, false).map_err(|e| e.to_string())?)
+    try_lock(
+        open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?,
+        &path,
+    )
 }
 
 /// Test-only observation of one key's lock, independent of the shared registry.
@@ -88,8 +104,8 @@ fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, String> {
 #[cfg(test)]
 pub(crate) fn key_lock_is_held(runs: &Utf8PathBuf, key: &str) -> Result<bool, String> {
     let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-    let file = open_no_follow(&path, true, true, true, false).map_err(|e| e.to_string())?;
-    Ok(try_lock(file).map_err(|e| e.to_string())?.is_none())
+    let file = open_no_follow(&path, true, true, true, false).map_err(|e| io_cause(&e))?;
+    Ok(try_lock(file, &path)?.is_none())
 }
 pub(super) fn directory(runs: &Utf8PathBuf) -> Utf8PathBuf {
     idempotency_dir(runs).join(".execution")
@@ -112,7 +128,7 @@ fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(),
         return Ok(());
     }
     let runs = runs.clone();
-    let path = path.to_owned();
+    let retry_path = path.to_owned();
     #[cfg(test)]
     RETRY_WORKERS.fetch_add(1, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
@@ -121,7 +137,7 @@ fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(),
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                match reclaim_outcome(&runs, &path) {
+                match reclaim_outcome(&runs, &retry_path) {
                     Ok(ReclaimOutcome::RegistryBusy) => continue,
                     Ok(_) | Err(_) => break,
                 }
@@ -129,12 +145,17 @@ fn reclaim_after_drop(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<(),
             #[cfg(test)]
             RETRY_WORKERS.fetch_sub(1, Ordering::SeqCst);
         });
-    if spawned.is_err() {
+    if let Err(error) = spawned {
         #[cfg(test)]
         RETRY_WORKERS.fetch_sub(1, Ordering::SeqCst);
         // The resident sweep still reclaims deferred leftovers; do not block
         // the owner's thread just because a retry worker could not start.
-        tracing::warn!("idempotency execution gate retry worker unavailable");
+        tracing::warn!(
+            diagnostic_code = "idempotency_gate_worker_failed",
+            operation = "spawn_reclaim_worker", file = path.file_name(),
+            cause = %io_cause(&error),
+            "idempotency execution gate retry worker unavailable"
+        );
     }
     Ok(())
 }
@@ -150,13 +171,13 @@ fn reclaim_outcome(runs: &Utf8PathBuf, path: &camino::Utf8Path) -> Result<Reclai
     let file = match open_no_follow(path, true, true, false, false) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReclaimOutcome::Absent),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(io_cause(&e)),
     };
-    if let Some(file) = try_lock(file)? {
+    if let Some(file) = try_lock(file, path)? {
         // Close before unlink (also on Windows). Registry excludes new opens;
         // a live owner would have made try_lock fail. Pollers retain no file.
         drop(file);
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        std::fs::remove_file(path).map_err(|e| io_cause(&e))?;
         return Ok(ReclaimOutcome::Removed);
     }
     Ok(ReclaimOutcome::Held)

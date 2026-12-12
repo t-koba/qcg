@@ -663,7 +663,12 @@ where
         )
         .await
     {
-        tracing::warn!(%error, run_id = %run_id, "idempotency orphan record write failed; Ready commit remains primary");
+        tracing::warn!(
+            diagnostic_code = "idempotency_orphan_write_failed",
+            operation = "write_orphan", run_id = %policy::sanitize_diagnostic_value(&run_id),
+            path = "meta/idempotency.json", cause = %error,
+            "idempotency orphan record write failed; Ready commit remains primary"
+        );
     }
     // Commit before memory publication or HTTP success. Damaged/external state
     // may make a same-digest winner differ: cancel surplus execution, surfacing
@@ -885,8 +890,13 @@ async fn release_durable_pending_or_503(
     owner: String,
     generation: u64,
 ) -> Result<(), ApiHttpError> {
-    if let Err(error) = release_durable_pending_async(gate, key, owner, generation).await {
-        tracing::warn!(%error, "idempotency claim release failed; failing fast");
+    if let Err(error) = release_durable_pending_async(gate, key.clone(), owner, generation).await {
+        tracing::warn!(
+            diagnostic_code = "idempotency_release_failed",
+            operation = "release_pending", file = durable::pending_file(&key), generation,
+            cause = %error,
+            "idempotency claim release failed; failing fast"
+        );
         return Err(ApiHttpError::service_unavailable(
             "idempotent request is still in progress elsewhere; retry with the same key",
         ));
@@ -1021,7 +1031,7 @@ async fn release_durable_pending_async(
         durable::release_durable_pending_gated(&gate, &key, &owner, generation)
     })
     .await
-    .map_err(|error| format!("idempotency release task failed: {error}"))?
+    .map_err(|error| super::error::join_cause(&error))?
 }
 
 async fn check_pending_owner_async(
@@ -1052,7 +1062,7 @@ async fn write_orphan_record_async(
         durable::write_orphan_bound(&runs_dir, &key, &digest, &run_id, binding.as_ref())
     })
     .await
-    .map_err(|error| format!("idempotency orphan write task failed: {error}"))?
+    .map_err(|error| super::error::join_cause(&error))?
 }
 
 #[cfg(test)]

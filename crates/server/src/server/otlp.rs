@@ -337,9 +337,11 @@ pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
         .build()
     {
         Ok(client) => client,
-        Err(_) => {
+        Err(error) => {
             tracing::error!(
                 diagnostic_code = "otlp_trace_client_build_error",
+                operation = "build_client", endpoint = %collector(&config.endpoint),
+                cause = %http_cause(&error),
                 "OTLP exporter client could not be built; export disabled"
             );
             return;
@@ -368,10 +370,53 @@ pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
     }
 }
 
+pub(super) fn collector(endpoint: &str) -> String {
+    url::Url::parse(endpoint).map_or_else(
+        |_| "[invalid URL]".into(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
+pub(super) fn api_cause(error: api::ApiError) -> &'static str {
+    use api::ApiError::*;
+    match error {
+        NotFound { .. } => "not_found",
+        Invalid { .. } => "invalid",
+        TooLarge { .. } => "too_large",
+        Conflict { .. } => "conflict",
+        Unsupported { .. } => "unsupported",
+        Unavailable { .. } => "unavailable",
+        Internal { .. } => "internal",
+    }
+}
+
+pub(super) fn http_cause(error: &reqwest::Error) -> String {
+    use std::error::Error;
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_builder() {
+        "builder"
+    } else if error.is_body() {
+        "body"
+    } else {
+        "transport"
+    };
+    let mut source = error.source();
+    while let Some(err) = source {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return format!("{kind}: {}", super::error::io_cause(io));
+        }
+        source = err.source();
+    }
+    kind.into()
+}
+
 /// Local read failures never reach HTTP-status classification: only collector
 /// and payload-mapping failures carry an export error string.
 enum CycleError {
-    Read,
+    Read(&'static str),
     Export(String),
 }
 
@@ -385,9 +430,12 @@ pub(super) async fn export_cycle(
 ) {
     let runs = match service.observable_run_ids().await {
         Ok(runs) => runs,
-        Err(_) => {
+        Err(error) => {
             tracing::warn!(
                 diagnostic_code = "otlp_trace_run_list_error",
+                operation = "list_runs",
+                object = "run_store",
+                cause = api_cause(error),
                 "OTLP exporter could not list runs"
             );
             return;
@@ -412,7 +460,7 @@ pub(super) async fn export_cycle(
                     let batch = service
                         .read_event_batch(&run, cursor)
                         .await
-                        .map_err(|_| CycleError::Read)?;
+                        .map_err(|error| CycleError::Read(api_cause(error)))?;
                     if !batch.events.is_empty() {
                         export_batch(client, endpoint, &run, &batch.events)
                             .await
@@ -434,11 +482,12 @@ pub(super) async fn export_cycle(
             Ok(cursor) => {
                 cursors.insert(run, cursor);
             }
-            Err(CycleError::Read) => {
+            Err(CycleError::Read(cause)) => {
                 EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
-                    run_id = %run,
+                    run_id = %policy::sanitize_diagnostic_value(&run),
                     diagnostic_code = "otlp_trace_read_error",
+                    operation = "read_event_batch", cause,
                     "OTLP exporter could not read a run journal; batch will retry"
                 );
             }
@@ -446,15 +495,18 @@ pub(super) async fn export_cycle(
                 EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
                 if let Some(http_status) = retryable_http_status(&error) {
                     tracing::warn!(
-                        run_id = %run,
+                        run_id = %policy::sanitize_diagnostic_value(&run),
                         diagnostic_code = "otlp_trace_retryable_http_status",
-                        http_status,
+                        operation = "export_trace", endpoint = %collector(&config.endpoint),
+                        cause = "http_status", http_status,
                         "OTLP export failed; batch will retry"
                     );
                 } else {
                     tracing::warn!(
-                        run_id = %run,
+                        run_id = %policy::sanitize_diagnostic_value(&run),
                         diagnostic_code = "otlp_trace_export_error",
+                        operation = "export_trace", endpoint = %collector(&config.endpoint),
+                        cause = %error,
                         "OTLP export failed; batch will retry"
                     );
                 }
@@ -479,16 +531,18 @@ async fn export_batch(
     run_id: &str,
     events: &[Value],
 ) -> Result<(), String> {
-    let payload = trace_payload(run_id, events)?;
-    let encoded = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let payload = trace_payload(run_id, events).map_err(|_| "invalid_trace_payload")?;
+    let encoded = serde_json::to_vec(&payload).map_err(|_| "encode_trace_payload")?;
     match post_json(client, endpoint, encoded).await {
         Ok(body) => {
-            let outcome = parse_partial_success(&body)?;
+            let outcome = parse_partial_success(&body).map_err(|_| "invalid_collector_response")?;
             REJECTED_SPANS.fetch_add(outcome.rejected_spans as u64, Ordering::Relaxed);
             if outcome.rejected_spans > 0 || !outcome.error_message.is_empty() {
                 tracing::warn!(
-                    run_id,
-                    rejected_spans = outcome.rejected_spans,
+                    diagnostic_code = "otlp_trace_partial_success",
+                    operation = "export_trace", endpoint = %collector(endpoint),
+                    run_id = %policy::sanitize_diagnostic_value(run_id),
+                    cause = "partial_success", rejected_spans = outcome.rejected_spans,
                     message_present = !outcome.error_message.is_empty(),
                     "OTLP trace collector reported partial success; batch will not be retried"
                 );
@@ -499,8 +553,9 @@ async fn export_batch(
             EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
             REJECTED_SPANS.fetch_add(events.len() as u64, Ordering::Relaxed);
             tracing::warn!(
-                run_id,
-                %reason,
+                diagnostic_code = "otlp_trace_discard",
+                operation = "export_trace", endpoint = %collector(endpoint),
+                run_id = %policy::sanitize_diagnostic_value(run_id), cause = %reason,
                 rejected_spans = events.len(),
                 "OTLP trace batch discarded; response is not retryable"
             );
@@ -536,13 +591,15 @@ pub(super) async fn post_json(
         .body(encoded)
         .send()
         .await
-        .map_err(|error| PostError::Retry(error.without_url().to_string()))?;
+        .map_err(|error| {
+            PostError::Retry(format!("error sending request: {}", http_cause(&error)))
+        })?;
     let status = response.status();
     if status.is_success() {
         return read_response_body(response, MAX_RESPONSE_BYTES)
             .await
             .map_err(|error| match error {
-                BodyError::Read(message) => PostError::Retry(message),
+                BodyError::Read(error) => PostError::Retry(http_cause(&error)),
                 overflow @ BodyError::TooLarge(_) => PostError::Discard(overflow.into_message()),
             });
     }
@@ -559,14 +616,14 @@ pub(super) async fn post_json(
 
 enum BodyError {
     TooLarge(usize),
-    Read(String),
+    Read(reqwest::Error),
 }
 
 impl BodyError {
     fn into_message(self) -> String {
         match self {
             Self::TooLarge(limit) => format!("collector response exceeded {limit} bytes"),
-            Self::Read(message) => message,
+            Self::Read(error) => error.without_url().to_string(),
         }
     }
 }
@@ -587,11 +644,7 @@ async fn read_response_body(
     limit: usize,
 ) -> Result<Vec<u8>, BodyError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| BodyError::Read(error.without_url().to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(BodyError::Read)? {
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(BodyError::TooLarge(limit));
         }
@@ -1420,6 +1473,7 @@ pub(super) mod tests {
             output.contains("otlp_trace_read_error"),
             "captured log assertion failed"
         );
+        assert!(output.contains("read_event_batch") && output.contains("cause="));
         assert!(output.contains(bad), "captured log assertion failed");
         assert!(
             !output.contains("otlp_trace_export_error"),

@@ -11,7 +11,8 @@ use service::{EventCursor, LocalService, MetricsIndexLease, MetricsPendingRuns};
 
 use super::config::AppState;
 use super::otlp::{
-    EXPORT_FAILURES, OtlpConfig, PostError, parse_rejections, post_json, string_attribute,
+    EXPORT_FAILURES, OtlpConfig, PostError, api_cause, collector, http_cause, parse_rejections,
+    post_json, string_attribute,
 };
 
 const BOUNDS: [f64; 12] = [
@@ -53,9 +54,11 @@ pub(super) async fn run_exporter(
         .build()
     {
         Ok(client) => client,
-        Err(_) => {
+        Err(error) => {
             tracing::error!(
                 diagnostic_code = "otlp_metrics_client_build_error",
+                operation = "build_client", endpoint = %collector(&config.export.endpoint),
+                cause = %http_cause(&error),
                 "OTLP metrics exporter could not start"
             );
             return;
@@ -80,19 +83,23 @@ pub(super) async fn run_exporter(
             biased;
             _ = state.shutdown.cancelled() => return,
             result = async {
-                metrics.read_store(&state.service, &lease).await?;
-                metrics.export(&client, &config.export.endpoint, MetricsIndexLease::now().map_err(|error| error.to_string())?).await
+                metrics.read_store(&state.service, &lease).await.map_err(|_| "metrics_index_read")?;
+                metrics.export(&client, &config.export.endpoint, MetricsIndexLease::now().map_err(|_| "clock")?).await
             } => {
                 if let Err(error) = result {
                     if let Some(http_status) = super::otlp::retryable_http_status(&error) {
                         tracing::warn!(
                             diagnostic_code = "otlp_metrics_retryable_http_status",
-                            http_status,
+                            operation = "export_metrics",
+                            endpoint = %collector(&config.export.endpoint),
+                            cause = "http_status", http_status,
                             "OTLP metrics cycle failed; pending snapshot will retry"
                         );
                     } else {
                         tracing::warn!(
                             diagnostic_code = "otlp_metrics_cycle_error",
+                            operation = "export_metrics",
+                            endpoint = %collector(&config.export.endpoint), cause = %error,
                             "OTLP metrics cycle failed; pending snapshot will retry"
                         );
                     }
@@ -179,8 +186,13 @@ impl Metrics {
             {
                 Ok(Some(batch)) => batch,
                 Ok(None) => continue,
-                Err(_) => {
-                    tracing::warn!(run_id = %run, diagnostic_code = "otlp_metrics_run_read_error", "OTLP metrics could not read an indexed run");
+                Err(error) => {
+                    tracing::warn!(
+                        run_id = %policy::sanitize_diagnostic_value(&run),
+                        diagnostic_code = "otlp_metrics_run_read_error",
+                        operation = "read_metrics_events", cause = api_cause(error),
+                        "OTLP metrics could not read an indexed run"
+                    );
                     index_errors += 1;
                     continue;
                 }
@@ -214,6 +226,10 @@ impl Metrics {
         }
         if over_limit > 0 || out_of_range > 0 || invalid_timestamps > 0 || future_timestamps > 0 {
             tracing::warn!(
+                diagnostic_code = "otlp_metrics_observations_rejected",
+                operation = "aggregate_metrics",
+                object = "route_observations",
+                cause = "limit_or_invalid_measurement",
                 over_limit,
                 out_of_range,
                 invalid_timestamps,
@@ -374,12 +390,15 @@ impl Metrics {
         match post_json(client, endpoint, snapshot.clone()).await {
             Ok(body) => {
                 let (rejected, message) =
-                    parse_rejections(&body, ["rejectedDataPoints", "rejected_data_points"])?;
+                    parse_rejections(&body, ["rejectedDataPoints", "rejected_data_points"])
+                        .map_err(|_| "invalid_collector_response")?;
                 if rejected > 0 || !message.is_empty() {
                     // The free-form message can echo input. Report only the
                     // rejection count and whether a warning was given.
                     tracing::warn!(
-                        rejected_data_points = rejected,
+                        diagnostic_code = "otlp_metrics_partial_success",
+                        operation = "export_metrics", endpoint = %collector(endpoint),
+                        cause = "partial_success", rejected_data_points = rejected,
                         message_present = !message.is_empty(),
                         "OTLP metrics collector reported partial success; request will not be retried"
                     );
@@ -388,7 +407,12 @@ impl Metrics {
             Err(PostError::Retry(error)) => return Err(error),
             Err(PostError::Discard(reason)) => {
                 EXPORT_FAILURES.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(%reason, "OTLP metrics snapshot discarded; response is not retryable");
+                tracing::warn!(
+                    diagnostic_code = "otlp_metrics_discard",
+                    operation = "export_metrics", endpoint = %collector(endpoint),
+                    cause = %reason,
+                    "OTLP metrics snapshot discarded; response is not retryable"
+                );
             }
         }
         // Finalize only the wire snapshot; the cumulative observations remain.

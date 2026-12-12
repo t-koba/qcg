@@ -810,6 +810,8 @@ async fn serve_with_resolved_boot_and_deadline(
                 Ok(result) => result,
                 Err(_) => {
                     tracing::warn!(
+                        diagnostic_code = "http_drain_timeout",
+                        operation = "drain_http", listener = %actual_addr, cause = "timeout",
                         drain_secs = shutdown_drain.as_secs(),
                         "HTTP drain exceeded its timeout; proceeding to shutdown"
                     );
@@ -933,6 +935,7 @@ impl ResidentTasks {
         // Retain waiters on self so Drop aborts them if the outer deadline wins.
         for mut handle in self.handles.drain(..) {
             self.waiters.spawn(async move {
+                let task_id = handle.id();
                 match tokio::time::timeout(grace, &mut handle).await {
                     Err(_) => {
                         handle.abort();
@@ -942,20 +945,26 @@ impl ResidentTasks {
                         let _ = handle.await;
                         tracing::warn!(
                             diagnostic_code = "resident_task_grace_exceeded",
+                            operation = "shutdown_resident_task", task_id = %task_id,
+                            cause = "timeout", grace_ms = grace.as_millis(),
                             "resident task exceeded the shutdown grace period; aborted"
                         );
                         Err("resident task exceeded the shutdown grace period".to_string())
                     }
-                    Ok(Err(_join_error)) => {
+                    Ok(Err(join_error)) => {
                         tracing::warn!(
                             diagnostic_code = "resident_task_join_failed",
+                            operation = "shutdown_resident_task", task_id = %task_id,
+                            cause = super::error::join_cause(&join_error),
                             "resident task failed during shutdown"
                         );
                         Err("resident task failed during shutdown".to_string())
                     }
-                    Ok(Ok(Err(_task_error))) => {
+                    Ok(Ok(Err(task_error))) => {
                         tracing::warn!(
                             diagnostic_code = "resident_task_failed",
+                            operation = "shutdown_resident_task", task_id = %task_id,
+                            cause = %super::error::service_cause(&task_error),
                             "resident task ended with an error"
                         );
                         Err("resident task ended with an error".to_string())
@@ -966,12 +975,15 @@ impl ResidentTasks {
         }
         if let Some(mut otlp) = self.otlp_handle.take() {
             self.waiters.spawn(async move {
+                let task_id = otlp.id();
                 match tokio::time::timeout(grace, &mut otlp).await {
                     Err(_) => {
                         otlp.abort();
                         let _ = otlp.await;
                         tracing::warn!(
                             diagnostic_code = "otlp_exporter_grace_exceeded",
+                            operation = "shutdown_otlp_exporter", task_id = %task_id,
+                            cause = "timeout", grace_ms = grace.as_millis(),
                             "OTLP exporter exceeded the shutdown grace period; aborted"
                         );
                         Err("OTLP exporter exceeded the shutdown grace period".to_string())
@@ -979,9 +991,11 @@ impl ResidentTasks {
                     Ok(Err(join_error)) if !join_error.is_cancelled() => {
                         tracing::warn!(
                             diagnostic_code = "otlp_exporter_join_failed",
+                            operation = "shutdown_otlp_exporter", task_id = %task_id,
+                            cause = super::error::join_cause(&join_error),
                             "OTLP exporter failed during shutdown"
                         );
-                        let _ = join_error;
+
                         Err("OTLP exporter failed during shutdown".to_string())
                     }
                     _ => Ok(()),
@@ -995,9 +1009,11 @@ impl ResidentTasks {
                 Ok(Err(detail)) => {
                     failures.push(detail);
                 }
-                Err(_join_error) => {
+                Err(join_error) => {
                     tracing::warn!(
                         diagnostic_code = "resident_task_waiter_failed",
+                        operation = "join_shutdown_waiter", task_id = %join_error.id(),
+                        cause = super::error::join_cause(&join_error),
                         "resident task waiter failed during shutdown"
                     );
                     failures.push("resident task waiter failed during shutdown".to_string());
@@ -1364,13 +1380,28 @@ async fn reject_mutating_requests_during_shutdown(
         return super::error::ApiHttpError::service_unavailable("server is shutting down")
             .into_response();
     }
-    next.run(request).await
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    let response = next.run(request);
+    match route {
+        Some(route) => super::error::ROUTE.scope(route, response).await,
+        None => response.await,
+    }
 }
 /// Installs the SIGTERM handler up front so a broken signal setup fails
 /// the boot instead of silently degrading graceful shutdown later (E05).
 #[cfg(unix)]
 fn install_terminate_signal() -> Result<tokio::signal::unix::Signal, std::io::Error> {
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+fn signal_error(operation: &str, signal: &str, error: std::io::Error) {
+    tracing::error!(
+        diagnostic_code = "shutdown_signal_failed",
+        operation, signal, cause = %super::error::io_cause(&error),
+        "shutdown signal handler failed"
+    );
 }
 /// Waits for a shutdown signal. Stopping new work, stopping resident tasks,
 /// and settling active runs are the caller's ordered responsibility, so the
@@ -1382,7 +1413,7 @@ pub(crate) async fn shutdown_signal(mut terminate: tokio::signal::unix::Signal) 
     tokio::select! {
         result = tokio::signal::ctrl_c() => {
             if let Err(error) = result {
-                tracing::error!(%error, "failed to wait for Ctrl-C");
+                signal_error("wait_signal", "Ctrl-C", error);
             }
         }
         _ = terminate.recv() => {}
@@ -1402,14 +1433,14 @@ pub(crate) async fn shutdown_signal() {
         let close = match tokio::signal::windows::ctrl_close() {
             Ok(signal) => Some(signal),
             Err(error) => {
-                tracing::error!(%error, "failed to install Ctrl-Close handler");
+                signal_error("install_signal", "Ctrl-Close", error);
                 None
             }
         };
         let brk = match tokio::signal::windows::ctrl_break() {
             Ok(signal) => Some(signal),
             Err(error) => {
-                tracing::error!(%error, "failed to install Ctrl-Break handler");
+                signal_error("install_signal", "Ctrl-Break", error);
                 None
             }
         };
@@ -1419,7 +1450,7 @@ pub(crate) async fn shutdown_signal() {
     #[cfg(not(windows))]
     {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "failed to wait for Ctrl-C");
+            signal_error("wait_signal", "Ctrl-C", error);
         }
     }
 }
@@ -1435,7 +1466,7 @@ async fn windows_shutdown_signal(
     tokio::select! {
         result = tokio::signal::ctrl_c() => {
             if let Err(error) = result {
-                tracing::error!(%error, "failed to wait for Ctrl-C");
+                signal_error("wait_signal", "Ctrl-C", error);
             }
         }
         _ = async {
@@ -1935,6 +1966,9 @@ mod tests {
         );
         assert!(
             logs.contains("resident_task_failed")
+                && logs.contains("shutdown_resident_task")
+                && logs.contains("task_id=")
+                && logs.contains("invalid")
                 && logs.contains("resident task ended with an error"),
             "shutdown logs must keep the static category: {logs}"
         );
