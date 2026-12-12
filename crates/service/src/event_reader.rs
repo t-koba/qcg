@@ -254,6 +254,75 @@ fn run_exists(directory: &Utf8Path) -> Result<bool, ServiceError> {
     }
 }
 
+// Keep the store-relative object and typed failure until back on the
+// exporter task, before ServiceError is flattened into an API response.
+struct IndexFailure(&'static str, String, ServiceError);
+
+impl From<ServiceError> for IndexFailure {
+    fn from(error: ServiceError) -> Self {
+        Self("scan_directory", index::DIRECTORY.into(), error)
+    }
+}
+
+type IndexPage = (Option<ReadDir>, Vec<String>, Vec<String>);
+
+fn scan_index(
+    root: &Utf8Path,
+    prior: Option<ReadDir>,
+    active: Vec<String>,
+) -> Result<IndexPage, IndexFailure> {
+    let directory = root.join(index::DIRECTORY);
+    index::require_directory(&directory).map_err(ServiceError::from)?;
+    let mut entries = match prior {
+        Some(entries) => entries,
+        None => fs::read_dir(&directory).map_err(ServiceError::from)?,
+    };
+    let mut exhausted = false;
+    let mut pending = std::collections::BTreeSet::new();
+    for _ in 0..METRICS_PENDING_BATCH {
+        let Some(entry) = entries.next() else {
+            exhausted = true;
+            break;
+        };
+        let name = entry.map_err(ServiceError::from)?.file_name();
+        let name = name.to_str().ok_or_else(|| {
+            IndexFailure(
+                "non_utf8_entry",
+                format!("{}/{}", index::DIRECTORY, name.to_string_lossy()),
+                ServiceError::Invalid("non-UTF-8 OTLP metrics index entry".into()),
+            )
+        })?;
+        let id = index::entry_id(name).map_err(|error| {
+            IndexFailure(
+                "invalid_entry_name",
+                format!("{}/{name}", index::DIRECTORY),
+                error.into(),
+            )
+        })?;
+        pending.insert(id.to_owned());
+    }
+    let mut deleted = Vec::new();
+    for id in active {
+        if !policy::is_safe_path_component(&id) {
+            return Err(IndexFailure(
+                "invalid_active_id",
+                index::DIRECTORY.into(),
+                ServiceError::Invalid("invalid active metrics run ID".into()),
+            ));
+        }
+        if !run_exists(&root.join(&id))
+            .map_err(|error| IndexFailure("check_active_run", id.clone(), error))?
+        {
+            deleted.push(id);
+        }
+    }
+    Ok((
+        (!exhausted).then_some(entries),
+        pending.into_iter().collect(),
+        deleted,
+    ))
+}
+
 impl LocalService {
     pub async fn pending_metrics_runs(
         &self,
@@ -263,44 +332,30 @@ impl LocalService {
         let root = self.inner.runs_dir.clone();
         let prior = traversal.0.take();
         let (next, pending, deleted) = self
-            .blocking_read(move || {
-                let directory = root.join(index::DIRECTORY);
-                index::require_directory(&directory)?;
-                let mut entries = match prior {
-                    Some(entries) => entries,
-                    None => fs::read_dir(&directory)?,
+            .blocking_work(move || Ok(scan_index(&root, prior, active)))
+            .await
+            .map_err(IndexFailure::from)
+            .flatten()
+            .map_err(|IndexFailure(step, object, error)| {
+                let (cause, failure_kind, os_code) = match &error {
+                    ServiceError::Io(io)
+                        if io
+                            .get_ref()
+                            .is_some_and(|e| e.is::<index::NonPlainDirectory>()) =>
+                    {
+                        ("not_plain_directory", None, None)
+                    }
+                    _ => error.diagnostic_fields(),
                 };
-                let mut exhausted = false;
-                let mut pending = std::collections::BTreeSet::new();
-                for _ in 0..METRICS_PENDING_BATCH {
-                    let Some(entry) = entries.next() else {
-                        exhausted = true;
-                        break;
-                    };
-                    let name = entry?.file_name();
-                    let name = name.to_str().ok_or_else(|| {
-                        ServiceError::Invalid("non-UTF-8 OTLP metrics index entry".into())
-                    })?;
-                    pending.insert(index::entry_id(name)?.to_owned());
-                }
-                let mut deleted = Vec::new();
-                for id in active {
-                    if !policy::is_safe_path_component(&id) {
-                        return Err(ServiceError::Invalid(
-                            "invalid active metrics run ID".into(),
-                        ));
-                    }
-                    if !run_exists(&root.join(&id))? {
-                        deleted.push(id);
-                    }
-                }
-                Ok((
-                    (!exhausted).then_some(entries),
-                    pending.into_iter().collect(),
-                    deleted,
-                ))
-            })
-            .await?;
+                tracing::warn!(
+                    diagnostic_code = "otlp_metrics_index_read_error",
+                    operation = "read_metrics_index", step,
+                    object = %policy::sanitize_diagnostic_value(&object),
+                    cause, failure_kind = ?failure_kind, os_code = ?os_code,
+                    "OTLP metrics index read failed; export skipped until retry"
+                );
+                ApiError::from(error)
+            })?;
         traversal.0 = next;
         Ok((pending, deleted))
     }

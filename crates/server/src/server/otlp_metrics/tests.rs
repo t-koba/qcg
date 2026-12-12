@@ -46,6 +46,19 @@ impl std::io::Write for CapturedWriter {
     }
 }
 
+fn capture_logs() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
+        .finish();
+    (output, tracing::subscriber::set_default(subscriber))
+}
+
 fn counts(metrics: &Metrics) -> (u64, i64) {
     (
         metrics.durations.values().map(|h| h.count).sum(),
@@ -674,13 +687,7 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
     let audit_path = audit.as_str().replace('\\', "/");
     assert!(raw_error.contains(audit_path.as_str()));
 
-    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = std::sync::Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let (output, _subscriber) = capture_logs();
     assert!(metrics.read_store(&service, &lease).await.is_err());
     drop(_subscriber);
 
@@ -699,10 +706,13 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     let mut metrics = Metrics::new(0, 32);
     let id = "broken";
     let journal = store.journal(id, &[]);
-    let bad_name = store.index().join("unexpected");
-    fs::write(&bad_name, "").unwrap();
-    assert!(metrics.read_store(&service, &lease).await.is_err());
-    fs::remove_file(bad_name).unwrap();
+    let (output, _subscriber) = capture_logs();
+    for name in ["unexpected", "token=hidden-value"] {
+        let bad_name = store.index().join(name);
+        fs::write(&bad_name, "private contents").unwrap();
+        assert!(metrics.read_store(&service, &lease).await.is_err());
+        fs::remove_file(bad_name).unwrap();
+    }
     let marker = store.marker(id);
     fs::write(&marker, "not a sequence").unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
@@ -730,6 +740,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
     fs::remove_dir(store.index()).unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
+    let missing = fs::symlink_metadata(store.index()).unwrap_err();
     let writer = store.writer("blocked");
     assert!(writer.event("llm_call", route(2)).is_err());
     assert_eq!(
@@ -741,6 +752,34 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     fs::write(store.index(), "not a directory").unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
     assert_eq!(counts(&metrics), (1, 1));
+
+    let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let failures: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("otlp_metrics_index_read_error"))
+        .collect();
+    assert_eq!(failures.len(), 4);
+    assert!(
+        failures
+            .iter()
+            .all(|line| line.contains("read_metrics_index")
+                && line.contains(engine::metrics_index::DIRECTORY))
+    );
+    assert!(failures[0].contains("/unexpected") && failures[0].contains("invalid_entry_name"));
+    assert!(
+        failures[2].contains("NotFound")
+            && failures[2].contains(&format!("os_code={:?}", missing.raw_os_error()))
+    );
+    assert!(failures[3].contains("not_plain_directory"));
+    for private in [
+        store.0.as_str(),
+        "private contents",
+        "hidden-value",
+        "not a sequence",
+        "export_metrics",
+    ] {
+        assert!(!logs.contains(private));
+    }
 }
 
 #[tokio::test]

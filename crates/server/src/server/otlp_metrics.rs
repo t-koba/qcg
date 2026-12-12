@@ -83,7 +83,10 @@ pub(super) async fn run_exporter(
             biased;
             _ = state.shutdown.cancelled() => return,
             result = async {
-                metrics.read_store(&state.service, &lease).await.map_err(|_| "metrics_index_read")?;
+                // Local reads report their own failures, not collector errors.
+                if metrics.read_store(&state.service, &lease).await.is_err() {
+                    return Ok(());
+                }
                 metrics.export(&client, &config.export.endpoint, MetricsIndexLease::now().map_err(|_| "clock")?).await
             } => {
                 if let Err(error) = result {
@@ -155,24 +158,20 @@ impl Metrics {
         }
     }
 
-    async fn read_store(
-        &mut self,
-        service: &LocalService,
-        lease: &MetricsLease,
-    ) -> Result<(), String> {
+    async fn read_store(&mut self, service: &LocalService, lease: &MetricsLease) -> Result<(), ()> {
         let (runs, deleted) = service
             .pending_metrics_runs(
                 &mut self.pending_runs,
                 self.cursors.keys().cloned().collect(),
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| ())?;
         for run in deleted {
             self.cursors.remove(&run);
         }
         let (mut over_limit, mut out_of_range, mut invalid_timestamps, mut future_timestamps) =
             (0u64, 0u64, 0u64, 0u64);
-        let mut index_errors = 0usize;
+        let mut failed = false;
         for run in runs {
             #[cfg(test)]
             {
@@ -193,7 +192,7 @@ impl Metrics {
                         operation = "read_metrics_events", cause = error.diagnostic_cause(),
                         "OTLP metrics could not read an indexed run"
                     );
-                    index_errors += 1;
+                    failed = true;
                     continue;
                 }
             };
@@ -238,12 +237,7 @@ impl Metrics {
                 "OTLP metrics rejected route observations; cumulative totals are incomplete"
             );
         }
-        if index_errors > 0 {
-            return Err(format!(
-                "OTLP metrics could not read {index_errors} indexed run(s); export skipped"
-            ));
-        }
-        Ok(())
+        if failed { Err(()) } else { Ok(()) }
     }
 
     fn observe(&mut self, event: &Value, observed_at: u64) -> Result<(), Rejection> {

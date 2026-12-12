@@ -82,11 +82,15 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is not a plain directory")]
+pub struct NonPlainDirectory(Utf8PathBuf);
+
 pub fn require_directory(path: &Utf8Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("{path} is not a plain directory")))
+        Err(io::Error::other(NonPlainDirectory(path.to_owned())))
     }
 }
 
