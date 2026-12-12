@@ -96,12 +96,15 @@ export interface RunTab {
 }
 
 function emptyTab(runId: string, generatorId: string, generatorName: string): RunTab {
+  // Replace the window as a unit; the tab's deep proxy need not track each frame.
+  let events = $state.raw<RunEvent[]>([]);
   return {
     runId,
     generatorId,
     generatorName,
     runState: "running",
-    events: [],
+    get events() { return events; },
+    set events(window: RunEvent[]) { events = window; },
     eventsTrimmed: false,
     nodeProgressState: emptyNodeProgress(),
     artifacts: [],
@@ -145,7 +148,7 @@ export class RunStore {
   historyLimit = $state(20);
   currentRun = $state("");
   runState = $state<RunStatus | "idle" | "loading">("idle");
-  events = $state<RunEvent[]>([]);
+  events = $derived(this.currentTab()?.events ?? []);
   artifacts = $state<OutputArtifact[]>([]);
   question = $state<FormSpec | null>(null);
   confirm = $state<ConfirmSpec | null>(null);
@@ -631,7 +634,6 @@ export class RunStore {
     this.#closeEventSource();
     this.currentRun = "";
     this.runState = "idle";
-    this.events = [];
     this.artifacts = [];
     this.question = null;
     this.confirm = null;
@@ -1115,7 +1117,7 @@ export class RunStore {
       void this.#refreshView(runId);
       return;
     }
-    if (event.seq <= tab.lastStreamSeq || tab.events.some((candidate) => candidate.seq === event.seq)) return;
+    if (event.seq <= tab.lastStreamSeq) return;
     // Progress folds from every event, including the ones the display window
     // later drops, so the aggregate and the window are updated separately.
     applyNodeProgress(tab.nodeProgressState, event);
@@ -1126,9 +1128,8 @@ export class RunStore {
     }
     tab.events = events;
     tab.lastSnapshotSeq = Math.max(tab.lastSnapshotSeq, event.seq);
-    tab.lastStreamSeq = Math.max(tab.lastStreamSeq, event.seq);
+    tab.lastStreamSeq = event.seq;
     this.tabs = { ...this.tabs };
-    if (runId === this.currentRun) this.events = tab.events;
     // Historical frames still contribute to progress but cannot revise a settled view.
     if (!isActive(tab.runState)) return;
     if (runId === this.currentRun && event.kind === "run_error") {
@@ -1288,7 +1289,6 @@ export class RunStore {
     const tab = this.currentRun ? this.tabs[this.currentRun] : undefined;
     if (!tab) return;
     tab.runState = this.runState;
-    tab.events = this.events;
     tab.artifacts = this.artifacts;
     tab.question = this.question;
     tab.confirm = this.confirm;
@@ -1307,7 +1307,6 @@ export class RunStore {
     // Selection and accepted snapshots (even at equal sequence) supersede recovery.
     this.#viewGeneration++;
     this.runState = tab.runState;
-    this.events = tab.events;
     this.artifacts = tab.artifacts;
     this.question = tab.question;
     this.confirm = tab.confirm;
