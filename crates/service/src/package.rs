@@ -2165,7 +2165,11 @@ mod tests {
             .join("nested")
             .as_std_path()
             .join(std::ffi::OsStr::from_bytes(b"entry-\xff"));
-        std::fs::write(&path, b"").unwrap();
+        // APFS rejects invalid UTF-8 before the walker can see it.
+        if let Err(error) = std::fs::write(&path, b"") {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
+            return;
+        }
         let failure = identity_with_context(&root, &PackageLimits::default()).unwrap_err();
         assert_eq!(failure.path, path.to_string_lossy());
         assert_eq!(failure.operation, "decode_entry_path");

@@ -263,6 +263,17 @@ impl WalkDir {
         }
         Ok(())
     }
+    fn decode_entry_path(path: std::path::PathBuf) -> Result<Utf8PathBuf, WalkError> {
+        Utf8PathBuf::from_path_buf(path).map_err(|path| WalkError {
+            path: path.display().to_string(),
+            operation: "decode_entry_path",
+            error: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("path is not UTF-8: {}", path.display()),
+            ),
+        })
+    }
+
     /// Like iteration, retaining the failed operation and path on error.
     pub fn next_with_context(&mut self) -> Option<Result<WalkEntry, WalkError>> {
         if let Some(root) = self.root.take() {
@@ -289,18 +300,11 @@ impl WalkDir {
                 }
                 Some(Ok(dir_entry)) => dir_entry,
             };
-            let path = match Utf8PathBuf::from_path_buf(dir_entry.path()) {
+            let path = match Self::decode_entry_path(dir_entry.path()) {
                 Ok(path) => path,
-                Err(path) => {
+                Err(error) => {
                     self.stack.push(frame);
-                    return Some(Err(WalkError {
-                        path: path.display().to_string(),
-                        operation: "decode_entry_path",
-                        error: std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("path is not UTF-8: {}", path.display()),
-                        ),
-                    }));
+                    return Some(Err(error));
                 }
             };
             let file_type = match dir_entry.file_type() {
@@ -875,6 +879,17 @@ fn cleanup_staging(staging: &Utf8Path, error: std::io::Error) -> std::io::Error 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn walk_rejects_non_utf8_entry_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::OsStr::from_bytes(b"nested/entry-\xff");
+        let failure = super::WalkDir::decode_entry_path(path.into()).unwrap_err();
+        assert_eq!(failure.path, path.to_string_lossy());
+        assert_eq!(failure.operation, "decode_entry_path");
+        assert_eq!(failure.error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
     #[cfg(unix)]
     #[test]
     fn nofollow_read_refuses_fifo_without_waiting_for_a_writer() {
