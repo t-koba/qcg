@@ -428,14 +428,14 @@ pub(crate) fn is_regular_file(path: &Utf8Path) -> Result<bool, ServiceError> {
     }
 }
 
-fn unlock_advisory_file(file: &File, object: &'static str) {
+fn unlock_advisory_file(file: &File, object: &Utf8Path) {
     if let Err(error) = file.unlock() {
         let failure_kind = error.kind();
         let os_code = error.raw_os_error();
         tracing::warn!(
             diagnostic_code = "advisory_file_unlock_failed",
             operation = "advisory_unlock",
-            object = object,
+            object = %policy::sanitize_diagnostic_value(object.as_str()),
             failure_kind = ?failure_kind,
             os_code = ?os_code,
             "failed to unlock advisory file lock"
@@ -446,11 +446,11 @@ fn unlock_advisory_file(file: &File, object: &'static str) {
 /// Store-wide service ownership. Explicitly unlock on drop because a
 /// concurrent fork may temporarily retain the descriptor until exec.
 #[derive(Debug)]
-pub(crate) struct RunStoreLock(File);
+pub(crate) struct RunStoreLock(File, Utf8PathBuf);
 
 impl Drop for RunStoreLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0, "run_store_lock");
+        unlock_advisory_file(&self.0, &self.1);
     }
 }
 
@@ -467,14 +467,15 @@ pub(crate) fn lock_runs_directory_shared(
 
 fn lock_store(runs_dir: &Utf8Path, shared: bool) -> Result<RunStoreLock, ServiceError> {
     std::fs::create_dir_all(runs_dir)?;
-    let file = open_lock_file(&runs_dir.join(".service.lock"))?;
+    let lock_path = runs_dir.join(".service.lock");
+    let file = open_lock_file(&lock_path)?;
     let result = if shared {
         file.try_lock_shared()
     } else {
         file.try_lock()
     };
     match result {
-        Ok(()) => Ok(RunStoreLock(file)),
+        Ok(()) => Ok(RunStoreLock(file, lock_path)),
         Err(std::fs::TryLockError::WouldBlock) => {
             let ownership = if shared { "exclusively" } else { "already" };
             Err(ServiceError::Invalid(format!(
@@ -502,11 +503,11 @@ pub enum SnapshotLockError {
 /// run directories prevent stale-inode races and per-run lock accumulation.
 /// Collisions wait cancellably; admission checks identity only after acquisition.
 /// Legacy per-run lock files are ignored by scans and never created here.
-pub struct RunAdmissionLock(File);
+pub struct RunAdmissionLock(File, Utf8PathBuf);
 
 impl Drop for RunAdmissionLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        unlock_advisory_file(&self.0, &self.1);
     }
 }
 
@@ -571,24 +572,26 @@ pub(crate) fn shard_name(run_id: &str) -> String {
 pub(crate) fn try_lock_run_admission(
     run_dir: &Utf8Path,
 ) -> Result<Option<RunAdmissionLock>, ServiceError> {
-    Ok(try_lock_run_shard(run_dir, ADMISSION_SHARDS)?.map(RunAdmissionLock))
+    Ok(try_lock_run_shard(run_dir, ADMISSION_SHARDS)?
+        .map(|(file, lock_path)| RunAdmissionLock(file, lock_path)))
 }
 
 /// Permanent, bounded handoff shards outside deletable run directories.
 /// Separate from admission so long drains do not block it; order is handoff then
 /// execution (GC probes admission first), without waiting under maintenance.
-pub(crate) struct RunHandoffLock(File);
+pub(crate) struct RunHandoffLock(File, Utf8PathBuf);
 
 impl Drop for RunHandoffLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0, "run_handoff_lock");
+        unlock_advisory_file(&self.0, &self.1);
     }
 }
 
 pub(crate) fn try_lock_run_handoff(
     run_dir: &Utf8Path,
 ) -> Result<Option<RunHandoffLock>, ServiceError> {
-    Ok(try_lock_run_shard(run_dir, ".handoff-shards")?.map(RunHandoffLock))
+    Ok(try_lock_run_shard(run_dir, ".handoff-shards")?
+        .map(|(file, lock_path)| RunHandoffLock(file, lock_path)))
 }
 
 pub(crate) async fn lock_run_handoff(
@@ -629,7 +632,10 @@ fn try_lock_file(file: File) -> Result<Option<File>, ServiceError> {
     }
 }
 
-fn try_lock_run_shard(run_dir: &Utf8Path, directory: &str) -> Result<Option<File>, ServiceError> {
+fn try_lock_run_shard(
+    run_dir: &Utf8Path,
+    directory: &str,
+) -> Result<Option<(File, Utf8PathBuf)>, ServiceError> {
     // Open the stable shard; never unlink it or split ownership.
     let runs_dir = run_dir
         .parent()
@@ -639,8 +645,9 @@ fn try_lock_run_shard(run_dir: &Utf8Path, directory: &str) -> Result<Option<File
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid(format!("run directory `{run_dir}` has no name")))?;
-    let file = open_lock_file(&shards_dir.join(shard_name(run_id)))?;
-    try_lock_file(file)
+    let lock_path = shards_dir.join(shard_name(run_id));
+    let file = open_lock_file(&lock_path)?;
+    Ok(try_lock_file(file)?.map(|file| (file, lock_path)))
 }
 
 /// Wait cancellably for the admission shard; contention is not a same-run conflict.
@@ -653,11 +660,11 @@ pub(crate) async fn lock_run_admission(
 }
 
 /// Explicit unlock ends ownership despite fork/pre-exec descriptor inheritance.
-pub(crate) struct RunExecutionLock(File);
+pub(crate) struct RunExecutionLock(File, Utf8PathBuf);
 
 impl Drop for RunExecutionLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0, "run_execution_lock");
+        unlock_advisory_file(&self.0, &self.1);
     }
 }
 
@@ -682,8 +689,9 @@ pub(crate) fn try_lock_run_execution(
 pub(crate) fn try_lock_existing_run_execution(
     run_dir: &Utf8Path,
 ) -> Result<Option<RunExecutionLock>, ServiceError> {
-    let file = open_lock_file(&run_meta_dir(run_dir).join("execution.lock"))?;
-    Ok(try_lock_file(file)?.map(RunExecutionLock))
+    let lock_path = run_meta_dir(run_dir).join("execution.lock");
+    let file = open_lock_file(&lock_path)?;
+    Ok(try_lock_file(file)?.map(|file| RunExecutionLock(file, lock_path)))
 }
 
 /// Persist an advisory owner hint inside the lease file for shared-peer refresh.
@@ -738,7 +746,7 @@ pub struct StoreMaintenanceLock(File, pub(crate) Utf8PathBuf);
 
 impl Drop for StoreMaintenanceLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0, "store_maintenance_lock");
+        unlock_advisory_file(&self.0, &self.1.join(".maintenance.lock"));
     }
 }
 
@@ -755,11 +763,11 @@ pub fn try_lock_store_maintenance(
 /// the innermost lease: take it after other store/run leases, never across an
 /// await, and never acquire run leases from a membership reader or writer.
 #[derive(Debug)]
-pub(crate) struct MembershipLock(File);
+pub(crate) struct MembershipLock(File, Utf8PathBuf);
 
 impl Drop for MembershipLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0, "membership_lock");
+        unlock_advisory_file(&self.0, &self.1);
     }
 }
 
@@ -817,7 +825,7 @@ fn advance_membership_generation(runs_dir: &Utf8Path) -> Result<(), ServiceError
 pub(crate) fn init_membership_generation(runs_dir: &Utf8Path) -> Result<(), ServiceError> {
     let lock = open_membership_file(runs_dir, MEMBERSHIP_LOCK)?;
     lock.lock()?;
-    let _lease = MembershipLock(lock);
+    let _lease = MembershipLock(lock, runs_dir.join(MEMBERSHIP_LOCK));
     if membership_generation(runs_dir).is_none() {
         advance_membership_generation(runs_dir)?;
     }
@@ -831,9 +839,9 @@ pub(crate) fn try_read_membership(runs_dir: &Utf8Path) -> Option<(MembershipLock
     if !is_regular_file(&path).ok()? {
         return None;
     }
-    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
     file.try_lock_shared().ok()?;
-    let lease = MembershipLock(file);
+    let lease = MembershipLock(file, path);
     Some((lease, membership_generation(runs_dir)?))
 }
 
@@ -849,9 +857,9 @@ pub(crate) fn read_membership(
     if !is_regular_file(&path)? {
         return Ok(None);
     }
-    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
     file.lock_shared()?;
-    let lease = MembershipLock(file);
+    let lease = MembershipLock(file, path);
     Ok(Some((lease, membership_generation(runs_dir))))
 }
 
@@ -884,7 +892,7 @@ pub(crate) fn change_run_membership(
     }
     let file = open_membership_file(runs_dir, MEMBERSHIP_LOCK)?;
     file.lock()?;
-    let lease = MembershipLock(file);
+    let lease = MembershipLock(file, lock_path.clone());
     advance_membership_generation(runs_dir)?;
     Ok(Some(lease))
 }
@@ -3793,6 +3801,57 @@ mod tests {
         assert!(lock_runs_directory(&runs).is_err());
         drop(next);
         lock_runs_directory(&runs).unwrap();
+    }
+
+    #[test]
+    fn acquired_locks_retain_concrete_lock_paths() {
+        let root = temp_root("lock-paths");
+        let _temp = TempGuard(root.clone());
+        let runs = root.join("runs");
+        let store = lock_runs_directory(&runs).unwrap();
+        assert_eq!(store.1, runs.join(".service.lock"));
+        drop(store);
+        let run_dir = runs.join("victim");
+        let admission = try_lock_run_admission(&run_dir).unwrap().unwrap();
+        assert_eq!(
+            admission.1,
+            runs.join(ADMISSION_SHARDS).join(shard_name("victim"))
+        );
+        assert!(
+            admission
+                .1
+                .file_name()
+                .is_some_and(|name| name.starts_with("shard-")),
+            "admission shard path should retain the shard file name"
+        );
+        drop(admission);
+        let handoff = try_lock_run_handoff(&run_dir).unwrap().unwrap();
+        assert_eq!(
+            handoff.1,
+            runs.join(".handoff-shards").join(shard_name("victim"))
+        );
+        assert!(
+            handoff
+                .1
+                .file_name()
+                .is_some_and(|name| name.starts_with("shard-")),
+            "handoff shard path should retain the shard file name"
+        );
+        drop(handoff);
+        let execution = try_lock_run_execution(&run_dir).unwrap().unwrap();
+        assert_eq!(execution.1, run_meta_dir(&run_dir).join("execution.lock"));
+        drop(execution);
+        init_membership_generation(&runs).unwrap();
+        let membership = read_membership(&runs).unwrap().unwrap().0;
+        assert_eq!(membership.1, runs.join(MEMBERSHIP_LOCK));
+        drop(membership);
+        let maintenance = try_lock_store_maintenance(&runs).unwrap().unwrap();
+        assert_eq!(maintenance.1, runs);
+        assert_eq!(
+            maintenance.1.join(".maintenance.lock").as_str(),
+            runs.join(".maintenance.lock").as_str()
+        );
+        drop(maintenance);
     }
 
     #[test]
