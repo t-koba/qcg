@@ -48,7 +48,7 @@ pub enum ContractError {
     #[error("failed to parse manifest `{path}`: {source}")]
     Parse {
         path: Utf8PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("invalid manifest: {0}")]
     Invalid(String),
@@ -122,8 +122,8 @@ impl Contract {
         let manifest: Manifest = toml::from_str(&source).map_err(|source| {
             (
                 ContractError::Parse {
-                    path: manifest_path.clone(),
-                    source,
+                    path: manifest_path,
+                    source: Box::new(source),
                 },
                 LoadRule::Toml,
             )
