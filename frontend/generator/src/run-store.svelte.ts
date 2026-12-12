@@ -25,6 +25,9 @@ interface RunSource {
   deadline?: ReturnType<typeof setTimeout>;
   close(): void;
 }
+function boundReplay(source: RunSource): void {
+  source.deadline ??= setTimeout(source.close, RUN_READ_TIMEOUT_MS);
+}
 const CANCEL_REQUEST_TIMEOUT_MS = 15_000;
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 function httpStatus(error: unknown): number | undefined {
@@ -664,6 +667,7 @@ export class RunStore {
     tab.runId = placeholderId;
     this.tabs = { ...this.tabs, [placeholderId]: tab };
     this.tabOrder = [...this.tabOrder, placeholderId];
+    if (this.currentRun) this.#closeEventSource(this.currentRun);
     this.currentRun = placeholderId;
     this.restoreView(tab);
     this.runState = "running";
@@ -950,7 +954,7 @@ export class RunStore {
     if (snapshot.run_id === this.currentRun && !isActive(snapshot.state) &&
         source && tab.lastStreamSeq < snapshot.seq) {
       // A settled snapshot supplies a target, not the missing journal entries.
-      source.deadline ??= setTimeout(source.close, RUN_READ_TIMEOUT_MS);
+      boundReplay(source);
     } else if (!isActive(snapshot.state) || snapshot.run_id !== this.currentRun) {
       this.#closeEventSource(snapshot.run_id);
     } else if (!snapshot.run_id.startsWith("pending-")) {
@@ -968,7 +972,9 @@ export class RunStore {
   ensureSubscribed(runId: string): void {
     if (this.#destroyed) return;
     const tab = this.tabs[runId];
-    if (!tab || !isActive(tab.runState) || this.#sources[runId]) return;
+    if (!tab || this.#sources[runId]) return;
+    const settled = !isActive(tab.runState);
+    if (settled && (runId !== this.currentRun || tab.lastStreamSeq >= tab.lastSnapshotSeq)) return;
     // Fetch-based SSE: EventSource cannot send the Authorization header an
     // authenticated instance requires, so the stream is read from the
     // response body and resumes with Last-Event-ID after a reconnect.
@@ -978,6 +984,7 @@ export class RunStore {
       controller.abort();
       if (this.currentRun === runId && this.#feedback.snapshot === "pending") this.errorText = "";
     } };
+    if (settled) boundReplay(source);
     this.#sources[runId] = source;
     void this.#readRunEvents(runId, source);
   }
@@ -986,9 +993,9 @@ export class RunStore {
     const { controller } = source;
     let owesReplay = false;
     try {
-      while (!controller.signal.aborted) {
+      for (let first = true; !controller.signal.aborted; first = false) {
         const tab = this.tabs[runId];
-        if (!tab || (!isActive(tab.runState) && !owesReplay)) break;
+        if (!tab || (!first && !isActive(tab.runState) && !owesReplay)) break;
         const replay: boolean = owesReplay;
         owesReplay = false;
         // Resume from the last stream position, not the last retained event:

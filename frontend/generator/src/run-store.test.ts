@@ -849,19 +849,17 @@ describe("queue position polling", () => {
   });
 });
 
-it.each(["open", "before marker", "repeat", "slow", "marker", "reopen", "silent", "empty", "leave"])(
+it.each(["settled", "open", "before marker", "repeat", "slow", "marker", "reopen", "silent", "empty", "leave"])(
   "drains history across terminal snapshots: %s", async (scenario) => {
     vi.useFakeTimers();
     const store = new RunStore();
     const initial = snapshot(1, "running");
-    store.applySnapshot(initial);
-    store.currentRun = "test";
     const open = () => {
       let stream!: ReadableStreamDefaultController<Uint8Array>;
       const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
       return { body, stream };
     };
-    const lagged = scenario !== "open";
+    const lagged = scenario !== "open" && scenario !== "settled";
     const first = open(), replay = lagged ? open() : first;
     store.api.events = vi.fn().mockResolvedValueOnce(new Response(first.body))
       .mockImplementationOnce(async () => new Response(replay.body));
@@ -872,7 +870,13 @@ it.each(["open", "before marker", "repeat", "slow", "marker", "reopen", "silent"
       ? vi.fn().mockImplementationOnce(delayed(50)).mockImplementationOnce(delayed(14000))
       : vi.fn().mockResolvedValueOnce(settledOnOpen ? terminal : initial)
         .mockResolvedValueOnce(scenario === "reopen" ? initial : terminal).mockResolvedValue(terminal);
-    store.ensureSubscribed("test");
+    if (scenario === "settled") {
+      await store.openRun("test");
+    } else {
+      store.applySnapshot(initial);
+      store.currentRun = "test";
+      store.ensureSubscribed("test");
+    }
     await vi.advanceTimersByTimeAsync(0);
     const encode = (events: object[]) => new TextEncoder().encode(
       events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
@@ -908,6 +912,7 @@ it.each(["open", "before marker", "repeat", "slow", "marker", "reopen", "silent"
       expect(store.nodeProgress[0].status).toBe("succeeded");
       expect(store.runState).toBe("succeeded");
       expect(replay.body.locked).toBe(false);
+      store.selectTab("test");
     }
     await vi.advanceTimersByTimeAsync(30000);
     expect(replay.body.locked).toBe(false);
