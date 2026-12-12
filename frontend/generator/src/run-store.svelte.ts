@@ -21,9 +21,13 @@ import {
 
 const CANCEL_REQUEST_TIMEOUT_MS = 15_000;
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
-function refusalStatus(error: unknown): number | undefined {
+function httpStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === "number" && !RETRYABLE_HTTP_STATUSES.has(status)
+  return typeof status === "number" ? status : undefined;
+}
+function refusalStatus(error: unknown): number | undefined {
+  const status = httpStatus(error);
+  return status !== undefined && !RETRYABLE_HTTP_STATUSES.has(status)
     ? status : undefined;
 }
 // Events retained per tab for the technical detail list. Trimming is
@@ -553,6 +557,7 @@ export class RunStore {
     const previous = this.currentRun;
     this.saveCurrentView();
     this.currentRun = runId;
+    if (previous !== runId || this.errorText !== this.messages.streamResync) this.errorText = "";
     delete this.tabs[runId].queuePollRefused;
     this.restoreView(this.tabs[runId]);
     if (previous && previous !== runId) {
@@ -570,7 +575,7 @@ export class RunStore {
     writeHashRunId(runId);
     this.persistView();
     // The newly visible tab may have missed events while backgrounded; resync its state.
-    void this.withError(() => this.refreshRun(runId));
+    void this.#refreshView(runId);
     this.syncQueuePoll();
   }
 
@@ -585,6 +590,7 @@ export class RunStore {
     if (this.currentRun === runId) {
       const neighbor = this.tabOrder[this.tabOrder.length - 1];
       if (neighbor && this.tabs[neighbor]) {
+        this.errorText = "";
         this.currentRun = neighbor;
         this.restoreView(this.tabs[neighbor]);
         if (neighbor.startsWith("pending-")) {
@@ -593,7 +599,7 @@ export class RunStore {
           this.ensureSubscribed(neighbor);
           writeHashRunId(neighbor);
           // The neighbor may have missed events while backgrounded; resync its state.
-          void this.withError(() => this.refreshRun(neighbor));
+          void this.#refreshView(neighbor);
         }
       } else {
         this.showForm();
@@ -951,7 +957,10 @@ export class RunStore {
     // authenticated instance requires, so the stream is read from the
     // response body and resumes with Last-Event-ID after a reconnect.
     const controller = new AbortController();
-    this.#sources[runId] = { close: () => controller.abort(), controller };
+    this.#sources[runId] = { controller, close: () => {
+      controller.abort();
+      if (this.currentRun === runId && this.errorText === this.messages.streamResync) this.errorText = "";
+    } };
     void this.#readRunEvents(runId, controller);
   }
 
@@ -965,21 +974,29 @@ export class RunStore {
         const last = tab.lastStreamSeq;
         try {
           const response = await this.api.events(runId, last || undefined, controller.signal);
+          if (controller.signal.aborted) return;
           const reader = response.body?.getReader();
           if (!reader) throw new Error("The run event stream is not readable.");
           // Start snapshot synchronization immediately without holding the
           // event reader behind a slow snapshot response.
-          void this.withError(() => this.refreshRun(runId));
+          void this.#refreshView(runId);
           const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
           const parser = new SseParser();
+          let resync: Promise<void> | undefined;
           try {
-            while (!controller.signal.aborted) {
+            read: while (!controller.signal.aborted) {
               const { done, value } = await reader.read();
               if (done || controller.signal.aborted) break;
               const frames = parser.push(decoder.decode(value, { stream: true }));
               for (const frame of frames) {
                 try {
-                  this.#applyEvent(runId, JSON.parse(frame.data) as RunEvent);
+                  const event = JSON.parse(frame.data) as RunEvent;
+                  // Failure-close is the end of this stream, not another event before EOF.
+                  if (event.kind === "stream_error") {
+                    resync = this.#refreshView(runId, true);
+                    break read;
+                  }
+                  this.#applyEvent(runId, event);
                 } catch {
                   if (runId === this.currentRun) this.errorText = "The server sent an invalid run event.";
                 }
@@ -990,7 +1007,7 @@ export class RunStore {
             reader.releaseLock();
           }
           if (controller.signal.aborted) return;
-          await this.withError(() => this.refreshRun(runId));
+          await (resync ?? this.#refreshView(runId));
         } catch (error) {
           if (controller.signal.aborted) return;
           // A refusal the server keeps returning stops the loop and says why; a
@@ -1039,9 +1056,8 @@ export class RunStore {
   #applyEvent(runId: string, event: RunEvent): void {
     const tab = this.tabs[runId];
     if (!tab) return;
-    if (["lagged", "stream_error", "shutdown"].includes(event.kind)) {
-      if (event.kind === "stream_error" && runId === this.currentRun) this.errorText = "The run event stream failed; synchronizing state.";
-      void this.withError(() => this.refreshRun(runId));
+    if (["lagged", "shutdown"].includes(event.kind)) {
+      void this.#refreshView(runId);
       return;
     }
     if (event.seq <= tab.lastStreamSeq || tab.events.some((candidate) => candidate.seq === event.seq)) return;
@@ -1069,7 +1085,22 @@ export class RunStore {
       // Prompts may be redacted and the stream can stay silent until answered.
       void this.#syncSnapshot(runId);
     } else if (["run_queued", "run_started", "run_resumed"].includes(event.kind)) {
-      void this.withError(() => this.refreshRun(runId));
+      void this.#refreshView(runId);
+    }
+  }
+
+  async #refreshView(runId: string, interrupted = false): Promise<void> {
+    const signal = this.#sources[runId]?.controller.signal;
+    const current = () => !this.#destroyed && !signal?.aborted && this.currentRun === runId;
+    const pending = interrupted ? this.messages.streamResync : "";
+    if (interrupted && current()) this.errorText = pending;
+    try {
+      await this.refreshRun(runId);
+      if (interrupted && current() && this.errorText === pending) this.errorText = "";
+    } catch (error) {
+      if (current() && this.errorText === pending) {
+        this.errorText = this.retryMessage(this.messages.snapshotFailed, httpStatus(error));
+      }
     }
   }
 

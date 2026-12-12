@@ -115,6 +115,47 @@ it("terminal notification settles immediately and recovers snapshot failure; rea
   expect(store.api.events).toHaveBeenCalledTimes(1);
 });
 
+it.each(["success", "failure", "newer error", "leave", "destroy"])(
+  "resyncs once for stream_error plus EOF: %s", async (outcome) => {
+    vi.useFakeTimers();
+    const store = new RunStore(currentMessages("ja"));
+    const initial = snapshot(1, "running");
+    store.applySnapshot(initial);
+    store.currentRun = "test";
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+    store.api.events = vi.fn(async () => new Response(body));
+    let settle!: () => void;
+    const pending = new Promise<void>(resolve => { settle = resolve; });
+    const failure = Object.assign(new Error("private"), { status: 403 });
+    // A refusal on the open GET rejects both waiters on the shared flight.
+    const overlap = outcome === "failure";
+    const get = vi.fn().mockImplementation(async () => {
+      await pending;
+      if (outcome !== "success" && outcome !== "newer error") throw failure;
+      return snapshot(2, "running");
+    });
+    if (!overlap) get.mockResolvedValueOnce(initial);
+    store.api.get = get;
+    store.ensureSubscribed("test");
+    await vi.advanceTimersByTimeAsync(0);
+    stream.enqueue(new TextEncoder().encode('data: {"kind":"stream_error","seq":2}\n\n'));
+    stream.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.errorText).toContain("同期しています");
+    expect(store.tabs.test.lastStreamSeq).toBe(0);
+    if (outcome === "newer error") store.errorText = "newer";
+    if (outcome === "leave") store.showForm();
+    if (outcome === "destroy") store.destroy();
+    settle();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(get).toHaveBeenCalledTimes(overlap ? 1 : 2);
+    if (overlap) expect(store.errorText).toMatch(/スナップショット.*403.*再試行/);
+    else expect(store.errorText).toBe(outcome === "newer error" ? "newer" : "");
+    store.destroy();
+  },
+);
+
 it("recovers snapshot-only prompts on an open stream and supersedes older retries", async () => {
   vi.useFakeTimers();
   const store = new RunStore();
