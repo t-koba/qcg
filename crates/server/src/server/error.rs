@@ -322,7 +322,17 @@ impl ApiHttpError {
                     DirectoryEntry(e) => ("generator_directory_entry_error", io_cause(&e)),
                     CandidateMetadata(e) => ("generator_candidate_metadata_error", io_cause(&e)),
                     ManifestLookup(e) => ("generator_manifest_lookup_error", io_cause(&e)),
-                    IdentityIo(e) => ("generator_package_identity_error", io_cause(&e)),
+                    Identity(failure) => (
+                        "generator_package_identity_error",
+                        match *failure {
+                            api::IdentityFailure::Io { operation, error } => {
+                                format!("{operation}: {}", io_cause(&error))
+                            }
+                            api::IdentityFailure::Invalid { operation, reason } => {
+                                format!("{operation}: {reason}")
+                            }
+                        },
+                    ),
                     RootResolve(e) => ("generator_root_resolve_error", io_cause(&e)),
                     AssetResolve(e) => ("generator_asset_resolve_error", io_cause(&e)),
                     AssetMetadata(e) => ("generator_asset_metadata_error", io_cause(&e)),
@@ -337,8 +347,6 @@ impl ApiHttpError {
                         format!("entry limit {limit} exceeded"),
                     ),
                     DirectoryNonUtf8 => ("generator_directory_scan_error", "non_utf8_path".into()),
-                    IdentityInvalid => ("generator_package_identity_error", "invalid".into()),
-                    IdentityTooLarge => ("generator_package_identity_error", "too_large".into()),
                     AssetNonUtf8 => ("generator_asset_resolve_error", "non_utf8_path".into()),
                     AssetUnsafe => ("generator_asset_resolve_error", "unsafe_path".into()),
                     AssetSizeOverflow => ("generator_asset_allocate_error", "size_overflow".into()),

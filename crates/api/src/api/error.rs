@@ -39,9 +39,7 @@ pub enum GeneratorFailure {
     DirectoryNonUtf8,
     CandidateMetadata(std::io::Error),
     ManifestLookup(std::io::Error),
-    IdentityIo(std::io::Error),
-    IdentityInvalid,
-    IdentityTooLarge,
+    Identity(Box<IdentityFailure>),
     RootResolve(std::io::Error),
     AssetResolve(std::io::Error),
     AssetNonUtf8,
@@ -54,6 +52,18 @@ pub enum GeneratorFailure {
     AssetRead(std::io::Error),
     AssetProbe(std::io::Error),
     AssetGrowth(u64),
+}
+
+#[derive(Debug)]
+pub enum IdentityFailure {
+    Io {
+        operation: &'static str,
+        error: std::io::Error,
+    },
+    Invalid {
+        operation: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl ApiError {

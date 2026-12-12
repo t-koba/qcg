@@ -14,26 +14,33 @@ pub fn path_collision_key(path: &str) -> String {
 pub fn validate_path_set<'a>(
     entries: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> std::io::Result<()> {
-    validate_path_set_inner(entries, false)
+    validate_path_set_inner(entries, false).map_err(|(_, reason)| std::io::Error::other(reason))
 }
 
 /// Validates path trees by components, preserving one spelling per directory including implicit parents.
 pub fn validate_path_tree_set<'a>(
     entries: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> std::io::Result<()> {
+    check_path_tree(entries).map_err(|(_, reason)| std::io::Error::other(reason))
+}
+
+/// Reports the offending relative path separately from the fixed validation reason.
+pub fn check_path_tree<'a>(
+    entries: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<(), (&'a str, &'static str)> {
     validate_path_set_inner(entries, true)
 }
 
 fn validate_path_set_inner<'a>(
     entries: impl IntoIterator<Item = (&'a str, bool)>,
     tree: bool,
-) -> std::io::Result<()> {
+) -> Result<(), (&'a str, &'static str)> {
     let mut paths = entries
         .into_iter()
         .map(|(p, d)| (path_collision_key(p), p, d))
         .collect::<Vec<_>>();
-    if paths.iter().any(|(_, p, _)| !is_safe_relative_path(p)) {
-        return Err(std::io::Error::other("unsafe or colliding path set"));
+    if let Some((_, p, _)) = paths.iter().find(|(_, p, _)| !is_safe_relative_path(p)) {
+        return Err((p, "unsafe or colliding path set"));
     }
     paths.sort_unstable_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
     for pair in paths.windows(2) {
@@ -47,16 +54,16 @@ fn validate_path_set_inner<'a>(
                 .take_while(|((left, _), (right, _))| left == right)
                 .any(|((_, left), (_, right))| left != right);
         if lk == rk || alias {
-            return Err(std::io::Error::other("unsafe or colliding path set"));
+            return Err((rp, "unsafe or colliding path set"));
         }
     }
-    for (key, _, _) in &paths {
+    for (key, path, _) in &paths {
         let mut parent = key.as_str();
         while let Some((p, _)) = parent.rsplit_once('/') {
             if let Ok(index) = paths.binary_search_by(|e| e.0.split('/').cmp(p.split('/')))
                 && !paths[index].2
             {
-                return Err(std::io::Error::other("path set uses a file as a directory"));
+                return Err((path, "path set uses a file as a directory"));
             }
             parent = p;
         }

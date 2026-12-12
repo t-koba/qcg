@@ -961,6 +961,97 @@ pub fn package_identity_sha256(
     root: &Utf8Path,
     limits: &PackageLimits,
 ) -> Result<String, ServiceError> {
+    identity_with_context(root, limits).map_err(ServiceError::from)
+}
+
+// The catalog needs the failing step and target. Other callers retain their
+// existing service classification and path-free validation messages.
+#[derive(Debug)]
+pub(crate) struct IdentityError {
+    pub path: String,
+    pub operation: &'static str,
+    pub cause: IdentityCause,
+}
+
+#[derive(Debug)]
+pub(crate) enum IdentityCause {
+    Io(std::io::Error, Option<&'static str>),
+    Invalid(&'static str, ServiceError),
+}
+
+impl From<IdentityError> for ServiceError {
+    fn from(error: IdentityError) -> Self {
+        match error.cause {
+            IdentityCause::Io(e, None) => Self::Io(e),
+            IdentityCause::Io(_, Some(message)) => Self::Invalid(message.into()),
+            IdentityCause::Invalid(_, error) => error,
+        }
+    }
+}
+
+impl IdentityError {
+    fn io(path: &Utf8Path, operation: &'static str, e: std::io::Error) -> Self {
+        Self {
+            path: path.to_string(),
+            operation,
+            cause: IdentityCause::Io(e, None),
+        }
+    }
+    fn validation(
+        path: &Utf8Path,
+        operation: &'static str,
+        reason: &'static str,
+        error: ServiceError,
+    ) -> Self {
+        Self {
+            path: path.to_string(),
+            operation,
+            cause: IdentityCause::Invalid(reason, error),
+        }
+    }
+    fn invalid(path: &Utf8Path, operation: &'static str, reason: &'static str) -> Self {
+        Self::validation(
+            path,
+            operation,
+            reason,
+            ServiceError::Invalid(reason.into()),
+        )
+    }
+}
+
+fn open_identity_file(path: &Utf8Path) -> Result<File, IdentityError> {
+    files::open_read_nofollow(path).map_err(|e| {
+        let message = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            "package source contains a symbolic link"
+        } else {
+            "failed to open a package file"
+        };
+        IdentityError {
+            path: path.to_string(),
+            operation: "open_file",
+            cause: IdentityCause::Io(e, Some(message)),
+        }
+    })
+}
+
+fn account_identity_bytes(
+    path: &Utf8Path,
+    total: &mut u64,
+    size: u64,
+    limits: &PackageLimits,
+    overflow: &'static str,
+) -> Result<(), IdentityError> {
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| IdentityError::invalid(path, "count_bytes", overflow))?;
+    ensure_within(limits.max_bytes, *total, "package source")
+        .map_err(|e| IdentityError::validation(path, "count_bytes", "byte limit exceeded", e))
+}
+
+pub(crate) fn identity_with_context(
+    root: &Utf8Path,
+    limits: &PackageLimits,
+) -> Result<String, IdentityError> {
     let initial = collect_identity_entries(root, limits)?;
     let mut digest = sha2::Sha256::new();
     use sha2::Digest as _;
@@ -979,62 +1070,78 @@ pub fn package_identity_sha256(
         }
 
         digest.update(entry.metadata.len().to_le_bytes());
-        let mut file = files::open_read_nofollow(&entry.path).map_err(|_error| {
-            if std::fs::symlink_metadata(&entry.path)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                ServiceError::Invalid("package source contains a symbolic link".into())
-            } else {
-                ServiceError::Invalid("failed to open a package file".into())
-            }
+        let path = &entry.path;
+        let mut file = open_identity_file(path)?;
+        let opened = file.metadata().map_err(|e| IdentityError {
+            path: path.to_string(),
+            operation: "opened_file_metadata",
+            cause: IdentityCause::Io(e, Some("failed to inspect a package file")),
         })?;
-        let opened = file
-            .metadata()
-            .map_err(|_| ServiceError::Invalid("failed to inspect a package file".into()))?;
+        let changed = || {
+            IdentityError::invalid(
+                path,
+                "compare_file",
+                "a package file changed while its identity was computed",
+            )
+        };
+        opened
+            .modified()
+            .map_err(|e| IdentityError::io(path, "opened_file_mtime", e))?;
         if !identity_metadata_matches(entry, &opened, false) {
-            return Err(ServiceError::Invalid(
-                "a package file changed while its identity was computed".into(),
-            ));
+            return Err(changed());
         }
 
         let mut file_bytes = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         loop {
             use std::io::Read as _;
-            let read_len = file.read(&mut buffer).map_err(ServiceError::Io)?;
+            let read_len = file
+                .read(&mut buffer)
+                .map_err(|e| IdentityError::io(path, "read_file", e))?;
             if read_len == 0 {
                 break;
             }
             let read_bytes = read_len as u64;
-            file_bytes = file_bytes
-                .checked_add(read_bytes)
-                .ok_or_else(|| ServiceError::Invalid("package byte count overflowed".into()))?;
-            total_bytes = total_bytes
-                .checked_add(read_bytes)
-                .ok_or_else(|| ServiceError::Invalid("package byte count overflowed".into()))?;
-            ensure_within(limits.max_bytes, total_bytes, "package source")?;
+            file_bytes = file_bytes.checked_add(read_bytes).ok_or_else(|| {
+                IdentityError::invalid(path, "count_bytes", "package byte count overflowed")
+            })?;
+            account_identity_bytes(
+                path,
+                &mut total_bytes,
+                read_bytes,
+                limits,
+                "package byte count overflowed",
+            )?;
             digest.update(&buffer[..read_len]);
         }
-        let after = file.metadata().map_err(ServiceError::Io)?;
+        let after = file
+            .metadata()
+            .map_err(|e| IdentityError::io(path, "read_file_metadata", e))?;
+        after
+            .modified()
+            .map_err(|e| IdentityError::io(path, "read_file_mtime", e))?;
         if file_bytes != entry.metadata.len() || !identity_metadata_matches(entry, &after, false) {
-            return Err(ServiceError::Invalid(
-                "a package file changed while its identity was computed".into(),
-            ));
+            return Err(changed());
         }
     }
 
-    // A second inventory detects additions, removals, replacements, and mode
-    // changes that raced the streaming pass. Its traversal order is likewise
-    // discarded before comparison.
+    // Compare sorted inventories so additions and removals name the first changed entry.
     let final_inventory = collect_identity_entries(root, limits)?;
-    if initial.len() != final_inventory.len()
-        || initial
-            .iter()
-            .zip(&final_inventory)
-            .any(|(before, after)| !identity_entries_match(before, after))
+    let matched = initial
+        .iter()
+        .zip(&final_inventory)
+        .take_while(|(a, b)| identity_entries_match(a, b))
+        .count();
+    if let Some(entry) = initial
+        .get(matched)
+        .into_iter()
+        .chain(final_inventory.get(matched))
+        .min_by_key(|e| &e.relative)
     {
-        return Err(ServiceError::Invalid(
-            "package source changed while its identity was computed".into(),
+        return Err(IdentityError::invalid(
+            &entry.path,
+            "compare_inventory",
+            "package source changed while its identity was computed",
         ));
     }
     Ok(hex::encode(digest.finalize()))
@@ -1050,73 +1157,81 @@ struct IdentityEntry {
 fn collect_identity_entries(
     root: &Utf8Path,
     limits: &PackageLimits,
-) -> Result<Vec<IdentityEntry>, ServiceError> {
-    let root_metadata = std::fs::symlink_metadata(root).map_err(ServiceError::Io)?;
-    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
-        return Err(ServiceError::Invalid(
-            "package source is not a plain directory".into(),
-        ));
+) -> Result<Vec<IdentityEntry>, IdentityError> {
+    let root_metadata =
+        std::fs::symlink_metadata(root).map_err(|e| IdentityError::io(root, "root_metadata", e))?;
+    let invalid_root = || {
+        IdentityError::invalid(
+            root,
+            "validate_root",
+            "package source is not a plain directory",
+        )
+    };
+    if !root_metadata.is_dir() {
+        return Err(invalid_root());
     }
-
     let mut entries = Vec::new();
-    let mut total_bytes = 0_u64;
-    for entry in files::WalkDir::new(root) {
-        let entry =
-            entry.map_err(|_| ServiceError::Invalid("failed to walk package source".into()))?;
-        let relative_path = entry.path().strip_prefix(root).map_err(|_| {
-            ServiceError::Invalid("package source yielded an invalid relative path".into())
+    let mut total_bytes = 0;
+    let mut walk = files::WalkDir::new(root);
+    while let Some(entry) = walk.next_with_context() {
+        let entry = entry.map_err(|e| IdentityError {
+            path: e.path,
+            operation: e.operation,
+            cause: IdentityCause::Io(e.error, Some("failed to walk package source")),
         })?;
+        let path = entry.path();
+        let invalid = |reason| IdentityError::invalid(path, "validate_entry", reason);
+        let relative_path = path
+            .strip_prefix(root)
+            .map_err(|_| invalid("package source yielded an invalid relative path"))?;
+        let file_type = entry.file_type();
         if relative_path.as_str().is_empty() {
-            if entry.file_type().is_symlink() || !entry.file_type().is_dir() {
-                return Err(ServiceError::Invalid(
-                    "package source is not a plain directory".into(),
-                ));
+            if !file_type.is_dir() {
+                return Err(invalid_root());
             }
             continue;
         }
         let relative = portable_relative_path(relative_path);
-        let file_type = entry.file_type();
         if file_type.is_symlink() {
-            return Err(ServiceError::Invalid(
-                "package source contains a symbolic link".into(),
-            ));
+            return Err(invalid("package source contains a symbolic link"));
         }
         let is_dir = file_type.is_dir();
         if !is_dir && !file_type.is_file() {
-            return Err(ServiceError::Invalid(
-                "package source contains an unsupported entry".into(),
-            ));
+            return Err(invalid("package source contains an unsupported entry"));
         }
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(ServiceError::Io)?;
-        if metadata.file_type().is_symlink()
-            || metadata.is_dir() != is_dir
-            || (!is_dir && !metadata.is_file())
-        {
-            return Err(ServiceError::Invalid(
-                "package source changed while being inspected".into(),
-            ));
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| IdentityError::io(path, "entry_metadata", e))?;
+        if metadata.is_dir() != is_dir || (!is_dir && !metadata.is_file()) {
+            return Err(invalid("package source changed while being inspected"));
         }
         let count = entries
             .len()
             .checked_add(1)
-            .ok_or_else(|| ServiceError::Invalid("package entry count overflowed".into()))?;
+            .ok_or_else(|| invalid("package entry count overflowed"))?;
         if let Some(limit) = limits.max_entries
             && count > limit
         {
-            return Err(ServiceError::Invalid(format!(
-                "package source contains too many entries: {count} > {limit}"
-            )));
+            return Err(IdentityError::validation(
+                path,
+                "count_entries",
+                "entry limit exceeded",
+                ServiceError::Invalid(format!(
+                    "package source contains too many entries: {count} > {limit}"
+                )),
+            ));
         }
-        let size = if is_dir { 0 } else { metadata.len() };
         if !is_dir {
-            total_bytes = total_bytes
-                .checked_add(size)
-                .ok_or_else(|| ServiceError::Invalid("package source size overflowed".into()))?;
-            ensure_within(limits.max_bytes, total_bytes, "package source")?;
+            account_identity_bytes(
+                path,
+                &mut total_bytes,
+                metadata.len(),
+                limits,
+                "package source size overflowed",
+            )?;
         }
-        // Fail closed when mtime is unavailable so later comparisons have a
-        // stable snapshot to compare against.
-        metadata.modified().map_err(ServiceError::Io)?;
+        metadata
+            .modified()
+            .map_err(|e| IdentityError::io(path, "entry_mtime", e))?;
         entries.push(IdentityEntry {
             path: entry.path().to_path_buf(),
             relative,
@@ -1125,7 +1240,15 @@ fn collect_identity_entries(
         });
     }
     entries.sort_by(|left, right| left.relative.cmp(&right.relative));
-    policy::path::validate_path_tree_set(entries.iter().map(|e| (e.relative.as_str(), e.is_dir)))?;
+    policy::path::check_path_tree(entries.iter().map(|e| (e.relative.as_str(), e.is_dir)))
+        .map_err(|(path, reason)| {
+            IdentityError::validation(
+                &root.join(path),
+                "validate_paths",
+                reason,
+                ServiceError::Io(std::io::Error::other(reason)),
+            )
+        })?;
     Ok(entries)
 }
 
@@ -1985,6 +2108,42 @@ mod tests {
         let after = package_identity_sha256(&root, &PackageLimits::default())
             .expect("identity after mode edit");
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn package_identity_open_retains_missing_file_error() {
+        let path = temp_dir("identity-missing").join("data.txt");
+        let failure = open_identity_file(&path).unwrap_err();
+        assert_eq!(failure.path, path.as_str());
+        assert_eq!(failure.operation, "open_file");
+        let IdentityCause::Io(error, _) = failure.cause else {
+            panic!("expected file access error")
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            error.raw_os_error(),
+            std::fs::File::open(path).unwrap_err().raw_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_identity_walk_retains_non_utf8_entry() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = temp_dir("identity-encoding");
+        let _guard = TempGuard(root.clone());
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        let path = root
+            .join("nested")
+            .as_std_path()
+            .join(std::ffi::OsStr::from_bytes(b"entry-\xff"));
+        std::fs::write(&path, b"").unwrap();
+        let failure = identity_with_context(&root, &PackageLimits::default()).unwrap_err();
+        assert_eq!(failure.path, path.to_string_lossy());
+        assert_eq!(failure.operation, "decode_entry_path");
+        assert!(
+            matches!(failure.cause,IdentityCause::Io(e,_) if e.kind()==std::io::ErrorKind::InvalidData)
+        );
     }
 
     #[cfg(unix)]

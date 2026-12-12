@@ -1,5 +1,5 @@
-use crate::package::{PackageLimits, package_identity_sha256};
-use crate::types::{LocalService, ServiceError};
+use crate::package::{IdentityCause, PackageLimits, identity_with_context};
+use crate::types::LocalService;
 use api::GeneratorFailure as Failure;
 use api::{
     ApiError, GeneratorDetail, GeneratorSummary, LlmCatalogCapabilities, LlmCatalogCostTier,
@@ -165,15 +165,19 @@ impl LocalService {
 
     pub async fn describe(&self, id: &str) -> Result<GeneratorDetail, ApiError> {
         let contract = self.load_generator(id)?;
-        let package_sha256 = package_identity_sha256(&contract.root, &PackageLimits::default())
-            .map_err(|error| {
+        let package_sha256 = identity_with_context(&contract.root, &PackageLimits::default())
+            .map_err(|e| {
+                let operation = e.operation;
                 generator_error(
-                    &contract.root,
-                    match error {
-                        ServiceError::Io(e) => Failure::IdentityIo(e),
-                        ServiceError::TooLarge { .. } => Failure::IdentityTooLarge,
-                        _ => Failure::IdentityInvalid,
-                    },
+                    e.path,
+                    Failure::Identity(Box::new(match e.cause {
+                        IdentityCause::Io(error, _) => {
+                            api::IdentityFailure::Io { operation, error }
+                        }
+                        IdentityCause::Invalid(reason, _) => {
+                            api::IdentityFailure::Invalid { operation, reason }
+                        }
+                    })),
                 )
             })?;
         Ok(GeneratorDetail {

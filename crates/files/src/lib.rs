@@ -190,7 +190,26 @@ impl WalkEntry {
     }
 }
 
+/// The failed walk step and its target, separate from any untrusted I/O text.
+#[derive(Debug)]
+pub struct WalkError {
+    pub path: String,
+    pub operation: &'static str,
+    pub error: std::io::Error,
+}
+
+impl WalkError {
+    fn new(path: &Utf8Path, operation: &'static str, error: std::io::Error) -> Self {
+        Self {
+            path: path.to_string(),
+            operation,
+            error,
+        }
+    }
+}
+
 struct WalkFrame {
+    path: Utf8PathBuf,
     child_depth: usize,
     read: std::fs::ReadDir,
 }
@@ -201,7 +220,7 @@ struct WalkFrame {
 /// and iteration over `Result<WalkEntry, io::Error>`. Sibling order follows
 /// the operating system directory order and is not sorted.
 pub struct WalkDir {
-    root: Option<Result<WalkEntry, std::io::Error>>,
+    root: Option<Result<WalkEntry, WalkError>>,
     stack: Vec<WalkFrame>,
     min_depth: usize,
 }
@@ -216,7 +235,7 @@ impl WalkDir {
                 file_type: metadata.file_type(),
                 depth: 0,
             }),
-            Err(error) => Err(error),
+            Err(error) => Err(WalkError::new(root, "root_metadata", error)),
         };
         Self {
             root: Some(root),
@@ -232,22 +251,20 @@ impl WalkDir {
         self
     }
 
-    fn descend(&mut self, entry: &WalkEntry) -> std::io::Result<()> {
+    fn descend(&mut self, entry: &WalkEntry) -> Result<(), WalkError> {
         if entry.file_type.is_dir() {
-            let read = std::fs::read_dir(&entry.path)?;
+            let read = std::fs::read_dir(&entry.path)
+                .map_err(|e| WalkError::new(&entry.path, "open_directory", e))?;
             self.stack.push(WalkFrame {
+                path: entry.path.clone(),
                 child_depth: entry.depth + 1,
                 read,
             });
         }
         Ok(())
     }
-}
-
-impl Iterator for WalkDir {
-    type Item = Result<WalkEntry, std::io::Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Like iteration, retaining the failed operation and path on error.
+    pub fn next_with_context(&mut self) -> Option<Result<WalkEntry, WalkError>> {
         if let Some(root) = self.root.take() {
             match root {
                 Err(error) => return Some(Err(error)),
@@ -266,6 +283,7 @@ impl Iterator for WalkDir {
             let dir_entry = match frame.read.next() {
                 None => continue,
                 Some(Err(error)) => {
+                    let error = WalkError::new(&frame.path, "read_directory_entry", error);
                     self.stack.push(frame);
                     return Some(Err(error));
                 }
@@ -275,17 +293,21 @@ impl Iterator for WalkDir {
                 Ok(path) => path,
                 Err(path) => {
                     self.stack.push(frame);
-                    return Some(Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("path is not UTF-8: {}", path.display()),
-                    )));
+                    return Some(Err(WalkError {
+                        path: path.display().to_string(),
+                        operation: "decode_entry_path",
+                        error: std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("path is not UTF-8: {}", path.display()),
+                        ),
+                    }));
                 }
             };
             let file_type = match dir_entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) => {
                     self.stack.push(frame);
-                    return Some(Err(error));
+                    return Some(Err(WalkError::new(&path, "entry_file_type", error)));
                 }
             };
             let entry = WalkEntry {
@@ -301,6 +323,14 @@ impl Iterator for WalkDir {
                 return Some(Ok(entry));
             }
         }
+    }
+}
+
+impl Iterator for WalkDir {
+    type Item = std::io::Result<WalkEntry>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with_context()
+            .map(|entry| entry.map_err(|failure| failure.error))
     }
 }
 

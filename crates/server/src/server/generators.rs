@@ -338,6 +338,41 @@ mod generators_list_response_tests {
         assert!(!logs.contains("PRIVATE"));
     }
 
+    #[test]
+    fn package_identity_io_diagnostic_omits_arbitrary_error_text() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (error, cause) in [
+            (
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "PRIVATE"),
+                "open_file: PermissionDenied".to_string(),
+            ),
+            (
+                std::io::Error::from_raw_os_error(2),
+                format!(
+                    "open_file: {:?} (os error 2)",
+                    std::io::Error::from_raw_os_error(2).kind()
+                ),
+            ),
+        ] {
+            let error = api::ApiError::Generator {
+                path: "credential-PRIVATE/demo/data.txt".into(),
+                failure: api::GeneratorFailure::Identity(Box::new(api::IdentityFailure::Io {
+                    operation: "open_file",
+                    error,
+                })),
+            };
+            check_failure(
+                &runtime,
+                async { Err(ApiHttpError::from_api("describe_generator", error)) },
+                "generator_package_identity_error",
+                "[REDACTED]/demo/data.txt",
+                &cause,
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn generator_lookup_distinguishes_absence_from_io_and_package_failures() {
@@ -409,8 +444,8 @@ mod generators_list_response_tests {
             &runtime,
             detail("assets-demo"),
             "generator_package_identity_error",
-            "[REDACTED]/assets-demo",
-            "invalid",
+            "[REDACTED]/assets-demo/ui/index.html",
+            "validate_entry: package source contains a symbolic link",
         );
         drop(state);
         fs::remove_dir_all(root).unwrap();
