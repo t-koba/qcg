@@ -787,7 +787,7 @@ async fn shutdown_cancel_signal_keeps_io_evidence_out_of_response() {
         for field in [
             &id,
             operation,
-            &format!("object=\"{object}\""),
+            &format!("object={object:?}"),
             "cause=\"io\"",
         ] {
             assert!(failure.contains(field), "{failure}");
