@@ -1199,11 +1199,31 @@ fn unreadable_retention_directories_have_distinct_paths_and_os_causes() {
     let root = TempGuard(temp_run_dir("gc-read"));
     let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
     let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+    #[cfg(windows)]
+    let mut locks = Vec::new();
     let journals = ["first", "second"].map(|id| {
         let run = root.0.join(id);
         std::fs::create_dir_all(&run).unwrap();
-        std::fs::write(run.join("meta"), "not a directory").unwrap();
-        run.join("meta/journal.jsonl")
+        let meta = crate::run_meta_dir(&run);
+        let journal = meta.join("journal.jsonl");
+        #[cfg(not(windows))]
+        std::fs::write(meta, "not a directory").unwrap();
+        // Windows can report a non-directory parent as NotFound (silently
+        // skipped). Allow metadata inspection but deny the summary reader.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::create_dir(meta).unwrap();
+            std::fs::write(&journal, "{}\n").unwrap();
+            locks.push(
+                std::fs::File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&journal)
+                    .unwrap(),
+            );
+        }
+        journal
     });
     assert!(
         crate::gc_run_directories(&root.0, 0, 0, false, 2)
@@ -1212,15 +1232,25 @@ fn unreadable_retention_directories_have_distinct_paths_and_os_causes() {
     );
     let events = diagnostics.0.lock().unwrap();
     for journal in journals {
-        let error = std::fs::metadata(&journal).unwrap_err();
+        // Some filesystems enforce sharing on the metadata probe itself.
+        let (code, operation, error) = match std::fs::metadata(&journal) {
+            Err(error) => (
+                "retention_gc_journal_unreadable",
+                "inspect_run_journal",
+                error,
+            ),
+            Ok(_) => (
+                "retention_gc_journal_invalid",
+                "read_run_summary",
+                std::fs::File::open(&journal).unwrap_err(),
+            ),
+        };
         assert!(
-            events
-                .iter()
-                .any(|e| e.contains("retention_gc_journal_unreadable")
-                    && e.contains("inspect_run_journal")
-                    && e.contains(journal.as_str())
-                    && e.contains(&format!("failure_kind=Some({:?})", error.kind()))
-                    && e.contains(&format!("os_code={:?}", error.raw_os_error()))),
+            events.iter().any(|e| e.contains(code)
+                && e.contains(operation)
+                && e.contains(journal.as_str())
+                && e.contains(&format!("failure_kind=Some({:?})", error.kind()))
+                && e.contains(&format!("os_code={:?}", error.raw_os_error()))),
             "{events:?}"
         );
     }
