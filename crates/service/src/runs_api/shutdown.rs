@@ -9,29 +9,38 @@ impl LocalService {
         id: &str,
         record: &RunRecord,
         reason: &str,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), RunFailure> {
         // A peer holding the execution lease owns settlement.
-        let _lease =
-            crate::run_dirs::try_lock_run_execution(&record.run_dir).map_err(api_internal)?;
+        let _lease = crate::run_dirs::try_lock_run_execution(&record.run_dir).map_err(
+            RunFailure::internal("try_lock_run_execution", "execution.lock"),
+        )?;
         if _lease.is_none() {
             return Ok(());
         }
-        let state = self.authoritative_state(&record.run_dir).await?;
+        let state = self
+            .authoritative_state(&record.run_dir)
+            .await
+            .map_err(RunFailure::journal("fold_run_journal"))?;
         if let Some((confirmation, _)) =
             state.confirmations.iter().find(|(_, approved)| !**approved)
         {
             return self
                 .reconcile_denial(id, &record.run_dir, confirmation)
-                .await;
+                .await
+                .map_err(|api| RunFailure::api("reconcile_denial", "journal.jsonl", api));
         }
         // Never settle past an unreadable or conflicting mailbox.
         self.drain_cancel_controls(id, &record.run_dir)
             .await
-            .map_err(api_internal)?;
+            .map_err(RunFailure::internal(
+                "drain_cancel_controls",
+                "cancel_controls",
+            ))?;
         // Preserve an outcome already settled by another writer.
         let settled = self
             .authoritative_state(&record.run_dir)
-            .await?
+            .await
+            .map_err(RunFailure::journal("fold_run_journal"))?
             .terminal
             .is_some();
         if settled {
@@ -42,7 +51,8 @@ impl LocalService {
             let runs = self.inner.runs.read().await;
             runs.get(id).cloned().unwrap_or_else(|| record.clone())
         };
-        crate::run_dirs::settle_active_elapsed(&settled_now).map_err(api_internal)?;
+        crate::run_dirs::settle_active_elapsed(&settled_now)
+            .map_err(RunFailure::journal("settle_active_elapsed"))?;
         write_run_event(
             &settled_now,
             "run_interrupted",
@@ -53,7 +63,7 @@ impl LocalService {
                 ),
             }),
         )
-        .map_err(api_internal)?;
+        .map_err(RunFailure::journal("write_run_interrupted"))?;
         // Update memory only after durable settlement.
         {
             let mut runs = self.inner.runs.write().await;
@@ -88,14 +98,16 @@ impl LocalService {
                 Ok(Some(_)) => accepted_targets.push((id, run_dir)),
                 Ok(None) => {} // Earlier denial settled Failed, not Interrupted.
                 Err(error) => {
-                    tracing::error!(
-                        diagnostic_code = "shutdown_cancel_signal_failed",
-                        operation = "publish_cancel_control",
-                        run_id = %policy::sanitize_diagnostic_value(&id),
-                        cause = api_error_cause(&error),
-                        "failed to record shutdown cancel signal"
+                    lifecycle_failure!(
+                        error,
+                        "shutdown_cancel_signal_failed",
+                        error.operation,
+                        run_id = id,
+                        error.fields,
+                        "failed to record shutdown cancel signal",
+                        object = error.object
                     );
-                    publication_error = Some(error);
+                    publication_error = Some(error.api);
                 }
             }
         }

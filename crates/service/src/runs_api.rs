@@ -8,12 +8,13 @@
 use crate::artifacts::{
     api_internal, check_bundle_limits, check_verified_artifact_hashes, json_size,
 };
-use crate::lifecycle::SpawnRun;
+use crate::lifecycle::{FailureFields, SpawnRun, lifecycle_failure};
 use crate::run_dirs::{is_regular_directory, prepare_api_run_directory, write_run_event};
 use crate::summaries::{
     poll_journal_events, read_optional_output_manifest_with_runtime, read_run_generator_path,
     run_meta_dir, run_workspace_dir, truncate_trailing_canceled_events,
 };
+use crate::types::ServiceError;
 use crate::types::{LocalService, RunBundleParts, RunRecord, RunStoreMode};
 use api::{
     AnswerPayload, ApiError, ConfirmDecision, ConfirmationDecision, ForkRun, RunCostMetrics,
@@ -32,7 +33,49 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn api_error_cause(error: &ApiError) -> &'static str {
+// Carry only static labels and typed fields alongside the unchanged response.
+#[derive(Debug)]
+pub(crate) struct RunFailure {
+    pub api: ApiError,
+    pub operation: &'static str,
+    pub object: &'static str,
+    pub fields: FailureFields,
+}
+
+impl RunFailure {
+    fn journal(operation: &'static str) -> impl FnOnce(ServiceError) -> Self {
+        Self::internal(operation, "journal.jsonl")
+    }
+
+    fn internal(
+        operation: &'static str,
+        object: &'static str,
+    ) -> impl FnOnce(ServiceError) -> Self {
+        move |error| Self {
+            operation,
+            object,
+            fields: error.diagnostic_fields(),
+            api: api_internal(error),
+        }
+    }
+
+    pub(crate) fn api(operation: &'static str, object: &'static str, api: ApiError) -> Self {
+        Self {
+            operation,
+            object,
+            fields: (api_error_cause(&api), None, None),
+            api,
+        }
+    }
+}
+
+impl From<RunFailure> for ApiError {
+    fn from(failure: RunFailure) -> Self {
+        failure.api
+    }
+}
+
+fn api_error_cause(error: &ApiError) -> &'static str {
     match error {
         ApiError::NotFound { .. } => "not_found",
         ApiError::Invalid { .. } => "invalid",

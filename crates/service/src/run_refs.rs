@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::runs_api::RunFailure;
 use api::{ApiError, RunReferenceContext};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::{Contract, ResourceKind};
@@ -37,14 +38,35 @@ const RUN_REF_DIR: &str = "run-refs";
 /// conservative identifiers; every other failure omits it.
 #[derive(Debug)]
 pub(crate) struct RunRefResolveError {
-    pub error: ApiError,
+    pub failure: Box<RunFailure>,
     pub context: Option<RunReferenceContext>,
 }
 
 impl RunRefResolveError {
+    fn io(
+        operation: &'static str,
+        object: &'static str,
+        detail: &str,
+        error: std::io::Error,
+    ) -> Self {
+        Self {
+            failure: Box::new(RunFailure {
+                operation,
+                object,
+                fields: ("io", Some(error.kind()), error.raw_os_error()),
+                api: ApiError::internal(format!("{detail}: {error}")),
+            }),
+            context: None,
+        }
+    }
+
     fn without_context(error: ApiError) -> Self {
         Self {
-            error,
+            failure: Box::new(RunFailure::api(
+                "load_or_resolve_run_refs",
+                "run_references",
+                error,
+            )),
             context: None,
         }
     }
@@ -88,10 +110,8 @@ pub(crate) fn load_or_resolve_run_refs(
     if referenced.is_empty() {
         return Ok(BTreeMap::new());
     }
-    match load_persisted(metadata_dir, &referenced) {
-        Ok(Some(persisted)) => return Ok(persisted),
-        Ok(None) => {}
-        Err(error) => return Err(RunRefResolveError::without_context(error)),
+    if let Some(persisted) = load_persisted(metadata_dir, &referenced)? {
+        return Ok(persisted);
     }
     let mut resolved = BTreeMap::new();
     for (name, resource) in &referenced {
@@ -109,7 +129,11 @@ pub(crate) fn load_or_resolve_run_refs(
             Err(reason) => {
                 let context = run_reference_context(name, &selector);
                 return Err(RunRefResolveError {
-                    error: ApiError::invalid_field(*name, reason),
+                    failure: Box::new(RunFailure::api(
+                        "resolve_source_run",
+                        "source_run",
+                        ApiError::invalid_field(*name, reason),
+                    )),
                     context,
                 });
             }
@@ -133,9 +157,12 @@ pub(crate) fn load_or_resolve_run_refs(
         );
     }
     if let Err(error) = persist(metadata_dir, &resolved) {
-        return Err(RunRefResolveError::without_context(ApiError::internal(
-            format!("failed to persist run references: {error}"),
-        )));
+        return Err(RunRefResolveError::io(
+            "persist_run_refs",
+            RUN_REF_DIR,
+            "failed to persist run references",
+            error,
+        ));
     }
     Ok(resolved)
 }
@@ -389,36 +416,46 @@ fn read_source_artifact(
 fn load_persisted(
     metadata_dir: &Utf8Path,
     referenced: &[(&str, &contract::ResourceDef)],
-) -> Result<Option<BTreeMap<String, RunRefMaterial>>, ApiError> {
+) -> Result<Option<BTreeMap<String, RunRefMaterial>>, RunRefResolveError> {
     let index_path = metadata_dir.join(RUN_REF_INDEX);
     let bytes = match files::read_nofollow_bounded(&index_path, Some(1024 * 1024)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(ApiError::internal(format!(
-                "run reference index is unreadable: {error}"
-            )));
+            return Err(RunRefResolveError::io(
+                "read_run_ref_index",
+                RUN_REF_INDEX,
+                "run reference index is unreadable",
+                error,
+            ));
         }
     };
-    let index: BTreeMap<String, PersistedRunRef> = serde_json::from_slice(&bytes)
-        .map_err(|error| ApiError::internal(format!("run reference index is corrupt: {error}")))?;
+    let index: BTreeMap<String, PersistedRunRef> =
+        serde_json::from_slice(&bytes).map_err(|error| {
+            RunRefResolveError::without_context(ApiError::internal(format!(
+                "run reference index is corrupt: {error}"
+            )))
+        })?;
     let mut materials = BTreeMap::new();
     for (name, _resource) in referenced {
         let Some(entry) = index.get(*name) else {
-            return Err(ApiError::internal(format!(
-                "run reference `{name}` is missing from the persisted index"
+            return Err(RunRefResolveError::without_context(ApiError::internal(
+                format!("run reference `{name}` is missing from the persisted index"),
             )));
         };
         let path = metadata_dir.join(RUN_REF_DIR).join(format!("{name}.bin"));
         let bytes = files::read_nofollow_bounded(&path, Some(entry.bytes)).map_err(|error| {
-            ApiError::internal(format!(
-                "run reference `{name}` bytes are unreadable: {error}"
-            ))
+            RunRefResolveError::io(
+                "read_run_ref_material",
+                RUN_REF_DIR,
+                &format!("run reference `{name}` bytes are unreadable"),
+                error,
+            )
         })?;
         let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
         if sha256 != entry.sha256 || bytes.len() != entry.bytes {
-            return Err(ApiError::internal(format!(
-                "run reference `{name}` bytes do not match the persisted revision"
+            return Err(RunRefResolveError::without_context(ApiError::internal(
+                format!("run reference `{name}` bytes do not match the persisted revision"),
             )));
         }
         materials.insert(

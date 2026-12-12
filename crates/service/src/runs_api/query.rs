@@ -1012,7 +1012,7 @@ impl LocalService {
         &self,
         events: &[api::RunEvent],
         run_dir: &Utf8Path,
-    ) -> Result<bool, ApiError> {
+    ) -> Result<bool, RunFailure> {
         let calls: Vec<(&str, &str, u64, u64)> = events
             .iter()
             .filter_map(|event| match &event.data {
@@ -1030,8 +1030,14 @@ impl LocalService {
         }
         let directory = run_dir.to_owned();
         let contract = self
-            .blocking_read(move || crate::summaries::load_run_contract(&directory))
-            .await?;
+            .blocking_work(move || {
+                Ok(Contract::load(crate::summaries::run_generator_root(
+                    &directory,
+                )?))
+            })
+            .await
+            .map_err(RunFailure::internal("run_generator_root", "run_metadata"))?
+            .map_err(pricing_contract_failure)?;
         let priced: Vec<(String, String)> = contract
             .manifest
             .llm
@@ -1058,16 +1064,31 @@ impl LocalService {
     }
 }
 
-fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, ApiError>) -> bool {
+fn pricing_contract_failure(error: ContractError) -> RunFailure {
+    match error {
+        ContractError::Read { source, .. } => {
+            RunFailure::internal("read_manifest", contract::MANIFEST_FILE)(ServiceError::Io(source))
+        }
+        other => RunFailure::api(
+            "load_run_contract",
+            contract::MANIFEST_FILE,
+            api_internal(other),
+        ),
+    }
+}
+
+fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, RunFailure>) -> bool {
     match coverage {
         Ok(priced) => priced,
         Err(error) => {
-            tracing::warn!(
-                diagnostic_code = "pricing_coverage_failed",
-                operation = "check_pricing_coverage",
-                run_id = %policy::sanitize_diagnostic_value(run_id),
-                cause = api_error_cause(&error),
-                "pricing coverage check failed; reporting unpriced"
+            lifecycle_failure!(
+                warn,
+                "pricing_coverage_failed",
+                error.operation,
+                run_id = run_id,
+                error.fields,
+                "pricing coverage check failed; reporting unpriced",
+                object = error.object
             );
             false
         }
@@ -1088,51 +1109,35 @@ mod tests {
         std::fs::create_dir_all(root).unwrap();
         let manifest = root.join(contract::MANIFEST_FILE);
         std::fs::write(&manifest, "SENTINEL_PARSER_DETAIL = [\n").unwrap();
-        let detail = contract::Contract::load(root)
-            .expect_err("fixture manifest should fail to parse")
-            .to_string();
-        assert!(detail.contains(manifest.as_str()), "{detail}");
-        assert!(detail.contains("SENTINEL_PARSER_DETAIL"), "{detail}");
-
         let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
-        let subscriber = tracing::subscriber::set_default(diagnostics.clone());
-        let priced = super::pricing_coverage_or_unpriced(
-            "pricing-run",
-            Err(api::ApiError::internal(detail)),
-        );
-        drop(subscriber);
-
-        assert!(
-            !priced,
-            "a coverage error must retain the unpriced fallback"
-        );
-        let events = diagnostics.0.lock().unwrap();
-        assert_eq!(
-            events.len(),
-            1,
-            "fallback warning should be captured: {events:?}"
-        );
-        let warning = &events[0];
-        for field in [
-            r#"diagnostic_code="pricing_coverage_failed""#,
-            r#"operation="check_pricing_coverage""#,
-            r#"cause="internal""#,
-        ] {
-            assert!(warning.contains(field), "{warning}");
+        let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+        for operation in ["load_run_contract", "read_manifest"] {
+            let error = Contract::load(root).unwrap_err();
+            assert!(error.to_string().contains(manifest.as_str()));
+            assert!(!pricing_coverage_or_unpriced(
+                "pricing-run",
+                Err(pricing_contract_failure(error))
+            ));
+            let warning = diagnostics.0.lock().unwrap().pop().unwrap();
+            for field in [
+                "pricing_coverage_failed",
+                operation,
+                contract::MANIFEST_FILE,
+                "pricing-run",
+                "reporting unpriced",
+            ] {
+                assert!(warning.contains(field), "{warning}");
+            }
+            assert!(
+                !warning.contains(manifest.as_str()) && !warning.contains("SENTINEL_PARSER_DETAIL"),
+                "{warning}"
+            );
+            if operation == "read_manifest" {
+                assert!(warning.contains("failure_kind=Some(NotFound)"), "{warning}");
+            } else {
+                std::fs::remove_file(&manifest).unwrap();
+            }
         }
-        assert!(
-            warning.contains("pricing-run"),
-            "run context missing: {warning}"
-        );
-        assert!(warning.contains("reporting unpriced"), "{warning}");
-        assert!(
-            !warning.contains(manifest.as_str()),
-            "manifest path leaked: {warning}"
-        );
-        assert!(
-            !warning.contains("SENTINEL_PARSER_DETAIL"),
-            "parser error leaked: {warning}"
-        );
     }
 
     #[test]

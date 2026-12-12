@@ -15,8 +15,11 @@ use super::reads::read_journal_events;
 use super::summary::run_meta_dir;
 
 pub(crate) fn fold_run_state(run_dir: &Utf8Path) -> Result<RunState, ServiceError> {
+    fold_run_journal(run_dir).map_err(ServiceError::invalid)
+}
+
+pub(crate) fn fold_run_journal(run_dir: &Utf8Path) -> Result<RunState, engine::JournalError> {
     RunState::fold_journal(&run_meta_dir(run_dir).join("journal.jsonl"))
-        .map_err(ServiceError::invalid)
 }
 
 /// Latest durable FIFO key: the explicit `queued_at` payload field

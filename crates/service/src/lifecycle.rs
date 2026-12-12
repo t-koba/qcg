@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 // Error displays can contain journal payloads, model data or arbitrary peer input.
 macro_rules! lifecycle_failure {
-    ($level:ident, $code:literal, $operation:literal, $field:ident = $id:expr,
+    ($level:ident, $code:literal, $operation:expr, $field:ident = $id:expr,
      $fields:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
         let (cause, failure_kind, os_code) = $fields;
         tracing::$level!(
@@ -54,11 +54,9 @@ macro_rules! lifecycle_failure {
     }};
 }
 
-type FailureFields = (&'static str, Option<std::io::ErrorKind>, Option<i32>);
+pub(crate) use lifecycle_failure;
 
-fn api_fields(error: &ApiError) -> FailureFields {
-    (crate::runs_api::api_error_cause(error), None, None)
-}
+pub(crate) type FailureFields = (&'static str, Option<std::io::ErrorKind>, Option<i32>);
 
 fn cgroup_fields(error: &engine::host_cgroup::HostCgroupError) -> FailureFields {
     use engine::host_cgroup::HostCgroupError::*;
@@ -949,10 +947,11 @@ impl LocalService {
                 lifecycle_failure!(
                     error,
                     "queued_cancel_state_observation_failed",
-                    "authoritative_state",
+                    "fold_run_journal",
                     run_id = run_id,
-                    api_fields(&error),
-                    "state fold failed during queued settlement; acceptance retained for retry"
+                    error.diagnostic_fields(),
+                    "state fold failed during queued settlement; acceptance retained for retry",
+                    object = "journal.jsonl"
                 );
                 return;
             }
@@ -1739,7 +1738,8 @@ impl LocalService {
                             "fold_run_state",
                             run_id = run_id,
                             error.diagnostic_fields(),
-                            "journal read failed; retaining queued state"
+                            "journal read failed; retaining queued state",
+                            object = "journal.jsonl"
                         );
                         return;
                     }
@@ -2200,10 +2200,11 @@ impl LocalService {
                         lifecycle_failure!(
                             error,
                             "run_reference_resolution_failed",
-                            "load_or_resolve_run_refs",
+                            resolve_error.failure.operation,
                             run_id = run_id,
-                            api_fields(&resolve_error.error),
-                            "run reference resolution failed; marking the run failed instead of starting execution"
+                            resolve_error.failure.fields,
+                            "run reference resolution failed; marking the run failed instead of starting execution",
+                            object = resolve_error.failure.object
                         );
                         // The failure precedes the engine, so journal the
                         // terminal record here; a silent pre-engine failure
@@ -2451,7 +2452,7 @@ impl LocalService {
             &contract,
             &metadata_dir,
         )
-        .map_err(|resolve_error| resolve_error.error)?;
+        .map_err(|resolve_error| resolve_error.failure.api)?;
         warn_if_shared_runs_dir_owned(&run.output_dir, &self.inner.runs_dir);
         // Ephemeral direct records share API queue order: priority 0, FIFO.
         let (events, mut receiver) = self.new_live_event_channel();
@@ -2856,10 +2857,11 @@ impl LocalService {
                 lifecycle_failure!(
                     warn,
                     "suspension_race_state_observation_failed",
-                    "authoritative_state",
+                    "fold_run_journal",
                     run_id = run_id,
-                    api_fields(&error),
-                    "suspend race check failed; keeping suspension"
+                    error.diagnostic_fields(),
+                    "suspend race check failed; keeping suspension",
+                    object = "journal.jsonl"
                 );
                 false
             }
@@ -2933,10 +2935,11 @@ impl LocalService {
                 lifecycle_failure!(
                     error,
                     "early_answer_state_observation_failed",
-                    "authoritative_state",
+                    "fold_run_journal",
                     run_id = run_id,
-                    api_fields(&error),
-                    "early answer requeue failed to fold HITL maps"
+                    error.diagnostic_fields(),
+                    "early answer requeue failed to fold HITL maps",
+                    object = "journal.jsonl"
                 );
                 return false;
             }
@@ -3020,10 +3023,11 @@ impl LocalService {
                             lifecycle_failure!(
                                 error,
                                 "run_failure_state_observation_failed",
-                                "authoritative_state",
+                                "fold_run_journal",
                                 run_id = run_id,
-                                api_fields(&error),
-                                "failed to read journal before failure settlement"
+                                error.diagnostic_fields(),
+                                "failed to read journal before failure settlement",
+                                object = "journal.jsonl"
                             );
                             return;
                         }
@@ -3147,10 +3151,11 @@ impl LocalService {
                 lifecycle_failure!(
                     error,
                     "cancel_settlement_state_observation_failed",
-                    "authoritative_state",
+                    "fold_run_journal",
                     run_id = run_id,
-                    api_fields(&error),
-                    "failed to read run state after cancellation"
+                    error.diagnostic_fields(),
+                    "failed to read run state after cancellation",
+                    object = "journal.jsonl"
                 );
                 None
             }

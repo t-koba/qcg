@@ -99,7 +99,8 @@ pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, S
             "fork admission is not yet visible".into(),
         ));
     }
-    let values = read_journal_events(run_dir)?;
+    let values = super::reads::journal_values(&super::run_meta_dir(run_dir))
+        .map_err(ServiceError::journal)?;
     let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
     let events = values
         .iter()

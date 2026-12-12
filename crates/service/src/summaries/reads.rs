@@ -117,10 +117,10 @@ pub(crate) fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<bo
     if removed {
         // Re-fold to refresh state.json after truncation; failures fail
         // closed instead of leaving state.json ahead of the journal.
-        let state = engine::RunState::fold_journal(&path).map_err(ServiceError::invalid)?;
+        let state = engine::RunState::fold_journal(&path).map_err(ServiceError::journal)?;
         state
             .persist_atomic(&path.with_file_name("state.json"))
-            .map_err(ServiceError::invalid)?;
+            .map_err(ServiceError::journal)?;
     }
     Ok(removed)
 }
@@ -131,7 +131,7 @@ pub(crate) fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<bo
 /// fragment is repaired first so every scanned line is complete.
 fn truncate_to_last_non_canceled(path: &Utf8Path) -> Result<bool, ServiceError> {
     engine::repair_truncated_tail_locked(path, JournalLimits::default())
-        .map_err(ServiceError::invalid)?;
+        .map_err(ServiceError::journal)?;
     let len = std::fs::metadata(path)?.len();
     if len == 0 {
         return Ok(false);
@@ -233,9 +233,12 @@ pub(crate) fn has_remote_cancel_request(run_dir: &Utf8Path) -> Result<bool, Serv
 /// Durable records only. Status, HITL, queue order, and folding never need
 /// observation records, so they read one stream (ADR 0001).
 pub(crate) fn read_events_from_meta(meta_dir: &Utf8Path) -> Result<Vec<Value>, ServiceError> {
+    journal_values(meta_dir).map_err(ServiceError::invalid)
+}
+
+pub(crate) fn journal_values(meta_dir: &Utf8Path) -> Result<Vec<Value>, engine::JournalError> {
     read_journal_values(&meta_dir.join("journal.jsonl"), JournalLimits::default())
         .map(|scan| scan.events)
-        .map_err(ServiceError::invalid)
 }
 
 /// Merged public record view: durable and observation records share one seq

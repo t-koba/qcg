@@ -796,13 +796,14 @@ impl LocalService {
     pub(crate) async fn authoritative_state(
         &self,
         directory: &Utf8Path,
-    ) -> Result<RunState, ApiError> {
+    ) -> Result<RunState, ServiceError> {
         #[cfg(test)]
-        crate::tests::cancel_observation::fail_observation(directory, "fold")
-            .map_err(ApiError::from)?;
+        crate::tests::cancel_observation::fail_observation(directory, "fold")?;
         let directory = directory.to_owned();
-        self.blocking_read(move || crate::summaries::fold_run_state(&directory))
-            .await
+        self.blocking_work(move || {
+            crate::summaries::fold_run_journal(&directory).map_err(ServiceError::journal)
+        })
+        .await
     }
 
     pub(crate) async fn blocking_work<T: Send + 'static>(

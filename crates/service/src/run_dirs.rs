@@ -108,7 +108,7 @@ pub(crate) fn settle_active_elapsed(record: &RunRecord) -> Result<(), ServiceErr
         Some(record.events.clone()),
         limits,
     )
-    .map_err(ServiceError::invalid)?;
+    .map_err(ServiceError::journal)?;
     engine::settle_active_elapsed(&journal, chrono::Utc::now()).map_err(ServiceError::invalid)
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn write_run_event_if(
     .map_err(|error| match error {
         JournalError::PreconditionFailed(detail) => ServiceError::PreconditionFailed(detail),
         JournalError::InvalidAnswer(detail) => ServiceError::InvalidAnswer(detail),
-        error => ServiceError::Invalid(error.to_string()),
+        error => ServiceError::journal(error),
     })
 }
 
@@ -2176,13 +2176,22 @@ fn remove_cancel_temp_at(dir_fd: &File, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+// Acceptance appends and mailbox publication share a lock, not an object.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CancelFailure {
+    #[error(transparent)]
+    Control(#[from] ServiceError),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+}
+
 #[cfg(test)]
 pub(crate) fn request_remote_cancel(
     run_dir: &Utf8Path,
     run_id: &str,
     requester: &str,
     limits: JournalLimits,
-) -> Result<String, ServiceError> {
+) -> Result<String, CancelFailure> {
     let operation_id = uuid::Uuid::now_v7().to_string();
     request_remote_cancel_with_id(
         run_dir,
@@ -2205,11 +2214,9 @@ pub(crate) fn request_remote_cancel_with_id(
     limits: JournalLimits,
     event_sender: Option<tokio::sync::broadcast::Sender<api::RunEvent>>,
     journal_acceptance: bool,
-) -> Result<bool, ServiceError> {
+) -> Result<bool, CancelFailure> {
     if !uuid::Uuid::parse_str(operation_id).is_ok_and(|id| id.to_string() == operation_id) {
-        return Err(ServiceError::Invalid(
-            "invalid cancel operation identity".into(),
-        ));
+        return Err(ServiceError::Invalid("invalid cancel operation identity".into()).into());
     }
     let dir = control_dir(run_dir);
     ensure_run_directory(run_dir)?;
@@ -2231,7 +2238,8 @@ pub(crate) fn request_remote_cancel_with_id(
         if attempts >= 3 {
             return Err(ServiceError::Invalid(
                 "cancel staging collided repeatedly; refusing to overwrite".into(),
-            ));
+            )
+            .into());
         }
         attempts += 1;
         let temporary = dir.join(format!(".cancel-{}.tmp", uuid::Uuid::now_v7()));
@@ -2287,7 +2295,7 @@ pub(crate) fn request_remote_cancel_with_id(
                 );
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     };
     let payload = serde_json::json!({
@@ -2297,7 +2305,7 @@ pub(crate) fn request_remote_cancel_with_id(
         "requester": requester,
         "ts": chrono::Utc::now().to_rfc3339(),
     });
-    let bytes = serde_json::to_vec(&payload)?;
+    let bytes = serde_json::to_vec(&payload).map_err(ServiceError::from)?;
     // Hold the stage lock through sync and publication to exclude reaping.
     let cleanup_unpublished = |temporary: &Utf8Path| {
         #[cfg(unix)]
@@ -2336,7 +2344,7 @@ pub(crate) fn request_remote_cancel_with_id(
     };
     if let Err(error) = file.lock() {
         cleanup_unpublished(&temporary);
-        return Err(ServiceError::Io(error));
+        return Err(ServiceError::Io(error).into());
     }
     // Sync mtime under lock so incomplete staging is never fresh-looking.
     if let Err(error) = file
@@ -2344,12 +2352,12 @@ pub(crate) fn request_remote_cancel_with_id(
         .and_then(|()| file.sync_all())
     {
         cleanup_unpublished(&temporary);
-        return Err(ServiceError::Io(error));
+        return Err(ServiceError::Io(error).into());
     }
     {
         if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
             cleanup_unpublished(&temporary);
-            return Err(ServiceError::Io(error));
+            return Err(ServiceError::Io(error).into());
         }
     }
     let mut published = None;
@@ -2430,10 +2438,7 @@ pub(crate) fn request_remote_cancel_with_id(
     );
     if let Err(error) = checked {
         cleanup_unpublished(&temporary);
-        return Err(match error {
-            JournalError::PreconditionFailed(detail) => ServiceError::PreconditionFailed(detail),
-            error => ServiceError::Invalid(error.to_string()),
-        });
+        return Err(error.into());
     }
     let newly_published = published.expect("publication selected under journal lock")?;
     if !newly_published {

@@ -1,5 +1,6 @@
 //! Cancellation operations.
 use super::*;
+use crate::run_dirs::CancelFailure;
 
 impl LocalService {
     /// None means a denial won: do not signal cancellation, including on shutdown.
@@ -8,7 +9,7 @@ impl LocalService {
         id: &str,
         run_dir: &Utf8Path,
         operation_id: &str,
-    ) -> Result<Option<bool>, ApiError> {
+    ) -> Result<Option<bool>, RunFailure> {
         let tracked = self.inner.runs.read().await.get(id).map(|record| {
             (
                 engine::JournalLimits::from(&record.contract.manifest.runtime),
@@ -18,8 +19,13 @@ impl LocalService {
         let (limits, events) = match tracked {
             Some(tracked) => tracked,
             None => {
-                let state = self.authoritative_state(run_dir).await?;
-                let contract = crate::run_package::load(run_dir, &state).map_err(api_internal)?;
+                let state = self
+                    .authoritative_state(run_dir)
+                    .await
+                    .map_err(RunFailure::journal("fold_run_journal"))?;
+                let contract = crate::run_package::load(run_dir, &state).map_err(
+                    RunFailure::internal("load_run_package", "generator-package"),
+                )?;
                 (
                     engine::JournalLimits::from(&contract.manifest.runtime),
                     None,
@@ -36,27 +42,44 @@ impl LocalService {
             true,
         ) {
             Ok(published) => Ok(Some(published)),
-            Err(crate::types::ServiceError::PreconditionFailed(_)) => {
+            Err(CancelFailure::Journal(engine::JournalError::PreconditionFailed(_))) => {
                 let state = engine::RunState::fold_journal_with_limits(
                     &crate::summaries::run_meta_dir(run_dir).join("journal.jsonl"),
                     limits,
                 )
-                .map_err(api_internal)?;
+                .map_err(ServiceError::journal)
+                .map_err(RunFailure::journal("fold_journal_with_limits"))?;
                 if let Some((confirmation, _)) =
                     state.confirmations.iter().find(|(_, approved)| !**approved)
                 {
-                    self.reconcile_denial(id, run_dir, confirmation).await?;
+                    self.reconcile_denial(id, run_dir, confirmation)
+                        .await
+                        .map_err(|api| RunFailure::api("reconcile_denial", "journal.jsonl", api))?;
                     return Ok(None);
                 }
                 if state.terminal.is_some() {
                     if !crate::run_dirs::consume_cancel_control(run_dir, operation_id) {
-                        return Err(api_internal("stale cancel control could not be consumed"));
+                        return Err(RunFailure::api(
+                            "consume_cancel_control",
+                            "cancel_controls",
+                            api_internal("stale cancel control could not be consumed"),
+                        ));
                     }
                     return Ok(None);
                 }
-                Err(api_internal("cancel acceptance precondition changed"))
+                Err(RunFailure::api(
+                    "check_cancel_acceptance",
+                    "journal.jsonl",
+                    api_internal("cancel acceptance precondition changed"),
+                ))
             }
-            Err(error) => Err(api_internal(error)),
+            Err(CancelFailure::Control(error)) => Err(RunFailure::internal(
+                "publish_cancel_control",
+                "cancel_control",
+            )(error)),
+            Err(CancelFailure::Journal(error)) => Err(RunFailure::journal(
+                "append_cancel_acceptance",
+            )(ServiceError::journal(error))),
         }
     }
 

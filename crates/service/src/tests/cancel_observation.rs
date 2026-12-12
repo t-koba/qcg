@@ -748,3 +748,48 @@ async fn terminal_cancel_retry_preserves_invalid_and_unrelated_evidence() {
         journal
     );
 }
+
+#[tokio::test]
+async fn shutdown_cancel_signal_keeps_io_evidence_out_of_response() {
+    let (_root, service, id, directory) = waiting_run().await;
+    let controls = crate::run_dirs::control_dir(&directory);
+    if controls.exists() {
+        std::fs::remove_dir(&controls).unwrap();
+    }
+    std::fs::write(&controls, b"SENTINEL_MAILBOX").unwrap();
+    let expected = std::fs::create_dir(&controls).unwrap_err();
+    let diagnostics = ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+    let error = service.shutdown_active_runs().await.unwrap_err();
+    assert!(matches!(error, api::ApiError::Internal { detail } if detail == expected.to_string()));
+    std::fs::remove_file(&controls).unwrap();
+    let journal = run_meta_dir(&directory).join("journal.jsonl");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    assert!(matches!(
+        service.shutdown_active_runs().await,
+        Err(api::ApiError::Internal { .. })
+    ));
+    let events = diagnostics.0.lock().unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("shutdown_cancel_signal_failed"))
+        .collect();
+    assert_eq!(failures.len(), 2, "{events:?}");
+    assert!(failures[0].contains(&format!("failure_kind=Some({:?})", expected.kind())));
+    assert!(failures[0].contains(&format!("os_code={:?}", expected.raw_os_error())));
+    for (failure, operation, object) in [
+        (failures[0], "publish_cancel_control", "cancel_control"),
+        (failures[1], "append_cancel_acceptance", "journal.jsonl"),
+    ] {
+        for field in [
+            &id,
+            operation,
+            &format!("object=\"{object}\""),
+            "cause=\"io\"",
+        ] {
+            assert!(failure.contains(field), "{failure}");
+        }
+        assert!(!failure.contains(directory.as_str()) && !failure.contains("SENTINEL_MAILBOX"));
+    }
+}

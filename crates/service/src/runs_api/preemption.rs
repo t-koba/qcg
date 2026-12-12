@@ -37,12 +37,14 @@ impl LocalService {
             let run_id = victim.clone();
             let result = tokio::spawn(async move {
                 if let Err(error) = service.preempt_run(&victim).await {
-                    tracing::warn!(
-                        diagnostic_code = "priority_preemption_failed",
-                        operation = "preempt_run",
-                        run_id = %policy::sanitize_diagnostic_value(&victim),
-                        cause = api_error_cause(&error),
-                        "priority preemption failed"
+                    lifecycle_failure!(
+                        warn,
+                        "priority_preemption_failed",
+                        error.operation,
+                        run_id = victim,
+                        error.fields,
+                        "priority preemption failed",
+                        object = error.object
                     );
                 }
             })
@@ -59,7 +61,7 @@ impl LocalService {
         }
     }
 
-    pub(super) async fn preempt_run(&self, id: &str) -> Result<(), ApiError> {
+    pub(super) async fn preempt_run(&self, id: &str) -> Result<(), RunFailure> {
         self.preempt_run_inner(
             id,
             #[cfg(test)]
@@ -75,11 +77,15 @@ impl LocalService {
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
         )>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<(), RunFailure> {
         let (run_dir, task_identity) = {
             let runs = self.inner.runs.read().await;
             let Some(record) = runs.get(id) else {
-                return Err(ApiError::not_found(format!("run `{id}` was not found")));
+                return Err(RunFailure::api(
+                    "preempt_run",
+                    "run",
+                    ApiError::not_found(format!("run `{id}` was not found")),
+                ));
             };
             if record.state != RunStatus::Running
                 || record.preempted
@@ -94,16 +100,20 @@ impl LocalService {
         // old writer, inter-lease gap, durable requeue and shutdown settlement.
         let Some(_handoff) = crate::run_dirs::lock_run_handoff(&run_dir, &self.inner.shutdown)
             .await
-            .map_err(api_internal)?
+            .map_err(RunFailure::internal("lock_run_handoff", "handoff_shard"))?
         else {
             return Ok(());
         };
         // GC may have won before we acquired the handoff. A missing directory
         // is a settled no-op; never recreate metadata from a stale map entry.
-        if !crate::run_dirs::is_regular_directory(&run_dir).map_err(api_internal)? {
+        if !crate::run_dirs::is_regular_directory(&run_dir).map_err(RunFailure::internal(
+            "is_regular_directory",
+            "run_directory",
+        ))? {
             return Ok(());
         }
-        let summary = crate::summaries::run_selector_info(&run_dir).map_err(api_internal)?;
+        let summary = crate::summaries::run_selector_info(&run_dir)
+            .map_err(RunFailure::internal("run_selector_info", "run_metadata"))?;
         if summary.run_id != id
             || summary.status != "running"
             || crate::run_dirs::read_run_execution_owner(&run_dir)
@@ -202,7 +212,7 @@ impl LocalService {
             tokio::select! {
                 result = &mut handle => {
                     result.map_err(|error| {
-                        api_internal(format!("run `{id}` task failed during preemption: {error}"))
+                        RunFailure::api("join_preempted_task", "task", api_internal(format!("run `{id}` task failed during preemption: {error}")))
                     })?;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
@@ -224,7 +234,7 @@ impl LocalService {
         let Some(lease) =
             crate::run_dirs::lock_run_execution(&staged.run_dir, &self.inner.shutdown)
                 .await
-                .map_err(api_internal)?
+                .map_err(RunFailure::internal("lock_run_execution", "execution.lock"))?
         else {
             tracing::info!(run_id = %id, "preemption requeue stopped during service shutdown");
             self.settle_shutdown_without_task(id, &staged, "service shutdown")
@@ -232,21 +242,23 @@ impl LocalService {
             return Ok(());
         };
         let mut staged = staged;
-        let requeue: Result<Option<bool>, ApiError> = async {
+        let requeue: Result<Option<bool>, RunFailure> = async {
             if !boundary {
-                truncate_trailing_canceled_events(&staged.run_dir).map_err(api_internal)?;
+                truncate_trailing_canceled_events(&staged.run_dir).map_err(RunFailure::journal("truncate_trailing_canceled_events"))?;
             }
             // The task is gone and any trailing canceled events have been
             // truncated. Close a forced-abort episode at this known handoff so
             // time spent waiting in the queue is never charged as active work.
-            crate::run_dirs::settle_active_elapsed(&staged).map_err(api_internal)?;
+            crate::run_dirs::settle_active_elapsed(&staged).map_err(RunFailure::journal("settle_active_elapsed"))?;
             // Preemption requeues preserve the journaled effective policy:
             // re-resolving under a changed ceiling would diverge admission from
             // execution (E04). An unreadable journal fails the requeue instead
             // of silently running under the current ceiling (E04).
             let prior_events =
-                crate::summaries::read_journal_events(&staged.run_dir).map_err(api_internal)?;
-            let state = engine::RunState::fold_values(&prior_events).map_err(api_internal)?;
+                crate::summaries::journal_values(&run_meta_dir(&staged.run_dir))
+                    .map_err(ServiceError::journal)
+                    .map_err(RunFailure::journal("journal_values"))?;
+            let state = engine::RunState::fold_values(&prior_events).map_err(ServiceError::journal).map_err(RunFailure::journal("fold_values"))?;
             if state.terminal.is_some() || state.pending.is_some() {
                 return Ok(None);
             }
@@ -268,9 +280,9 @@ impl LocalService {
                     .and_then(|event| event.get("t"))
                     .and_then(Value::as_str);
                 if last != Some("run_yielded") {
-                    return Err(api_internal(
+                    return Err(RunFailure::api("check_boundary_yield", "journal.jsonl", api_internal(
                         "boundary preemption refused: task exited without a durable yield",
-                    ));
+                    )));
                 }
                 record.state = RunStatus::Queued;
             }
@@ -278,11 +290,11 @@ impl LocalService {
                 &prior_events,
                 self.inner.deployment_policy.max_parallel_steps,
             )
-            .map_err(|error| api_internal(format!("preemption requeue refused: {error}")))?;
+            .map_err(|error| RunFailure::api("resolve_execution_policy", "journal.jsonl", api_internal(format!("preemption requeue refused: {error}"))))?;
             let mut payload = json!({
                 "run_id": id,
                 "generator": format!("{}@{}", staged.contract.manifest.generator.id, staged.contract.manifest.generator.version),
-                "generator_path": read_run_generator_path(&staged.run_dir).map_err(api_internal)?,
+                "generator_path": read_run_generator_path(&staged.run_dir).map_err(RunFailure::journal("read_run_generator_path"))?,
                 "package_sha256": &staged.package_sha256,
                 "contract_sha256": &staged.contract.sha256,
                 "inputs": &staged.inputs,
@@ -304,7 +316,7 @@ impl LocalService {
             }
             // Tail omits the override: the writer's real event ts is the new
             // FIFO key. Preserve never backdates that event timestamp.
-            write_run_event(&staged, "run_queued", payload).map_err(api_internal)?;
+            write_run_event(&staged, "run_queued", payload).map_err(RunFailure::journal("write_run_queued"))?;
             // Memory observes the same durable FIFO key as restarts.
             staged.queued_at = crate::summaries::read_last_queued_at(&staged.run_dir);
             let resume = {

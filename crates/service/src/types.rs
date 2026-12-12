@@ -150,6 +150,16 @@ impl ServiceError {
         (cause, None, None)
     }
 
+    // These variants display transparently; keep their typed sources until
+    // the API boundary without changing the response text.
+    pub(crate) fn journal(error: engine::JournalError) -> Self {
+        match error {
+            engine::JournalError::Io(io) => Self::Io(io),
+            engine::JournalError::Json(json) => Self::Json(json),
+            other => Self::invalid(other),
+        }
+    }
+
     pub(crate) fn invalid(error: impl std::fmt::Display) -> Self {
         Self::Invalid(error.to_string())
     }
