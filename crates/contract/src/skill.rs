@@ -37,15 +37,41 @@ pub enum SkillDiagnosticSeverity {
     Warning,
 }
 
+/// Content-free cause for local logging. Wire diagnostics carry only severity and message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SkillDiagnosticKind {
+    #[default]
+    Unspecified,
+    InvalidFrontmatter,
+    NameTooLong,
+    InvalidNameCharacters,
+    InvalidNameHyphens,
+    NameMismatch,
+    DescriptionTooLong,
+    CompatibilityTooLong,
+    DuplicateFrontmatterKey,
+    UnknownFrontmatterKey,
+    MetadataTabIndentation,
+    NestedMetadata,
+    InvalidMetadataPair,
+    EmptyMetadataKey,
+    DuplicateMetadataKey,
+    EmptyMetadataValue,
+    InvalidMetadataValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SkillDiagnostic {
+    #[serde(skip)]
+    pub kind: SkillDiagnosticKind,
     pub severity: SkillDiagnosticSeverity,
     pub message: String,
 }
 
-impl SkillDiagnostic {
-    pub fn warning(message: impl Into<String>) -> Self {
-        Self {
+impl SkillDiagnosticKind {
+    pub fn warning(self, message: impl Into<String>) -> SkillDiagnostic {
+        SkillDiagnostic {
+            kind: self,
             severity: SkillDiagnosticSeverity::Warning,
             message: message.into(),
         }
@@ -171,7 +197,7 @@ pub fn validate_skill_doc(
     }
     let mut diagnostics = doc.diagnostics.clone();
     if doc.name.chars().count() > SKILL_NAME_MAX_CHARS {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::NameTooLong.warning(format!(
             "skill name `{}` exceeds {SKILL_NAME_MAX_CHARS} characters",
             doc.name
         )));
@@ -181,13 +207,13 @@ pub fn validate_skill_doc(
         .chars()
         .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
     {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::InvalidNameCharacters.warning(format!(
             "skill name `{}` may only contain lowercase letters, digits, and hyphens",
             doc.name
         )));
     }
     if doc.name.starts_with('-') || doc.name.ends_with('-') || doc.name.contains("--") {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::InvalidNameHyphens.warning(format!(
             "skill name `{}` must not start or end with a hyphen or contain consecutive hyphens",
             doc.name
         )));
@@ -195,20 +221,20 @@ pub fn validate_skill_doc(
     if let Some(expected) = expected_name
         && doc.name != expected
     {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::NameMismatch.warning(format!(
             "skill name `{}` does not match its directory `{expected}`",
             doc.name
         )));
     }
     if doc.description.chars().count() > SKILL_DESCRIPTION_MAX_CHARS {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::DescriptionTooLong.warning(format!(
             "skill description exceeds {SKILL_DESCRIPTION_MAX_CHARS} characters"
         )));
     }
     if let Some(compatibility) = &doc.compatibility
         && compatibility.chars().count() > SKILL_COMPATIBILITY_MAX_CHARS
     {
-        diagnostics.push(SkillDiagnostic::warning(format!(
+        diagnostics.push(SkillDiagnosticKind::CompatibilityTooLong.warning(format!(
             "skill compatibility exceeds {SKILL_COMPATIBILITY_MAX_CHARS} characters"
         )));
     }
@@ -327,9 +353,11 @@ fn parse_front_matter(
             });
         }
         if !seen.insert(key.to_string()) {
-            diagnostics.push(SkillDiagnostic::warning(format!(
-                "duplicate frontmatter key `{key}`; the later value wins"
-            )));
+            diagnostics.push(
+                SkillDiagnosticKind::DuplicateFrontmatterKey.warning(format!(
+                    "duplicate frontmatter key `{key}`; the later value wins"
+                )),
+            );
         }
         let value = value.trim_start();
         if let Some((style, chomping, indent)) =
@@ -448,7 +476,7 @@ fn assign_field(
         // fail-closed through the missing `name`/`description` check in
         // `parse_skill_doc`, which rejects a misspelled required field.
         _ => {
-            diagnostics.push(SkillDiagnostic::warning(format!(
+            diagnostics.push(SkillDiagnosticKind::UnknownFrontmatterKey.warning(format!(
                 "unknown frontmatter key `{key}` on line {line_number}; the entry is ignored"
             )));
         }
@@ -611,7 +639,7 @@ fn read_metadata_map(
             continue;
         }
         let Some(indent) = leading_spaces(line) else {
-            diagnostics.push(SkillDiagnostic::warning(format!(
+            diagnostics.push(SkillDiagnosticKind::MetadataTabIndentation.warning(format!(
                 "metadata line {line_number} uses a tab for indentation"
             )));
             cursor += 1;
@@ -621,7 +649,7 @@ fn read_metadata_map(
             break;
         }
         if indent > base {
-            diagnostics.push(SkillDiagnostic::warning(format!(
+            diagnostics.push(SkillDiagnosticKind::NestedMetadata.warning(format!(
                 "metadata line {line_number} nests deeper than the metadata map; the entry is ignored"
             )));
             cursor += 1;
@@ -633,7 +661,7 @@ fn read_metadata_map(
             continue;
         }
         let Some((key, value)) = body.split_once(':') else {
-            diagnostics.push(SkillDiagnostic::warning(format!(
+            diagnostics.push(SkillDiagnosticKind::InvalidMetadataPair.warning(format!(
                 "metadata line {line_number} is not a `key: value` pair; the entry is ignored"
             )));
             cursor += 1;
@@ -641,7 +669,7 @@ fn read_metadata_map(
         };
         let key = key.trim();
         if key.is_empty() {
-            diagnostics.push(SkillDiagnostic::warning(format!(
+            diagnostics.push(SkillDiagnosticKind::EmptyMetadataKey.warning(format!(
                 "metadata line {line_number} has an empty key; the entry is ignored"
             )));
             cursor += 1;
@@ -650,15 +678,15 @@ fn read_metadata_map(
         match parse_scalar(value) {
             Ok(value) if !value.is_empty() => {
                 if map.insert(key.to_string(), value).is_some() {
-                    diagnostics.push(SkillDiagnostic::warning(format!(
+                    diagnostics.push(SkillDiagnosticKind::DuplicateMetadataKey.warning(format!(
                         "duplicate metadata key `{key}`; the later value wins"
                     )));
                 }
             }
-            Ok(_) => diagnostics.push(SkillDiagnostic::warning(format!(
+            Ok(_) => diagnostics.push(SkillDiagnosticKind::EmptyMetadataValue.warning(format!(
                 "metadata key `{key}` has an empty value; nested metadata is not supported and the entry is ignored"
             ))),
-            Err(message) => diagnostics.push(SkillDiagnostic::warning(format!(
+            Err(message) => diagnostics.push(SkillDiagnosticKind::InvalidMetadataValue.warning(format!(
                 "metadata key `{key}` is invalid: {message}; the entry is ignored"
             ))),
         }

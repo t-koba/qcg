@@ -2,8 +2,8 @@ use crate::{EngineError, RunContext};
 use async_trait::async_trait;
 use camino::Utf8Path;
 use contract::{
-    ResourceDef, ResourceKind, SkillDiagnostic, SkillDoc, is_skill_library_entry,
-    skill_metadata_value,
+    ResourceDef, ResourceKind, SkillDiagnostic, SkillDiagnosticKind, SkillDoc,
+    is_skill_library_entry, skill_metadata_value,
 };
 use serde_json::json;
 
@@ -47,12 +47,12 @@ impl ResourceLoader for SkillResourceLoader {
         validate_resource_pin(name, resource, &sha256)?;
         let skill = read_skill_doc(name, &full_path, limits.max_selected_bytes)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
-        let diagnostics: Vec<String> = skill
+        warn_skill_validation(name, &full_path, &skill.diagnostics);
+        let diagnostics = skill
             .diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.message.clone())
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
             .collect();
-        warn_skill_validation(&full_path, diagnostics.len());
         let bytes = files.iter().map(|file| file.bytes).sum();
         Ok(ResourceSnapshot {
             name: name.to_string(),
@@ -134,7 +134,7 @@ impl ResourceLoader for SkillLibraryResourceLoader {
         validate_resource_pin(name, resource, &sha256)?;
         let scan = scan_skill_library(name, &full_path, limits, &files)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
-        let diagnostics = library_diagnostics(&full_path, &scan);
+        let diagnostics = library_diagnostics(name, &full_path, &scan);
         let bytes = files.iter().map(|file| file.bytes).sum();
         Ok(ResourceSnapshot {
             name: name.to_string(),
@@ -250,13 +250,7 @@ impl ResourceLoader for SkillLibraryResourceLoader {
 #[derive(Debug)]
 struct SkippedSkill {
     dir: String,
-    reason: String,
-}
-
-impl SkippedSkill {
-    fn diagnostic(&self) -> String {
-        format!("SKILL.md is malformed and was skipped: {}", self.reason)
-    }
+    diagnostic: SkillDiagnostic,
 }
 
 /// Valid members plus content-malformed members isolated from them.
@@ -298,7 +292,8 @@ fn scan_skill_library(
             // safety return other variants and still fail the whole library.
             Err(ResourceError::InvalidSkill { message, .. }) => skipped.push(SkippedSkill {
                 dir: child,
-                reason: message,
+                diagnostic: SkillDiagnosticKind::InvalidFrontmatter
+                    .warning(format!("SKILL.md is malformed and was skipped: {message}")),
             }),
             Err(error) => return Err(error),
         }
@@ -306,15 +301,15 @@ fn scan_skill_library(
     Ok(LibraryScan { skills, skipped })
 }
 
-// Parser diagnostics can quote arbitrary frontmatter. Keep them in the snapshot only.
-fn warn_skill_validation(root: &Utf8Path, count: usize) {
-    if count > 0 {
+// Diagnostic messages can quote arbitrary frontmatter. Log only typed causes.
+fn warn_skill_validation(resource: &str, root: &Utf8Path, diagnostics: &[SkillDiagnostic]) {
+    for diagnostic in diagnostics {
         tracing::warn!(
             diagnostic_code = "skill_validation_warning",
             operation = "snapshot_skill",
             path = %policy::sanitize_diagnostic_value(root.as_str()),
-            failure_kind = "skill_metadata_validation",
-            count,
+            resource = %policy::sanitize_diagnostic_value(resource),
+            failure_kind = ?diagnostic.kind,
             "check SKILL.md metadata against the snapshot diagnostics"
         );
     }
@@ -322,10 +317,10 @@ fn warn_skill_validation(root: &Utf8Path, count: usize) {
 
 /// Snapshot diagnostics: soft skill warnings plus isolated content faults,
 /// both prefixed with the library member directory.
-fn library_diagnostics(root: &Utf8Path, scan: &LibraryScan) -> Vec<String> {
+fn library_diagnostics(resource: &str, root: &Utf8Path, scan: &LibraryScan) -> Vec<String> {
     let mut diagnostics = Vec::new();
     for (dir, doc) in &scan.skills {
-        warn_skill_validation(&root.join(dir), doc.diagnostics.len());
+        warn_skill_validation(resource, &root.join(dir), &doc.diagnostics);
         for diagnostic in &doc.diagnostics {
             diagnostics.push(format!("{dir}: {}", diagnostic.message));
         }
@@ -335,10 +330,11 @@ fn library_diagnostics(root: &Utf8Path, scan: &LibraryScan) -> Vec<String> {
             diagnostic_code = "skill_library_member_skipped",
             operation = "snapshot_skill_library",
             path = %policy::sanitize_diagnostic_value(root.join(&skipped.dir).as_str()),
-            failure_kind = "malformed_skill",
+            resource = %policy::sanitize_diagnostic_value(resource),
+            failure_kind = ?skipped.diagnostic.kind,
             "skipped malformed SKILL.md; check the snapshot diagnostics"
         );
-        diagnostics.push(format!("{}: {}", skipped.dir, skipped.diagnostic()));
+        diagnostics.push(format!("{}: {}", skipped.dir, skipped.diagnostic.message));
     }
     diagnostics
 }
@@ -373,7 +369,7 @@ fn skill_catalog(scan: &LibraryScan) -> Vec<serde_json::Value> {
             json!({
                 "name": skipped.dir,
                 "skipped": true,
-                "diagnostics": [SkillDiagnostic::warning(skipped.diagnostic())],
+                "diagnostics": [skipped.diagnostic],
             }),
         )
     }));
@@ -393,7 +389,7 @@ fn library_entry<'a>(
             resource: resource.to_string(),
             message: format!(
                 "cannot select skill_library entry `{key}`: {}",
-                skipped.diagnostic()
+                skipped.diagnostic.message
             ),
         });
     }
@@ -725,26 +721,37 @@ mod tests {
 
     #[test]
     fn skill_warning_identifies_member_without_manifest_content() {
-        let scan = LibraryScan {
-            skills: vec![],
-            skipped: vec![SkippedSkill {
-                dir: "broken".into(),
-                reason: "manifest-marker".into(),
-            }],
-        };
+        let root = temp_dir("skill-warnings");
+        write_skill(
+            &root,
+            "demo",
+            "---\nname: private-marker\ndescription: Demo\nmanifest-marker: value\n---\n",
+        );
+        write_skill(&root, "broken", "no frontmatter");
+        let limits = DirectoryLimits::default();
+        let (_, files) = hash_resource_dir(&root, limits).unwrap();
+        let scan = scan_skill_library("my-library", &root, limits, &files).unwrap();
         let logs = crate::test_support::capture_warns(|| {
-            let diagnostics = library_diagnostics(Utf8Path::new("library"), &scan);
+            let diagnostics = library_diagnostics("my-library", &root, &scan);
             assert!(diagnostics[0].contains("manifest-marker"));
+            assert!(diagnostics[1].contains("private-marker"));
         });
-        for field in [
-            "skill_library_member_skipped",
-            "snapshot_skill_library",
-            "broken",
-            "malformed_skill",
+        for (member, cause) in [
+            ("demo", "NameMismatch"),
+            ("demo", "UnknownFrontmatterKey"),
+            ("broken", "InvalidFrontmatter"),
         ] {
-            assert!(logs.contains(field), "{logs}");
+            assert!(
+                logs.lines().any(|line| line.contains("my-library")
+                    && line.contains(member)
+                    && line.contains(cause)),
+                "{logs}"
+            );
         }
-        assert!(!logs.contains("manifest-marker"));
+        assert!(!logs.contains("-marker"));
+        assert!(logs.contains("skill_library_member_skipped"));
+        assert!(logs.contains("snapshot_skill_library"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -770,12 +777,12 @@ mod tests {
         assert_eq!(scan.skipped.len(), 1);
         assert_eq!(scan.skipped[0].dir, "broken");
         assert!(
-            scan.skipped[0].reason.contains("frontmatter"),
+            scan.skipped[0].diagnostic.message.contains("frontmatter"),
             "the parse reason must be retained: {}",
-            scan.skipped[0].reason
+            scan.skipped[0].diagnostic.message
         );
 
-        let diagnostics = library_diagnostics(&root, &scan);
+        let diagnostics = library_diagnostics("lib", &root, &scan);
         assert!(
             diagnostics
                 .iter()
