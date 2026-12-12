@@ -119,14 +119,22 @@ impl LocalService {
     pub async fn lock_idempotency_snapshot(
         &self,
         id: &str,
-    ) -> Result<crate::run_dirs::RunAdmissionLock, ApiError> {
+    ) -> Result<crate::RunAdmissionLock, crate::SnapshotLockError> {
+        use crate::run_dirs::{
+            ADMISSION_SHARDS, SnapshotLockError, lock_run_admission, shard_name,
+        };
         if !policy::is_safe_path_component(id) || crate::run_dirs::is_store_coordination_name(id) {
-            return Err(ApiError::invalid("invalid idempotency run id"));
+            return Err(SnapshotLockError::InvalidId);
         }
-        crate::run_dirs::lock_run_admission(&self.inner.runs_dir.join(id), &self.inner.shutdown)
-            .await
-            .map_err(api_internal)?
-            .ok_or_else(|| ApiError::internal("service shutting down"))
+        let target = || format!("{ADMISSION_SHARDS}/{}", shard_name(id));
+        match lock_run_admission(&self.inner.runs_dir.join(id), &self.inner.shutdown).await {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(SnapshotLockError::Shutdown { target: target() }),
+            Err(source) => Err(SnapshotLockError::Lock {
+                target: target(),
+                source,
+            }),
+        }
     }
 
     /// Delete a terminal run or discard an inactive direct CLI journal.

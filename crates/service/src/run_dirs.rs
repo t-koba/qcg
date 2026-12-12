@@ -443,6 +443,19 @@ fn lock_store(runs_dir: &Utf8Path, shared: bool) -> Result<RunStoreLock, Service
     }
 }
 
+/// Snapshot admission failures identify the store-relative lock, never the store root.
+#[derive(Debug)]
+pub enum SnapshotLockError {
+    InvalidId,
+    Shutdown {
+        target: String,
+    },
+    Lock {
+        target: String,
+        source: ServiceError,
+    },
+}
+
 /// Cross-process prepare/adopt serialization. Fixed FNV shards outside deletable
 /// run directories prevent stale-inode races and per-run lock accumulation.
 /// Collisions wait cancellably; admission checks identity only after acquisition.

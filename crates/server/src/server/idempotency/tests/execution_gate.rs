@@ -2407,3 +2407,55 @@ async fn configured_gate_wait_expires_without_stealing_the_held_gate() {
             .is_ok()
     );
 }
+
+#[test]
+fn snapshot_lock_distinguishes_io_from_shutdown_without_leaks() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let fixture = Fixture(
+        Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-private-{}", uuid::Uuid::now_v7())),
+    );
+    let service = shared_service(&fixture.0);
+    let id = "snapshot-run#private-fragment";
+    let held = runtime.block_on(lock_snapshot(&service, id)).unwrap();
+    let shard = fs::read_dir(fixture.0.join(".admission-shards"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let target = format!(
+        ".admission-shards/{}",
+        shard.file_name().unwrap().to_str().unwrap()
+    );
+    let check = |cause: &str| {
+        let (error, logs) = crate::server::error::capture_logs(|| {
+            runtime.block_on(lock_snapshot(&service, id)).err().unwrap()
+        });
+        assert_eq!(error.problem.status, 500);
+        assert_eq!(error.problem.detail, "An internal error occurred.");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        for expected in ["lock_snapshot", "snapshot-run", &target, cause] {
+            assert!(logs.contains(expected), "{logs}");
+        }
+        assert!(!logs.contains("private") && !logs.contains("api_internal"));
+    };
+    service.shutdown_token().cancel();
+    check("shutdown");
+    drop(held);
+    fs::remove_file(&shard).unwrap();
+    fs::create_dir(&shard).unwrap();
+    let error = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(shard)
+        .unwrap_err();
+    check(&crate::server::error::io_cause(&error));
+}

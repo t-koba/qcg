@@ -707,13 +707,7 @@ where
                 .map_err(|e| ApiHttpError::from_api("cancel_orphan", e))
         }
     };
-    let mut snapshot_guard = Some(
-        state
-            .service
-            .lock_idempotency_snapshot(&run_id)
-            .await
-            .map_err(|e| ApiHttpError::from_api("lock_snapshot", e))?,
-    );
+    let mut snapshot_guard = Some(lock_snapshot(&state.service, &run_id).await?);
     let committed = match store_durable_ready_async(
         gate.clone(),
         idempotency_key.clone(),
@@ -849,6 +843,29 @@ where
     }
 }
 
+async fn lock_snapshot(
+    service: &service::LocalService,
+    id: &str,
+) -> Result<service::RunAdmissionLock, ApiHttpError> {
+    use service::SnapshotLockError::*;
+    service
+        .lock_idempotency_snapshot(id)
+        .await
+        .map_err(|error| {
+            let (path, cause) = match error {
+                InvalidId => return ApiHttpError::bad_request("invalid idempotency run id"),
+                Shutdown { target } => (target, "shutdown".into()),
+                Lock { target, source } => (target, crate::server::error::service_cause(&source)),
+            };
+            tracing::error!(
+                diagnostic_code = "idempotency_snapshot_lock_failed", operation = "lock_snapshot",
+                run_id = %crate::server::error::ReadContext::new(id, None).run_id,
+                path, cause, "idempotency snapshot admission failed"
+            );
+            ApiHttpError::internal_response()
+        })
+}
+
 /// Admission precedes the final exact canonical identity/TTL check. Expiry or
 /// replacement falls through to normal claiming; cached records cannot replay
 /// a journal that GC was allowed to collect. No execution-gate read lock.
@@ -867,11 +884,7 @@ async fn replay_bound(
     expected_digest: &str,
     binding: Option<&service::ForkPlanBinding>,
 ) -> Result<Option<Response>, ApiHttpError> {
-    let _admission = state
-        .service
-        .lock_idempotency_snapshot(&record.run_id)
-        .await
-        .map_err(|e| ApiHttpError::from_api("lock_snapshot", e))?;
+    let _admission = lock_snapshot(&state.service, &record.run_id).await?;
     let dir = state.runs_dir.clone();
     let key = record.key.clone();
     let current = storage("read_ready", move || durable::read_ready(&dir, &key))
