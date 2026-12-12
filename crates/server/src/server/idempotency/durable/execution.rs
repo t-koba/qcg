@@ -45,9 +45,13 @@ impl ExecutionGate {
             path,
         }))
     }
-    pub(super) fn validate(&self, key: &str) -> Result<(), String> {
+    pub(super) fn validate(&self, key: &str) -> Result<(), StoreError> {
         if self.key != key {
-            return Err("wrong idempotency execution gate".into());
+            return Err(StoreError::invalid(
+                "validate_execution_gate",
+                &self.path,
+                "wrong_gate",
+            ));
         }
         Ok(())
     }

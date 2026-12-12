@@ -333,7 +333,8 @@ where
                                     )
                                 })
                             }
-                            .await?
+                            .await
+                            .map_err(durable::StoreError::internal_http)?
                             {
                                 if orphan.digest != request_digest
                                     || orphan.binding.as_ref() != binding
@@ -628,6 +629,7 @@ where
                 .as_deref()
                 .ok_or_else(|| ApiHttpError::internal("execute_prepared_fork", "missing_child"))?
                 .to_owned();
+            let mut bind_error = None;
             state
                 .service
                 .fork_run_prepared(target, request, adopted_run_id.clone(), Some(plan), || {
@@ -644,11 +646,17 @@ where
                         durable::BindPendingError::Conflict => ApiError::Conflict {
                             detail: "fork binding CAS conflict".into(),
                         },
-                        durable::BindPendingError::Storage(detail) => ApiError::internal(detail),
+                        durable::BindPendingError::Storage(error) => {
+                            bind_error = Some(error);
+                            ApiError::internal("binding failed")
+                        }
                     })
                 })
                 .await
-                .map_err(|e| ApiHttpError::from_api("execute_prepared_fork", e))
+                .map_err(|e| match bind_error {
+                    Some(error) => error.internal_http(),
+                    None => ApiHttpError::from_api("execute_prepared_fork", e),
+                })
         } else {
             execute(ExecutorContext {
                 reserved_run_id: adopted_run_id,
@@ -683,7 +691,7 @@ where
     {
         tracing::warn!(
             diagnostic_code = "idempotency_orphan_write_failed",
-            operation = "write_orphan", run_id = %policy::sanitize_diagnostic_value(&run_id),
+            operation = error.operation, file = error.file(), run_id = %policy::sanitize_diagnostic_value(&run_id),
             path = "meta/idempotency.json", cause = %error,
             "idempotency orphan record write failed; Ready commit remains primary"
         );
@@ -728,7 +736,7 @@ where
         }
         Err(error) => {
             snapshot_guard.take();
-            if matches!(error, StoreReadyError::DigestConflict) {
+            let StoreReadyError::Storage(error) = error else {
                 if binding.is_some() {
                     return Err(idempotency_conflict());
                 }
@@ -741,7 +749,8 @@ where
                 .await?;
                 settle_orphan(run_id.clone()).await?;
                 return Err(idempotency_conflict());
-            }
+            };
+            let failure = error.internal_http();
             // Only a committed same-digest winner proves surplus execution.
             // Otherwise preserve the executed run for adoption, not cancellation.
             if let Ok(Some(committed)) = load_durable_ready_async(
@@ -788,7 +797,7 @@ where
             if let Some(completed) = completed {
                 let _ = completed.send(true);
             }
-            return Err(ApiHttpError::internal("commit_ready", "storage_failed"));
+            return Err(failure);
         }
     };
     let committed_record = committed.clone();
@@ -865,7 +874,9 @@ async fn replay_bound(
         .map_err(|e| ApiHttpError::from_api("lock_snapshot", e))?;
     let dir = state.runs_dir.clone();
     let key = record.key.clone();
-    let current = storage("read_ready", move || durable::read_ready(&dir, &key)).await?;
+    let current = storage("read_ready", move || durable::read_ready(&dir, &key))
+        .await
+        .map_err(durable::StoreError::internal_http)?;
     let expired = record.expired_at(
         durable::now_unix()
             .map_err(|_| ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch"))?,
@@ -909,13 +920,10 @@ async fn release_durable_pending_or_503(
     owner: String,
     generation: u64,
 ) -> Result<(), ApiHttpError> {
-    if let Err(error) = release_durable_pending_async(gate, key.clone(), owner, generation).await {
-        tracing::warn!(
-            diagnostic_code = "idempotency_release_failed",
-            operation = "release_pending", file = durable::pending_file(&key), generation,
-            cause = %error,
-            "idempotency claim release failed; failing fast"
-        );
+    if release_durable_pending_async(gate, key, owner, generation)
+        .await
+        .is_err()
+    {
         return Err(ApiHttpError::service_unavailable(
             "idempotent request is still in progress elsewhere; retry with the same key",
         ));
@@ -998,11 +1006,10 @@ async fn load_pending_digest_async(
     pending_key: String,
     lease_secs: u64,
 ) -> Result<Option<String>, ApiHttpError> {
-    tokio::task::spawn_blocking(move || {
+    storage("load_pending_digest", move || {
         durable::load_durable_pending_digest_result(&directory, &pending_key, lease_secs)
     })
     .await
-    .map_err(|e| ApiHttpError::internal("load_pending_digest", e))?
     .map_err(durable::StoreError::record_http)
 }
 
@@ -1015,17 +1022,17 @@ async fn load_durable_ready_async(
         load_durable_ready_result(&runs_dir, &key, ttl)
     })
     .await
+    .map_err(durable::StoreError::internal_http)
 }
 
 /// Every filesystem storage closure runs off Tokio; join/I/O errors fail closed.
-async fn storage<T: Send + 'static>(
+async fn storage<T: Send + 'static, E: From<durable::StoreError> + Send + 'static>(
     operation: &'static str,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, ApiHttpError> {
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| ApiHttpError::internal(operation, e))?
-        .map_err(|detail| ApiHttpError::classified(operation, &detail, "storage_failed"))
+        .map_err(|error| durable::StoreError::task(operation, error))?
 }
 
 #[allow(clippy::too_many_arguments)] // Same durable protocol identity across the blocking boundary.
@@ -1039,7 +1046,7 @@ async fn store_durable_ready_async(
     ttl: std::time::Duration,
     binding: Option<service::ForkPlanBinding>,
 ) -> Result<durable::DurableIdempotencyRecord, durable::StoreReadyError> {
-    tokio::task::spawn_blocking(move || {
+    storage("commit_ready", move || {
         durable::store_ready_bound(
             &gate,
             &key,
@@ -1052,9 +1059,6 @@ async fn store_durable_ready_async(
         )
     })
     .await
-    .map_err(|error| {
-        durable::StoreReadyError::Storage(format!("idempotency commit task failed: {error}"))
-    })?
 }
 
 async fn release_durable_pending_async(
@@ -1062,12 +1066,19 @@ async fn release_durable_pending_async(
     key: String,
     owner: String,
     generation: u64,
-) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+) -> Result<(), durable::StoreError> {
+    storage("release_pending", move || {
         durable::release_durable_pending_gated(&gate, &key, &owner, generation)
     })
     .await
-    .map_err(|error| super::error::join_cause(&error))?
+    .inspect_err(|error| {
+        tracing::warn!(
+            diagnostic_code = "idempotency_release_failed",
+            operation = error.operation, file = error.file(), generation,
+            cause = %error,
+            "idempotency claim release failed"
+        );
+    })
 }
 
 async fn check_pending_owner_async(
@@ -1083,6 +1094,7 @@ async fn check_pending_owner_async(
         durable::check_pending_owner_gated(&gate, &key, &owner, generation, &expected_digest)
     })
     .await
+    .map_err(durable::StoreError::internal_http)
 }
 
 async fn write_orphan_record_async(
@@ -1092,13 +1104,12 @@ async fn write_orphan_record_async(
     key: String,
     digest: String,
     binding: Option<service::ForkPlanBinding>,
-) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+) -> Result<(), durable::StoreError> {
+    storage("write_orphan", move || {
         let _gate = gate;
         durable::write_orphan_bound(&runs_dir, &key, &digest, &run_id, binding.as_ref())
     })
     .await
-    .map_err(|error| super::error::join_cause(&error))?
 }
 
 #[cfg(test)]

@@ -71,7 +71,7 @@ impl IdempotencySweep {
         &self,
         runs: &Utf8PathBuf,
         ttl: Duration,
-        unix: impl FnOnce() -> Result<u64, String>,
+        unix: impl FnOnce() -> Result<u64, std::time::SystemTimeError>,
         stop: &CancellationToken,
     ) -> Result<usize, StoreError> {
         let _lock = acquire_maintenance_lock(runs, stop)?;
@@ -1009,7 +1009,9 @@ mod tests {
                     .pass_at(
                         &runs,
                         ttl,
-                        || Err("clock failed".into()),
+                        || UNIX_EPOCH
+                            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+                            .map(|d| d.as_secs()),
                         &CancellationToken::new()
                     )
                     .is_err()

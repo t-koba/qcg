@@ -4,32 +4,37 @@ use camino::Utf8Path;
 
 #[derive(Debug)]
 pub(crate) struct StoreError {
-    pub(super) operation: &'static str,
+    pub(in crate::server::idempotency) operation: &'static str,
     pub(super) path: String,
-    cause: String,
-    summary: Option<&'static str>,
+    cause: Cause,
+}
+#[derive(Debug)]
+enum Cause {
+    Io(io::Error),
+    Safe(String),
 }
 impl StoreError {
-    fn new(operation: &'static str, path: &Utf8Path, cause: String) -> Self {
+    fn new(operation: &'static str, path: &Utf8Path, cause: Cause) -> Self {
         Self {
             operation,
             path: policy::sanitize_diagnostic_value(path.as_str()).replace(char::is_control, "�"),
             cause,
-            summary: None,
         }
     }
     pub(super) fn invalid(operation: &'static str, path: &Utf8Path, reason: &'static str) -> Self {
-        Self::new(operation, path, reason.into())
+        Self::new(operation, path, Cause::Safe(reason.into()))
     }
-    pub(super) fn pending_json(path: &Utf8Path, error: serde_json::Error) -> Self {
+    pub(super) fn json(operation: &'static str, path: &Utf8Path, error: serde_json::Error) -> Self {
         use crate::server::error::HttpCause;
-        Self::new("parse_pending", path, error.safe_cause())
+        Self::new(operation, path, Cause::Safe(error.safe_cause()))
     }
     pub(super) fn too_large(path: &Utf8Path) -> Self {
         Self::new(
             "read_file",
             path,
-            format!("idempotency file exceeds {MAX_IDEMPOTENCY_FILE_BYTES} bytes"),
+            Cause::Safe(format!(
+                "idempotency file exceeds {MAX_IDEMPOTENCY_FILE_BYTES} bytes"
+            )),
         )
     }
     pub(super) fn io(operation: &'static str, path: &Utf8Path, error: io::Error) -> Self {
@@ -37,39 +42,55 @@ impl StoreError {
             .get_ref()
             .and_then(|e| e.downcast_ref::<InvalidFile>())
         {
-            Some(reason) => reason.to_string(),
-            None => io_cause(&error),
+            Some(reason) => Cause::Safe(reason.to_string()),
+            // Keep OS identity but never retain arbitrary payloads, even for Debug.
+            None => Cause::Io(
+                error
+                    .raw_os_error()
+                    .map(io::Error::from_raw_os_error)
+                    .unwrap_or_else(|| error.kind().into()),
+            ),
         };
         Self::new(operation, path, cause)
     }
-    pub(super) fn summary(mut self, message: &'static str) -> Self {
-        self.summary = Some(message);
-        self
+    pub(crate) fn task(operation: &'static str, error: tokio::task::JoinError) -> Self {
+        Self::invalid(
+            operation,
+            Utf8Path::new("idempotency"),
+            crate::server::error::join_cause(&error),
+        )
+    }
+    pub(crate) fn file(&self) -> Option<&str> {
+        Utf8Path::new(&self.path).file_name()
+    }
+    pub(crate) fn internal_http(self) -> ApiHttpError {
+        self.http("internal_error")
     }
     pub(crate) fn record_http(self) -> ApiHttpError {
-        tracing::error!(diagnostic_code = "idempotency_record_load_error", operation = self.operation,
-            path = %self.path, cause = %self.cause, "idempotency record access failed");
+        self.http("idempotency_record_load_error")
+    }
+    fn http(self, diagnostic_code: &'static str) -> ApiHttpError {
+        tracing::error!(diagnostic_code, operation = self.operation,
+            path = %self.path, cause = %self, "idempotency record access failed");
         ApiHttpError::internal_response()
     }
     pub(crate) fn gate_http(self) -> ApiHttpError {
         tracing::error!(diagnostic_code = "idempotency_execution_gate_failed", operation = self.operation,
-            path = %self.path, cause = %self.cause, "idempotency execution gate acquisition failed");
+            path = %self.path, cause = %self, "idempotency execution gate acquisition failed");
         ApiHttpError::internal_response()
     }
     pub(super) fn warn_maintenance(self) {
         tracing::warn!(diagnostic_code = "idempotency_maintenance_incomplete", operation = self.operation,
-            path = %self.path, cause = %self.cause, "idempotency maintenance incomplete; will retry");
+            path = %self.path, cause = %self, "idempotency maintenance incomplete; will retry");
     }
 }
-// Legacy callers must never receive the private path.
+// Display is the safe cause field, never the private path.
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.summary.unwrap_or(&self.cause))
-    }
-}
-impl From<StoreError> for String {
-    fn from(error: StoreError) -> Self {
-        error.to_string()
+        match &self.cause {
+            Cause::Safe(reason) => f.write_str(reason),
+            Cause::Io(error) => f.write_str(&io_cause(error)),
+        }
     }
 }
 #[derive(Debug)]

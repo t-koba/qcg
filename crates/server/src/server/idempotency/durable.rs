@@ -4,10 +4,8 @@ use crate::server::error::{ApiHttpError, io_cause};
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use service::sync_dir_entry as sync_dir;
-// Filesystem errors may contain the private store path; expose only this category.
-const READY_SYNC_FAILURE: &str = "Idempotency recovery could not synchronize Ready state";
-fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), &'static str> {
-    sync_ready_directory(runs_dir).map_err(|_| READY_SYNC_FAILURE)
+fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), StoreError> {
+    sync_ready_directory(runs_dir).at("sync_directory", &idempotency_dir(runs_dir))
 }
 fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
     #[cfg(test)]
@@ -18,7 +16,7 @@ fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
             count == 1
         })
     {
-        return Err(io::Error::other(READY_SYNC_FAILURE));
+        return Err(io::Error::other("injected sync failure"));
     }
     sync_dir(&idempotency_dir(runs_dir))
 }
@@ -69,14 +67,18 @@ pub(crate) use execution::ExecutionGate;
 pub(crate) use execution::key_lock_is_held;
 // Test callers exercise individual metadata operations, not request lifetimes.
 #[cfg(test)]
-fn test_gate(runs_dir: &Utf8PathBuf, key: &str) -> Result<ExecutionGate, String> {
+fn test_gate(runs_dir: &Utf8PathBuf, key: &str) -> Result<ExecutionGate, StoreError> {
     let deadline = std::time::Instant::now() + IdempotencyTiming::DEFAULT.peer_wait;
     loop {
         if let Some(gate) = ExecutionGate::try_acquire(runs_dir, key)? {
             return Ok(gate);
         }
         if std::time::Instant::now() >= deadline {
-            return Err("idempotency gate busy".into());
+            return Err(StoreError::invalid(
+                "acquire_test_gate",
+                runs_dir,
+                "gate_busy",
+            ));
         }
         std::thread::sleep(IdempotencyTiming::DEFAULT.peer_poll);
     }
@@ -377,7 +379,7 @@ fn reap_expired_ready_locked(
     runs_dir: &Utf8PathBuf,
     key: &str,
     ttl: std::time::Duration,
-) -> Result<(), String> {
+) -> Result<(), StoreError> {
     let _lock = acquire_idempotency_lock(runs_dir)?;
     let mut snapshot = read_key_files_snapshot(runs_dir, key)?;
     reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl).map(|_| ())
@@ -388,23 +390,23 @@ fn reap_expired_ready_snapshot(
     key: &str,
     snapshot: &mut KeyFilesSnapshot,
     ttl: std::time::Duration,
-) -> Result<(Option<DurableIdempotencyRecord>, u64), String> {
+) -> Result<(Option<DurableIdempotencyRecord>, u64), StoreError> {
     let Some(bytes) = snapshot.ready.as_deref() else {
         return Ok((None, 0));
     };
-    let record = parse_ready(key, bytes)?;
-    validate_bound_pair(&record, snapshot.pending.as_deref())?;
+    let path = idempotency_path(runs_dir, key);
+    let record = parse_ready(&path, key, bytes)?;
+    validate_bound_pair(runs_dir, &record, snapshot.pending.as_deref())?;
     let generation = record.generation;
     if record.binding.is_some() {
-        ready_sync(runs_dir).map_err(|e| e.to_string())?;
+        ready_sync(runs_dir)?;
     }
-    if record.expired_at(now_unix()?, ttl) {
+    if record.expired_at(store_time(&path)?, ttl) {
         // I/O or sync errors abort expiry; ambiguous Pending stays unresolved.
         if retire_ready_pending(runs_dir, &record, None)? {
             snapshot.pending = None;
         }
-        std::fs::remove_file(idempotency_path(runs_dir, key).as_std_path())
-            .map_err(|error| error.to_string())?;
+        std::fs::remove_file(&path).at("remove_file", &path)?;
         snapshot.ready = None;
         return Ok((None, generation));
     }
@@ -553,8 +555,7 @@ pub(crate) fn claim_pending_bound(
     binding: Option<&ForkPlanBinding>,
 ) -> Result<ClaimOutcome, ApiHttpError> {
     let runs_dir = &gate.runs_dir;
-    gate.validate(key)
-        .map_err(|_| ApiHttpError::internal("validate_execution_gate", "wrong_gate"))?;
+    gate.validate(key).map_err(StoreError::internal_http)?;
     // Do not wait for maintenance while holding the key gate. GC snapshots
     // associations under this lease, then releases metadata before run locks.
     let _maintenance = service::try_lock_store_maintenance(runs_dir)
@@ -567,9 +568,8 @@ pub(crate) fn claim_pending_bound(
     let _lock_held = acquire_idempotency_lock(runs_dir).map_err(StoreError::record_http)?;
     let mut snapshot = read_key_files_snapshot(runs_dir, key).map_err(StoreError::record_http)?;
     let (committed_opt, ready_generation) =
-        reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl).map_err(|_| {
-            ApiHttpError::internal("reap_expired_ready", "failed to load idempotency record")
-        })?;
+        reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl)
+            .map_err(StoreError::record_http)?;
     if let Some(committed) = committed_opt {
         if committed.digest != digest || committed.binding.as_ref() != binding {
             return Ok(ClaimOutcome::Conflict);
@@ -654,8 +654,7 @@ pub(crate) fn claim_pending_bound(
         run_id: run_id.clone(),
         operation_id: Some(operation_id.clone()),
         owner: owner.clone(),
-        created_at_unix: now_unix()
-            .map_err(|_| ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch"))?,
+        created_at_unix: store_time(&path).map_err(StoreError::internal_http)?,
         generation,
     };
     let bytes = serde_json::to_vec(&record)
@@ -790,7 +789,7 @@ pub(crate) fn release_durable_pending(
     key: &str,
     owner: &str,
     generation: u64,
-) -> Result<(), String> {
+) -> Result<(), StoreError> {
     let gate = test_gate(runs_dir, key)?;
     release_durable_pending_gated(&gate, key, owner, generation)
 }
@@ -799,7 +798,7 @@ pub(crate) fn release_durable_pending_gated(
     key: &str,
     owner: &str,
     generation: u64,
-) -> Result<(), String> {
+) -> Result<(), StoreError> {
     let runs_dir = &gate.runs_dir;
     gate.validate(key)?;
     let _lock_held = acquire_idempotency_lock(runs_dir)?;
@@ -808,37 +807,33 @@ pub(crate) fn release_durable_pending_gated(
     let bytes = match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return Ok(()),
-        BoundedRead::Unreadable(error) => {
-            return Err(format!("idempotency claim is unreadable: {error}"));
-        }
+        BoundedRead::Unreadable(error) => return Err(error),
     };
-    let current: DurablePendingRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        format!(
-            "corrupt claim: {:?} at {}:{}",
-            error.classify(),
-            error.line(),
-            error.column()
-        )
-    })?;
+    let current: DurablePendingRecord =
+        serde_json::from_slice(&bytes).map_err(|e| StoreError::json("parse_pending", &path, e))?;
     // A foreign-key file must survive for operator reconciliation.
     if current.key != key {
-        return Err("claim belongs to a different key; refusing release".into());
+        return Err(StoreError::invalid(
+            "release_pending",
+            &path,
+            "key_hash_mismatch",
+        ));
     }
     if current.binding.is_some() {
-        return Err("bound idempotency claim cannot be released by generic cleanup".into());
+        return Err(StoreError::invalid("release_pending", &path, "bound_claim"));
     }
     if current.owner == owner && current.generation == generation {
-        std::fs::remove_file(path.as_std_path()).map_err(|error| io_cause(&error))?;
+        std::fs::remove_file(&path).at("remove_file", &path)?;
     }
     Ok(())
 }
 #[derive(Debug)]
 pub(crate) enum BindPendingError {
     Conflict,
-    Storage(String),
+    Storage(StoreError),
 }
-impl From<String> for BindPendingError {
-    fn from(value: String) -> Self {
+impl From<StoreError> for BindPendingError {
+    fn from(value: StoreError) -> Self {
         Self::Storage(value)
     }
 }
@@ -856,13 +851,17 @@ pub(crate) fn bind_pending_gated(
 ) -> Result<(), BindPendingError> {
     gate.validate(key)?;
     let runs = &gate.runs_dir;
-    let _metadata = acquire_idempotency_lock(runs).map_err(String::from)?;
+    let _metadata = acquire_idempotency_lock(runs)?;
     let mut current = match read_durable_pending(runs, key, u64::MAX) {
         PendingRead::Valid(record) | PendingRead::Expired(record) => record,
-        _ => {
-            return Err("binding requires an intact Pending claim"
-                .to_string()
-                .into());
+        PendingRead::Unusable(error) => return Err(error.into()),
+        PendingRead::Absent => {
+            return Err(StoreError::invalid(
+                "bind_pending",
+                &pending_path(runs, key),
+                "missing_claim",
+            )
+            .into());
         }
     };
     if current.key != key
@@ -879,12 +878,12 @@ pub(crate) fn bind_pending_gated(
     }
     if current.binding.is_none() {
         current.binding = Some(binding.clone());
-        let bytes = serde_json::to_vec(&current).map_err(|e| e.to_string())?;
-        return replace_pending(runs, key, &bytes)
-            .map_err(|e| BindPendingError::Storage(e.to_string()));
+        let bytes = serde_json::to_vec(&current)
+            .map_err(|e| StoreError::json("serialize_pending", &pending_path(runs, key), e))?;
+        return replace_pending(runs, key, &bytes).map_err(Into::into);
     }
     // Exact replay retries the same directory sync if the original was unresolved.
-    sync_dir(&idempotency_dir(runs)).map_err(|e| BindPendingError::Storage(e.to_string()))
+    sync_store_dir(&idempotency_dir(runs)).map_err(Into::into)
 }
 
 /// Caller owns the metadata lock; failed staging never replaces the predecessor.
@@ -923,7 +922,7 @@ pub(crate) fn check_pending_owner(
     owner: &str,
     generation: u64,
     expected_digest: &str,
-) -> Result<OwnerCheck, String> {
+) -> Result<OwnerCheck, StoreError> {
     let gate = test_gate(runs_dir, key)?;
     check_pending_owner_gated(&gate, key, owner, generation, expected_digest)
 }
@@ -933,20 +932,11 @@ pub(crate) fn check_pending_owner_gated(
     owner: &str,
     generation: u64,
     expected_digest: &str,
-) -> Result<OwnerCheck, String> {
+) -> Result<OwnerCheck, StoreError> {
     let runs_dir = &gate.runs_dir;
     gate.validate(key)?;
     let _lock_held = acquire_idempotency_lock(runs_dir)?;
-    let path = pending_path(runs_dir, key);
-    let bytes = match read_bounded_idempotency_file(&path) {
-        BoundedRead::Present(bytes) => bytes,
-        BoundedRead::Absent => return Ok(OwnerCheck::Absent),
-        BoundedRead::Unreadable(error) => {
-            return Err(format!("idempotency claim is unreadable: {error}"));
-        }
-    };
-    // A matching identity stays current while gated, even past the pending lease.
-    match parse_pending_bytes(runs_dir, key, &bytes, u64::MAX) {
+    match read_durable_pending(runs_dir, key, u64::MAX) {
         PendingRead::Valid(current) | PendingRead::Expired(current) => {
             if current.owner == owner
                 && current.generation == generation
@@ -958,7 +948,7 @@ pub(crate) fn check_pending_owner_gated(
             }
         }
         PendingRead::Absent => Ok(OwnerCheck::Absent),
-        PendingRead::Unusable(detail) => Err(detail.into()),
+        PendingRead::Unusable(detail) => Err(detail),
     }
 }
 enum PendingRead {
@@ -1018,23 +1008,22 @@ fn retire_ready_pending(
     ready: &DurableIdempotencyRecord,
     owner: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let sync = || sync_ready_directory(runs_dir).at("sync_directory", &idempotency_dir(runs_dir));
     if ready.binding.is_some() {
-        sync().map_err(|e| e.summary(READY_SYNC_FAILURE))?;
+        ready_sync(runs_dir)?;
     }
     let path = pending_path(runs_dir, &ready.key);
     let bytes = match read_bounded_idempotency_file(&path) {
         // Retry sync when Pending was already unlinked but its sync failed.
         BoundedRead::Absent => {
-            sync().map_err(|e| e.summary(READY_SYNC_FAILURE))?;
+            ready_sync(runs_dir)?;
             return Ok(false);
         }
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Unreadable(cause) => {
             tracing::warn!(
                 diagnostic_code = "idempotency_ready_pending_unreadable",
-                operation = "read_pending",
-                file = path.file_name(),
+                operation = cause.operation,
+                file = cause.file(),
                 cause = %cause,
                 "unreadable pending retained after Ready resolution"
             );
@@ -1070,15 +1059,13 @@ fn retire_ready_pending(
         );
         return Ok(false);
     }
-    std::fs::remove_file(&path)
-        .at("remove_file", &path)
-        .map_err(|e| e.summary("Idempotency recovery could not retire Pending state"))?;
-    if let Err(error) = sync() {
+    std::fs::remove_file(&path).at("remove_file", &path)?;
+    if let Err(error) = ready_sync(runs_dir) {
         if ready.binding.is_some() {
             // Restore exact Pending evidence if its retirement sync is unresolved.
-            replace_pending(runs_dir, &ready.key, &bytes).map_err(|e| e.summary("Idempotency recovery could not synchronize retirement or restore Pending state"))?;
+            replace_pending(runs_dir, &ready.key, &bytes)?;
         }
-        return Err(error.summary("Idempotency recovery could not synchronize Pending retirement"));
+        return Err(error);
     }
     Ok(true)
 }
@@ -1111,7 +1098,8 @@ fn parse_pending_bytes(
     let record = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
         Ok(record) => record,
         Err(e) => {
-            return PendingRead::Unusable(StoreError::pending_json(
+            return PendingRead::Unusable(StoreError::json(
+                "parse_pending",
                 &pending_path(runs_dir, key),
                 e,
             ));
@@ -1129,11 +1117,13 @@ fn parse_pending_bytes(
     PendingRead::Valid(record)
 }
 /// A pre-epoch clock fails closed; guessed time could adopt a live claim.
-pub(crate) fn now_unix() -> Result<u64, String> {
+pub(crate) fn now_unix() -> Result<u64, std::time::SystemTimeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .map_err(|_| "system clock is before the Unix epoch; refusing idempotency decision".into())
+}
+fn store_time(path: &camino::Utf8Path) -> Result<u64, StoreError> {
+    now_unix().map_err(|_| StoreError::invalid("read_clock", path, "before_unix_epoch"))
 }
 /// Read-only: absent/expired is None, but corruption and I/O failures are
 /// errors, never permission to execute twice. Mutation requires the lock.
@@ -1141,53 +1131,65 @@ pub(crate) fn load_durable_ready_result(
     runs_dir: &Utf8PathBuf,
     key: &str,
     ttl: std::time::Duration,
-) -> Result<Option<DurableIdempotencyRecord>, String> {
+) -> Result<Option<DurableIdempotencyRecord>, StoreError> {
     load_durable_ready_at(runs_dir, key, ttl, now_unix)
 }
 fn load_durable_ready_at(
     runs_dir: &Utf8PathBuf,
     key: &str,
     ttl: std::time::Duration,
-    now: impl FnOnce() -> Result<u64, String>,
-) -> Result<Option<DurableIdempotencyRecord>, String> {
+    now: impl FnOnce() -> Result<u64, std::time::SystemTimeError>,
+) -> Result<Option<DurableIdempotencyRecord>, StoreError> {
     let Some(record) = read_ready(runs_dir, key)? else {
         return Ok(None);
     };
-    Ok((!record.expired_at(now()?, ttl)).then_some(record))
+    Ok((!record.expired_at(
+        now().map_err(|_| {
+            StoreError::invalid(
+                "read_clock",
+                &idempotency_path(runs_dir, key),
+                "before_unix_epoch",
+            )
+        })?,
+        ttl,
+    ))
+    .then_some(record))
 }
 pub(super) fn read_ready(
     runs_dir: &Utf8PathBuf,
     key: &str,
-) -> Result<Option<DurableIdempotencyRecord>, String> {
+) -> Result<Option<DurableIdempotencyRecord>, StoreError> {
     let path = idempotency_path(runs_dir, key);
     let bytes = match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => bytes,
         BoundedRead::Absent => return Ok(None),
-        BoundedRead::Unreadable(error) => return Err(error.into()),
+        BoundedRead::Unreadable(error) => return Err(error),
     };
-    let record = parse_ready(key, &bytes)?;
+    let record = parse_ready(&path, key, &bytes)?;
     let pending = match read_bounded_idempotency_file(&pending_path(runs_dir, key)) {
         BoundedRead::Present(bytes) => Some(bytes),
         BoundedRead::Absent => None,
-        BoundedRead::Unreadable(error) if record.binding.is_some() => return Err(error.into()),
+        BoundedRead::Unreadable(error) if record.binding.is_some() => return Err(error),
         BoundedRead::Unreadable(_) => None,
     };
-    validate_bound_pair(&record, pending.as_deref())?;
+    validate_bound_pair(runs_dir, &record, pending.as_deref())?;
     if record.binding.is_some() {
-        ready_sync(runs_dir).map_err(|error| error.to_string())?;
+        ready_sync(runs_dir)?;
     }
     Ok(Some(record))
 }
 fn validate_bound_pair(
+    runs_dir: &Utf8PathBuf,
     ready: &DurableIdempotencyRecord,
     pending: Option<&[u8]>,
-) -> Result<(), String> {
+) -> Result<(), StoreError> {
     let Some(bytes) = pending else {
         return Ok(());
     };
+    let invalid = |e| StoreError::json("parse_pending", &pending_path(runs_dir, &ready.key), e);
     let pending: DurablePendingRecord = match serde_json::from_slice(bytes) {
         Ok(record) => record,
-        Err(error) if ready.binding.is_some() => return Err(error.to_string()),
+        Err(error) if ready.binding.is_some() => return Err(invalid(error)),
         Err(error) => {
             if serde_json::from_slice::<serde_json::Value>(bytes)
                 .ok()
@@ -1197,7 +1199,7 @@ fn validate_bound_pair(
                         .is_some_and(|binding| !binding.is_null())
                 })
             {
-                return Err(error.to_string());
+                return Err(invalid(error));
             }
             return Ok(());
         }
@@ -1209,19 +1211,31 @@ fn validate_bound_pair(
             || pending.generation != ready.generation
             || pending.run_id.as_deref() != Some(&ready.run_id))
     {
-        return Err("Ready/Pending binding identity mismatch".into());
+        return Err(StoreError::invalid(
+            "validate_bound_pair",
+            &pending_path(runs_dir, &ready.key),
+            "binding_identity_mismatch",
+        ));
     }
     Ok(())
 }
-fn parse_ready(key: &str, bytes: &[u8]) -> Result<DurableIdempotencyRecord, String> {
+fn parse_ready(
+    path: &camino::Utf8Path,
+    key: &str,
+    bytes: &[u8],
+) -> Result<DurableIdempotencyRecord, StoreError> {
     if bytes.is_empty() {
         // An empty published record is unusable, never assumed absent.
-        return Err("idempotency record is empty; writer may be in progress".into());
+        return Err(StoreError::invalid("parse_ready", path, "empty_record"));
     }
-    let record: DurableIdempotencyRecord =
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let record: DurableIdempotencyRecord = serde_json::from_slice(bytes)
+        .map_err(|error| StoreError::json("parse_ready", path, error))?;
     if record.key != key {
-        return Err("idempotency record key mismatch".into());
+        return Err(StoreError::invalid(
+            "validate_ready",
+            path,
+            "key_hash_mismatch",
+        ));
     }
     Ok(record)
 }
@@ -1263,12 +1277,12 @@ pub(crate) async fn wait_for_peer_bound(
             let key = key.to_string();
             super::storage("observe_peer_claim", move || {
                 Ok((
-                    load_durable_ready_result(&runs_dir, &key, ttl)
-                        .map_err(|e| format!("failed to load idempotency record: {e}"))?,
+                    load_durable_ready_result(&runs_dir, &key, ttl)?,
                     read_durable_pending(&runs_dir, &key, timing.pending_lease_secs),
                 ))
             })
-            .await?
+            .await
+            .map_err(StoreError::record_http)?
         };
         if let Some(record) = ready {
             if record.digest != digest || record.binding.as_ref() != binding {
@@ -1327,26 +1341,24 @@ pub(crate) enum StoreReadyError {
     /// The key already committed a different request digest.
     DigestConflict,
     /// I/O, corruption or supersession: 500 detail, never another terminal outcome.
-    Storage(String),
+    Storage(StoreError),
 }
 impl std::fmt::Display for StoreReadyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::DigestConflict => "Idempotency-Key was already used with a different request",
-            Self::Storage(detail) => detail,
-        })
+        match self {
+            Self::DigestConflict => {
+                f.write_str("Idempotency-Key was already used with a different request")
+            }
+            Self::Storage(error) => error.fmt(f),
+        }
     }
 }
 impl From<StoreError> for StoreReadyError {
     fn from(error: StoreError) -> Self {
-        Self::Storage(error.to_string())
+        Self::Storage(error)
     }
 }
-impl From<String> for StoreReadyError {
-    fn from(detail: String) -> Self {
-        Self::Storage(detail)
-    }
-}
+
 /// Publish under the gate for an exact owner/generation/digest/reserved-run claim,
 /// even past its lease. Equal-digest Ready converges without renewing TTL only
 /// with a matching or absent claim; damaged/foreign evidence fails closed.
@@ -1391,91 +1403,59 @@ pub(crate) fn store_ready_bound(
     let path = idempotency_path(runs_dir, key);
     let _lock_held = acquire_idempotency_lock(runs_dir)?;
     let mut snapshot = read_key_files_snapshot(runs_dir, key)?;
-    let check_live_ownership = |pending: &DurablePendingRecord| -> Result<(), StoreReadyError> {
-        if pending.owner != owner {
-            return Err(StoreReadyError::Storage(
-                "idempotency claim is owned by a different claim; commit refused".into(),
-            ));
-        }
-        if pending.generation != generation {
-            return Err(StoreReadyError::Storage(format!(
-                "idempotency claim superseded by generation {}; commit refused",
-                pending.generation
-            )));
-        }
-        if pending.digest != digest || pending.binding.as_ref() != binding {
-            return Err(StoreReadyError::Storage(
-                "idempotency claim was admitted for different content; commit refused".into(),
-            ));
-        }
-        match &pending.run_id {
-            Some(reserved) if reserved == run_id => Ok(()),
-            _ => Err(StoreReadyError::Storage(
-                "idempotency claim has no matching reserved run; commit refused".into(),
-            )),
-        }
-    };
+    let refused =
+        |reason| StoreError::invalid("commit_ready", &pending_path(runs_dir, key), reason);
     let (existing, _) = reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl)?;
     let pending_read = snapshot
         .pending
         .as_deref()
         .map(|bytes| parse_pending_bytes(runs_dir, key, bytes, u64::MAX))
         .unwrap_or(PendingRead::Absent);
-    if let Some(existing) = existing {
+    if let Some(existing) = &existing {
         if existing.binding.is_some() {
-            ready_sync(runs_dir).map_err(|e| e.to_string())?;
+            ready_sync(runs_dir)?;
         }
         if existing.digest != digest || existing.binding.as_ref() != binding {
             return Err(StoreReadyError::DigestConflict);
         }
-        // Absent permits replay after release; damaged evidence fails closed.
-        // A matching claim still requires current gate ownership.
-        match &pending_read {
-            PendingRead::Valid(pending) | PendingRead::Expired(pending) => {
-                check_live_ownership(pending)?;
-                if existing.run_id == run_id
-                    && existing.generation == generation
-                    && let Err(error) = retire_ready_pending(runs_dir, &existing, Some(owner))
-                {
-                    if binding.is_some() {
-                        return Err(error.into());
-                    }
-                    tracing::warn!(
-                        diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
-                        operation = "retire_pending", file = pending_file(key), generation,
-                        cause = %error,
-                        "Ready committed; pending retirement incomplete"
-                    );
-                }
-                return Ok(existing);
-            }
-            PendingRead::Absent => {
-                return Ok(existing);
-            }
-            PendingRead::Unusable(detail) => {
-                return Err(StoreReadyError::Storage(format!(
-                    "idempotency claim is unusable: {detail}"
-                )));
-            }
-        }
     }
-    // Claim UUID protects even chains that restart at generation one.
-    // Ownership checks remain locked through publication; the exact holder
-    // may publish after its wall-clock timestamp while this gate is held.
-    match &pending_read {
+    // Only replay permits an absent claim. Damaged evidence always fails closed.
+    match pending_read {
         PendingRead::Valid(pending) | PendingRead::Expired(pending) => {
-            check_live_ownership(pending)?;
+            if pending.owner != owner {
+                return Err(refused("owner_mismatch").into());
+            }
+            if pending.generation != generation {
+                return Err(refused("generation_superseded").into());
+            }
+            if pending.digest != digest || pending.binding.as_ref() != binding {
+                return Err(refused("content_mismatch").into());
+            }
+            if pending.run_id.as_deref() != Some(run_id) {
+                return Err(refused("no matching reserved run").into());
+            }
         }
-        PendingRead::Absent => {
-            return Err(StoreReadyError::Storage(
-                "idempotency claim is absent; refusing to publish a new Ready record".into(),
-            ));
+        PendingRead::Unusable(error) => return Err(error.into()),
+        PendingRead::Absent => return existing.ok_or_else(|| refused("claim_absent").into()),
+    }
+    let retire = |ready: &DurableIdempotencyRecord| -> Result<(), StoreError> {
+        if let Err(error) = retire_ready_pending(runs_dir, ready, Some(owner)) {
+            if binding.is_some() {
+                return Err(error);
+            }
+            tracing::warn!(
+                diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+                operation = error.operation, file = pending_file(key), generation, cause = %error,
+                "Ready committed; pending retirement incomplete"
+            );
         }
-        PendingRead::Unusable(detail) => {
-            return Err(StoreReadyError::Storage(format!(
-                "idempotency claim is unusable: {detail}"
-            )));
+        Ok(())
+    };
+    if let Some(existing) = existing {
+        if existing.run_id == run_id && existing.generation == generation {
+            retire(&existing)?;
         }
+        return Ok(existing);
     }
     let record = DurableIdempotencyRecord {
         binding: binding.cloned(),
@@ -1483,19 +1463,15 @@ pub(crate) fn store_ready_bound(
         key: key.to_string(),
         digest: digest.to_string(),
         run_id: run_id.to_string(),
-        created_at_unix: now_unix()?,
+        created_at_unix: store_time(&path)?,
         generation,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|error| StoreError::json("serialize_ready", &path, error))?;
     expiry::register(runs_dir, &bytes)?;
     // Retry unique staging collisions boundedly; never overwrite a temp.
     let mut attempts = 0;
     let tmp = loop {
-        if attempts >= 3 {
-            return Err(StoreReadyError::Storage(
-                "idempotency ready temp collided repeatedly; refusing to overwrite".into(),
-            ));
-        }
         attempts += 1;
         let tmp = expiry::temp_dir(runs_dir)?.join(
             path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
@@ -1506,13 +1482,16 @@ pub(crate) fn store_ready_bound(
             let open_result = open_no_follow(&tmp, false, true, false, true);
             match open_result {
                 Ok(mut file) => {
-                    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                    if let Err(error) = write_synced(&mut file, &bytes, &tmp) {
                         let _ = std::fs::remove_file(tmp.as_std_path());
-                        return Err(error.to_string().into());
+                        return Err(error.into());
                     }
                     break tmp;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if attempts >= 3 {
+                        return Err(StoreError::io("stage_ready", &tmp, error).into());
+                    }
                     tracing::warn!(
                         diagnostic_code = "idempotency_ready_staging_collision",
                         operation = "stage_ready", file = tmp.file_name(),
@@ -1521,43 +1500,36 @@ pub(crate) fn store_ready_bound(
                     );
                     continue;
                 }
-                Err(error) => return Err(error.to_string().into()),
+                Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
             }
         }
     };
     if let Err(error) = rename_verified(&tmp, &path) {
         // Failed rename leaves a temp; successful rename consumes it.
         let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(error.to_string().into());
+        return Err(StoreError::io("rename", &path, error).into());
     }
     // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
     // until directory sync succeeds, so Pending must remain on this failure.
-    if let Err(error) = sync_ready_directory(runs_dir) {
+    if let Err(error) = ready_sync(runs_dir) {
         if binding.is_some() {
-            return Err("Idempotency recovery could not synchronize Ready state"
-                .to_owned()
-                .into());
+            return Err(error.into());
         }
         tracing::warn!(
             diagnostic_code = "idempotency_ready_directory_sync_failed",
             operation = "sync_directory", path = "idempotency", file = path.file_name(),
-            cause = %io_cause(&error),
+            cause = %error,
             "idempotency ready directory sync failed; file sync already durable"
         );
     }
     // Ready is committed: retirement failure must not turn success into a
     // retryable mutation. Exact Ready expiry can retry leftover retirement.
-    if let Err(error) = retire_ready_pending(runs_dir, &record, Some(owner)) {
-        if binding.is_some() {
-            return Err(error.into());
-        }
-        tracing::warn!(
-            diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
-            operation = "retire_pending", file = pending_file(key), generation, cause = %error,
-            "Ready committed; pending retirement incomplete"
-        );
-    }
+    retire(&record)?;
     Ok(record)
+}
+fn write_synced(file: &mut File, bytes: &[u8], path: &camino::Utf8Path) -> Result<(), StoreError> {
+    file.write_all(bytes).at("write_file", path)?;
+    file.sync_all().at("sync_file", path)
 }
 /// Best-effort reverse association beside the journal, used only without
 /// Ready. Unreadable sidecars fail closed rather than risk duplicate execution.
@@ -1581,7 +1553,7 @@ pub(crate) fn write_orphan_bound(
     digest: &str,
     run_id: &str,
     binding: Option<&ForkPlanBinding>,
-) -> Result<(), String> {
+) -> Result<(), StoreError> {
     if run_id.is_empty()
         || run_id.contains('/')
         || run_id.contains('\\')
@@ -1590,29 +1562,37 @@ pub(crate) fn write_orphan_bound(
         || run_id == ".."
         || run_id == "idempotency"
     {
-        return Err("unsafe run id".into());
+        return Err(StoreError::invalid(
+            "write_orphan",
+            runs_dir,
+            "unsafe_run_id",
+        ));
     }
     let path = orphan_path_for_run(runs_dir, run_id);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent.as_std_path()).map_err(|error| io_cause(&error))?;
+        std::fs::create_dir_all(parent).at("create_dir", parent)?;
     }
     match read_bounded_idempotency_file(&path) {
         BoundedRead::Present(bytes) => {
-            let existing: OrphanIdempotencyRecord =
-                serde_json::from_slice(&bytes).map_err(|e| format!("json_{:?}", e.classify()))?;
+            let existing: OrphanIdempotencyRecord = serde_json::from_slice(&bytes)
+                .map_err(|e| StoreError::json("parse_orphan", &path, e))?;
             if (existing.binding.is_some() || binding.is_some())
                 && (existing.key != key
                     || existing.digest != digest
                     || existing.run_id != run_id
                     || existing.binding.as_ref() != binding)
             {
-                return Err("orphan binding conflict".into());
+                return Err(StoreError::invalid(
+                    "validate_orphan",
+                    &path,
+                    "binding_conflict",
+                ));
             }
             if binding.is_some() {
                 return Ok(());
             }
         }
-        BoundedRead::Unreadable(error) => return Err(error.into()),
+        BoundedRead::Unreadable(error) => return Err(error),
         BoundedRead::Absent => {}
     }
     let record = OrphanIdempotencyRecord {
@@ -1621,25 +1601,28 @@ pub(crate) fn write_orphan_bound(
         digest: digest.to_string(),
         run_id: run_id.to_string(),
         // Do not lose the recovery pointer by guessing time zero on clock failure.
-        created_at_unix: now_unix()?,
+        created_at_unix: store_time(&path)?,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|e| format!("json_{:?}", e.classify()))?;
+    let bytes =
+        serde_json::to_vec(&record).map_err(|e| StoreError::json("serialize_orphan", &path, e))?;
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
-        return Err("orphan record exceeds size bound".into());
+        return Err(StoreError::invalid(
+            "serialize_orphan",
+            &path,
+            "size_exceeded",
+        ));
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
     {
-        let mut file =
-            open_no_follow(&tmp, false, true, false, true).map_err(|error| io_cause(&error))?;
-        file.write_all(&bytes).map_err(|error| io_cause(&error))?;
-        file.sync_all().map_err(|error| io_cause(&error))?;
+        let mut file = open_no_follow(&tmp, false, true, false, true).at("open_file", &tmp)?;
+        write_synced(&mut file, &bytes, &tmp)?;
     }
     if let Err(error) = rename_verified(&tmp, &path) {
         let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(io_cause(&error));
+        return Err(StoreError::io("rename", &path, error));
     }
     if let Some(parent) = path.parent() {
-        sync_dir(&parent.to_path_buf()).map_err(|error| io_cause(&error))?;
+        sync_store_dir(parent)?;
     }
     Ok(())
 }
@@ -1653,11 +1636,15 @@ pub(crate) fn find_orphan_run(
     runs_dir: &Utf8PathBuf,
     key: &str,
     ttl: std::time::Duration,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String)>, StoreError> {
     find_orphan_bound(runs_dir, key, ttl, None)?
         .map(|record| {
             if record.binding.is_some() {
-                return Err("orphan binding mismatch".into());
+                return Err(StoreError::invalid(
+                    "validate_orphan",
+                    runs_dir,
+                    "binding_mismatch",
+                ));
             }
             Ok((record.run_id, record.digest))
         })
@@ -1668,11 +1655,11 @@ pub(crate) fn find_orphan_bound(
     key: &str,
     ttl: std::time::Duration,
     binding: Option<&ForkPlanBinding>,
-) -> Result<Option<OrphanIdempotencyRecord>, String> {
-    let entries = std::fs::read_dir(runs_dir.as_std_path()).map_err(|error| error.to_string())?;
+) -> Result<Option<OrphanIdempotencyRecord>, StoreError> {
+    let entries = std::fs::read_dir(runs_dir).at("read_dir", runs_dir)?;
     let mut found: Option<OrphanIdempotencyRecord> = None;
     for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
+        let entry = entry.at("read_entry", runs_dir)?;
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
             // Non-UTF8 run dirs never match a key via lossy conversion (E02).
             continue;
@@ -1680,20 +1667,20 @@ pub(crate) fn find_orphan_bound(
         if file_name == "idempotency" || file_name.starts_with('.') {
             continue;
         }
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| StoreError::io("file_type", &runs_dir.join(&file_name), e))?;
         if !file_type.is_dir() {
             continue;
         }
-        let orphan_path = Utf8PathBuf::from_path_buf(entry.path())
-            .map_err(|path| format!("run path is not UTF-8: {}", path.display()))?;
-        let orphan_path = orphan_path.join("meta").join("idempotency.json");
+        let orphan_path = orphan_path_for_run(runs_dir, &file_name);
         let bytes = match read_bounded_idempotency_file(&orphan_path) {
             BoundedRead::Present(bytes) => bytes,
             BoundedRead::Absent => continue,
             BoundedRead::Unreadable(cause) => {
                 tracing::warn!(
                     diagnostic_code = "idempotency_orphan_sidecar_unreadable",
-                    operation = "read_orphan",
+                    operation = cause.operation, file = cause.file(),
                     run_id = %policy::sanitize_diagnostic_value(&file_name),
                     path = "meta/idempotency.json", cause = %cause,
                     "skipping unreadable orphan sidecar"
@@ -1709,7 +1696,7 @@ pub(crate) fn find_orphan_bound(
                         .ok()
                         .is_some_and(|v| v.get("binding").is_some() || v["key"] == key)
                 {
-                    return Err(format!("unusable orphan sidecar: {error}"));
+                    return Err(StoreError::json("parse_orphan", &orphan_path, error));
                 }
                 tracing::warn!(
                     diagnostic_code = "idempotency_orphan_sidecar_corrupt",
@@ -1728,7 +1715,7 @@ pub(crate) fn find_orphan_bound(
         // TTL expiry: a stale sidecar never pins the key (E02).
         // Removal failures are warned, never silent (E02).
         {
-            let now = now_unix()?;
+            let now = store_time(&orphan_path)?;
             if now.saturating_sub(record.created_at_unix) >= ttl.as_secs().max(1) {
                 if let Err(error) = std::fs::remove_file(orphan_path.as_std_path()) {
                     tracing::warn!(
@@ -1745,9 +1732,10 @@ pub(crate) fn find_orphan_bound(
         // The sidecar must name its own directory: a mismatched run id is
         // damage, never an adoption pointer.
         if record.run_id != file_name {
-            return Err(format!(
-                "orphan record for key `{key}` names `{}` but lives in `{file_name}`",
-                record.run_id
+            return Err(StoreError::invalid(
+                "validate_orphan",
+                &orphan_path,
+                "run_identity_mismatch",
             ));
         }
         // A key names at most one run with one digest: duplicate sidecars
@@ -1759,9 +1747,10 @@ pub(crate) fn find_orphan_bound(
                 || existing_digest != &record.digest
                 || existing.binding != record.binding
             {
-                return Err(format!(
-                    "duplicate orphan records for key `{key}`: (`{existing_run}`, digest `{existing_digest}`) vs (`{}`, digest `{}`)",
-                    record.run_id, record.digest
+                return Err(StoreError::invalid(
+                    "validate_orphan",
+                    &orphan_path,
+                    "duplicate_association",
                 ));
             }
             continue;
@@ -2496,6 +2485,40 @@ mod tests {
     }
 
     #[test]
+    fn ready_and_orphan_parse_errors_keep_location_without_record_values() {
+        let root = TempGuard(temp_runs_dir("record-log"));
+        let key = "PRIVATE_KEY";
+        let ready = idempotency_path(&root.0, key);
+        let orphan = orphan_path_for_run(&root.0, "run");
+        for path in [&ready, &orphan] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                br#"{"key":"PRIVATE_KEY","created_at_unix":"PRIVATE_VALUE"}"#,
+            )
+            .unwrap();
+        }
+        let ttl = policy::IDEMPOTENCY_TTL;
+        let (error, logs) =
+            capture_logs(|| claim_pending(&root.0, key, "digest", "run").unwrap_err());
+        assert_eq!(error.problem.detail, "An internal error occurred.");
+        for field in [
+            "idempotency_record_load_error",
+            "parse_ready",
+            ready.file_name().unwrap(),
+            "json_Data at 1:",
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        assert!(!logs.contains("PRIVATE_"));
+        let failure = find_orphan_bound(&root.0, key, ttl, None).unwrap_err();
+        assert_eq!(failure.operation, "parse_orphan");
+        assert_eq!(failure.file(), orphan.file_name());
+        assert!(failure.to_string().starts_with("json_Data at 1:"));
+        assert!(!format!("{failure:?}").contains("PRIVATE_"));
+    }
+
+    #[test]
     fn pending_digest_failure_preserves_context_not_record_values() {
         let root = TempGuard(temp_runs_dir("pending-log"));
         let key = "PRIVATE_KEY";
@@ -2622,7 +2645,7 @@ mod tests {
             "unusable refusal must be storage-typed: {error}"
         );
         assert!(
-            error.to_string().contains("unusable"),
+            error.to_string().contains("json_"),
             "unusable refusal must name the damage: {error}"
         );
     }
@@ -2655,7 +2678,7 @@ mod tests {
         let error = release_durable_pending(&runs_dir, key, "o", 1)
             .expect_err("a foreign-key release must fail closed");
         assert!(
-            error.contains("different key"),
+            error.to_string() == "key_hash_mismatch",
             "foreign-key refusal must name the mismatch: {error}"
         );
         assert!(
@@ -2893,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_retirement_sync_failure_returns_generic_error_and_restores_pending() {
+    fn ready_retirement_sync_failure_preserves_cause_and_restores_pending() {
         let runs_dir = temp_runs_dir("ready-retirement-sync-error");
         let _guard = TempGuard(runs_dir.clone());
         std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
@@ -2931,10 +2954,8 @@ mod tests {
         let error = retire_ready_pending(&runs_dir, &ready, None)
             .expect_err("failed retirement sync must remain unresolved");
         FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(0));
-        assert_eq!(
-            error.to_string(),
-            "Idempotency recovery could not synchronize Pending retirement"
-        );
+        assert_eq!(error.operation, "sync_directory");
+        assert_eq!(error.to_string(), "Other");
         assert_eq!(
             std::fs::read(path.as_std_path()).expect("pending evidence should be restored"),
             bytes
@@ -3014,7 +3035,7 @@ mod tests {
         assert!(found.is_none());
         assert!(logs.contains("idempotency_orphan_sidecar_unreadable"));
         assert!(
-            logs.contains("read_orphan")
+            logs.contains("read_file")
                 && logs.contains("run-oversized")
                 && logs.contains("exceeds 65536 bytes")
         );
@@ -3685,7 +3706,7 @@ mod tests {
         let error = store_ready(&runs_dir, key, "digest", "run-A", &owner, generation)
             .expect_err("an unusable claim must be refused");
         assert!(
-            error.to_string().contains("unusable"),
+            error.to_string().contains("json_"),
             "unusable must be named, got: {error}"
         );
         // A claim without a reservation (None run id) is refused even when
@@ -3981,6 +4002,59 @@ mod plan_binding_tests {
         }
     }
     #[test]
+    fn failed_metadata_open_survives_binding_commit_owner_and_release() {
+        use std::sync::Arc;
+        let fixture = Fixture::new();
+        let key = "PRIVATE_REQUEST_KEY";
+        let gate = Arc::new(test_gate(&fixture.0, key).unwrap());
+        let lock = idempotency_dir(&fixture.0).join(".idempotency.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let Err(BindPendingError::Storage(bind)) =
+            bind_pending_gated(&gate, key, "d", "owner", 1, "run", &binding('a'))
+        else {
+            panic!("binding must report storage failure")
+        };
+        let Err(StoreReadyError::Storage(commit)) =
+            store_durable_ready_gated(&gate, key, "d", "run", "owner", 1, policy::IDEMPOTENCY_TTL)
+        else {
+            panic!("commit must report storage failure")
+        };
+        let owner = check_pending_owner_gated(&gate, key, "owner", 1, "d")
+            .err()
+            .unwrap();
+        for failure in [bind, commit, owner] {
+            assert_eq!(failure.operation, "open_lock");
+            assert_eq!(failure.file(), lock.file_name());
+            #[cfg(unix)]
+            assert!(failure.to_string().contains("IsADirectory (os error"));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (error, logs) = tests::capture_logs(|| {
+            runtime
+                .block_on(super::super::release_durable_pending_or_503(
+                    gate,
+                    key.into(),
+                    "owner".into(),
+                    1,
+                ))
+                .unwrap_err()
+        });
+        assert_eq!(error.problem.status, 503);
+        for field in [
+            "idempotency_release_failed",
+            "open_lock",
+            ".idempotency.lock",
+        ] {
+            assert!(logs.contains(field), "{logs}");
+        }
+        #[cfg(unix)]
+        assert!(logs.contains("os error"), "{logs}");
+        assert!(!logs.contains(key) && !logs.contains(fixture.0.as_str()));
+    }
+
+    #[test]
     fn bound_cas_reclaim_release_and_ready_identity() {
         let fixture = Fixture::new();
         let gate = test_gate(&fixture.0, "key").unwrap();
@@ -4238,11 +4312,14 @@ mod plan_binding_tests {
         let replay = load_durable_ready_result(&fixture.0, "key", policy::IDEMPOTENCY_TTL);
         FAIL_READY_SYNC.with(|flag| flag.set(false));
         let error = result.expect_err("bound Ready sync failure must be refused");
-        assert_eq!(
-            error.to_string(),
-            "Idempotency recovery could not synchronize Ready state"
-        );
-        assert!(replay.is_err());
+        let StoreReadyError::Storage(error) = error else {
+            panic!("expected storage failure")
+        };
+        for failure in [error, replay.unwrap_err()] {
+            assert_eq!(failure.operation, "sync_directory");
+            assert_eq!(failure.file(), Some("idempotency"));
+            assert_eq!(failure.to_string(), "Other");
+        }
         assert_eq!(std::fs::read(&path).unwrap(), pending);
         let ready_bytes = std::fs::read(idempotency_path(&fixture.0, "key")).unwrap();
         // On an existing Ready retry: snapshot sync, replay sync, pre-retirement
