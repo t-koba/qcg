@@ -19,6 +19,13 @@ import {
   VIEW_STORAGE_KEY,
 } from "./view-persistence";
 
+const RUN_READ_TIMEOUT_MS = 15_000;
+interface RunSource {
+  controller: AbortController;
+  lagged: boolean;
+  deadline?: ReturnType<typeof setTimeout>;
+  close(): void;
+}
 const CANCEL_REQUEST_TIMEOUT_MS = 15_000;
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 function httpStatus(error: unknown): number | undefined {
@@ -150,7 +157,7 @@ export class RunStore {
     ),
   );
 
-  #sources: Record<string, { close(): void; controller: AbortController }> = {};
+  #sources: Record<string, RunSource> = {};
   #refreshes = new Map<string, { promise: Promise<void>; again: boolean }>();
   #selectionController: AbortController | null = null;
   #cancelController: AbortController | null = null;
@@ -239,7 +246,7 @@ export class RunStore {
     try {
       const position: RunQueuePosition = await this.api.queuePosition(
         runId,
-        AbortSignal.timeout(15_000),
+        AbortSignal.timeout(RUN_READ_TIMEOUT_MS),
       );
       if (generation !== this.#queuePollGeneration) return;
       const current = this.tabs[runId];
@@ -548,7 +555,7 @@ export class RunStore {
   }
 
   async openRun(runId: string): Promise<void> {
-    const snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(15000));
+    const snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(RUN_READ_TIMEOUT_MS));
     this.applySnapshot(snapshot);
     this.selectTab(runId);
   }
@@ -889,7 +896,7 @@ export class RunStore {
           const version = ++tab.snapshotVersion;
           let snapshot: RunSnapshot;
           try {
-            snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(15000));
+            snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(RUN_READ_TIMEOUT_MS));
           } catch (error) {
             // Serve queued demand once, even if more events arrive during recovery.
             if (!entry.again || previousGetFailed || refusalStatus(error) !== undefined) throw error;
@@ -940,9 +947,16 @@ export class RunStore {
       this.#queuePollGeneration++;
       this.restoreView(tab);
     }
-    if (!isActive(snapshot.state) || snapshot.run_id !== this.currentRun) {
+    const source = this.#sources[snapshot.run_id];
+    if (snapshot.run_id === this.currentRun && !isActive(snapshot.state) &&
+        source?.lagged && tab.lastStreamSeq < snapshot.seq) {
+      // A settled snapshot supplies a target, not the missing journal entries.
+      source.deadline ??= setTimeout(source.close, RUN_READ_TIMEOUT_MS);
+    } else if (!isActive(snapshot.state) || snapshot.run_id !== this.currentRun) {
       this.#closeEventSource(snapshot.run_id);
     } else if (!snapshot.run_id.startsWith("pending-")) {
+      // A resumed run needs a live subscription, not a timed terminal replay.
+      if (source?.deadline !== undefined) this.#closeEventSource(snapshot.run_id);
       this.ensureSubscribed(snapshot.run_id);
     }
     this.syncQueuePoll();
@@ -960,18 +974,22 @@ export class RunStore {
     // authenticated instance requires, so the stream is read from the
     // response body and resumes with Last-Event-ID after a reconnect.
     const controller = new AbortController();
-    this.#sources[runId] = { controller, close: () => {
+    const source: RunSource = { controller, lagged: false, close: () => {
+      clearTimeout(source.deadline);
       controller.abort();
       if (this.currentRun === runId && this.#feedback.snapshot === "pending") this.errorText = "";
     } };
-    void this.#readRunEvents(runId, controller);
+    this.#sources[runId] = source;
+    void this.#readRunEvents(runId, source);
   }
 
-  async #readRunEvents(runId: string, controller: AbortController): Promise<void> {
+  async #readRunEvents(runId: string, source: RunSource): Promise<void> {
+    const { controller } = source;
     try {
       while (!controller.signal.aborted) {
         const tab = this.tabs[runId];
-        if (!tab || !isActive(tab.runState)) break;
+        if (!tab || (!isActive(tab.runState) && !source.lagged)) break;
+        let owesReplay = false;
         // Resume from the last stream position, not the last retained event:
         // the window is trimmed for display and its tail is not the cursor.
         const last = tab.lastStreamSeq;
@@ -982,7 +1000,9 @@ export class RunStore {
           if (!reader) throw new Error("The run event stream is not readable.");
           // Start snapshot synchronization immediately without holding the
           // event reader behind a slow snapshot response.
-          void this.#refreshView(runId);
+          if (isActive(tab.runState)) void this.#refreshView(runId);
+          const cancel = () => { void reader.cancel().catch(() => {}); };
+          controller.signal.addEventListener("abort", cancel, { once: true });
           const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
           const parser = new SseParser();
           let resync: Promise<void> | undefined;
@@ -994,23 +1014,30 @@ export class RunStore {
               for (const frame of frames) {
                 try {
                   const event = JSON.parse(frame.data) as RunEvent;
-                  // Failure-close is the end of this stream, not another event before EOF.
-                  if (event.kind === "stream_error") {
-                    resync = this.#refreshView(runId, true);
+                  // End markers replace EOF; neither is a journal position.
+                  if (event.kind === "lagged" || event.kind === "stream_error") {
+                    if (event.kind === "lagged" && isActive(tab.runState)) {
+                      source.lagged = true;
+                      owesReplay = true;
+                    }
+                    if (isActive(tab.runState)) resync = this.#refreshView(runId, event.kind === "stream_error");
                     break read;
                   }
                   this.#applyEvent(runId, event);
+                  if (source.deadline !== undefined && tab.lastStreamSeq >= tab.lastSnapshotSeq) break read;
                 } catch {
                   if (runId === this.currentRun) this.errorText = "The server sent an invalid run event.";
                 }
               }
             }
           } finally {
-            try { await reader.cancel(); } catch { /* Already closed. */ }
+            controller.signal.removeEventListener("abort", cancel);
+            if (!controller.signal.aborted) cancel();
             reader.releaseLock();
           }
           if (controller.signal.aborted) return;
-          await (resync ?? this.#refreshView(runId));
+          if (resync) await resync;
+          else if (source.deadline === undefined) await this.#refreshView(runId);
         } catch (error) {
           if (controller.signal.aborted) return;
           // A refusal the server keeps returning stops the loop and says why; a
@@ -1028,7 +1055,9 @@ export class RunStore {
           }
         }
         const current = this.tabs[runId];
-        if (!current || !isActive(current.runState) || controller.signal.aborted) break;
+        if (!current || controller.signal.aborted) break;
+        // Only the lagged connection owes a replay. A settled replay never retries.
+        if (!isActive(current.runState) && !owesReplay) break;
         await new Promise<void>((resolve) => {
           const finish = (): void => { clearTimeout(timer); controller.signal.removeEventListener("abort", finish); resolve(); };
           const timer = setTimeout(finish, 1500);
@@ -1036,7 +1065,7 @@ export class RunStore {
         });
       }
     } finally {
-      if (this.#sources[runId]?.controller === controller) delete this.#sources[runId];
+      if (this.#sources[runId] === source) this.#closeEventSource(runId);
     }
   }
 
@@ -1059,7 +1088,7 @@ export class RunStore {
   #applyEvent(runId: string, event: RunEvent): void {
     const tab = this.tabs[runId];
     if (!tab) return;
-    if (["lagged", "shutdown"].includes(event.kind)) {
+    if (event.kind === "shutdown") {
       void this.#refreshView(runId);
       return;
     }
@@ -1071,12 +1100,12 @@ export class RunStore {
     tab.lastSnapshotSeq = Math.max(tab.lastSnapshotSeq, event.seq);
     tab.lastStreamSeq = Math.max(tab.lastStreamSeq, event.seq);
     this.tabs = { ...this.tabs };
-    if (runId === this.currentRun) {
-      this.events = tab.events;
-      if (event.kind === "run_error") {
-        const data = record(event.data);
-        this.errorText = typeof data.error === "string" ? data.error : JSON.stringify(data);
-      }
+    if (runId === this.currentRun) this.events = tab.events;
+    // Historical frames still contribute to progress but cannot revise a settled view.
+    if (!isActive(tab.runState)) return;
+    if (runId === this.currentRun && event.kind === "run_error") {
+      const data = record(event.data);
+      this.errorText = typeof data.error === "string" ? data.error : JSON.stringify(data);
     }
     if (["run_finished", "run_error", "run_canceled", "run_interrupted"].includes(event.kind)) {
       const data = record(event.data);

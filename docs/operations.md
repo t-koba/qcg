@@ -716,10 +716,11 @@ Event-stream client contract: history replays first, then the live tail.
 If the client falls behind the live buffer it receives a `lagged` marker
 carrying the last actually-delivered sequence number — never a fabricated
 cursor — and the stream ends. The client must reconnect with that number
-as `Last-Event-ID`; the journal replay then yields the next real event,
-so ignoring the marker (instead of reconnecting) is the only way to lose
-events, and that is the client's responsibility. A stream for an
-already-settled run returns history and ends immediately.
+as `Last-Event-ID` to replay the next real event. A stream for an
+already-settled run returns history and ends immediately. If the selected
+run settles during lag recovery, the SPA allows one replay from its last
+real event, bounded by the 15-second run read timeout. Replayed events
+update the log and node progress without changing the settled state.
 
 ## Durability guarantees
 
