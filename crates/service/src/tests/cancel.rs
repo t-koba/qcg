@@ -1307,10 +1307,29 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
             )
             .expect("waiting marker should append");
     }
+    let broken = runs.join("credential-PRIVATE");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::create_dir_all(runs.join("disappeared")).unwrap();
+    super::cancel_observation::fail_once(&broken, "fold", 0);
+    let logs = super::cancel_observation::ObservationDiagnostics::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
     service
         .shutdown_active_runs()
         .await
         .expect("shutdown should succeed");
+    drop(subscriber);
+    {
+        let events = logs.0.lock().unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|e| e.contains("shutdown_orphan_state_failed"))
+            .collect();
+        assert_eq!(failures.len(), 1, "{events:?}");
+        for field in ["fold_run_journal", "[REDACTED]", "journal.jsonl", "Other"] {
+            assert!(failures[0].contains(field), "{failures:?}");
+        }
+        assert!(!failures[0].contains("PRIVATE") && !failures[0].contains("SENTINEL"));
+    }
     let queued_journal =
         std::fs::read_to_string(crate::summaries::run_meta_dir(&queued_dir).join("journal.jsonl"))
             .expect("queued journal should read");

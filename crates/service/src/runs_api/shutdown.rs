@@ -210,10 +210,14 @@ impl LocalService {
             let runs_dir = self.inner.runs_dir.clone();
             move || -> Vec<(String, Utf8PathBuf)> {
                 let mut orphans = Vec::new();
-                let Ok(read_dir) = std::fs::read_dir(&runs_dir) else {
+                let Some(read_dir) =
+                    orphan_scan_result(&runs_dir, "read_dir", std::fs::read_dir(&runs_dir))
+                else {
                     return orphans;
                 };
-                for entry in read_dir.flatten() {
+                for entry in read_dir
+                    .filter_map(|entry| orphan_scan_result(&runs_dir, "read_dir_entry", entry))
+                {
                     let Ok(run_dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
                         continue;
                     };
@@ -238,7 +242,20 @@ impl LocalService {
             }
             let state = match self.authoritative_state(&run_dir).await {
                 Ok(state) => state,
-                Err(_) => continue,
+                Err(ServiceError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => {
+                    lifecycle_failure!(
+                        warn,
+                        "shutdown_orphan_state_failed",
+                        "fold_run_journal",
+                        object = run_meta_dir(&run_dir).join("journal.jsonl").as_str(),
+                        error.diagnostic_fields(),
+                        "skipping unreadable orphan during shutdown"
+                    );
+                    continue;
+                }
             };
             if state.terminal.is_some() {
                 continue;
@@ -298,5 +315,62 @@ impl LocalService {
             });
         }
         Ok(())
+    }
+}
+
+// A failed iterator item carries no child path; report the directory being read.
+fn orphan_scan_result<T>(
+    runs_dir: &Utf8Path,
+    operation: &'static str,
+    result: std::io::Result<T>,
+) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                lifecycle_failure!(
+                    warn,
+                    "shutdown_orphan_scan_failed",
+                    operation,
+                    object = runs_dir.as_str(),
+                    crate::lifecycle::io_fields(error),
+                    "shutdown orphan scan incomplete"
+                );
+            }
+        })
+        .ok()
+}
+
+#[test]
+fn orphan_scan_reports_only_unexpected_io() {
+    let logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(logs.clone());
+    let root = Utf8Path::new("credential-PRIVATE/runs");
+    for operation in ["read_dir", "read_dir_entry"] {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                orphan_scan_result::<()>(
+                    root,
+                    operation,
+                    Err(std::io::Error::new(kind, "PRIVATE"))
+                )
+                .is_none()
+            );
+        }
+    }
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, operation) in events.iter().zip(["read_dir", "read_dir_entry"]) {
+        for field in [
+            "shutdown_orphan_scan_failed",
+            operation,
+            "PermissionDenied",
+            "[REDACTED]/runs",
+        ] {
+            assert!(event.contains(field), "{event}");
+        }
+        assert!(!event.contains("PRIVATE"));
     }
 }
