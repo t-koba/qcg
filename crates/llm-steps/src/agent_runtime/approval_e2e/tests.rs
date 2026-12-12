@@ -41,6 +41,7 @@ struct CountingTool {
     hits: Arc<Mutex<Vec<Value>>>,
     expected_echo: &'static str,
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_phase: Arc<Mutex<&'static str>>,
     task_polled: Arc<Notify>,
     task_cancelled: Arc<Notify>,
     task_sidecars: Option<camino::Utf8PathBuf>,
@@ -107,6 +108,7 @@ impl ServerHandler for CountingTool {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        *self.task_phase.lock().unwrap() = "call-received";
         let args = Value::Object(request.arguments.clone().unwrap_or_default());
         self.hits.lock().unwrap().push(args.clone());
         if args["start_task"] == true {
@@ -255,6 +257,7 @@ impl ServerHandler for CountingTool {
         request: GetTaskParams,
         _: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
+        *self.task_phase.lock().unwrap() = "get-task-entered";
         assert_eq!(request.task_id, PRIVATE_TASK_ID);
         let dir = self.task_sidecars.as_ref().unwrap();
         assert!(
@@ -265,6 +268,7 @@ impl ServerHandler for CountingTool {
             }),
             "the handle must be durable before every tasks/get"
         );
+        *self.task_phase.lock().unwrap() = "sidecar-verification-complete";
         let (blocked, empty_input) = {
             let hits = self.hits.lock().unwrap();
             let args = hits.last().unwrap();
@@ -354,6 +358,7 @@ impl ServerHandler for CountingTool {
 struct MockMcp {
     catalog_changed: Arc<AtomicBool>,
     task_events: Arc<Mutex<Vec<&'static str>>>,
+    task_phase: Arc<Mutex<&'static str>>,
     task_polled: Arc<Notify>,
     task_cancelled: Arc<Notify>,
     hits: Arc<Mutex<Vec<Value>>>,
@@ -393,6 +398,7 @@ impl MockMcp {
     ) -> Self {
         let hits = Arc::new(Mutex::new(vec![]));
         let task_events = Arc::new(Mutex::new(vec![]));
+        let task_phase = Arc::new(Mutex::new("setup/pre-dispatch"));
         let task_polled = Arc::new(Notify::new());
         let task_cancelled = Arc::new(Notify::new());
         let catalog_changed = Arc::new(AtomicBool::new(false));
@@ -401,6 +407,7 @@ impl MockMcp {
             hits: hits.clone(),
             expected_echo,
             task_events: task_events.clone(),
+            task_phase: task_phase.clone(),
             task_polled: task_polled.clone(),
             task_cancelled: task_cancelled.clone(),
             task_sidecars,
@@ -431,6 +438,7 @@ impl MockMcp {
             catalog_changed,
             hits,
             task_events,
+            task_phase,
             task_polled,
             task_cancelled,
             task,
@@ -3165,17 +3173,17 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
 
 #[tokio::test]
 async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
-    struct LastPhase(&'static str);
+    struct LastPhase(Arc<Mutex<&'static str>>);
     impl Drop for LastPhase {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                eprintln!("last_phase={}", self.0);
+                eprintln!("last_phase={}", *self.0.lock().unwrap());
             }
         }
     }
 
     for abort in [false, true] {
-        let mut phase = LastPhase("setup/pre-dispatch");
+        let mut phase = LastPhase(Arc::new(Mutex::new("setup/pre-dispatch")));
         let harness = ApprovalHarness::setup("mcp-task-terminal-stop");
         let sidecars = harness.root.join("meta/pending-payloads");
         let mock = MockMcp::start_server(json!([]), json!([]), "safe", Some(sidecars), None).await;
@@ -3202,24 +3210,25 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
         .unwrap_or_else(|_| panic!("test checkpoint failed"));
 
         let mut execution = Box::pin(agent.execute(&mut ctx, &node));
-        phase.0 = "waiting-for-task-poll";
+        phase.0 = mock.task_phase.clone();
+        *phase.0.lock().unwrap() = "waiting-for-call";
         tokio::select! {
             _result = &mut execution => panic!("agent ended before task-poll phase"),
             polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
                 polled.unwrap_or_else(|_| panic!("task-poll timeout")),
         }
-        phase.0 = "task-poll-observed";
+        *phase.0.lock().unwrap() = "task-poll-observed";
         run.cancellation.cancel();
-        phase.0 = "cancellation-requested";
+        *phase.0.lock().unwrap() = "cancellation-requested";
         if abort {
             // A parallel parent may abort without polling the child again.
             drop(execution);
         } else {
-            phase.0 = "waiting-for-agent-cancellation";
+            *phase.0.lock().unwrap() = "waiting-for-agent-cancellation";
             let outcome = tokio::time::timeout(Duration::from_secs(3), execution)
                 .await
                 .unwrap_or_else(|_| panic!("agent-cancellation timeout"));
-            phase.0 = "agent-cancellation-observed";
+            *phase.0.lock().unwrap() = "agent-cancellation-observed";
             assert!(
                 matches!(outcome, Err(StepError::Cancelled)),
                 "agent cancellation returned unexpected outcome"
@@ -3233,11 +3242,11 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
                 "agent cancellation events incomplete"
             );
         }
-        phase.0 = "waiting-for-remote-task-cancellation";
+        *phase.0.lock().unwrap() = "waiting-for-remote-task-cancellation";
         tokio::time::timeout(Duration::from_secs(3), mock.task_cancelled.notified())
             .await
             .unwrap_or_else(|_| panic!("remote task cancellation timeout"));
-        phase.0 = "remote-task-cancellation-observed";
+        *phase.0.lock().unwrap() = "remote-task-cancellation-observed";
         assert!(
             *mock
                 .task_events
@@ -3246,14 +3255,14 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
                 == ["call", "get", "cancel"],
             "remote task cancellation events incomplete"
         );
-        phase.0 = "durable-journal-assertion";
+        *phase.0.lock().unwrap() = "durable-journal-assertion";
         assert!(
             !std::fs::read_to_string(run.metadata.join("journal.jsonl"))
                 .unwrap_or_else(|_| panic!("durable journal unavailable"))
                 .contains(PRIVATE_TASK_ID),
             "private task id appeared in durable journal"
         );
-        phase.0 = "complete";
+        *phase.0.lock().unwrap() = "complete";
     }
 }
 
