@@ -319,7 +319,9 @@ pub(crate) fn settle_confirmed_denial(
                     .as_object()
                     .ok_or_else(ambiguous)?
                     .iter()
-                    .all(|(key, expected)| value.get(key) == Some(expected))
+                    // Terminal metrics are stamped by the writer, not part of
+                    // the denial identity. Duration cannot be replayed later.
+                    .all(|(key, expected)| key == "metrics" || value.get(key) == Some(expected))
                 || !value.as_object().ok_or_else(ambiguous)?.keys().all(|key| {
                     payload.get(key).is_some()
                         || matches!(
@@ -4523,7 +4525,7 @@ mod tests {
         let terminal = &events[2];
         assert_eq!(terminal["t"], "run_finished");
         assert_eq!(terminal["status"], "failed");
-        assert_eq!(terminal["metrics"], json!({}));
+        assert_eq!(terminal["metrics"]["budget_charged"], 0);
         assert_eq!(terminal["reason"]["code"], "execution_failed");
         assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
         // A retry observes the new terminal state: it appends a state-free

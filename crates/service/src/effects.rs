@@ -646,7 +646,7 @@ mod tests {
             .find(|event| event["t"] == "run_finished")
             .expect("the refusal must be durable");
         assert_eq!(terminal["status"], "failed");
-        assert_eq!(terminal["metrics"], json!({}));
+        assert_eq!(terminal["metrics"]["budget_charged"], 0);
         assert_eq!(terminal["reason"]["code"], "execution_failed");
         assert_eq!(terminal["reason"]["message"], GENERIC_REFUSAL);
         let serialized_terminal = serde_json::to_string(terminal).unwrap();

@@ -527,6 +527,33 @@ fn read_state_file(
     Ok(bytes)
 }
 
+// Only the locked, resynchronized budget can attest to terminal spend.
+fn set_terminal_metrics(
+    object: &mut serde_json::Map<String, Value>,
+    budget: &crate::BudgetState,
+    run_id: &str,
+    journal_path: &Utf8Path,
+) -> Result<(), JournalError> {
+    match journal_metrics(budget) {
+        Ok(metrics) => {
+            object.insert("metrics".into(), serde_json::to_value(metrics)?);
+        }
+        Err(cause) => {
+            object.remove("metrics");
+            tracing::warn!(
+                diagnostic_code = "terminal_metrics_failed",
+                operation = "compute_journal_metrics",
+                run_id = %policy::sanitize_diagnostic_value(run_id),
+                journal_path = %policy::sanitize_diagnostic_value(journal_path.as_str()),
+                failure_kind = "invalid_budget_metrics",
+                cause,
+                "terminal event without metrics"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Stamps the identity fields every journal record carries.
 fn stamp_event(object: &mut serde_json::Map<String, Value>, kind: &str, seq: u64, run_id: &str) {
     object.insert("t".into(), Value::String(kind.into()));
@@ -1032,25 +1059,8 @@ impl JournalWriter {
                     self.run_id
                 )));
             }
-            // Only the resynchronized budget can attest to terminal spend.
             if api::is_terminal_event_kind(kind) {
-                match journal_metrics(&state.budget) {
-                    Ok(metrics) => {
-                        object.insert("metrics".into(), serde_json::to_value(metrics)?);
-                    }
-                    Err(cause) => {
-                        object.remove("metrics");
-                        tracing::warn!(
-                            diagnostic_code = "terminal_metrics_failed",
-                            operation = "compute_journal_metrics",
-                            run_id = %policy::sanitize_diagnostic_value(&self.run_id),
-                            journal_path = %policy::sanitize_diagnostic_value(self.journal_path.as_str()),
-                            failure_kind = "invalid_budget_metrics",
-                            cause,
-                            "terminal event without metrics"
-                        );
-                    }
-                }
+                set_terminal_metrics(object, &state.budget, &self.run_id, &self.journal_path)?;
             }
             let event_run_id = self.run_id.clone();
             stamp_event(object, kind, seq, &event_run_id);
@@ -1363,6 +1373,13 @@ impl JournalWriter {
                 .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))?;
             {
                 let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
+                // Recovery may deliberately leave totals unavailable. A supplied
+                // value requests metrics, never overrides the folded batch prefix.
+                if api::is_terminal_event_kind(kind)
+                    && object.get("metrics").is_some_and(|v| !v.is_null())
+                {
+                    set_terminal_metrics(object, &state.budget, run_id, journal_path)?;
+                }
                 stamp_event(object, kind, seq, &event_run_id);
             }
             let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
@@ -2014,6 +2031,38 @@ mod tests {
     }
 
     #[test]
+    fn control_terminal_metrics_require_a_start_and_use_locked_charges() {
+        for started in [false, true] {
+            let (dir, path) = marker_fail_dir("control-metrics");
+            let writer = JournalWriter::create(&path, "run", false, None).unwrap();
+            if started {
+                start_run(&writer);
+                writer
+                    .event("budget_charged", json!({"node":"a", "amount":3}))
+                    .unwrap();
+            }
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_error",
+                json!({"error":"failure", "metrics":{"budget_charged":42}}),
+                JournalLimits::default(),
+                None,
+            )
+            .unwrap();
+            let journal = std::fs::read_to_string(&path).unwrap();
+            let terminal: serde_json::Value =
+                serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+            if started {
+                assert_eq!(terminal["metrics"]["budget_charged"], 3);
+            } else {
+                assert!(terminal.get("metrics").is_none());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn failed_terminal_marker_fails_the_event_operation() {
         // Q2: a failed terminal marker is a durability hole, so the event
         // operation fails instead of warn-only. A directory planted at the
@@ -2332,9 +2381,6 @@ mod tests {
             &path,
             "marker-fail-batch",
             "run_finished",
-            // The batch path attaches no automatic metrics: the payload
-            // carries the (all-default) metrics object explicitly so the
-            // failure below proves the marker hole, not a shape error.
             json!({ "status": "success", "metrics": {} }),
             JournalLimits::default(),
             None,
