@@ -120,6 +120,11 @@ pub enum ResourceError {
     InvalidConfiguration { resource: String, message: String },
     #[error("skill resource `{resource}` is invalid: {message}")]
     InvalidSkill { resource: String, message: String },
+    #[error("skill resource `{resource}` is invalid: {source}")]
+    SkillParse {
+        resource: String,
+        source: contract::SkillParseError,
+    },
     #[error("failed to read resource `{path}`: {source}")]
     Read {
         path: Utf8PathBuf,

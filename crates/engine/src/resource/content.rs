@@ -64,9 +64,9 @@ pub(crate) fn read_skill_doc(
 ) -> Result<contract::SkillDoc, ResourceError> {
     let skill_path = resolve_resource_file(resource_name, skill_root, "SKILL.md")?;
     let source = read_to_string_bounded(&skill_path, max_selected_bytes)?;
-    let mut skill = parse_skill_doc(&source).map_err(|error| ResourceError::InvalidSkill {
+    let mut skill = parse_skill_doc(&source).map_err(|source| ResourceError::SkillParse {
         resource: resource_name.to_string(),
-        message: error.to_string(),
+        source,
     })?;
     let expected_name = skill_root.file_name().map(str::to_string);
     let diagnostics = validate_skill_doc(&skill, expected_name.as_deref()).map_err(|error| {

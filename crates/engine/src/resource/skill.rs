@@ -2,7 +2,7 @@ use crate::{EngineError, RunContext};
 use async_trait::async_trait;
 use camino::Utf8Path;
 use contract::{
-    ResourceDef, ResourceKind, SkillDiagnostic, SkillDiagnosticKind, SkillDoc,
+    ResourceDef, ResourceKind, SkillDiagnostic, SkillDiagnosticKind, SkillDoc, SkillParseError,
     is_skill_library_entry, skill_metadata_value,
 };
 use serde_json::json;
@@ -251,6 +251,8 @@ impl ResourceLoader for SkillLibraryResourceLoader {
 struct SkippedSkill {
     dir: String,
     diagnostic: SkillDiagnostic,
+    reason: &'static str,
+    line: Option<usize>,
 }
 
 /// Valid members plus content-malformed members isolated from them.
@@ -285,18 +287,35 @@ fn scan_skill_library(
         if !skill_root.join("SKILL.md").is_file() {
             continue;
         }
-        match read_skill_doc(resource, &skill_root, limits.max_selected_bytes) {
-            Ok(doc) => skills.push((child, doc)),
-            // `read_skill_doc` only produces this variant for SKILL.md parse
-            // and validation failures; bounded reads, symlinks and path
-            // safety return other variants and still fail the whole library.
-            Err(ResourceError::InvalidSkill { message, .. }) => skipped.push(SkippedSkill {
-                dir: child,
-                diagnostic: SkillDiagnosticKind::InvalidFrontmatter
-                    .warning(format!("SKILL.md is malformed and was skipped: {message}")),
-            }),
-            Err(error) => return Err(error),
-        }
+        let (message, reason, line) =
+            match read_skill_doc(resource, &skill_root, limits.max_selected_bytes) {
+                Ok(doc) => {
+                    skills.push((child, doc));
+                    continue;
+                }
+                Err(ResourceError::SkillParse { source, .. }) => {
+                    // InvalidLine messages can quote input; only the snapshot gets the text.
+                    let (reason, line) = match source {
+                        SkillParseError::MissingFrontMatter => ("MissingFrontMatter", None),
+                        SkillParseError::UnterminatedFrontMatter => {
+                            ("UnterminatedFrontMatter", None)
+                        }
+                        SkillParseError::InvalidLine { line, .. } => ("InvalidLine", Some(line)),
+                    };
+                    (source.to_string(), reason, line)
+                }
+                Err(ResourceError::InvalidSkill { message, .. }) => {
+                    (message, "ValidationFailed", None)
+                }
+                Err(error) => return Err(error),
+            };
+        skipped.push(SkippedSkill {
+            dir: child,
+            reason,
+            line,
+            diagnostic: SkillDiagnosticKind::InvalidFrontmatter
+                .warning(format!("SKILL.md is malformed and was skipped: {message}")),
+        });
     }
     Ok(LibraryScan { skills, skipped })
 }
@@ -332,6 +351,8 @@ fn library_diagnostics(resource: &str, root: &Utf8Path, scan: &LibraryScan) -> V
             path = %policy::sanitize_diagnostic_value(root.join(&skipped.dir).as_str()),
             resource = %policy::sanitize_diagnostic_value(resource),
             failure_kind = ?skipped.diagnostic.kind,
+            reason = skipped.reason,
+            line = skipped.line,
             "skipped malformed SKILL.md; check the snapshot diagnostics"
         );
         diagnostics.push(format!("{}: {}", skipped.dir, skipped.diagnostic.message));
@@ -728,6 +749,12 @@ mod tests {
             "---\nname: private-marker\ndescription: Demo\nmanifest-marker: value\n---\n",
         );
         write_skill(&root, "broken", "no frontmatter");
+        write_skill(&root, "unclosed", "---\nname: secret-marker\n");
+        write_skill(
+            &root,
+            "bad-line",
+            "---\nname: bad-line\ndescription: |§\n---\n",
+        );
         let limits = DirectoryLimits::default();
         let (_, files) = hash_resource_dir(&root, limits).unwrap();
         let scan = scan_skill_library("my-library", &root, limits, &files).unwrap();
@@ -735,11 +762,17 @@ mod tests {
             let diagnostics = library_diagnostics("my-library", &root, &scan);
             assert!(diagnostics[0].contains("manifest-marker"));
             assert!(diagnostics[1].contains("private-marker"));
+            assert_eq!(
+                diagnostics[2],
+                "bad-line: SKILL.md is malformed and was skipped: SKILL.md frontmatter line 3 is invalid: block scalar indicator contains unexpected character `§`"
+            );
         });
         for (member, cause) in [
             ("demo", "NameMismatch"),
             ("demo", "UnknownFrontmatterKey"),
-            ("broken", "InvalidFrontmatter"),
+            ("broken", "MissingFrontMatter"),
+            ("unclosed", "UnterminatedFrontMatter"),
+            ("bad-line", "InvalidLine"),
         ] {
             assert!(
                 logs.lines().any(|line| line.contains("my-library")
@@ -748,7 +781,11 @@ mod tests {
                 "{logs}"
             );
         }
-        assert!(!logs.contains("-marker"));
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("bad-line") && line.contains("line=3"))
+        );
+        assert!(!logs.contains('§') && !logs.contains("-marker"));
         assert!(logs.contains("skill_library_member_skipped"));
         assert!(logs.contains("snapshot_skill_library"));
         std::fs::remove_dir_all(root).unwrap();
