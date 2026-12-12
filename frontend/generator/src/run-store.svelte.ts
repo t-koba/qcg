@@ -139,7 +139,9 @@ export class RunStore {
   queuePosition = $state<number | null>(null);
   queuePositionQuality = $state<"exact" | "estimated" | "unavailable">("unavailable");
   queuedAt = $state<string | null>(null);
-  errorText = $state("");
+  #feedback = $state.raw<{ text: string; snapshot?: "pending" | "failed" }>({ text: "" });
+  get errorText(): string { return this.#feedback.text; }
+  set errorText(text: string) { this.#feedback = { text }; }
   pendingAction = $state<PendingAction | null>(null);
   nodeProgress = $derived(
     materialize(
@@ -557,7 +559,7 @@ export class RunStore {
     const previous = this.currentRun;
     this.saveCurrentView();
     this.currentRun = runId;
-    if (previous !== runId || this.errorText !== this.messages.streamResync) this.errorText = "";
+    if (previous !== runId || this.#feedback.snapshot !== "pending") this.errorText = "";
     delete this.tabs[runId].queuePollRefused;
     this.restoreView(this.tabs[runId]);
     if (previous && previous !== runId) {
@@ -933,6 +935,7 @@ export class RunStore {
     tab.queuedAt = snapshot.queued_at ?? null;
     this.tabs = { ...this.tabs };
     if (snapshot.run_id === this.currentRun) {
+      if (this.#feedback.snapshot) this.dismissError();
       // Even at the same sequence a requeue supersedes an outstanding poll.
       this.#queuePollGeneration++;
       this.restoreView(tab);
@@ -959,7 +962,7 @@ export class RunStore {
     const controller = new AbortController();
     this.#sources[runId] = { controller, close: () => {
       controller.abort();
-      if (this.currentRun === runId && this.errorText === this.messages.streamResync) this.errorText = "";
+      if (this.currentRun === runId && this.#feedback.snapshot === "pending") this.errorText = "";
     } };
     void this.#readRunEvents(runId, controller);
   }
@@ -1092,16 +1095,20 @@ export class RunStore {
   async #refreshView(runId: string, interrupted = false): Promise<void> {
     const signal = this.#sources[runId]?.controller.signal;
     const current = () => !this.#destroyed && !signal?.aborted && this.currentRun === runId;
-    const pending = interrupted ? this.messages.streamResync : "";
-    if (interrupted && current()) this.errorText = pending;
+    if (interrupted && current()) {
+      this.#feedback = { snapshot: "pending", text: this.messages.streamResync };
+    }
     try {
       await this.refreshRun(runId);
-      if (interrupted && current() && this.errorText === pending) this.errorText = "";
     } catch (error) {
-      if (current() && this.errorText === pending) {
-        this.errorText = this.retryMessage(this.messages.snapshotFailed, httpStatus(error));
+      if (current() && (interrupted ? this.#feedback.snapshot === "pending" : !this.errorText)) {
+        this.#snapshotFailed(httpStatus(error));
       }
     }
+  }
+
+  #snapshotFailed(status?: number): void {
+    this.#feedback = { snapshot: "failed", text: this.retryMessage(this.messages.snapshotFailed, status) };
   }
 
   async #syncSnapshot(runId: string): Promise<void> {
@@ -1119,7 +1126,7 @@ export class RunStore {
         if (!current()) return;
         const status = refusalStatus(error);
         if (status !== undefined || attempt === 4) {
-          this.errorText = this.retryMessage(this.messages.snapshotFailed, status);
+          this.#snapshotFailed(status);
           return;
         }
       }

@@ -150,8 +150,15 @@ it.each(["success", "failure", "newer error", "leave", "destroy"])(
     settle();
     await vi.advanceTimersByTimeAsync(0);
     expect(get).toHaveBeenCalledTimes(overlap ? 1 : 2);
-    if (overlap) expect(store.errorText).toMatch(/スナップショット.*403.*再試行/);
-    else expect(store.errorText).toBe(outcome === "newer error" ? "newer" : "");
+    if (overlap) {
+      expect(store.errorText).toMatch(/スナップショット.*403.*再試行/);
+      vi.mocked(store.api.events).mockResolvedValueOnce(new Response(new ReadableStream()));
+      get.mockResolvedValueOnce(snapshot(2, "running"));
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(store.tabs.test.lastSnapshotSeq).toBe(2);
+      expect(store.errorText).toBe("");
+    } else expect(store.errorText).toBe(outcome === "newer error" ? "newer" : "");
     store.destroy();
   },
 );
