@@ -214,6 +214,15 @@
               <button class="primary-btn" type="button" onclick={() => store.resetRun()}>{messages.startAgain}</button>
             </div>
           {/if}
+          {#if store.logState}
+            <p role="status">
+              {store.logState === "loading" ? messages.logLoading : messages.logIncomplete}
+              {store.currentTab()?.logRefusal ?? ""}
+            </p>
+            {#if store.logState === "incomplete"}
+              <button class="secondary-btn" type="button" onclick={() => store.resumeLog()}>{messages.resumeLog}</button>
+            {/if}
+          {/if}
           <EventLog events={store.events} {messages} />
         </section>
       {/if}

@@ -66,6 +66,8 @@ describe("terminal continuation action", () => {
     scenario.pendingAction = null;
     const body = render(App).body;
     expect(body).toContain('role="status"');
+    expect(body).toContain(messages.logIncomplete);
+    expect(body).toContain(`>${messages.resumeLog}</button>`);
     expect(body).not.toContain("queue-note");
     expect(continueButton(body)).not.toMatch(/\sdisabled(?:[\s=>])/);
     expect(continueButton(body)).toContain(`>${messages.continueRun}</button>`);

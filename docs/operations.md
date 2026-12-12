@@ -723,7 +723,9 @@ up to 15 seconds to catch up. Selecting or restoring a settled tab starts
 that same bounded read from the last real event (the beginning on first open).
 Leaving the tab cancels the read; caught-up tabs need no further stream.
 Only a pending `lagged` replay may reconnect during that window, once from the
-last real event.
+last real event. If the read ends early or times out, the SPA marks the log
+incomplete even when no events arrived. **Resume loading event log** starts
+one more bounded read from the same cursor without restarting the run.
 History updates the log and node progress without changing the settled state.
 
 ## Durability guarantees

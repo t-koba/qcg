@@ -1,3 +1,4 @@
+import { SvelteMap } from "svelte/reactivity";
 import { currentMessages } from "./messages";
 import { ApiClient, type ConfirmSpec, type FormSpec, type GeneratorDetail, type GeneratorSummary, type InputField, type OutputArtifact, type RunEvent, type RunListResponse, type RunQueuePosition, type RunSnapshot, type RunStatus } from "./api/client";
 import { SseParser } from "./api/sse";
@@ -77,6 +78,7 @@ export interface RunTab {
    * trimmed display window, so a reconnect resumes exactly where it stopped.
    */
   lastStreamSeq: number;
+  logRefusal?: string;
   snapshotVersion: number;
   /** Operation token owning pendingAction, independent of snapshotVersion. */
   pendingOp: string | null;
@@ -159,7 +161,7 @@ export class RunStore {
     ),
   );
 
-  #sources: Record<string, RunSource> = {};
+  #sources = new SvelteMap<string, RunSource>();
   #refreshes = new Map<string, { promise: Promise<void>; again: boolean }>();
   #selectionController: AbortController | null = null;
   #cancelController: AbortController | null = null;
@@ -950,7 +952,7 @@ export class RunStore {
       this.#queuePollGeneration++;
       this.restoreView(tab);
     }
-    const source = this.#sources[snapshot.run_id];
+    const source = this.#sources.get(snapshot.run_id);
     if (snapshot.run_id === this.currentRun && !isActive(snapshot.state) &&
         source && tab.lastStreamSeq < snapshot.seq) {
       // A settled snapshot supplies a target, not the missing journal entries.
@@ -965,6 +967,16 @@ export class RunStore {
     this.syncQueuePoll();
   }
 
+  get logState(): "loading" | "incomplete" | null {
+    const tab = this.currentTab();
+    if (!tab || isActive(tab.runState) || tab.lastStreamSeq >= tab.lastSnapshotSeq) return null;
+    return this.#sources.has(tab.runId) ? "loading" : "incomplete";
+  }
+
+  resumeLog(): void {
+    if (this.currentRun && this.logState === "incomplete") this.ensureSubscribed(this.currentRun);
+  }
+
   subscribe(runId: string): void {
     this.ensureSubscribed(runId);
   }
@@ -972,7 +984,7 @@ export class RunStore {
   ensureSubscribed(runId: string): void {
     if (this.#destroyed) return;
     const tab = this.tabs[runId];
-    if (!tab || this.#sources[runId]) return;
+    if (!tab || this.#sources.get(runId)) return;
     const settled = !isActive(tab.runState);
     if (settled && (runId !== this.currentRun || tab.lastStreamSeq >= tab.lastSnapshotSeq)) return;
     // Fetch-based SSE: EventSource cannot send the Authorization header an
@@ -985,7 +997,8 @@ export class RunStore {
       if (this.currentRun === runId && this.#feedback.snapshot === "pending") this.errorText = "";
     } };
     if (settled) boundReplay(source);
-    this.#sources[runId] = source;
+    delete tab.logRefusal;
+    this.#sources.set(runId, source);
     void this.#readRunEvents(runId, source);
   }
 
@@ -1053,13 +1066,11 @@ export class RunStore {
           // A refusal the server keeps returning stops the loop and says why; a
           // dropped connection reconnects silently from the last stream position.
           const status = refusalStatus(error);
-          if (status === 401) {
-            if (runId === this.currentRun) this.errorText = this.messages.tokenRequired;
-            return;
-          }
           if (status !== undefined) {
             if (runId === this.currentRun) {
-              this.errorText = `The event stream was refused (${status}) and will not reconnect.`;
+              const reason = this.retryMessage(this.messages.streamRefused, status);
+              if (isActive(tab.runState)) this.errorText = reason;
+              else tab.logRefusal = reason;
             }
             return;
           }
@@ -1075,7 +1086,7 @@ export class RunStore {
         });
       }
     } finally {
-      if (this.#sources[runId] === source) this.#closeEventSource(runId);
+      if (this.#sources.get(runId) === source) this.#closeEventSource(runId);
     }
   }
 
@@ -1132,7 +1143,7 @@ export class RunStore {
   }
 
   async #refreshView(runId: string, interrupted = false): Promise<void> {
-    const signal = this.#sources[runId]?.controller.signal;
+    const signal = this.#sources.get(runId)?.controller.signal;
     const current = () => !this.#destroyed && !signal?.aborted && this.currentRun === runId;
     const pending = interrupted && current() ? { snapshot: "pending" as const, text: this.messages.streamResync } : null;
     if (pending) this.#feedback = pending;
@@ -1175,12 +1186,12 @@ export class RunStore {
 
   #closeEventSource(runId?: string): void {
     if (runId) {
-      this.#sources[runId]?.close();
-      delete this.#sources[runId];
+      this.#sources.get(runId)?.close();
+      this.#sources.delete(runId);
       return;
     }
-    for (const source of Object.values(this.#sources)) source.close();
-    this.#sources = {};
+    for (const source of this.#sources.values()) source.close();
+    this.#sources.clear();
   }
 
   /** Persist the workspace screen so a revisit restores tabs and selection. */

@@ -920,3 +920,37 @@ it.each(["settled", "open", "before marker", "repeat", "slow", "marker", "reopen
     store.destroy();
   },
 );
+
+it.each(["partial EOF", "timeout", "refusal", "network error"])(
+  "resumes an incomplete terminal log only on request after %s", async (stop) => {
+    vi.useFakeTimers();
+    const store = new RunStore();
+    store.currentRun = "test";
+    store.applySnapshot(snapshot(2, "succeeded"));
+    store.errorText = "unrelated";
+    const frame = (seq: number) => `data: {"seq":${seq},"kind":"detail"}\n\n`;
+    const partial = stop === "partial EOF";
+    const events = vi.fn();
+    if (partial) events.mockResolvedValueOnce(new Response(frame(1)));
+    else if (stop === "timeout") events.mockResolvedValueOnce(new Response(new ReadableStream()));
+    else events.mockRejectedValueOnce(stop === "refusal" ? { status: 403 } : new TypeError());
+    store.api.events = events.mockResolvedValueOnce(new Response((partial ? "" : frame(1)) + frame(2)));
+    store.ensureSubscribed("test");
+    expect(store.logState).toBe("loading");
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(events).toHaveBeenCalledOnce();
+    expect(store.logState).toBe("incomplete");
+    if (stop === "refusal") expect(store.currentTab()?.logRefusal).toContain("403");
+    store.resumeLog();
+    store.resumeLog();
+    expect(store.logState).toBe("loading");
+    expect(events).toHaveBeenNthCalledWith(2, "test", partial ? 1 : undefined, expect.any(AbortSignal));
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(events).toHaveBeenCalledTimes(2);
+    expect(store.logState).toBeNull();
+    expect(store.currentTab()?.logRefusal).toBeUndefined();
+    expect(store.errorText).toBe("unrelated");
+    expect(store.events.map(event => event.seq)).toEqual([1, 2]);
+    store.destroy();
+  },
+);
