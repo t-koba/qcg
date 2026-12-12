@@ -171,6 +171,25 @@ fn open_no_follow_once(
     create: bool,
     create_new: bool,
 ) -> io::Result<File> {
+    open_anchored(path, read, write, create, create_new).map(|opened| opened.file)
+}
+
+#[derive(Debug)]
+struct AnchoredFile {
+    file: File,
+    #[cfg(any(unix, windows))]
+    parent: File,
+}
+fn create_stage(tmp: &Utf8Path) -> io::Result<AnchoredFile> {
+    open_anchored(tmp, false, true, false, true)
+}
+fn open_anchored(
+    path: &camino::Utf8Path,
+    read: bool,
+    write: bool,
+    create: bool,
+    create_new: bool,
+) -> io::Result<AnchoredFile> {
     if !read && !write {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -179,9 +198,10 @@ fn open_no_follow_once(
     }
     let (dir, name) = file_parts(path)?;
     #[cfg(unix)]
+    let parent = pin_parent(dir)?;
+    #[cfg(unix)]
     let file = {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
-        let parent = pin_parent(dir)?;
         let name = std::ffi::CString::new(name)?;
         let mut flags = libc::O_CLOEXEC | libc::O_NOFOLLOW;
         flags |= match (read, write) {
@@ -210,6 +230,8 @@ fn open_no_follow_once(
         unsafe { File::from_raw_fd(fd) }
     };
     #[cfg(windows)]
+    let parent = windows_io::pin_parent(dir)?;
+    #[cfg(windows)]
     let file = {
         use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN, FILE_OPEN_IF};
         use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
@@ -220,7 +242,7 @@ fn open_no_follow_once(
             (_, true) => FILE_OPEN_IF,
             _ => FILE_OPEN,
         };
-        windows_io::open_at(&windows_io::pin_parent(dir)?, name, access, disposition)?
+        windows_io::open_at(&parent, name, access, disposition)?
     };
     #[cfg(not(any(unix, windows)))]
     let file = {
@@ -245,7 +267,11 @@ fn open_no_follow_once(
             "idempotency handle is not a regular file",
         )));
     }
-    Ok(file)
+    Ok(AnchoredFile {
+        file,
+        #[cfg(any(unix, windows))]
+        parent,
+    })
 }
 #[cfg(windows)]
 mod windows_io {
@@ -327,6 +353,36 @@ mod windows_io {
             )));
         }
         Ok(file)
+    }
+    pub(super) fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+        let mut info = FILE_ID_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                ptr::from_mut(&mut info).cast(),
+                mem::size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+    pub(super) fn remove(file: &File) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                ptr::from_ref(&info).cast(),
+                mem::size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     pub(super) fn rename_at(file: &File, dir: &File, name: &str) -> io::Result<()> {
         // NtSetInformationFile/FileRenameInformation documents RootDirectory for relative names:
@@ -419,32 +475,89 @@ fn pending_generation_from_parsed(pending_generation: u64, ready_generation: u64
 }
 /// Rename relative to verified immediate parents, not to mutable leaf paths.
 /// As with open_no_follow, ancestors above those parents are a trusted boundary.
+fn rename_verified(src: &Utf8Path, dst: &Utf8Path) -> io::Result<()> {
+    rename_from(src, dst, None)
+}
+
+// Keep both original handles live through publication/cleanup to prevent ID reuse.
+// The metadata lock serializes leaf changes; never resolve the parent again after checking it.
 #[cfg(unix)]
-fn rename_verified(src: &camino::Utf8Path, dst: &camino::Utf8Path) -> io::Result<()> {
+fn verified_source(
+    src: &Utf8Path,
+    stage: Option<&AnchoredFile>,
+) -> io::Result<(File, std::ffi::CString)> {
+    use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+    let (dir, name) = file_parts(src)?;
+    let parent = pin_parent(dir)?;
+    let name = std::ffi::CString::new(name)?;
+    if let Some(stage) = stage {
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let mut stat = std::mem::MaybeUninit::uninit();
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat initialized stat on success.
+        let stat = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)] // dev_t and ino_t widths vary by Unix target.
+        if id(parent.metadata()?) != id(stage.parent.metadata()?)
+            || id(stage.file.metadata()?) != (stat.st_dev as u64, stat.st_ino as u64)
+        {
+            return Err(io::Error::other("staging identity changed"));
+        }
+    }
+    Ok((parent, name))
+}
+#[cfg(unix)]
+fn rename_from(src: &Utf8Path, dst: &Utf8Path, stage: Option<&AnchoredFile>) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    let (sdir, sname) = file_parts(src)?;
+    let (sdir, sname) = verified_source(src, stage)?;
     let (ddir, dname) = file_parts(dst)?;
-    let sname = std::ffi::CString::new(sname)?;
     let dname = std::ffi::CString::new(dname)?;
-    let sdir = pin_parent(sdir)?;
-    let ddir = pin_parent(ddir)?; // RAII also closes sdir if this open fails.
-    let (sfd, dfd) = (sdir.as_raw_fd(), ddir.as_raw_fd());
-    let rc = unsafe { libc::renameat(sfd, sname.as_ptr(), dfd, dname.as_ptr()) };
-    if rc != 0 {
+    let ddir = pin_parent(ddir)?;
+    if unsafe {
+        libc::renameat(
+            sdir.as_raw_fd(),
+            sname.as_ptr(),
+            ddir.as_raw_fd(),
+            dname.as_ptr(),
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 #[cfg(windows)]
-fn rename_verified(src: &camino::Utf8Path, dst: &camino::Utf8Path) -> io::Result<()> {
+fn verified_source(src: &Utf8Path, stage: Option<&AnchoredFile>) -> io::Result<File> {
+    use windows_io::identity;
     use windows_sys::{Wdk::Storage::FileSystem::FILE_OPEN, Win32::Storage::FileSystem::DELETE};
-    let (sdir, sname) = file_parts(src)?;
+    let (dir, name) = file_parts(src)?;
+    let parent = windows_io::pin_parent(dir)?;
+    let source = windows_io::open_at(&parent, name, DELETE, FILE_OPEN)?;
+    if let Some(stage) = stage
+        && (identity(&parent)? != identity(&stage.parent)?
+            || identity(&source)? != identity(&stage.file)?)
+    {
+        return Err(io::Error::other("staging identity changed"));
+    }
+    Ok(source)
+}
+#[cfg(windows)]
+fn rename_from(src: &Utf8Path, dst: &Utf8Path, stage: Option<&AnchoredFile>) -> io::Result<()> {
     let (ddir, dname) = file_parts(dst)?;
-    let source = windows_io::open_at(&windows_io::pin_parent(sdir)?, sname, DELETE, FILE_OPEN)?;
+    let source = verified_source(src, stage)?;
     windows_io::rename_at(&source, &windows_io::pin_parent(ddir)?, dname)
 }
 #[cfg(not(any(unix, windows)))]
-fn rename_verified(src: &camino::Utf8Path, dst: &camino::Utf8Path) -> io::Result<()> {
+fn rename_from(src: &Utf8Path, dst: &Utf8Path, _stage: Option<&AnchoredFile>) -> io::Result<()> {
     // Best effort only on unsupported platforms: pathname rename is not swap-safe.
     std::fs::rename(src.as_std_path(), dst.as_std_path())
 }
@@ -842,22 +955,26 @@ pub(crate) fn bind_pending_gated(
 fn replace_pending(runs: &Utf8PathBuf, path: &Utf8Path, bytes: &[u8]) -> Result<(), StoreError> {
     let dir = expiry::temp_dir(runs)?;
     let mut retries = 2;
-    let tmp = loop {
+    let (tmp, stage) = loop {
         let name = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
         let tmp = dir.join(name.file_name().unwrap());
-        if stage_pending(&tmp, bytes, retries > 0)? {
-            break tmp;
+        if let Some(stage) = stage_pending(&tmp, bytes, retries > 0)? {
+            break (tmp, stage);
         }
         retries -= 1;
     };
-    publish_stage(&tmp, path, "rename_pending")?;
+    publish_stage(stage, &tmp, path, "rename_pending")?;
     ready_sync(runs)
 }
 
-/// False means retry an exclusive-create collision. Only successful creation
+/// None means retry an exclusive-create collision. Only successful creation
 /// transfers cleanup responsibility; the predecessor survives until rename.
-fn stage_pending(tmp: &Utf8Path, bytes: &[u8], retry_collision: bool) -> Result<bool, StoreError> {
-    let file = match open_no_follow(tmp, false, true, false, true) {
+fn stage_pending(
+    tmp: &Utf8Path,
+    bytes: &[u8],
+    retry_collision: bool,
+) -> Result<Option<AnchoredFile>, StoreError> {
+    let file = match create_stage(tmp) {
         Ok(file) => file,
         Err(e) => {
             let retry = retry_collision && e.kind() == io::ErrorKind::AlreadyExists;
@@ -868,15 +985,18 @@ fn stage_pending(tmp: &Utf8Path, bytes: &[u8], retry_collision: bool) -> Result<
             tracing::warn!(diagnostic_code = "idempotency_claim_staging_collision",
                 operation = error.operation, path = %error.path, cause = %error,
                 "claim staging collision; retrying with a fresh id");
-            return Ok(false);
+            return Ok(None);
         }
     };
-    write_stage(file, tmp, bytes)?;
-    Ok(true)
+    write_stage(file, tmp, bytes).map(Some)
 }
 
-/// Only an exclusive create transfers ownership. Close before unlink or rename.
-fn write_stage(mut file: File, tmp: &Utf8Path, bytes: &[u8]) -> Result<(), StoreError> {
+fn write_stage(
+    mut stage: AnchoredFile,
+    tmp: &Utf8Path,
+    bytes: &[u8],
+) -> Result<AnchoredFile, StoreError> {
+    let file = &mut stage.file;
     let result = file.write_all(bytes).at("write_file", tmp).and_then(|()| {
         #[cfg(test)]
         if FAIL_STAGE_SYNC.with(|fail| fail.replace(false)) {
@@ -884,22 +1004,43 @@ fn write_stage(mut file: File, tmp: &Utf8Path, bytes: &[u8]) -> Result<(), Store
         }
         file.sync_all().at("sync_file", tmp)
     });
-    drop(file);
-    result.inspect_err(|_| remove_stage(tmp))
+    result.inspect_err(|_| remove_stage(tmp, &stage))?;
+    Ok(stage)
 }
 
 fn publish_stage(
+    stage: AnchoredFile,
     tmp: &Utf8Path,
     path: &Utf8Path,
     operation: &'static str,
 ) -> Result<(), StoreError> {
-    rename_verified(tmp, path)
+    rename_from(tmp, path, Some(&stage))
         .at(operation, path)
-        .inspect_err(|_| remove_stage(tmp))
+        .inspect_err(|_| remove_stage(tmp, &stage))
 }
 
-fn remove_stage(tmp: &Utf8Path) {
-    if let Err(error) = std::fs::remove_file(tmp).at("remove_stage", tmp) {
+fn unlink_stage(tmp: &Utf8Path, stage: &AnchoredFile) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let (dir, name) = verified_source(tmp, Some(stage))?;
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows_io::remove(&verified_source(tmp, Some(stage))?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (tmp, stage);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+fn remove_stage(tmp: &Utf8Path, stage: &AnchoredFile) {
+    if let Err(error) = unlink_stage(tmp, stage).at("remove_stage", tmp) {
         tracing::warn!(diagnostic_code = "idempotency_stage_cleanup_failed",
             operation = error.operation, path = %error.path, cause = %error,
             "idempotency staging cleanup failed");
@@ -1473,17 +1614,17 @@ pub(crate) fn store_ready_bound(
     expiry::register(runs_dir, &bytes)?;
     // Retry unique staging collisions boundedly; never overwrite a temp.
     let mut attempts = 0;
-    let tmp = loop {
+    let (tmp, stage) = loop {
         attempts += 1;
         let tmp = expiry::temp_dir(runs_dir)?.join(
             path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
                 .file_name()
                 .unwrap(),
         );
-        match open_no_follow(&tmp, false, true, false, true) {
+        match create_stage(&tmp) {
             Ok(file) => {
-                write_stage(file, &tmp, &bytes)?;
-                break tmp;
+                let stage = write_stage(file, &tmp, &bytes)?;
+                break (tmp, stage);
             }
             Err(error) if attempts < 3 && error.kind() == io::ErrorKind::AlreadyExists => {
                 tracing::warn!(
@@ -1496,7 +1637,7 @@ pub(crate) fn store_ready_bound(
             Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
         }
     };
-    publish_stage(&tmp, &path, "rename")?;
+    publish_stage(stage, &tmp, &path, "rename")?;
     // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
     // until directory sync succeeds, so Pending must remain on this failure.
     if let Err(error) = ready_sync(runs_dir) {
@@ -1597,9 +1738,9 @@ pub(crate) fn write_orphan_bound(
         ));
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
-    let file = open_no_follow(&tmp, false, true, false, true).at("open_file", &tmp)?;
-    write_stage(file, &tmp, &bytes)?;
-    publish_stage(&tmp, &path, "rename")?;
+    let file = create_stage(&tmp).at("open_file", &tmp)?;
+    let stage = write_stage(file, &tmp, &bytes)?;
+    publish_stage(stage, &tmp, &path, "rename")?;
     if let Some(parent) = path.parent() {
         sync_store_dir(parent)?;
     }
@@ -3536,7 +3677,7 @@ mod tests {
         let tmp = expiry::temp_dir(&root.0).unwrap().join("occupied");
         std::fs::write(&tmp, b"PRIVATE_OTHER").unwrap();
         let (response, logs) = capture_logs(|| {
-            assert!(!stage_pending(&tmp, b"PRIVATE_NEW", true).unwrap());
+            assert!(stage_pending(&tmp, b"PRIVATE_NEW", true).unwrap().is_none());
             stage_pending(&tmp, b"PRIVATE_NEW", false)
                 .unwrap_err()
                 .internal_http()
@@ -3770,24 +3911,32 @@ mod tests {
         drop(acquire_idempotency_lock(&runs_dir).unwrap());
         let staged_dir = expiry::temp_dir(&runs_dir).unwrap();
         let staged = staged_dir.join(format!("{}.tmp-{}", "a".repeat(64), uuid::Uuid::now_v7()));
-        let mut file = open_no_follow(&staged, false, true, false, true).unwrap();
-        use io::Write as _;
-        file.write_all(b"staged").unwrap();
-        file.sync_all().unwrap();
-        drop(file);
+        let stage = write_stage(create_stage(&staged).unwrap(), &staged, b"staged").unwrap();
         let dest = idempotency_path(&runs_dir, "race-key");
         let outside = runs_dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let backup = runs_dir.join("temps-backup");
         std::fs::rename(&staged_dir, &backup).unwrap();
         std::os::unix::fs::symlink(&outside, &staged_dir).unwrap();
-        let staged_via_link = staged_dir.join(staged.file_name().unwrap());
-        assert!(rename_verified(&staged_via_link, &dest).is_err());
+        let replacement = outside.join(staged.file_name().unwrap());
+        std::fs::write(&replacement, b"foreign").unwrap();
+        let error = publish_stage(stage, &staged, &dest, "rename").unwrap_err();
+        assert_eq!(error.operation, "rename");
         assert!(!dest.exists());
-        assert!(!outside.join(staged.file_name().unwrap()).exists());
+        assert_eq!(std::fs::read(replacement).unwrap(), b"foreign");
         assert!(backup.join(staged.file_name().unwrap()).exists());
         std::fs::remove_file(&staged_dir).unwrap();
         std::fs::rename(&backup, &staged_dir).unwrap();
+
+        // Even with the original parent, cleanup must not unlink a new leaf.
+        let tmp = staged_dir.join("sync-failure");
+        let stage = create_stage(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"replacement").unwrap();
+        FAIL_STAGE_SYNC.with(|fail| fail.set(true));
+        let error = write_stage(stage, &tmp, b"original").unwrap_err();
+        assert_eq!(error.operation, "sync_file");
+        assert_eq!(std::fs::read(tmp).unwrap(), b"replacement");
     }
     #[cfg(any(unix, windows))]
     #[test]
