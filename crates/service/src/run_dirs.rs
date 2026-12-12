@@ -383,10 +383,16 @@ pub(crate) fn is_regular_file(path: &Utf8Path) -> Result<bool, ServiceError> {
     }
 }
 
-fn unlock_advisory_file(file: &File) {
-    if file.unlock().is_err() {
+fn unlock_advisory_file(file: &File, object: &'static str) {
+    if let Err(error) = file.unlock() {
+        let failure_kind = error.kind();
+        let os_code = error.raw_os_error();
         tracing::warn!(
             diagnostic_code = "advisory_file_unlock_failed",
+            operation = "advisory_unlock",
+            object = object,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
             "failed to unlock advisory file lock"
         );
     }
@@ -399,7 +405,7 @@ pub(crate) struct RunStoreLock(File);
 
 impl Drop for RunStoreLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0);
+        unlock_advisory_file(&self.0, "run_store_lock");
     }
 }
 
@@ -511,7 +517,7 @@ pub(crate) struct RunHandoffLock(File);
 
 impl Drop for RunHandoffLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0);
+        unlock_advisory_file(&self.0, "run_handoff_lock");
     }
 }
 
@@ -588,7 +594,7 @@ pub(crate) struct RunExecutionLock(File);
 
 impl Drop for RunExecutionLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0);
+        unlock_advisory_file(&self.0, "run_execution_lock");
     }
 }
 
@@ -669,7 +675,7 @@ pub struct StoreMaintenanceLock(File, pub(crate) Utf8PathBuf);
 
 impl Drop for StoreMaintenanceLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0);
+        unlock_advisory_file(&self.0, "store_maintenance_lock");
     }
 }
 
@@ -690,7 +696,7 @@ pub(crate) struct MembershipLock(File);
 
 impl Drop for MembershipLock {
     fn drop(&mut self) {
-        unlock_advisory_file(&self.0);
+        unlock_advisory_file(&self.0, "membership_lock");
     }
 }
 
@@ -2269,8 +2275,14 @@ pub(crate) fn request_remote_cancel_with_id(
                 break (temporary, path, file);
             }
             Err(ServiceError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let failure_kind = error.kind();
+                let os_code = error.raw_os_error();
                 tracing::warn!(
                     diagnostic_code = "cancel_control_staging_collision",
+                    operation = "cancel_stage_temp",
+                    object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
                     "cancel staging collision; retrying with a fresh id"
                 );
                 continue;
@@ -2294,17 +2306,29 @@ pub(crate) fn request_remote_cancel_with_id(
                 && let Err(cleanup) = remove_cancel_temp_at(&control_fd, name)
                 && cleanup.kind() != std::io::ErrorKind::NotFound
             {
+                let failure_kind = cleanup.kind();
+                let os_code = cleanup.raw_os_error();
                 tracing::warn!(
                     diagnostic_code = "cancel_control_temp_cleanup_failed",
+                    operation = "cancel_cleanup_unpublished_temp",
+                    object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
                     "failed to clean unpublished cancel temp"
                 );
             }
         }
         #[cfg(not(unix))]
         {
-            if std::fs::remove_file(temporary).is_err() {
+            if let Err(cleanup) = std::fs::remove_file(temporary) {
+                let failure_kind = cleanup.kind();
+                let os_code = cleanup.raw_os_error();
                 tracing::warn!(
                     diagnostic_code = "cancel_control_temp_cleanup_failed",
+                    operation = "cancel_cleanup_unpublished_temp",
+                    object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
                     "failed to clean unpublished cancel temp"
                 );
             }
@@ -2416,9 +2440,15 @@ pub(crate) fn request_remote_cancel_with_id(
         return Ok(false);
     }
     // Directory-sync failure cannot revoke an already published control.
-    if sync_dir_entry(&dir).is_err() {
+    if let Err(error) = sync_dir_entry(&dir) {
+        let failure_kind = error.kind();
+        let os_code = error.raw_os_error();
         tracing::warn!(
             diagnostic_code = "cancel_control_directory_sync_failed",
+            operation = "cancel_publish_directory_sync",
+            object = %policy::sanitize_diagnostic_value(dir.as_str()),
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
             "cancel control published but directory sync failed"
         );
     }
@@ -2576,9 +2606,16 @@ fn publish_cancel_control(
         // Probe for diagnostics; the no-overwrite link remains authoritative.
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
-                if std::fs::remove_file(temporary).is_err() {
+                if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let failure_kind = cleanup.kind();
+                    let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
+                        operation = "cancel_publish_staging_cleanup",
+                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                        cause = "overwrite_refused",
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
                         "failed to clean cancel staging after overwrite refusal"
                     );
                 }
@@ -2586,9 +2623,16 @@ fn publish_cancel_control(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                if std::fs::remove_file(temporary).is_err() {
+                if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let failure_kind = cleanup.kind();
+                    let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
+                        operation = "cancel_publish_staging_cleanup",
+                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                        cause = "probe_failed",
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
                         "failed to clean cancel staging after probe failure"
                     );
                 }
@@ -2598,27 +2642,48 @@ fn publish_cancel_control(
         match std::fs::hard_link(temporary, path) {
             Ok(()) => {
                 // Already published: failed staging cleanup must not refuse it.
-                if std::fs::remove_file(temporary).is_err() {
+                if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let failure_kind = cleanup.kind();
+                    let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_stage_unlink_failed",
+                        operation = "cancel_publish_stage_unlink",
+                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                        cause = "published",
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
                         "published cancel control but failed to unlink staging temp"
                     );
                 }
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::remove_file(temporary).is_err() {
+                if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let failure_kind = cleanup.kind();
+                    let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
+                        operation = "cancel_publish_staging_cleanup",
+                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                        cause = "overwrite_refused",
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
                         "failed to clean cancel staging after overwrite refusal"
                     );
                 }
                 Err(ServiceError::Io(std::io::ErrorKind::AlreadyExists.into()))
             }
             Err(error) => {
-                if std::fs::remove_file(temporary).is_err() {
+                if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let failure_kind = cleanup.kind();
+                    let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_temp_cleanup_failed",
+                        operation = "cancel_publish_temp_cleanup",
+                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                        cause = "link_failed",
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
                         "failed to clean unpublished cancel temp after link failure"
                     );
                 }
@@ -2758,10 +2823,18 @@ fn is_cancel_temp_name(name: &std::ffi::OsStr) -> bool {
 fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
     // Never follow a symlink: remove the link itself without opening its
     // target, so a lock probe can never reach foreign bytes (E01).
+    let object = policy::sanitize_diagnostic_value(&path.to_string_lossy());
     if meta.file_type().is_symlink() {
-        if std::fs::remove_file(path).is_err() {
+        if let Err(error) = std::fs::remove_file(path) {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
             tracing::warn!(
                 diagnostic_code = "cancel_temp_reap_failed",
+                operation = "cancel_temp_reap",
+                object = %object,
+                cause = "symlink",
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
                 "failed to reap symlinked cancel temp"
             );
         }
@@ -2771,8 +2844,16 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
         // A directory (or other non-file) squatting on a temp name can
         // never become a control: remove it so it neither leaks nor blocks
         // a future temp, and report failures (E01).
+        let cause = if meta.is_dir() {
+            "directory"
+        } else {
+            "non_file"
+        };
         tracing::warn!(
             diagnostic_code = "cancel_temp_non_file_entry",
+            operation = "cancel_temp_reap",
+            object = %object,
+            cause = cause,
             "removing non-file cancel temp"
         );
         let removed = if meta.is_dir() {
@@ -2780,9 +2861,16 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
         } else {
             std::fs::remove_file(path)
         };
-        if removed.is_err() {
+        if let Err(error) = removed {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
             tracing::warn!(
                 diagnostic_code = "cancel_temp_reap_failed",
+                operation = "cancel_temp_reap",
+                object = %object,
+                cause = cause,
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
                 "failed to reap non-file cancel temp"
             );
         }
@@ -2794,9 +2882,16 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
     match probe_cancel_temp_liveness(path) {
         CancelTempLiveness::Live | CancelTempLiveness::Unknown => {}
         CancelTempLiveness::Reapable => {
-            if std::fs::remove_file(path).is_err() {
+            if let Err(error) = std::fs::remove_file(path) {
+                let failure_kind = error.kind();
+                let os_code = error.raw_os_error();
                 tracing::warn!(
                     diagnostic_code = "cancel_temp_reap_failed",
+                    operation = "cancel_temp_reap",
+                    object = %object,
+                    cause = "stale",
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
                     "failed to reap stale cancel temp"
                 );
             }
@@ -2809,9 +2904,17 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
 /// converges through one no-follow discipline (E01). Symlinks are removed
 /// as links, directories via `remove_dir`, files via `remove_file`; failures
 /// warn with the same shape as the temp core.
-fn reap_foreign_control_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
+fn reap_foreign_control_entry(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+    reason: &'static str,
+) {
+    let object = policy::sanitize_diagnostic_value(&path.to_string_lossy());
     tracing::warn!(
         diagnostic_code = "foreign_cancel_control_reap",
+        operation = "cancel_foreign_control_reap",
+        object = %object,
+        cause = reason,
         "removing foreign cancel control"
     );
     let removed = if meta.file_type().is_symlink() {
@@ -2821,9 +2924,16 @@ fn reap_foreign_control_entry(path: &std::path::Path, meta: &std::fs::Metadata) 
     } else {
         std::fs::remove_file(path)
     };
-    if removed.is_err() {
+    if let Err(error) = removed {
+        let failure_kind = error.kind();
+        let os_code = error.raw_os_error();
         tracing::warn!(
             diagnostic_code = "foreign_cancel_control_reap_failed",
+            operation = "cancel_foreign_control_reap",
+            object = %object,
+            cause = reason,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
             "failed to remove foreign cancel control"
         );
     }
@@ -2849,6 +2959,9 @@ pub(crate) fn list_pending_cancel_controls(
         Ok(meta) if meta.file_type().is_symlink() => {
             tracing::warn!(
                 diagnostic_code = "cancel_control_directory_symlink",
+                operation = "cancel_scan_directory",
+                object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                cause = "symlink",
                 "cancel control directory is a symlink; failing scan"
             );
             return Err(ServiceError::Invalid(format!(
@@ -2858,16 +2971,28 @@ pub(crate) fn list_pending_cancel_controls(
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
             tracing::warn!(
                 diagnostic_code = "cancel_control_scan_failed",
+                operation = "cancel_scan_directory",
+                object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
                 "cancel control scan failed"
             );
             return Err(ServiceError::Io(error));
         }
     }
-    let unreadable = |error: std::io::Error| {
+    let unreadable = |path: &std::path::Path, error: std::io::Error| {
+        let failure_kind = error.kind();
+        let os_code = error.raw_os_error();
         tracing::warn!(
             diagnostic_code = "cancel_control_unreadable",
+            operation = "cancel_scan_control",
+            object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
             "cancel control unreadable; failing scan"
         );
         ServiceError::Io(error)
@@ -2884,8 +3009,14 @@ pub(crate) fn list_pending_cancel_controls(
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pending),
         Err(error) => {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
             tracing::warn!(
                 diagnostic_code = "cancel_control_scan_failed",
+                operation = "cancel_scan_directory",
+                object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
                 "cancel control scan failed"
             );
             return Err(ServiceError::Io(error));
@@ -2897,8 +3028,14 @@ pub(crate) fn list_pending_cancel_controls(
             Err(error) => {
                 // A directory iteration error hides entries; fail the scan
                 // so the caller retries instead of draining a partial view.
+                let failure_kind = error.kind();
+                let os_code = error.raw_os_error();
                 tracing::warn!(
                     diagnostic_code = "cancel_control_scan_failed",
+                    operation = "cancel_scan_entries",
+                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
                     "cancel control scan failed"
                 );
                 return Err(ServiceError::Io(error));
@@ -2910,7 +3047,7 @@ pub(crate) fn list_pending_cancel_controls(
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(unreadable(error)),
+            Err(error) => return Err(unreadable(&path, error)),
         };
         // Classify temps byte-exactly before UTF-8 conversion. All scan cleanup
         // uses the shared reapers and their symlink/age/lock discipline.
@@ -2928,17 +3065,17 @@ pub(crate) fn list_pending_cancel_controls(
             // (our names are UUID hex): reap through the shared foreign
             // core so one planted file cannot wedge the mailbox, and never
             // honor it (E01).
-            reap_foreign_control_entry(&path, &meta);
+            reap_foreign_control_entry(&path, &meta, "non_utf8_name");
             continue;
         };
         if meta.file_type().is_symlink() {
-            reap_foreign_control_entry(&path, &meta);
+            reap_foreign_control_entry(&path, &meta, "symlink");
             continue;
         }
         if !meta.is_file() {
             // Non-file entries under a control name can never journal and
             // would otherwise linger unreported: remove and report (E01).
-            reap_foreign_control_entry(&path, &meta);
+            reap_foreign_control_entry(&path, &meta, "non_file");
             continue;
         }
         if !name.starts_with("cancel-") || !name.ends_with(".json") {
@@ -2978,6 +3115,9 @@ pub(crate) fn list_pending_cancel_controls(
                         Ok(meta) if meta.file_type().is_symlink() => {
                             tracing::warn!(
                                 diagnostic_code = "cancel_control_open_symlink",
+                                operation = "cancel_open_control",
+                                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                                cause = "symlink",
                                 "cancel control became a symlink during open; failing scan"
                             );
                             return Err(ServiceError::Invalid(format!(
@@ -2991,8 +3131,14 @@ pub(crate) fn list_pending_cancel_controls(
                             continue;
                         }
                         Err(error) => {
+                            let failure_kind = error.kind();
+                            let os_code = error.raw_os_error();
                             tracing::warn!(
                                 diagnostic_code = "cancel_control_unreadable",
+                                operation = "cancel_open_control",
+                                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                                failure_kind = ?failure_kind,
+                                os_code = ?os_code,
                                 "cancel control unreadable; failing scan"
                             );
                             return Err(ServiceError::Io(error));
@@ -3013,7 +3159,7 @@ pub(crate) fn list_pending_cancel_controls(
                     if error.kind() == std::io::ErrorKind::NotFound {
                         continue;
                     }
-                    return Err(unreadable(error));
+                    return Err(unreadable(&path, error));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3022,10 +3168,10 @@ pub(crate) fn list_pending_cancel_controls(
                 // whole mailbox (E01).
                 continue;
             }
-            Err(error) => return Err(unreadable(error)),
+            Err(error) => return Err(unreadable(&path, error)),
         }
         if bytes.len() as u64 > MAX_CONTROL_FILE_BYTES {
-            reap_foreign_control_entry(&path, &meta);
+            reap_foreign_control_entry(&path, &meta, "oversize");
             continue;
         }
         let value: Value = match serde_json::from_slice(&bytes) {
@@ -3033,6 +3179,9 @@ pub(crate) fn list_pending_cancel_controls(
             Err(_) => {
                 tracing::warn!(
                     diagnostic_code = "cancel_control_unparseable_reap",
+                    operation = "cancel_parse_control",
+                    object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                    cause = "unparseable",
                     "removing unparseable cancel control"
                 );
                 // Reap through the shared foreign core (no-follow): an
@@ -3045,9 +3194,9 @@ pub(crate) fn list_pending_cancel_controls(
                 let reap_meta = match std::fs::symlink_metadata(&path) {
                     Ok(reap_meta) => reap_meta,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(unreadable(error)),
+                    Err(error) => return Err(unreadable(&path, error)),
                 };
-                reap_foreign_control_entry(&path, &reap_meta);
+                reap_foreign_control_entry(&path, &reap_meta, "unparseable");
                 continue;
             }
         };
@@ -3064,13 +3213,13 @@ pub(crate) fn list_pending_cancel_controls(
                 // journal a cancel (E01).
                 let expected_name = format!("cancel-{operation_id}.json");
                 if name != expected_name {
-                    reap_foreign_control_entry(&path, &meta);
+                    reap_foreign_control_entry(&path, &meta, "name_mismatch");
                     continue;
                 }
                 pending.push((operation_id.to_string(), value));
             }
             _ => {
-                reap_foreign_control_entry(&path, &meta);
+                reap_foreign_control_entry(&path, &meta, "identity_mismatch");
             }
         }
     }
@@ -3123,9 +3272,15 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
         let sync = control_fd.sync_all();
         #[cfg(not(unix))]
         let sync = sync_dir_entry(&dir);
-        if sync.is_err() {
+        if let Err(error) = sync {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
             tracing::warn!(
                 diagnostic_code = "cancel_control_consume_sync_failed",
+                operation = "cancel_consume_directory_sync",
+                object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
                 "consumed cancel control but directory sync failed"
             );
         }
@@ -3134,11 +3289,32 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
     match result {
         Ok(()) => true,
         Err(ServiceError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => {
-            tracing::warn!(
-                diagnostic_code = "cancel_control_consumption_failed",
-                "cancel control retained: consumption failed"
-            );
+        Err(error) => {
+            match &error {
+                ServiceError::Io(io) => {
+                    let failure_kind = io.kind();
+                    let os_code = io.raw_os_error();
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_consumption_failed",
+                        operation = "cancel_consume_control",
+                        object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                        operation_id = %policy::sanitize_diagnostic_value(operation_id),
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
+                        "cancel control retained: consumption failed"
+                    );
+                }
+                _ => {
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_consumption_failed",
+                        operation = "cancel_consume_control",
+                        object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                        operation_id = %policy::sanitize_diagnostic_value(operation_id),
+                        cause = "invalid",
+                        "cancel control retained: consumption failed"
+                    );
+                }
+            }
             false
         }
     }
@@ -3148,11 +3324,30 @@ pub(crate) fn has_pending_cancel_control(run_dir: &Utf8Path) -> bool {
     match list_pending_cancel_controls(run_dir) {
         Ok(pending) => !pending.is_empty(),
         // Fail closed: an unscannable mailbox may hold a cancel request.
-        Err(_) => {
-            tracing::warn!(
-                diagnostic_code = "cancel_control_scan_failed_assuming_pending",
-                "cancel control scan failed; assuming pending"
-            );
+        Err(error) => {
+            match &error {
+                ServiceError::Io(io) => {
+                    let failure_kind = io.kind();
+                    let os_code = io.raw_os_error();
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_scan_failed_assuming_pending",
+                        operation = "cancel_scan_pending_check",
+                        object = %policy::sanitize_diagnostic_value(control_dir(run_dir).as_str()),
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
+                        "cancel control scan failed; assuming pending"
+                    );
+                }
+                _ => {
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_scan_failed_assuming_pending",
+                        operation = "cancel_scan_pending_check",
+                        object = %policy::sanitize_diagnostic_value(control_dir(run_dir).as_str()),
+                        cause = "invalid",
+                        "cancel control scan failed; assuming pending"
+                    );
+                }
+            }
             true
         }
     }

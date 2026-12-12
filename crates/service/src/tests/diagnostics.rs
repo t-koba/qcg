@@ -558,34 +558,6 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
     use crate::run_dirs::{inject_cleanup_remove_failure, try_remove_empty_dir};
     use camino::Utf8PathBuf;
 
-    #[derive(Clone, Default)]
-    struct Collected(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-    impl tracing::Subscriber for Collected {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            matches!(
-                *metadata.level(),
-                tracing::Level::WARN | tracing::Level::ERROR
-            )
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            use std::fmt::Write;
-            let mut text = String::new();
-            event.record(
-                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    write!(&mut text, "{field}={value:?} ").unwrap();
-                },
-            );
-            self.0.lock().unwrap().push(text);
-        }
-    }
-
     let root = temp_run_dir("diagnostics-wipe-site-redacted");
     let _guard = TempGuard(root.clone());
     // Two affected objects: the same injected kind at different run dirs
@@ -604,7 +576,7 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
         .expect("secret content should be planted");
     let _ = Utf8PathBuf::from(secret.clone());
 
-    let collected = Collected::default();
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
     let _subscriber = tracing::subscriber::set_default(collected.clone());
 
     // First kind at the meta site.
@@ -684,34 +656,6 @@ fn wipe_warn_sanitizes_credential_like_path_segment() {
     // parent, operation, cause, and stable code remain visible.
     use crate::run_dirs::{inject_cleanup_remove_failure, try_remove_empty_dir};
 
-    #[derive(Clone, Default)]
-    struct Collected(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-    impl tracing::Subscriber for Collected {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            matches!(
-                *metadata.level(),
-                tracing::Level::WARN | tracing::Level::ERROR
-            )
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            use std::fmt::Write;
-            let mut text = String::new();
-            event.record(
-                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    write!(&mut text, "{field}={value:?} ").unwrap();
-                },
-            );
-            self.0.lock().unwrap().push(text);
-        }
-    }
-
     let root = temp_run_dir("diagnostics-wipe-sanitize");
     let _guard = TempGuard(root.clone());
     let safe_tag = uuid::Uuid::now_v7().simple().to_string();
@@ -723,7 +667,7 @@ fn wipe_warn_sanitizes_credential_like_path_segment() {
     let sensitive_path = run_dir.join(&secret_component);
     std::fs::create_dir_all(sensitive_path.as_std_path()).expect("sensitive dir should exist");
 
-    let collected = Collected::default();
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
     let _subscriber = tracing::subscriber::set_default(collected.clone());
 
     inject_cleanup_remove_failure(&run_dir, true, std::io::ErrorKind::PermissionDenied);
@@ -1099,4 +1043,153 @@ async fn operation_completion_record_failure_is_static_run_scoped_cause() {
             "event stream must not echo credential content for {id}"
         );
     }
+}
+
+/// Cancel scan I/O failure warns with a classified cause and a sanitized
+/// mailbox object while failing closed. A regular file squatting at the
+/// control-dir path forces `read_dir` to fail deterministically (no chmod),
+/// so the scan returns an I/O error and `has_pending` assumes pending.
+#[test]
+fn cancel_scan_io_warn_carries_kind_and_object() {
+    use crate::run_dirs::{control_dir, has_pending_cancel_control, list_pending_cancel_controls};
+
+    let root = temp_run_dir("diagnostics-cancel-scan-io");
+    let _guard = TempGuard(root.clone());
+    let run_dir = root.join(format!("run-{}", uuid::Uuid::now_v7().simple()));
+    let control = control_dir(&run_dir);
+    std::fs::create_dir_all(control.parent().expect("control must have a parent"))
+        .expect("meta dir should exist");
+    // A file at the mailbox path makes the scan fail with a classified I/O
+    // error instead of returning an empty mailbox.
+    std::fs::write(control.as_std_path(), b"not-a-directory")
+        .expect("control file should be planted");
+
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(collected.clone());
+
+    let error = list_pending_cancel_controls(&run_dir).expect_err("scan must fail");
+    assert!(
+        matches!(error, crate::types::ServiceError::Io(_)),
+        "scan I/O failure must stay an I/O error: {error:?}"
+    );
+    // Fail-closed: an unscannable mailbox reads as pending.
+    assert!(
+        has_pending_cancel_control(&run_dir),
+        "failed scan must assume pending"
+    );
+
+    let events = collected.0.lock().unwrap().join("\n");
+    for needle in [
+        "cancel_control_scan_failed",
+        "cancel_scan_directory",
+        "operation",
+        "object",
+        "failure_kind",
+        "os_code",
+    ] {
+        assert!(
+            events.contains(needle),
+            "scan warn must carry {needle}: {events:?}"
+        );
+    }
+    let sanitized = policy::sanitize_diagnostic_value(control.as_str());
+    assert!(
+        events.contains(&sanitized),
+        "scan warn must identify the sanitized mailbox: {events:?}"
+    );
+}
+
+/// Malformed controls and non-file temps are reaped with static causes and
+/// sanitized objects; legitimate behavior (empty pending, removal) is
+/// unchanged.
+#[test]
+fn cancel_malformed_and_nonfile_reaps_carry_cause() {
+    use crate::run_dirs::{control_dir, list_pending_cancel_controls};
+
+    let root = temp_run_dir("diagnostics-cancel-malformed");
+    let _guard = TempGuard(root.clone());
+    let run_dir = root.join(format!("run-{}", uuid::Uuid::now_v7().simple()));
+    let control = control_dir(&run_dir);
+    std::fs::create_dir_all(control.as_std_path()).expect("control dir should exist");
+    // Unparseable control: never journals, reaped as foreign damage.
+    let operation_id = uuid::Uuid::now_v7().to_string();
+    let unparseable = control.join(format!("cancel-{operation_id}.json"));
+    std::fs::write(unparseable.as_std_path(), b"{not json").expect("damage should plant");
+    // Non-file temp squatting on a temp name: removed as a directory.
+    let nonfile_temp = control.join(".cancel-stale.tmp");
+    std::fs::create_dir(nonfile_temp.as_std_path()).expect("non-file temp should plant");
+
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(collected.clone());
+
+    let pending = list_pending_cancel_controls(&run_dir).expect("damage must not fail the scan");
+    assert!(pending.is_empty(), "damage must never list as pending");
+    assert!(!unparseable.exists(), "unparseable control must be reaped");
+    assert!(!nonfile_temp.exists(), "non-file temp must be reaped");
+
+    let events = collected.0.lock().unwrap().join("\n");
+    for needle in [
+        "cancel_control_unparseable_reap",
+        "cancel_parse_control",
+        "unparseable",
+        "cancel_temp_non_file_entry",
+        "directory",
+        "foreign_cancel_control_reap",
+        "operation",
+        "object",
+        "cause",
+    ] {
+        assert!(
+            events.contains(needle),
+            "reap warn must carry {needle}: {events:?}"
+        );
+    }
+}
+
+/// Cancel warnings sanitize credential-like host path segments while keeping
+/// the stable code, operation, and safe cause visible.
+#[test]
+fn cancel_warns_redact_credential_path_segment() {
+    use crate::run_dirs::{control_dir, list_pending_cancel_controls};
+
+    let root = temp_run_dir("diagnostics-cancel-redact");
+    let _guard = TempGuard(root.clone());
+    let secret_tag = uuid::Uuid::now_v7().simple().to_string();
+    let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
+    let secret_component = format!("credential-{secret_value}");
+    let run_dir = root.join(format!("run-{}", uuid::Uuid::now_v7().simple()));
+    let sensitive = run_dir.join(&secret_component).join("child");
+    std::fs::create_dir_all(sensitive.as_std_path()).expect("sensitive dir should exist");
+    // File at the mailbox path forces a classified I/O warn whose object is
+    // the sensitive path.
+    let control = control_dir(&sensitive);
+    std::fs::create_dir_all(control.parent().expect("control must have a parent"))
+        .expect("meta dir should exist");
+    std::fs::write(control.as_std_path(), b"not-a-directory")
+        .expect("control file should be planted");
+
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(collected.clone());
+
+    let _ = list_pending_cancel_controls(&sensitive).expect_err("scan must fail");
+
+    let events = collected.0.lock().unwrap().join("\n");
+    assert!(
+        events.contains("cancel_control_scan_failed"),
+        "redacted warn must keep its code: {events:?}"
+    );
+    for needle in ["operation", "failure_kind", "os_code", "[REDACTED]"] {
+        assert!(
+            events.contains(needle),
+            "redacted warn must carry {needle}: {events:?}"
+        );
+    }
+    assert!(
+        !events.contains(&secret_value),
+        "credential path value must never reach the log: {events:?}"
+    );
+    assert!(
+        !events.contains("SENTINEL_SECRET"),
+        "credential marker must never reach the log: {events:?}"
+    );
 }
