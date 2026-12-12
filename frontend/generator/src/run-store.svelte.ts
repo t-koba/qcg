@@ -1,4 +1,4 @@
-import { ApiClient, type ConfirmSpec, type FormSpec, type GeneratorDetail, type GeneratorSummary, type InputField, type OutputArtifact, type RunEvent, type RunListResponse, type RunSnapshot, type RunStatus } from "./api/client";
+import { ApiClient, type ConfirmSpec, type FormSpec, type GeneratorDetail, type GeneratorSummary, type InputField, type OutputArtifact, type RunEvent, type RunListResponse, type RunQueuePosition, type RunSnapshot, type RunStatus } from "./api/client";
 import { SseParser } from "./api/sse";
 import { loadPendingStarts, removePendingStart, savePendingStart } from "./pending-starts";
 import { evalWhen } from "./expr/loader";
@@ -39,6 +39,8 @@ const RETRYABLE_STREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 // display-only: node progress is a separate aggregate and stream resumption
 // uses `lastStreamSeq`, so nothing observable is lost.
 const MAX_RETAINED_EVENTS = 500;
+/** Cadence for the lightweight queue-position poll of the selected queued run. */
+export const QUEUE_POSITION_POLL_INTERVAL_MS = 5_000;
 const RUN_HASH_PREFIX = "#/runs/";
 type PendingAction = "starting" | "answering" | "approving" | "denying" | "canceling";
 
@@ -156,6 +158,11 @@ export class RunStore {
   #fieldVersion = 0;
   #restoring = false;
   #hashListener: ((event: HashChangeEvent) => void) | null = null;
+  #queuePollTimer: ReturnType<typeof setInterval> | null = null;
+  #queuePollInflight = false;
+  #queuePollRunId: string | null = null;
+  #queuePollGeneration = 0;
+  #visibilityListener: (() => void) | null = null;
 
   orderedTabs(): RunTab[] {
     return this.tabOrder
@@ -199,10 +206,127 @@ export class RunStore {
     this.#cancelController = null;
     for (const source of Object.values(this.#sources)) source.close();
     this.#sources = {};
+    this.stopQueuePoll();
+    if (this.#visibilityListener && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.#visibilityListener);
+      this.#visibilityListener = null;
+    }
     if (this.#hashListener && typeof window !== "undefined") {
       window.removeEventListener("hashchange", this.#hashListener);
       this.#hashListener = null;
     }
+  }
+
+  /**
+   * Lightweight queue freshness poll for the selected visible queued run.
+   * Only that tab polls, every 5 s, single-flight; the timer pauses while
+   * the document is hidden and resumes with an immediate refresh when
+   * visible. Stops on tab switch, destruction, or once the state is no
+   * longer queued. On dequeue the state is applied and one full snapshot
+   * refresh follows so artifacts, prompts and metrics catch up.
+   */
+  async pollQueuePosition(runId: string): Promise<void> {
+    if (this.#queuePollInflight) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const tab = this.tabs[runId];
+    if (!tab || runId !== this.currentRun || tab.runState !== "queued") {
+      if (this.#queuePollRunId === runId) this.stopQueuePoll();
+      return;
+    }
+    const generation = this.#queuePollGeneration;
+    this.#queuePollInflight = true;
+    try {
+      const position: RunQueuePosition = await this.api.queuePosition(
+        runId,
+        AbortSignal.timeout(15_000),
+      );
+      if (generation !== this.#queuePollGeneration) return;
+      const current = this.tabs[runId];
+      if (!current || runId !== this.currentRun) return;
+      if (position.state !== "queued") {
+        current.runState = position.state;
+        current.queuePosition = null;
+        current.queuePositionQuality = "unavailable";
+        this.tabs = { ...this.tabs };
+        this.restoreView(current);
+        this.stopQueuePoll();
+        await this.refreshRun(runId);
+        return;
+      }
+      current.queuePosition = position.queue_position ?? null;
+      current.queuePositionQuality = position.queue_position_quality ?? "unavailable";
+      this.tabs = { ...this.tabs };
+      if (runId === this.currentRun) {
+        this.queuePosition = current.queuePosition;
+        this.queuePositionQuality = current.queuePositionQuality;
+      }
+    } catch {
+      // Keep the stale display; the next cadence retries.
+    } finally {
+      this.#queuePollInflight = false;
+    }
+  }
+
+  /** Stop the queue poll without touching event sources. */
+  private stopQueuePoll(): void {
+    if (this.#queuePollTimer !== null) {
+      clearInterval(this.#queuePollTimer);
+      this.#queuePollTimer = null;
+    }
+    this.#queuePollRunId = null;
+    this.#queuePollGeneration++;
+    if (this.#visibilityListener && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.#visibilityListener);
+      this.#visibilityListener = null;
+    }
+  }
+
+  /** Start or reconcile the poll for the selected tab, and only that tab. */
+  private syncQueuePoll(): void {
+    const current = this.currentRun ? this.tabs[this.currentRun] : undefined;
+    if (!current || current.runState !== "queued" || current.runId.startsWith("pending-")) {
+      this.stopQueuePoll();
+      return;
+    }
+    if (this.#queuePollRunId !== current.runId) {
+      this.stopQueuePoll();
+      this.#queuePollRunId = current.runId;
+    }
+    this.ensureVisibilityListener();
+    this.scheduleQueuePoll();
+  }
+
+  private scheduleQueuePoll(): void {
+    if (this.#queuePollTimer !== null || !this.#queuePollRunId) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const runId = this.#queuePollRunId;
+    this.#queuePollTimer = setInterval(() => {
+      void this.pollQueuePosition(runId);
+    }, QUEUE_POSITION_POLL_INTERVAL_MS);
+  }
+
+  private ensureVisibilityListener(): void {
+    if (this.#visibilityListener || typeof document === "undefined") return;
+    if (typeof document.addEventListener !== "function") return;
+    this.#visibilityListener = () => {
+      if (document.visibilityState === "hidden") {
+        if (this.#queuePollTimer !== null) {
+          clearInterval(this.#queuePollTimer);
+          this.#queuePollTimer = null;
+        }
+        return;
+      }
+      const current = this.currentRun;
+      const tab = current ? this.tabs[current] : undefined;
+      if (!current || !tab || tab.runState !== "queued") {
+        this.syncQueuePoll();
+        return;
+      }
+      if (this.#queuePollRunId !== current) this.syncQueuePoll();
+      this.scheduleQueuePoll();
+      void this.pollQueuePosition(current);
+    };
+    document.addEventListener("visibilitychange", this.#visibilityListener);
   }
 
   async loadGenerators(): Promise<void> {
@@ -433,6 +557,7 @@ export class RunStore {
       // put their placeholder id in the URL or query the server for it.
       writeHashRunId(null);
       this.persistView();
+      this.syncQueuePoll();
       return;
     }
     this.ensureSubscribed(runId);
@@ -440,6 +565,7 @@ export class RunStore {
     this.persistView();
     // The newly visible tab may have missed events while backgrounded; resync its state.
     void this.withError(() => this.refreshRun(runId));
+    this.syncQueuePoll();
   }
 
   closeTab(runId: string): void {
@@ -468,6 +594,7 @@ export class RunStore {
       }
     }
     this.persistView();
+    this.syncQueuePoll();
   }
 
   /** Leave the current tab open and return to the generator form. */
@@ -489,6 +616,7 @@ export class RunStore {
     // here would lose `#/runs/<id>` before it is opened (C02).
     if (!this.#restoring) writeHashRunId(null);
     this.persistView();
+    this.syncQueuePoll();
   }
 
   async startRun(overrideInputs?: Record<string, unknown>): Promise<void> {
@@ -789,6 +917,7 @@ export class RunStore {
     } else if (!snapshot.run_id.startsWith("pending-")) {
       this.ensureSubscribed(snapshot.run_id);
     }
+    this.syncQueuePoll();
   }
 
   subscribe(runId: string): void {
@@ -914,6 +1043,7 @@ export class RunStore {
       const data = record(event.data);
       tab.runState = event.kind === "run_canceled" ? "canceled" : event.kind === "run_interrupted" ? "interrupted" : event.kind === "run_error" ? "failed" : data.status === "success" ? "succeeded" : "failed";
       if (runId === this.currentRun) this.restoreView(tab);
+      this.syncQueuePoll();
       void this.#syncTerminalSnapshot(runId);
     } else if (SNAPSHOT_REFRESH_EVENT_KINDS.has(event.kind)) {
       void this.withError(() => this.refreshRun(runId));

@@ -447,6 +447,10 @@ export class QcgClient {
     return this.requestJson<paths["/api/runs/{id}/questions/{qid}"]["put"]["responses"][200]["content"]["application/json"] | null>("PUT", `/api/runs/${encodeURIComponent(id)}/questions/${encodeURIComponent(qid)}`, { body: body ?? options?.body, headers: this.withIdempotency(options?.headers, options?.idempotencyKey) });
   }
 
+  async readRunQueuePosition(id: string): Promise<paths["/api/runs/{id}/queue-position"]["get"]["responses"][200]["content"]["application/json"] | null> {
+    return this.requestJson<paths["/api/runs/{id}/queue-position"]["get"]["responses"][200]["content"]["application/json"] | null>("GET", `/api/runs/${encodeURIComponent(id)}/queue-position`);
+  }
+
   async cancelRun(id: string, options?: { headers?: Record<string, string>; idempotencyKey?: string }): Promise<paths["/api/runs/{id}:cancel"]["post"]["responses"][200]["content"]["application/json"] | null> {
     return this.requestJson<paths["/api/runs/{id}:cancel"]["post"]["responses"][200]["content"]["application/json"] | null>("POST", `/api/runs/${encodeURIComponent(id)}:cancel`, { headers: this.withIdempotency(options?.headers, options?.idempotencyKey) });
   }

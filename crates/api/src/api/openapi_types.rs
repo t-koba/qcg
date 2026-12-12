@@ -6,8 +6,8 @@ use super::dto::{
     InvalidateRun, LlmCatalogCapabilities, LlmCatalogCostTier, LlmCatalogModel, LlmCatalogProvider,
     LlmCatalogResponse, LlmCatalogSource, McpAuthorizationStart, McpServerList, McpServerSummary,
     ProblemDetails, RunCostMetrics, RunDiagnosticCause, RunDiagnostics, RunInvalidation,
-    RunListItem, RunListOrder, RunListResponse, RunSnapshot, StartRun, StepSummary,
-    StepSummaryStatus,
+    RunListItem, RunListOrder, RunListResponse, RunQueuePosition, RunSnapshot, StartRun,
+    StepSummary, StepSummaryStatus,
 };
 use super::openapi_doc::{insert_schema, openapi_paths};
 use crate::events::RunEvent;
@@ -86,6 +86,7 @@ pub fn openapi_components() -> Value {
     insert_schema::<StepSummary>(&mut schemas, "StepSummary");
     insert_schema::<StepSummaryStatus>(&mut schemas, "StepSummaryStatus");
     insert_schema::<RunCostMetrics>(&mut schemas, "RunCostMetrics");
+    insert_schema::<RunQueuePosition>(&mut schemas, "RunQueuePosition");
     insert_schema::<RunDiagnosticCause>(&mut schemas, "RunDiagnosticCause");
     insert_schema::<RunDiagnostics>(&mut schemas, "RunDiagnostics");
     insert_schema::<RunListItem>(&mut schemas, "RunListItem");

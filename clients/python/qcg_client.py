@@ -402,6 +402,16 @@ class RunMetrics(TypedDict, total=False):
     tokens_total: builtins.int
 
 
+class _RunQueuePositionRequired(TypedDict):
+    run_id: builtins.str
+    state: RunStatus
+
+
+class RunQueuePosition(_RunQueuePositionRequired, total=False):
+    queue_position: builtins.int | None
+    queue_position_quality: QueuePositionQuality
+
+
 class _RunSnapshotRequired(TypedDict):
     generator_id: builtins.str
     run_id: builtins.str
@@ -886,6 +896,9 @@ class QcgClient:
 
     def answer_question(self, id, qid, body=None, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("PUT", f"/api/runs/{_encode_segment(id)}/questions/{_encode_segment(qid)}", body=body, headers=headers, idempotency_key=idempotency_key)
+
+    def read_run_queue_position(self, id) -> RunQueuePosition | None:
+        return self._request_json("GET", f"/api/runs/{_encode_segment(id)}/queue-position")
 
     def cancel_run(self, id, headers=None, idempotency_key=None) -> RunSnapshot | None:
         return self._request_json("POST", f"/api/runs/{_encode_segment(id)}:cancel", headers=headers, idempotency_key=idempotency_key)

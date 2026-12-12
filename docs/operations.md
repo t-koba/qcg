@@ -1635,6 +1635,12 @@ position display without misordering execution (the scheduler never consults
 this cache). A lagging position still serves the exact-body validator for
 the lagging body, so the ETag stays exact for what is served — display
 staleness by design, never a mismatched validator (E12/E16).
+`GET /api/runs/{id}/queue-position` exposes the same merged order as a
+lightweight read (state plus display-only position, no artifacts or metrics)
+for staleness polling; the scheduler never consults it. The SPA polls only
+the selected visible queued run every 5 seconds (single-flight, paused while
+hidden with an immediate refresh on visible) and stops on tab switch,
+destruction, or dequeue, refreshing the full snapshot once on dequeue.
 
 ### Queue position quality and preemption
 

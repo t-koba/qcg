@@ -51,6 +51,7 @@ const OPERATION_NAMES = {
   "GET /api/runs/{id}/bundle": "downloadRunBundle",
   "GET /api/runs/{id}/journal": "readRunJournal",
   "GET /api/runs/{id}/metrics": "readRunMetrics",
+  "GET /api/runs/{id}/queue-position": "readRunQueuePosition",
   "GET /api/runs/{id}/diagnostics": "readRunDiagnostics",
   "PUT /api/runs/{id}/questions/{qid}": "answerQuestion",
   "PUT /api/runs/{id}/confirmations/{cid}": "confirmRun",

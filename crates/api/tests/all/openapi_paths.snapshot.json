@@ -23,6 +23,7 @@
   "/api/runs/{id}/journal",
   "/api/runs/{id}/metrics",
   "/api/runs/{id}/questions/{qid}",
+  "/api/runs/{id}/queue-position",
   "/api/runs/{id}:cancel",
   "/healthz",
   "/metrics"

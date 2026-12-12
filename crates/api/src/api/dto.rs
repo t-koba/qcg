@@ -315,6 +315,7 @@ pub struct RunSnapshot {
     #[serde(default)]
     pub queued_at: Option<String>,
     /// 1-based position among queued runs, present only while `Queued`.
+    #[schemars(range(min = 1))]
     #[serde(default)]
     pub queue_position: Option<usize>,
     #[serde(default)]
@@ -368,6 +369,24 @@ pub struct RunCostMetrics {
     /// False when a billed call lacked contract pricing, search is unmetered,
     /// or the pricing contract cannot be resolved; the total may understate.
     pub priced: bool,
+}
+
+/// Lightweight queue freshness read for one run: its current state plus the
+/// display-only `queue_position`/`queue_position_quality` while `Queued`.
+/// Position merges live and on-disk queued runs under the same FIFO the
+/// scheduler uses, but never materializes artifacts or metrics; a `Queued`
+/// snapshot remains the full read. `queue_position` is 1-based and present
+/// only while `Queued`, with the same exact/estimated/unavailable semantics
+/// as snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RunQueuePosition {
+    pub run_id: String,
+    pub state: RunStatus,
+    #[schemars(range(min = 1))]
+    #[serde(default)]
+    pub queue_position: Option<usize>,
+    #[serde(default)]
+    pub queue_position_quality: QueuePositionQuality,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

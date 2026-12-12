@@ -3,6 +3,7 @@ import type { components } from "./types";
 export type GeneratorSummary = components["schemas"]["GeneratorSummary"];
 export type GeneratorDetail = components["schemas"]["GeneratorDetail"];
 export type RunSnapshot = components["schemas"]["RunSnapshot"];
+export type RunQueuePosition = components["schemas"]["RunQueuePosition"];
 export type RunEvent = components["schemas"]["RunEvent"];
 export type RunListItem = components["schemas"]["RunListItem"];
 export type RunListResponse = components["schemas"]["RunListResponse"];
@@ -172,6 +173,10 @@ export class ApiClient {
     if (query?.order) params.set("order", query.order);
     const suffix = params.size > 0 ? `?${params.toString()}` : "";
     return this.get<RunListResponse>(`/api/runs${suffix}`, signal);
+  }
+
+  queuePosition(runId: string, signal?: AbortSignal): Promise<RunQueuePosition> {
+    return this.get<RunQueuePosition>(`/api/runs/${encodeURIComponent(runId)}/queue-position`, signal);
   }
 
   forkRun(runId: string, atSeq: number, idempotencyKey?: string, signal?: AbortSignal): Promise<RunSnapshot> {

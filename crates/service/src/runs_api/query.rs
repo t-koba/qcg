@@ -23,6 +23,56 @@ fn step_summaries_from_nodes(
         .collect()
 }
 
+/// One owner for current status and pending-interaction projection across full
+/// snapshots and lightweight queue reads. A durable terminal journal event
+/// always wins over in-memory acceptance state; an unsettled peer-owned run
+/// without memory defaults to queued so lease recovery can resume it.
+fn project_run_status(
+    disk_state: &RunState,
+    memory: Option<&RunRecord>,
+    has_question: bool,
+    has_confirm: bool,
+) -> RunStatus {
+    let status = disk_state
+        .terminal
+        .as_ref()
+        .map(crate::lifecycle::terminal_status)
+        .or_else(|| memory.map(|record| record.state))
+        .unwrap_or(RunStatus::Queued);
+    if status != RunStatus::Queued {
+        status
+    } else if has_question {
+        RunStatus::Waiting
+    } else if has_confirm {
+        RunStatus::Confirming
+    } else {
+        RunStatus::Queued
+    }
+}
+
+/// Pending-interaction presence for the lightweight read, without hydrating
+/// prompt content. Private questions follow the same durable-source rule as
+/// full snapshots; otherwise memory wins when it has a pending prompt.
+fn pending_interaction_presence(disk_state: &RunState, memory: Option<&RunRecord>) -> (bool, bool) {
+    let durable = match disk_state.settled_pending() {
+        Some(engine::Interaction::Question { .. }) => (true, false),
+        Some(engine::Interaction::Confirmation { .. }) => (false, true),
+        None => (false, false),
+    };
+    if let Some(engine::Interaction::Question { question }) = disk_state.settled_pending()
+        && engine::is_private_mcp_question(disk_state, &question.id)
+    {
+        return (true, false);
+    }
+    match memory {
+        Some(record) => match (&record.question, &record.confirm) {
+            (None, None) => durable,
+            (question, confirm) => (question.is_some(), confirm.is_some()),
+        },
+        None => durable,
+    }
+}
+
 impl LocalService {
     /// Reconcile a replay source only while owning all destructive-operation leases.
     /// This does not authorize repeating an indeterminate operation.
@@ -501,19 +551,6 @@ impl LocalService {
             state: disk_state,
             include_private_question,
         } = read;
-        // A journaled terminal outcome always wins over memory: acceptance
-        // displays (such as `CancelRequested`) settle into their terminal
-        // state as soon as the journal records it, on every process (A02).
-        // An unsettled run without memory is queued, never terminal: only a
-        // journaled outcome may report a terminal state, so an orphaned or
-        // peer-owned run resumes through the lease instead of being
-        // misreported as dead.
-        let state = disk_state
-            .terminal
-            .as_ref()
-            .map(crate::lifecycle::terminal_status)
-            .or_else(|| memory.as_ref().map(|record| record.state))
-            .unwrap_or(RunStatus::Queued);
         let contract_sha256 = match memory.as_ref() {
             Some(record) => Some(record.contract_sha256.clone()),
             None => Some(
@@ -566,41 +603,27 @@ impl LocalService {
         {
             (question, confirm) = durable_prompt();
         }
-        let state = if state == RunStatus::Queued {
-            match (&question, &confirm) {
-                (Some(_), _) => RunStatus::Waiting,
-                (_, Some(_)) => RunStatus::Confirming,
-                _ => state,
-            }
-        } else {
-            state
-        };
-        let (queued_at, queue_position, queue_position_quality) = if state == RunStatus::Queued {
-            // Display the same durable instant used for ordering; memory is
-            // only a fallback when the journal holds no instant (the read
-            // above already succeeded, so an unreadable journal cannot
-            // occur here).
-            let displayed = disk_state.queued_at.clone().or_else(|| {
+        let state = project_run_status(
+            disk_state,
+            memory.as_ref(),
+            question.is_some(),
+            confirm.is_some(),
+        );
+        // Display the same durable instant used for ordering; memory is only
+        // a fallback when the journal holds no instant (the read above already
+        // succeeded, so an unreadable journal cannot occur here).
+        let queued_at = if state == RunStatus::Queued {
+            disk_state.queued_at.clone().or_else(|| {
                 memory
                     .as_ref()
                     .and_then(|record| record.queued_at)
                     .map(|at| at.to_rfc3339())
-            });
-            let (position, quality) = match self.queued_position_for_snapshot(&id, disk_state).await
-            {
-                Ok(position) => position,
-                Err(_) => {
-                    tracing::warn!(
-                        diagnostic_code = "queue_position_unavailable",
-                        "queue position is unavailable"
-                    );
-                    (None, api::QueuePositionQuality::Unavailable)
-                }
-            };
-            (displayed, position, quality)
+            })
         } else {
-            (None, None, api::QueuePositionQuality::Unavailable)
+            None
         };
+        let (queue_position, queue_position_quality) =
+            self.queue_position_for_status(&id, disk_state, state).await;
         // Disk-only snapshots (evicted or restarted runs) derive the
         // generator from the journal identity event, never from run_id
         // string parsing. An unresolvable owner fails the snapshot instead
@@ -894,6 +917,54 @@ impl LocalService {
             incomplete: truncated,
         })
     }
+    async fn queue_position_for_status(
+        &self,
+        id: &str,
+        disk_state: &RunState,
+        state: RunStatus,
+    ) -> (Option<usize>, api::QueuePositionQuality) {
+        if state != RunStatus::Queued {
+            return (None, api::QueuePositionQuality::Unavailable);
+        }
+        match self.queued_position_for_snapshot(id, disk_state).await {
+            Ok(position) => position,
+            Err(_) => {
+                tracing::warn!(
+                    diagnostic_code = "queue_position_unavailable",
+                    "queue position is unavailable"
+                );
+                (None, api::QueuePositionQuality::Unavailable)
+            }
+        }
+    }
+
+    /// Lightweight queue freshness read: the run's current state plus the
+    /// display-only queue position while `Queued`. Reuses the merged
+    /// live-plus-disk ordering and its 1 s disk cache from
+    /// [`Self::queued_position_for_snapshot`] (same FIFO key as the
+    /// scheduler via `crate::queue::queue_key`); no second sort, and no
+    /// artifact or metric materialization. Unknown ids fail exactly like
+    /// the other per-run reads via `run_dir_for`. A position that cannot
+    /// be derived degrades to `Unavailable` like snapshots instead of
+    /// failing the read.
+    pub async fn run_queue_position(&self, id: String) -> Result<api::RunQueuePosition, ApiError> {
+        let run_dir = self.run_dir_for(&id).await?;
+        let view = self.read_view(run_dir).await?;
+        let memory = self.inner.runs.read().await.get(&id).cloned();
+        let (has_question, has_confirm) =
+            pending_interaction_presence(&view.state, memory.as_ref());
+        let state = project_run_status(&view.state, memory.as_ref(), has_question, has_confirm);
+        let (queue_position, queue_position_quality) = self
+            .queue_position_for_status(&id, &view.state, state)
+            .await;
+        Ok(api::RunQueuePosition {
+            run_id: id,
+            state,
+            queue_position,
+            queue_position_quality,
+        })
+    }
+
     /// Cost metrics for one run with a USD estimate and pricing coverage.
     pub async fn run_cost_metrics(&self, id: String) -> Result<RunCostMetrics, ApiError> {
         let run_dir = self.run_dir_for(&id).await?;

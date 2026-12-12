@@ -674,6 +674,22 @@ pub const API_ROUTES: &[ApiRoute] = &[
     },
     ApiRoute {
         method: "get",
+        path: "/api/runs/{id}/queue-position",
+        summary: "Read a run's current state and queue position",
+        response: ApiResponse {
+            status: 200,
+            description: "Run queue position",
+            body: ResponseBody::Json(Some(ResponseSchema::Ref("RunQueuePosition"))),
+            headers: NO_HEADERS,
+        },
+        additional_responses: NO_ADDITIONAL_RESPONSES,
+        request_schema: None,
+        request_headers: NO_HEADERS,
+        query_parameters: NO_QUERY_PARAMETERS,
+        errors: ERR_RESOURCE,
+    },
+    ApiRoute {
+        method: "get",
         path: "/api/runs/{id}/diagnostics",
         summary: "Read per-run operator diagnostics",
         response: ApiResponse {

@@ -333,6 +333,17 @@ fn run_snapshot_step_summaries_schema_is_typed_and_required() {
 }
 
 #[test]
+fn queue_positions_are_schema_constrained_to_one_based_values() {
+    let schemas = &api::openapi_components()["schemas"];
+    for name in ["RunSnapshot", "RunQueuePosition"] {
+        assert_eq!(
+            schemas[name]["properties"]["queue_position"]["minimum"], 1,
+            "{name} queue position must stay 1-based"
+        );
+    }
+}
+
+#[test]
 fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
     let schemas = &api::openapi_components()["schemas"];
     for name in [

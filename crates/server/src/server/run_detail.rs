@@ -1803,6 +1803,22 @@ pub(crate) async fn read_journal(
         .body(body)
         .map_err(ApiHttpError::internal)
 }
+/// Current display-only queue position for one run. The response is never
+/// cached: callers use it to observe peer queue changes while the run stays
+/// queued, and it carries no artifacts or metrics.
+pub(crate) async fn run_queue_position(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiHttpError> {
+    let position = state
+        .service
+        .run_queue_position(id)
+        .await
+        .map_err(ApiHttpError::from_api)?;
+    let body = serde_json::to_vec(&position).map_err(ApiHttpError::internal)?;
+    json_response_with_etag(StatusCode::OK, body, None, None)
+}
+
 /// Per-run operator diagnostics for the authenticated bearer route.
 ///
 /// Disabled by default: without a configured `API_TOKEN` the route answers

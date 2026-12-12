@@ -393,3 +393,187 @@ it("answers restored mixed elicitation, then retries only on explicit submission
   await store.answerQuestion();
   expect(put).toHaveBeenNthCalledWith(2, "/api/runs/test/questions/mcp-url%3Aretry", { values: {} }, expect.any(String));
 });
+
+describe("queue position polling", () => {
+  const queuedSnapshot = (runId: string, seq: number, position: number | null): RunSnapshot => ({
+    ...snapshot(seq, "queued"),
+    run_id: runId,
+    queue_position: position,
+    queue_position_quality: position === null ? "unavailable" : "exact",
+    queued_at: "2026-12-01T00:00:00Z",
+  });
+
+  function queuedStore(runId = "test") {
+    const store = new RunStore();
+    store.ensureSubscribed = vi.fn();
+    store.refreshRun = vi.fn().mockResolvedValue(undefined);
+    store.applySnapshot(queuedSnapshot(runId, 1, 2));
+    store.selectTab(runId);
+    return store;
+  }
+
+  it("refreshes the selected queued run on cadence and keeps exact semantics", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = queuedStore();
+      const queuePosition = vi.fn().mockResolvedValue({
+        run_id: "test",
+        state: "queued",
+        queue_position: 1,
+        queue_position_quality: "exact",
+      });
+      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
+      vi.mocked(store.refreshRun).mockClear();
+      expect(queuePosition).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(1);
+      expect(queuePosition).toHaveBeenCalledWith("test", expect.any(AbortSignal));
+      expect(store.tabs.test.queuePosition).toBe(1);
+      expect(store.tabs.test.queuePositionQuality).toBe("exact");
+      expect(store.queuePosition).toBe(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(2);
+      expect(store.tabs.test.runState).toBe("queued");
+      expect(store.refreshRun).not.toHaveBeenCalled();
+      store.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("coalesces overlapping ticks into a single request", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = queuedStore();
+      let resolveFirst!: (value: { run_id: string; state: "queued"; queue_position: number; queue_position_quality: "exact" }) => void;
+      const first = new Promise((resolve) => { resolveFirst = resolve as typeof resolveFirst; });
+      const queuePosition = vi.fn().mockReturnValueOnce(first).mockResolvedValue({
+        run_id: "test",
+        state: "queued",
+        queue_position: 1,
+        queue_position_quality: "exact",
+      });
+      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
+      const tick = vi.advanceTimersByTimeAsync(5_000);
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(1);
+      resolveFirst({ run_id: "test", state: "queued", queue_position: 1, queue_position_quality: "exact" });
+      await first;
+      await tick;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(2);
+      store.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies dequeue, performs one snapshot refresh, then stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = queuedStore();
+      const queuePosition = vi.fn().mockResolvedValue({
+        run_id: "test",
+        state: "running",
+        queue_position: null,
+        queue_position_quality: "unavailable",
+      });
+      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
+      vi.mocked(store.refreshRun).mockClear();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(1);
+      expect(store.tabs.test.runState).toBe("running");
+      expect(store.tabs.test.queuePosition).toBeNull();
+      expect(store.tabs.test.queuePositionQuality).toBe("unavailable");
+      expect(store.refreshRun).toHaveBeenCalledTimes(1);
+      expect(store.refreshRun).toHaveBeenCalledWith("test");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(queuePosition).toHaveBeenCalledTimes(1);
+      store.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops on tab switch and destruction", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = new RunStore();
+      store.ensureSubscribed = vi.fn();
+      store.refreshRun = vi.fn().mockResolvedValue(undefined);
+      store.applySnapshot(queuedSnapshot("first", 1, 2));
+      store.applySnapshot(queuedSnapshot("second", 1, 1));
+      store.selectTab("first");
+      const queuePosition = vi.fn().mockImplementation(async (runId: string) => ({
+        run_id: runId,
+        state: "queued",
+        queue_position: 1,
+        queue_position_quality: "exact",
+      }));
+      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledWith("first", expect.any(AbortSignal));
+      const callsBeforeSwitch = queuePosition.mock.calls.length;
+      store.selectTab("second");
+      // The neighbor snapshot state is queued, so the poll restarts for it;
+      // the previous run must see no further requests.
+      const firstCalls = queuePosition.mock.calls.filter(([runId]) => runId === "first").length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(queuePosition.mock.calls.filter(([runId]) => runId === "first").length).toBe(firstCalls);
+      expect(queuePosition.mock.calls.some(([runId]) => runId === "second")).toBe(true);
+      expect(callsBeforeSwitch).toBeGreaterThanOrEqual(1);
+      store.destroy();
+      const total = queuePosition.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(queuePosition.mock.calls.length).toBe(total);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses while hidden and refreshes immediately when visible", async () => {
+    vi.useFakeTimers();
+    const listeners = new Map<string, Array<() => void>>();
+    const fakeDocument = {
+      visibilityState: "visible" as "visible" | "hidden",
+      addEventListener: vi.fn((kind: string, listener: () => void) => {
+        const existing = listeners.get(kind) ?? [];
+        existing.push(listener);
+        listeners.set(kind, existing);
+      }),
+      removeEventListener: vi.fn((kind: string, listener: () => void) => {
+        listeners.set(kind, (listeners.get(kind) ?? []).filter((candidate) => candidate !== listener));
+      }),
+      dispatchEvent: vi.fn(() => {
+        for (const listener of listeners.get("visibilitychange") ?? []) listener();
+        return true;
+      }),
+    };
+    vi.stubGlobal("document", fakeDocument);
+    try {
+      const store = queuedStore();
+      const queuePosition = vi.fn().mockResolvedValue({
+        run_id: "test",
+        state: "queued",
+        queue_position: 1,
+        queue_position_quality: "exact",
+      });
+      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
+      // The poll installs its visibility listener on start.
+      expect(fakeDocument.addEventListener).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+      fakeDocument.visibilityState = "hidden";
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(queuePosition).not.toHaveBeenCalled();
+      fakeDocument.visibilityState = "visible";
+      fakeDocument.dispatchEvent();
+      await vi.waitFor(() => expect(queuePosition).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(queuePosition).toHaveBeenCalledTimes(2);
+      store.destroy();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});

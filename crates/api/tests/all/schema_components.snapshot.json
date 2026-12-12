@@ -122,6 +122,7 @@
   "RunListResponse",
   "RunMetrics",
   "RunNodeFailureEventData",
+  "RunQueuePosition",
   "RunReferenceContext",
   "RunReferenceSelectorKind",
   "RunResumedEventData",

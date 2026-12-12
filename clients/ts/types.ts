@@ -168,7 +168,7 @@ type QcgModel22 = {
      * (`node:kind:digest:invocation-hash`), `content` ones 3-part ids
      * (`node:kind:digest`).
      */
-    scope: QcgModel132;
+    scope: QcgModel133;
     target: string;
     title: string;
 };
@@ -568,7 +568,7 @@ type QcgModel64 = {
     /**
      * Known usage from failed streaming retries on this route; telemetry only.
      */
-    failed_retry_tokens?: QcgModel144 | null;
+    failed_retry_tokens?: QcgModel145 | null;
     /**
      * Absent on historical records and when dispatch was not established.
      */
@@ -591,18 +591,18 @@ type QcgModel64 = {
     stop_reason?: string | null;
     stop_sequences: Array<string>;
     stream: boolean;
-    structured_output: QcgModel143;
+    structured_output: QcgModel144;
     temperature: number | null;
-    tokens: QcgModel144;
+    tokens: QcgModel145;
     tokens_total: number | null;
-    tool_choice: QcgModel152 | null;
+    tool_choice: QcgModel153 | null;
     top_p: number | null;
     turn: number | null;
     verbosity: QcgModel105 | null;
     /**
      * Hosted-search details; null when the request did not enable the tool.
      */
-    web_search: QcgModel159 | null;
+    web_search: QcgModel160 | null;
 };
 
 /**
@@ -811,12 +811,12 @@ type QcgModel77 = {
     /**
      * Known provider token usage from failed streaming attempts on this route.
      */
-    tokens?: QcgModel144 | null;
+    tokens?: QcgModel145 | null;
     /**
      * Unresolved hosted-search liability after publication rejection without completion.
      * Numeric fields are null; no response text, search events, or citations are recorded.
      */
-    web_search?: QcgModel158 | null;
+    web_search?: QcgModel159 | null;
 };
 
 type QcgModel78 = {
@@ -910,7 +910,7 @@ type QcgModel90 = {
      * false so existing wildcard deployments keep working.
      */
     network_deny_private_ips: boolean;
-    side_effects: QcgModel133;
+    side_effects: QcgModel134;
     /**
      * How far one approval reaches. `invocation` (default) authorizes a
      * single call; `content` reuses the approval for identical content in
@@ -918,7 +918,7 @@ type QcgModel90 = {
      * manifest-parse-time default: an explicit `[permissions]` block may
      * omit the key and still resolve to `invocation`.
      */
-    side_effects_scope: QcgModel132;
+    side_effects_scope: QcgModel133;
 };
 
 /**
@@ -1056,7 +1056,7 @@ type QcgModel107 = {
      * when gateway cancellation cannot know which router attempt is active.
      */
     attempt?: number | null;
-    facts: QcgModel154;
+    facts: QcgModel155;
     /**
      * A mechanism that overrode policy, if any.
      */
@@ -1113,7 +1113,7 @@ type QcgModel110 = {
      */
     priced: boolean;
     run_id: string;
-    state: QcgModel128;
+    state: QcgModel129;
 };
 
 /**
@@ -1172,7 +1172,7 @@ type QcgModel113 = {
      * Never carries filesystem paths, parser text, artifact bytes, or raw
      * manifest/source text.
      */
-    run_reference?: QcgModel123 | null;
+    run_reference?: QcgModel124 | null;
 };
 
 /**
@@ -1190,7 +1190,7 @@ type QcgModel114 = {
     ts: string;
 };
 
-type QcgModel115 = QcgModel36 | QcgModel127 | QcgModel125 | QcgModel50 | QcgModel102 | QcgModel139 | QcgModel138 | QcgModel136 | QcgModel137 | QcgModel96 | QcgModel42 | QcgModel41 | QcgModel99 | QcgModel12 | QcgModel98 | QcgModel64 | QcgModel71 | QcgModel75 | QcgModel0 | QcgModel6 | QcgModel2 | QcgModel1 | QcgModel3 | QcgModel7 | QcgModel28 | QcgModel78 | QcgModel77 | QcgModel148 | QcgModel54 | QcgModel51 | QcgModel56 | QcgModel145 | QcgModel157 | QcgModel86 | QcgModel21 | QcgModel131 | QcgModel35 | QcgModel87 | QcgModel129 | QcgModel113 | QcgModel116 | QcgModel63 | unknown;
+type QcgModel115 = QcgModel36 | QcgModel128 | QcgModel126 | QcgModel50 | QcgModel102 | QcgModel140 | QcgModel139 | QcgModel137 | QcgModel138 | QcgModel96 | QcgModel42 | QcgModel41 | QcgModel99 | QcgModel12 | QcgModel98 | QcgModel64 | QcgModel71 | QcgModel75 | QcgModel0 | QcgModel6 | QcgModel2 | QcgModel1 | QcgModel3 | QcgModel7 | QcgModel28 | QcgModel78 | QcgModel77 | QcgModel149 | QcgModel54 | QcgModel51 | QcgModel56 | QcgModel146 | QcgModel158 | QcgModel86 | QcgModel21 | QcgModel132 | QcgModel35 | QcgModel87 | QcgModel130 | QcgModel113 | QcgModel116 | QcgModel63 | unknown;
 
 type QcgModel116 = {
     failures: Array<QcgModel122>;
@@ -1221,7 +1221,7 @@ type QcgModel118 = {
     run_id: string;
     seq: number;
     started_at: string;
-    state: QcgModel128;
+    state: QcgModel129;
 };
 
 /**
@@ -1278,18 +1278,36 @@ type QcgModel122 = {
 };
 
 /**
+ * RunQueuePosition
+ *
+ * Lightweight queue freshness read for one run: its current state plus the
+ * display-only `queue_position`/`queue_position_quality` while `Queued`.
+ * Position merges live and on-disk queued runs under the same FIFO the
+ * scheduler uses, but never materializes artifacts or metrics; a `Queued`
+ * snapshot remains the full read. `queue_position` is 1-based and present
+ * only while `Queued`, with the same exact/estimated/unavailable semantics
+ * as snapshots.
+ */
+type QcgModel123 = {
+    queue_position: number | null;
+    queue_position_quality: QcgModel95;
+    run_id: string;
+    state: QcgModel129;
+};
+
+/**
  * Bounded, validated `run_ref` source that failed to resolve. The context
  * carries only bounded tokens (1–128 ASCII letters/digits or `._-`) for
  * the resource and selector value plus the selector kind; artifact names,
  * digests, filesystem paths, and underlying error text never enter this
  * shape.
  */
-type QcgModel123 = {
+type QcgModel124 = {
     /**
      * Validated resource token: 1–128 ASCII letters/digits or `._-`.
      */
     resource: string;
-    selector_kind: QcgModel124;
+    selector_kind: QcgModel125;
     /**
      * Validated selector value, restricted to the same bounded token syntax.
      */
@@ -1299,19 +1317,19 @@ type QcgModel123 = {
 /**
  * Selector kinds admitted in a `run_ref` source-selection context.
  */
-type QcgModel124 = 'run_id' | 'latest_success' | 'latest_terminal';
+type QcgModel125 = 'run_id' | 'latest_success' | 'latest_terminal';
 
-type QcgModel125 = {
+type QcgModel126 = {
     /**
      * Absent on historical `run_resumed` records; present on new engine entries.
      */
-    step_budget_baseline?: QcgModel135 | null;
+    step_budget_baseline?: QcgModel136 | null;
 };
 
 /**
  * RunSnapshot
  */
-type QcgModel126 = {
+type QcgModel127 = {
     artifacts?: QcgModel88 | null;
     confirm?: QcgModel22 | null;
     contract_sha256: string | null;
@@ -1354,13 +1372,13 @@ type QcgModel126 = {
     queued_at: string | null;
     run_id: string;
     seq: number;
-    state: QcgModel128;
+    state: QcgModel129;
     /**
      * Terminal outcomes folded from journal records, keyed by canonical
      * `NodePath` strings. Live values and outputs are not summarized here.
      */
     step_summaries: {
-        [key: string]: QcgModel141;
+        [key: string]: QcgModel142;
     };
     /**
      * State-free diagnostic folded from the journal at read time: an open
@@ -1370,7 +1388,7 @@ type QcgModel126 = {
     unresolved_effect: boolean;
 };
 
-type QcgModel127 = {
+type QcgModel128 = {
     answers: {
         [key: string]: unknown;
     };
@@ -1442,20 +1460,20 @@ type QcgModel127 = {
      * Versioned step-budget checkpoint emitted by the engine at a durable
      * run-entry boundary. Older identity events omit it.
      */
-    step_budget_baseline?: QcgModel135 | null;
+    step_budget_baseline?: QcgModel136 | null;
 };
 
-type QcgModel128 = 'queued' | 'running' | 'waiting' | 'confirming' | 'succeeded' | 'failed' | 'canceled' | 'interrupted' | 'cancel_requested';
+type QcgModel129 = 'queued' | 'running' | 'waiting' | 'confirming' | 'succeeded' | 'failed' | 'canceled' | 'interrupted' | 'cancel_requested';
 
-type QcgModel129 = {
+type QcgModel130 = {
     question: QcgModel46;
     question_id: string;
 };
 
-type QcgModel130 = 'denied' | 'allowed' | 'approved_by_user' | 'denied_by_user' | 'confirmation_required';
+type QcgModel131 = 'denied' | 'allowed' | 'approved_by_user' | 'denied_by_user' | 'confirmation_required';
 
-type QcgModel131 = {
-    decision: QcgModel130;
+type QcgModel132 = {
+    decision: QcgModel131;
     details: unknown;
     dry_run: boolean;
     kind: string;
@@ -1467,14 +1485,14 @@ type QcgModel131 = {
     target: string;
 };
 
-type QcgModel132 = 'invocation' | 'content';
+type QcgModel133 = 'invocation' | 'content';
 
-type QcgModel133 = 'none' | 'confirm' | 'dry_run_first' | 'allowed';
+type QcgModel134 = 'none' | 'confirm' | 'dry_run_first' | 'allowed';
 
 /**
  * StartRun
  */
-type QcgModel134 = {
+type QcgModel135 = {
     /**
      * Pre-provisioned answers keyed by question id, consumed without interaction.
      * Same semantics as eval suite answers.
@@ -1513,13 +1531,13 @@ type QcgModel134 = {
 /**
  * Exact cumulative step usage and charge-ledger position at a run-entry boundary.
  */
-type QcgModel135 = {
+type QcgModel136 = {
     charged: number;
     used: number;
     version: number;
 };
 
-type QcgModel136 = {
+type QcgModel137 = {
     answer: unknown;
     failed_files: Array<QcgModel39>;
     failed_output: unknown;
@@ -1533,39 +1551,39 @@ type QcgModel136 = {
     parallel: boolean;
     question: QcgModel46 | null;
     reason: QcgModel38 | null;
-    status: QcgModel140;
+    status: QcgModel141;
     to: string | null;
 };
 
-type QcgModel137 = {
-    status: QcgModel140;
+type QcgModel138 = {
+    status: QcgModel141;
 };
 
-type QcgModel138 = {
+type QcgModel139 = {
     attempt: number;
     error: string;
     max_attempts: number;
 };
 
-type QcgModel139 = {
+type QcgModel140 = {
     attempt: number;
     parallel: boolean;
     type: string;
 };
 
-type QcgModel140 = 'success' | 'repaired' | 'routed' | 'repair_exhausted' | 'answered_on_fail' | 'regenerated' | 'regenerate_exhausted' | 'needs_user' | 'needs_confirm' | 'check_failed' | 'failed';
+type QcgModel141 = 'success' | 'repaired' | 'routed' | 'repair_exhausted' | 'answered_on_fail' | 'regenerated' | 'regenerate_exhausted' | 'needs_user' | 'needs_confirm' | 'check_failed' | 'failed';
 
 /**
  * StepSummary
  *
  * Journal-folded terminal summary for one canonical node path.
  */
-type QcgModel141 = {
+type QcgModel142 = {
     /**
      * Present for failed and skipped steps; success has no reason.
      */
     reason?: QcgModel38 | null;
-    status: QcgModel142;
+    status: QcgModel143;
 };
 
 /**
@@ -1573,11 +1591,11 @@ type QcgModel141 = {
  *
  * Terminal outcome of one step execution, projected from the run journal.
  */
-type QcgModel142 = 'success' | 'failed' | 'skipped';
+type QcgModel143 = 'success' | 'failed' | 'skipped';
 
-type QcgModel143 = 'auto' | 'native_strict' | 'native_compatible' | 'prompt';
+type QcgModel144 = 'auto' | 'native_strict' | 'native_compatible' | 'prompt';
 
-type QcgModel144 = {
+type QcgModel145 = {
     /**
      * Input tokens used to create cache entries, included in total input.
      */
@@ -1594,71 +1612,71 @@ type QcgModel144 = {
     reasoning: number;
 };
 
-type QcgModel145 = {
+type QcgModel146 = {
     argv: Array<string>;
     backend: string;
     tool: string;
 };
 
-type QcgModel146 = {
-    code: QcgModel147;
+type QcgModel147 = {
+    code: QcgModel148;
     message: string;
 };
 
-type QcgModel147 = 'invalid_arguments' | 'guardrail_rejected' | 'execution_failed' | 'output_rejected' | 'cancelled' | 'budget_exceeded' | 'tool_reported_error' | 'timed_out' | 'elapsed_exceeded' | 'cleanup_failed';
+type QcgModel148 = 'invalid_arguments' | 'guardrail_rejected' | 'execution_failed' | 'output_rejected' | 'cancelled' | 'budget_exceeded' | 'tool_reported_error' | 'timed_out' | 'elapsed_exceeded' | 'cleanup_failed';
 
-type QcgModel148 = {
+type QcgModel149 = {
     agent: string | null;
     arguments: unknown;
     /**
      * Cleanup failure retained beside the execution outcome.
      */
-    cleanup_error: QcgModel146 | null;
+    cleanup_error: QcgModel147 | null;
     /**
      * Effective cleanup policy and source; absent when cleanup settlement is not applied.
      */
     cleanup_settlement: QcgModel82 | null;
     duration_ms: number;
-    error: QcgModel146 | null;
+    error: QcgModel147 | null;
     id: string;
-    phase: QcgModel149;
+    phase: QcgModel150;
     result: unknown;
     server: string | null;
-    sources: Array<QcgModel150>;
-    status: QcgModel151;
+    sources: Array<QcgModel151>;
+    status: QcgModel152;
     tool: string;
     truncated: boolean;
 };
 
-type QcgModel149 = 'input_validation' | 'input_guardrail' | 'execution' | 'output_guardrail' | 'completed';
+type QcgModel150 = 'input_validation' | 'input_guardrail' | 'execution' | 'output_guardrail' | 'completed';
 
-type QcgModel150 = {
+type QcgModel151 = {
     title: string | null;
     url: string;
 };
 
-type QcgModel151 = 'succeeded' | 'failed' | 'needs_user' | 'needs_confirmation' | 'degraded';
+type QcgModel152 = 'succeeded' | 'failed' | 'needs_user' | 'needs_confirmation' | 'degraded';
 
 /**
  * Provider-neutral policy for whether a model may call an exposed tool.
  */
-type QcgModel152 = QcgModel153 | {
+type QcgModel153 = QcgModel154 | {
     tool: string;
 };
 
-type QcgModel153 = 'none' | 'auto' | 'required';
+type QcgModel154 = 'none' | 'auto' | 'required';
 
-type QcgModel154 = {
+type QcgModel155 = {
     dispatch: QcgModel100;
-    phase: QcgModel155;
+    phase: QcgModel156;
 };
 
-type QcgModel155 = 'connect' | 'response' | 'unknown';
+type QcgModel156 = 'connect' | 'response' | 'unknown';
 
 /**
  * One citation the provider attached to its answer.
  */
-type QcgModel156 = {
+type QcgModel157 = {
     end_index: number | null;
     /**
      * The cited range inside the answer text, when the provider reports one.
@@ -1668,14 +1686,14 @@ type QcgModel156 = {
     url: string;
 };
 
-type QcgModel157 = {
+type QcgModel158 = {
     source: string | null;
 };
 
 /**
  * Unknown possible hosted-search spend, without fabricated usage or response metadata.
  */
-type QcgModel158 = {
+type QcgModel159 = {
     calls: null;
     cost_microusd: null;
 };
@@ -1683,12 +1701,12 @@ type QcgModel158 = {
 /**
  * What provider-hosted search did for one response and how much was metered.
  */
-type QcgModel159 = {
+type QcgModel160 = {
     /**
      * Provider-billable units under the configured mapping; null is unknown, never zero.
      */
     calls: number | null;
-    citations: Array<QcgModel156>;
+    citations: Array<QcgModel157>;
     /**
      * Hosted search charge in microusd; null means unmetered, never free.
      */
@@ -1696,9 +1714,7 @@ type QcgModel159 = {
     events: Array<QcgModel94>;
 };
 
-type QcgInline160 = Array<QcgModel49>;
-
-type QcgInline161 = string;
+type QcgInline161 = Array<QcgModel49>;
 
 type QcgInline162 = string;
 
@@ -1712,9 +1728,9 @@ type QcgInline166 = string;
 
 type QcgInline167 = string;
 
-type QcgInline168 = boolean;
+type QcgInline168 = string;
 
-type QcgInline169 = string;
+type QcgInline169 = boolean;
 
 type QcgInline170 = string;
 
@@ -1730,11 +1746,11 @@ type QcgInline175 = string;
 
 type QcgInline176 = string;
 
-type QcgInline177 = unknown;
+type QcgInline177 = string;
 
-type QcgInline178 = number;
+type QcgInline178 = unknown;
 
-type QcgInline179 = string;
+type QcgInline179 = number;
 
 type QcgInline180 = string;
 
@@ -1844,13 +1860,17 @@ type QcgInline232 = string;
 
 type QcgInline233 = string;
 
-type QcgInline234 = unknown;
+type QcgInline234 = string;
 
 type QcgInline235 = string;
 
-type QcgInline236 = string;
+type QcgInline236 = unknown;
 
 type QcgInline237 = string;
+
+type QcgInline238 = string;
+
+type QcgInline239 = string;
 
 export type paths = {
     "/api/generators": {
@@ -1874,7 +1894,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/json": QcgInline160;
+                        "application/json": QcgInline161;
                     };
                 };
                 "401": components["responses"]["Unauthorized"];
@@ -1908,10 +1928,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "If-None-Match"?: QcgInline162;
+                    "If-None-Match"?: QcgInline163;
                 };
                 "path": {
-                    "id": QcgInline161;
+                    "id": QcgInline162;
                 };
                 "cookie"?: never;
             };
@@ -1919,7 +1939,7 @@ export type paths = {
             "responses": {
                 "200": {
                     "headers": {
-                        "ETag"?: QcgInline163;
+                        "ETag"?: QcgInline164;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -1928,7 +1948,7 @@ export type paths = {
                 };
                 "304": {
                     "headers": {
-                        "ETag"?: QcgInline164;
+                        "ETag"?: QcgInline165;
                         [name: string]: unknown;
                     };
                     "content"?: never;
@@ -1981,8 +2001,8 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline165;
-                    "path": QcgInline166;
+                    "id": QcgInline166;
+                    "path": QcgInline167;
                 };
                 "cookie"?: never;
             };
@@ -1993,7 +2013,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/octet-stream": QcgInline167;
+                        "application/octet-stream": QcgInline168;
                     };
                 };
                 "400": {
@@ -2050,7 +2070,7 @@ export type paths = {
         "get": {
             "parameters": {
                 "query"?: {
-                    "refresh"?: QcgInline168;
+                    "refresh"?: QcgInline169;
                 };
                 "header"?: never;
                 "path"?: never;
@@ -2096,10 +2116,10 @@ export type paths = {
         "get": {
             "parameters": {
                 "query": {
-                    "code"?: QcgInline169;
-                    "state": QcgInline170;
-                    "iss"?: QcgInline171;
-                    "error"?: QcgInline172;
+                    "code"?: QcgInline170;
+                    "state": QcgInline171;
+                    "iss"?: QcgInline172;
+                    "error"?: QcgInline173;
                 };
                 "header"?: never;
                 "path"?: never;
@@ -2112,7 +2132,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "text/html": QcgInline173;
+                        "text/html": QcgInline174;
                     };
                 };
                 "400": {
@@ -2209,7 +2229,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline174;
+                    "id": QcgInline175;
                 };
                 "cookie"?: never;
             };
@@ -2248,7 +2268,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline175;
+                    "id": QcgInline176;
                 };
                 "cookie"?: never;
             };
@@ -2300,7 +2320,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline176;
+                    "id": QcgInline177;
                 };
                 "cookie"?: never;
             };
@@ -2358,7 +2378,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/json": QcgInline177;
+                        "application/json": QcgInline178;
                     };
                 };
                 "401": components["responses"]["Unauthorized"];
@@ -2391,11 +2411,11 @@ export type paths = {
         "get": {
             "parameters": {
                 "query"?: {
-                    "limit"?: QcgInline178;
-                    "cursor"?: QcgInline179;
+                    "limit"?: QcgInline179;
+                    "cursor"?: QcgInline180;
                     "state"?: components["schemas"]["RunStatus"];
-                    "generator_id"?: QcgInline180;
-                    "since"?: QcgInline181;
+                    "generator_id"?: QcgInline181;
+                    "since"?: QcgInline182;
                     "order"?: components["schemas"]["RunListOrder"];
                 };
                 "header"?: never;
@@ -2437,8 +2457,8 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header": {
-                    "X-QCG-Package-SHA256": QcgInline182;
-                    "Idempotency-Key"?: QcgInline183;
+                    "X-QCG-Package-SHA256": QcgInline183;
+                    "Idempotency-Key"?: QcgInline184;
                 };
                 "path"?: never;
                 "cookie"?: never;
@@ -2451,7 +2471,7 @@ export type paths = {
             "responses": {
                 "201": {
                     "headers": {
-                        "Location"?: QcgInline184;
+                        "Location"?: QcgInline185;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -2527,10 +2547,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "If-None-Match"?: QcgInline186;
+                    "If-None-Match"?: QcgInline187;
                 };
                 "path": {
-                    "id": QcgInline185;
+                    "id": QcgInline186;
                 };
                 "cookie"?: never;
             };
@@ -2538,7 +2558,7 @@ export type paths = {
             "responses": {
                 "200": {
                     "headers": {
-                        "ETag"?: QcgInline187;
+                        "ETag"?: QcgInline188;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -2547,7 +2567,7 @@ export type paths = {
                 };
                 "304": {
                     "headers": {
-                        "ETag"?: QcgInline188;
+                        "ETag"?: QcgInline189;
                         [name: string]: unknown;
                     };
                     "content"?: never;
@@ -2595,7 +2615,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline189;
+                    "id": QcgInline190;
                 };
                 "cookie"?: never;
             };
@@ -2651,10 +2671,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "If-None-Match"?: QcgInline191;
+                    "If-None-Match"?: QcgInline192;
                 };
                 "path": {
-                    "id": QcgInline190;
+                    "id": QcgInline191;
                 };
                 "cookie"?: never;
             };
@@ -2662,7 +2682,7 @@ export type paths = {
             "responses": {
                 "200": {
                     "headers": {
-                        "ETag"?: QcgInline192;
+                        "ETag"?: QcgInline193;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -2671,7 +2691,7 @@ export type paths = {
                 };
                 "304": {
                     "headers": {
-                        "ETag"?: QcgInline193;
+                        "ETag"?: QcgInline194;
                         [name: string]: unknown;
                     };
                     "content"?: never;
@@ -2732,7 +2752,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline194;
+                    "id": QcgInline195;
                 };
                 "cookie"?: never;
             };
@@ -2743,7 +2763,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/zip": QcgInline195;
+                        "application/zip": QcgInline196;
                     };
                 };
                 "400": {
@@ -2793,13 +2813,13 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "If-None-Match"?: QcgInline198;
-                    "Range"?: QcgInline199;
-                    "If-Range"?: QcgInline200;
+                    "If-None-Match"?: QcgInline199;
+                    "Range"?: QcgInline200;
+                    "If-Range"?: QcgInline201;
                 };
                 "path": {
-                    "id": QcgInline196;
-                    "path": QcgInline197;
+                    "id": QcgInline197;
+                    "path": QcgInline198;
                 };
                 "cookie"?: never;
             };
@@ -2807,29 +2827,29 @@ export type paths = {
             "responses": {
                 "200": {
                     "headers": {
-                        "Accept-Ranges"?: QcgInline201;
-                        "Content-Disposition"?: QcgInline202;
-                        "ETag"?: QcgInline203;
+                        "Accept-Ranges"?: QcgInline202;
+                        "Content-Disposition"?: QcgInline203;
+                        "ETag"?: QcgInline204;
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/octet-stream": QcgInline204;
+                        "application/octet-stream": QcgInline205;
                     };
                 };
                 "206": {
                     "headers": {
-                        "Accept-Ranges"?: QcgInline205;
-                        "Content-Disposition"?: QcgInline206;
-                        "ETag"?: QcgInline207;
+                        "Accept-Ranges"?: QcgInline206;
+                        "Content-Disposition"?: QcgInline207;
+                        "ETag"?: QcgInline208;
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/octet-stream": QcgInline208;
+                        "application/octet-stream": QcgInline209;
                     };
                 };
                 "304": {
                     "headers": {
-                        "ETag"?: QcgInline209;
+                        "ETag"?: QcgInline210;
                         [name: string]: unknown;
                     };
                     "content"?: never;
@@ -2896,7 +2916,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline210;
+                    "id": QcgInline211;
                 };
                 "cookie"?: never;
             };
@@ -2907,7 +2927,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/zip": QcgInline211;
+                        "application/zip": QcgInline212;
                     };
                 };
                 "400": {
@@ -2958,11 +2978,11 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Idempotency-Key"?: QcgInline214;
+                    "Idempotency-Key"?: QcgInline215;
                 };
                 "path": {
-                    "id": QcgInline212;
-                    "cid": QcgInline213;
+                    "id": QcgInline213;
+                    "cid": QcgInline214;
                 };
                 "cookie"?: never;
             };
@@ -3052,10 +3072,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Idempotency-Key"?: QcgInline216;
+                    "Idempotency-Key"?: QcgInline217;
                 };
                 "path": {
-                    "id": QcgInline215;
+                    "id": QcgInline216;
                 };
                 "cookie"?: never;
             };
@@ -3063,7 +3083,7 @@ export type paths = {
             "responses": {
                 "201": {
                     "headers": {
-                        "Location"?: QcgInline217;
+                        "Location"?: QcgInline218;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -3140,7 +3160,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline218;
+                    "id": QcgInline219;
                 };
                 "cookie"?: never;
             };
@@ -3201,10 +3221,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Last-Event-ID"?: QcgInline220;
+                    "Last-Event-ID"?: QcgInline221;
                 };
                 "path": {
-                    "id": QcgInline219;
+                    "id": QcgInline220;
                 };
                 "cookie"?: never;
             };
@@ -3215,7 +3235,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "text/event-stream": QcgInline221;
+                        "text/event-stream": QcgInline222;
                     };
                 };
                 "400": {
@@ -3267,10 +3287,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Idempotency-Key"?: QcgInline223;
+                    "Idempotency-Key"?: QcgInline224;
                 };
                 "path": {
-                    "id": QcgInline222;
+                    "id": QcgInline223;
                 };
                 "cookie"?: never;
             };
@@ -3282,7 +3302,7 @@ export type paths = {
             "responses": {
                 "201": {
                     "headers": {
-                        "Location"?: QcgInline224;
+                        "Location"?: QcgInline225;
                         [name: string]: unknown;
                     };
                     "content": {
@@ -3361,7 +3381,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline225;
+                    "id": QcgInline226;
                 };
                 "cookie"?: never;
             };
@@ -3449,7 +3469,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline226;
+                    "id": QcgInline227;
                 };
                 "cookie"?: never;
             };
@@ -3460,7 +3480,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/x-ndjson": QcgInline227;
+                        "application/x-ndjson": QcgInline228;
                     };
                 };
                 "400": {
@@ -3511,7 +3531,7 @@ export type paths = {
                 "query"?: never;
                 "header"?: never;
                 "path": {
-                    "id": QcgInline228;
+                    "id": QcgInline229;
                 };
                 "cookie"?: never;
             };
@@ -3573,11 +3593,11 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Idempotency-Key"?: QcgInline231;
+                    "Idempotency-Key"?: QcgInline232;
                 };
                 "path": {
-                    "id": QcgInline229;
-                    "qid": QcgInline230;
+                    "id": QcgInline230;
+                    "qid": QcgInline231;
                 };
                 "cookie"?: never;
             };
@@ -3654,6 +3674,68 @@ export type paths = {
         "patch"?: never;
         "trace"?: never;
     };
+    "/api/runs/{id}/queue-position": {
+        "parameters": {
+            "query"?: never;
+            "header"?: never;
+            "path"?: never;
+            "cookie"?: never;
+        };
+        "get": {
+            "parameters": {
+                "query"?: never;
+                "header"?: never;
+                "path": {
+                    "id": QcgInline233;
+                };
+                "cookie"?: never;
+            };
+            "requestBody"?: never;
+            "responses": {
+                "200": {
+                    "headers": {
+                        [name: string]: unknown;
+                    };
+                    "content": {
+                        "application/json": components["schemas"]["RunQueuePosition"];
+                    };
+                };
+                "400": {
+                    "headers": {
+                        [name: string]: unknown;
+                    };
+                    "content": {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                "401": components["responses"]["Unauthorized"];
+                "404": {
+                    "headers": {
+                        [name: string]: unknown;
+                    };
+                    "content": {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+                "429": components["responses"]["TooManyRequests"];
+                "500": {
+                    "headers": {
+                        [name: string]: unknown;
+                    };
+                    "content": {
+                        "application/problem+json": components["schemas"]["ProblemDetails"];
+                    };
+                };
+            };
+        };
+        "put"?: never;
+        "post"?: never;
+        "delete"?: never;
+        "options"?: never;
+        "head"?: never;
+        "patch"?: never;
+        "trace"?: never;
+    };
     "/api/runs/{id}:cancel": {
         "parameters": {
             "query"?: never;
@@ -3667,10 +3749,10 @@ export type paths = {
             "parameters": {
                 "query"?: never;
                 "header"?: {
-                    "Idempotency-Key"?: QcgInline233;
+                    "Idempotency-Key"?: QcgInline235;
                 };
                 "path": {
-                    "id": QcgInline232;
+                    "id": QcgInline234;
                 };
                 "cookie"?: never;
             };
@@ -3739,7 +3821,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "application/json": QcgInline234;
+                        "application/json": QcgInline236;
                     };
                 };
                 "401": components["responses"]["Unauthorized"];
@@ -3782,7 +3864,7 @@ export type paths = {
                         [name: string]: unknown;
                     };
                     "content": {
-                        "text/plain; version=0.0.4": QcgInline235;
+                        "text/plain; version=0.0.4": QcgInline237;
                     };
                 };
                 "401": components["responses"]["Unauthorized"];
@@ -3932,48 +4014,49 @@ export type components = {
         "RunListResponse": QcgModel120;
         "RunMetrics": QcgModel121;
         "RunNodeFailureEventData": QcgModel122;
-        "RunReferenceContext": QcgModel123;
-        "RunReferenceSelectorKind": QcgModel124;
-        "RunResumedEventData": QcgModel125;
-        "RunSnapshot": QcgModel126;
-        "RunStartedEventData": QcgModel127;
-        "RunStatus": QcgModel128;
-        "RunWaitingEventData": QcgModel129;
-        "SideEffectDecision": QcgModel130;
-        "SideEffectEventData": QcgModel131;
-        "SideEffectScope": QcgModel132;
-        "SideEffects": QcgModel133;
-        "StartRun": QcgModel134;
-        "StepBudgetBaseline": QcgModel135;
-        "StepFinishedEventData": QcgModel136;
-        "StepReplayedEventData": QcgModel137;
-        "StepRetryEventData": QcgModel138;
-        "StepStartedEventData": QcgModel139;
-        "StepStatus": QcgModel140;
-        "StepSummary": QcgModel141;
-        "StepSummaryStatus": QcgModel142;
-        "StructuredOutputMode": QcgModel143;
-        "TokenUsageEventData": QcgModel144;
-        "ToolBackendResolvedEventData": QcgModel145;
-        "ToolCallError": QcgModel146;
-        "ToolCallErrorCode": QcgModel147;
-        "ToolCallEventData": QcgModel148;
-        "ToolCallPhase": QcgModel149;
-        "ToolCallSource": QcgModel150;
-        "ToolCallStatus": QcgModel151;
-        "ToolChoice": QcgModel152;
-        "ToolChoiceMode": QcgModel153;
-        "TransportFacts": QcgModel154;
-        "TransportPhase": QcgModel155;
-        "UrlCitation": QcgModel156;
-        "UserInteractionEventData": QcgModel157;
-        "WebSearchLiability": QcgModel158;
-        "WebSearchUsage": QcgModel159;
+        "RunQueuePosition": QcgModel123;
+        "RunReferenceContext": QcgModel124;
+        "RunReferenceSelectorKind": QcgModel125;
+        "RunResumedEventData": QcgModel126;
+        "RunSnapshot": QcgModel127;
+        "RunStartedEventData": QcgModel128;
+        "RunStatus": QcgModel129;
+        "RunWaitingEventData": QcgModel130;
+        "SideEffectDecision": QcgModel131;
+        "SideEffectEventData": QcgModel132;
+        "SideEffectScope": QcgModel133;
+        "SideEffects": QcgModel134;
+        "StartRun": QcgModel135;
+        "StepBudgetBaseline": QcgModel136;
+        "StepFinishedEventData": QcgModel137;
+        "StepReplayedEventData": QcgModel138;
+        "StepRetryEventData": QcgModel139;
+        "StepStartedEventData": QcgModel140;
+        "StepStatus": QcgModel141;
+        "StepSummary": QcgModel142;
+        "StepSummaryStatus": QcgModel143;
+        "StructuredOutputMode": QcgModel144;
+        "TokenUsageEventData": QcgModel145;
+        "ToolBackendResolvedEventData": QcgModel146;
+        "ToolCallError": QcgModel147;
+        "ToolCallErrorCode": QcgModel148;
+        "ToolCallEventData": QcgModel149;
+        "ToolCallPhase": QcgModel150;
+        "ToolCallSource": QcgModel151;
+        "ToolCallStatus": QcgModel152;
+        "ToolChoice": QcgModel153;
+        "ToolChoiceMode": QcgModel154;
+        "TransportFacts": QcgModel155;
+        "TransportPhase": QcgModel156;
+        "UrlCitation": QcgModel157;
+        "UserInteractionEventData": QcgModel158;
+        "WebSearchLiability": QcgModel159;
+        "WebSearchUsage": QcgModel160;
     };
     "responses": {
         "TooManyRequests": {
             "headers": {
-                "Retry-After"?: QcgInline236;
+                "Retry-After"?: QcgInline238;
                 [name: string]: unknown;
             };
             "content": {
@@ -3982,7 +4065,7 @@ export type components = {
         };
         "Unauthorized": {
             "headers": {
-                "WWW-Authenticate"?: QcgInline237;
+                "WWW-Authenticate"?: QcgInline239;
                 [name: string]: unknown;
             };
             "content": {

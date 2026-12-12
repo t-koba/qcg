@@ -445,6 +445,12 @@ record's original creation time, so reading or replaying a mapping does not
 restart its configured TTL.
 Snapshots of a `Queued` run additionally expose `queued_at` (RFC 3339) and
 `queue_position` (1-based admission order) for queue observability.
+`GET /api/runs/{id}/queue-position` returns the same current state and
+display-only `queue_position`/`queue_position_quality` without materializing
+artifacts or metrics; poll it for a selected visible queued run instead of
+refetching its snapshot. The bundled SPA polls this read every 5 seconds
+(single-flight, paused while the document is hidden) and performs one full
+snapshot refresh once the state is no longer queued.
 The cancel response is returned after the active engine task has stopped. If a
 run committed completion before the cancellation request won the race, the
 response preserves that completed state instead of writing a second terminal

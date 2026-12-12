@@ -13,6 +13,57 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+fn queue_test_record(
+    root: &Utf8PathBuf,
+    contract: &contract::Contract,
+    run_id: &str,
+    state: RunStatus,
+    queued_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> RunRecord {
+    let run_dir = root.join("runs").join(run_id);
+    prepare_api_run_directory(&run_dir).expect("run directory should prepare");
+    let (events, _) = broadcast::channel(512);
+    let record = RunRecord {
+        contract: contract.clone(),
+        contract_sha256: contract.sha256.clone(),
+        package_sha256: None,
+        inputs: BTreeMap::new(),
+        answers: BTreeMap::new(),
+        confirmations: BTreeMap::new(),
+        priority: 0,
+        parent_run_id: None,
+        preempted: false,
+        state,
+        run_dir,
+        artifacts: None,
+        question: None,
+        confirm: None,
+        events,
+        cancellation: CancellationToken::new(),
+        scheduler_yield: CancellationToken::new(),
+        task: Arc::new(Mutex::new(None)),
+        queued_at,
+        owner_id: String::new(),
+        ephemeral: false,
+        diagnostics: Vec::new(),
+    };
+    write_run_event(
+        &record,
+        "run_queued",
+        json!({
+            "run_id": run_id,
+            "generator": "queue-gen@0.1.0",
+            "generator_path": contract.root,
+            "contract_sha256": contract.sha256,
+            "inputs": {},
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+        }),
+    )
+    .expect("queued event should append");
+    record
+}
+
 #[tokio::test]
 async fn queued_snapshots_expose_admission_order() {
     let root = temp_run_dir("queue-visibility");
@@ -30,47 +81,7 @@ async fn queued_snapshots_expose_admission_order() {
         ("q-first", Some(first_at), RunStatus::Queued),
         ("q-running", None, RunStatus::Running),
     ] {
-        let run_dir = root.join("runs").join(run_id);
-        prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-        let (events, _) = broadcast::channel(512);
-        let record = RunRecord {
-            contract: contract.clone(),
-            contract_sha256: contract.sha256.clone(),
-            package_sha256: None,
-            inputs: BTreeMap::new(),
-            answers: BTreeMap::new(),
-            confirmations: BTreeMap::new(),
-            priority: 0,
-            parent_run_id: None,
-            preempted: false,
-            state,
-            run_dir: run_dir.clone(),
-            artifacts: None,
-            question: None,
-            confirm: None,
-            events,
-            cancellation: CancellationToken::new(),
-            scheduler_yield: CancellationToken::new(),
-            task: Arc::new(Mutex::new(None)),
-            queued_at: at,
-            owner_id: String::new(),
-            ephemeral: false,
-            diagnostics: Vec::new(),
-        };
-        write_run_event(
-            &record,
-            "run_queued",
-            json!({
-                "run_id": run_id,
-                "generator": "queue-gen@0.1.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256,
-                "inputs": {},
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            }),
-        )
-        .expect("queued event should append");
+        let record = queue_test_record(&root, &contract, run_id, state, at);
         service
             .inner
             .runs
@@ -125,6 +136,109 @@ async fn queued_snapshots_expose_admission_order() {
         estimated.queue_position_quality,
         api::QueuePositionQuality::Estimated
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn queue_position_read_tracks_peer_moves_without_target_events() {
+    // Freshness regression: a peer leaving the queue must move the target's
+    // lightweight position without any event on the target run itself, so
+    // the SPA can poll this read instead of refetching full snapshots.
+    let root = temp_run_dir("queue-position-freshness");
+    let _ = std::fs::remove_dir_all(&root);
+    write_generator_package(&root.join("generators"), "queue-gen");
+    let service = test_service(vec![root.join("generators")], root.join("runs"));
+    let contract = service
+        .load_generator("queue-gen")
+        .expect("fixture generator should load");
+    let first_at = chrono::Utc::now();
+    let second_at = first_at + chrono::Duration::seconds(5);
+    let mut disk_peer = None;
+    for (run_id, at) in [("q-first", first_at), ("q-second", second_at)] {
+        let record = queue_test_record(&root, &contract, run_id, RunStatus::Queued, Some(at));
+        if run_id == "q-first" {
+            // Model a peer owned by another service process: its journal is
+            // visible in the shared store but it is absent from this process's
+            // in-memory run map.
+            disk_peer = Some(record);
+        } else {
+            service
+                .inner
+                .runs
+                .write()
+                .await
+                .insert(run_id.into(), record);
+        }
+    }
+    let target_journal = run_meta_dir(&root.join("runs").join("q-second")).join("journal.jsonl");
+    let before = std::fs::read(&target_journal).expect("target journal should read");
+    let second = service
+        .run_queue_position("q-second".into())
+        .await
+        .expect("queue position should load");
+    assert_eq!(second.state, RunStatus::Queued);
+    assert_eq!(second.queue_position, Some(2));
+    assert_eq!(
+        second.queue_position_quality,
+        api::QueuePositionQuality::Estimated,
+        "a disk-only peer makes the shared-store position estimated"
+    );
+    // The peer dequeues without touching the target run: append only to the
+    // peer journal, then expire the 1 s display cache as a 5 s UI poll would.
+    write_run_event(
+        disk_peer.as_ref().expect("peer journal should be retained"),
+        "run_started",
+        json!({
+            "run_id": "q-first",
+            "generator": "queue-gen@0.1.0",
+            "generator_path": contract.root,
+            "contract_sha256": contract.sha256,
+            "inputs": {},
+            "resource_hashes": [],
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+        }),
+    )
+    .expect("peer start should append");
+    *service.inner.queue_cache.lock().await = None;
+    let moved = service
+        .run_queue_position("q-second".into())
+        .await
+        .expect("moved queue position should load");
+    assert_eq!(moved.state, RunStatus::Queued);
+    assert_eq!(moved.queue_position, Some(1));
+    assert_eq!(
+        moved.queue_position_quality,
+        api::QueuePositionQuality::Exact,
+        "after the peer leaves, the complete local observation is exact"
+    );
+    let after = std::fs::read(&target_journal).expect("target journal should re-read");
+    assert_eq!(
+        before, after,
+        "target journal must be untouched by the peer move"
+    );
+    service
+        .inner
+        .runs
+        .write()
+        .await
+        .get_mut("q-second")
+        .expect("target should remain tracked")
+        .state = RunStatus::Running;
+    let dequeued = service
+        .run_queue_position("q-second".into())
+        .await
+        .expect("dequeued target should load");
+    assert_eq!(dequeued.state, RunStatus::Running);
+    assert_eq!(dequeued.queue_position, None);
+    assert_eq!(
+        dequeued.queue_position_quality,
+        api::QueuePositionQuality::Unavailable
+    );
+    assert!(matches!(
+        service.run_queue_position("q-missing".into()).await,
+        Err(api::ApiError::NotFound { .. })
+    ));
     let _ = std::fs::remove_dir_all(&root);
 }
 

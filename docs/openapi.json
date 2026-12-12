@@ -3901,6 +3901,37 @@
         ],
         "type": "object"
       },
+      "RunQueuePosition": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Lightweight queue freshness read for one run: its current state plus the\ndisplay-only `queue_position`/`queue_position_quality` while `Queued`.\nPosition merges live and on-disk queued runs under the same FIFO the\nscheduler uses, but never materializes artifacts or metrics; a `Queued`\nsnapshot remains the full read. `queue_position` is 1-based and present\nonly while `Queued`, with the same exact/estimated/unavailable semantics\nas snapshots.",
+        "properties": {
+          "queue_position": {
+            "default": null,
+            "format": "uint",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queue_position_quality": {
+            "$ref": "#/components/schemas/QueuePositionQuality",
+            "default": "unavailable"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RunStatus"
+          }
+        },
+        "required": [
+          "run_id",
+          "state"
+        ],
+        "title": "RunQueuePosition",
+        "type": "object"
+      },
       "RunReferenceContext": {
         "additionalProperties": false,
         "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1–128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
@@ -4049,7 +4080,7 @@
             "default": null,
             "description": "1-based position among queued runs, present only while `Queued`.",
             "format": "uint",
-            "minimum": 0,
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -7242,6 +7273,69 @@
           }
         },
         "summary": "Answer a pending run question"
+      }
+    },
+    "/api/runs/{id}/queue-position": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunQueuePosition"
+                }
+              }
+            },
+            "description": "Run queue position"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Read a run's current state and queue position"
       }
     },
     "/api/runs/{id}:cancel": {
