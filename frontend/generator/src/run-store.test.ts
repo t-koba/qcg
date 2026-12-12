@@ -441,32 +441,43 @@ describe("queue position polling", () => {
     }
   });
 
-  it("coalesces overlapping ticks into a single request", async () => {
+  it("does not restart polling or events when a selection refresh settles after destroy", async () => {
     vi.useFakeTimers();
-    try {
-      const store = queuedStore();
-      let resolveFirst!: (value: { run_id: string; state: "queued"; queue_position: number; queue_position_quality: "exact" }) => void;
-      const first = new Promise((resolve) => { resolveFirst = resolve as typeof resolveFirst; });
-      const queuePosition = vi.fn().mockReturnValueOnce(first).mockResolvedValue({
-        run_id: "test",
-        state: "queued",
-        queue_position: 1,
-        queue_position_quality: "exact",
-      });
-      store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
-      const tick = vi.advanceTimersByTimeAsync(5_000);
-      await Promise.resolve();
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(queuePosition).toHaveBeenCalledTimes(1);
-      resolveFirst({ run_id: "test", state: "queued", queue_position: 1, queue_position_quality: "exact" });
-      await first;
-      await tick;
-      await vi.advanceTimersByTimeAsync(5_000);
-      expect(queuePosition).toHaveBeenCalledTimes(2);
-      store.destroy();
-    } finally {
-      vi.useRealTimers();
-    }
+    const store = new RunStore();
+    let resolve!: (value: RunSnapshot) => void;
+    store.api.get = vi.fn().mockReturnValue(new Promise<RunSnapshot>(done => { resolve = done; }));
+    store.api.events = vi.fn().mockReturnValue(new Promise(() => {}));
+    store.api.queuePosition = vi.fn();
+    store.applySnapshot(queuedSnapshot("test", 1, 2));
+    store.selectTab("test");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.api.get).toHaveBeenCalledOnce();
+    store.destroy();
+    resolve(queuedSnapshot("test", 2, 1));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.api.events).toHaveBeenCalledOnce();
+    expect(store.api.queuePosition).not.toHaveBeenCalled();
+  });
+
+  it.each(["running", "queued"] as const)("ignores stale %s polls after requeue without resetting cadence", async state => {
+    vi.useFakeTimers();
+    const store = queuedStore();
+    let resolve!: (value: RunSnapshot) => void;
+    store.api.queuePosition = vi.fn()
+      .mockReturnValueOnce(new Promise<RunSnapshot>(done => { resolve = done; }))
+      .mockResolvedValue(queuedSnapshot("test", 1, 1));
+    await vi.advanceTimersByTimeAsync(7_500);
+    store.applySnapshot(queuedSnapshot("test", 1, 4));
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(store.api.queuePosition).toHaveBeenCalledOnce();
+    resolve(state === "running" ? snapshot(1, state) : queuedSnapshot("test", 1, 3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.runState).toBe("queued");
+    expect(store.queuePosition).toBe(4);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store.api.queuePosition).toHaveBeenCalledTimes(2);
+    expect(store.queuePosition).toBe(1);
+    store.destroy();
   });
 
   it("applies dequeue, performs one snapshot refresh, then stops", async () => {

@@ -156,6 +156,7 @@ export class RunStore {
   #cancelController: AbortController | null = null;
   #selectionVersion = 0;
   #fieldVersion = 0;
+  #destroyed = false;
   #restoring = false;
   #hashListener: ((event: HashChangeEvent) => void) | null = null;
   #queuePollTimer: ReturnType<typeof setInterval> | null = null;
@@ -171,13 +172,17 @@ export class RunStore {
   }
 
   async initialize(): Promise<void> {
+    if (this.#destroyed) return;
     // Suppress view persistence until the saved screen is restored so the
     // initial generator selection cannot overwrite stored tabs with empty state.
     this.#restoring = true;
     try {
       await this.loadGenerators();
+      if (this.#destroyed) return;
       await this.withError(() => this.refreshRuns());
+      if (this.#destroyed) return;
       await this.withError(() => this.restorePersistedView());
+      if (this.#destroyed) return;
       this.restorePendingStarts();
     } finally {
       this.#restoring = false;
@@ -186,7 +191,7 @@ export class RunStore {
     if (hashRunId) {
       await this.withError(() => this.openRun(hashRunId));
     }
-    if (!this.#hashListener && typeof window !== "undefined") {
+    if (!this.#destroyed && !this.#hashListener && typeof window !== "undefined") {
       this.#hashListener = () => {
         const runId = readHashRunId();
         if (runId && runId !== this.currentRun) {
@@ -200,17 +205,13 @@ export class RunStore {
   }
 
   destroy(): void {
+    this.#destroyed = true;
     this.#selectionController?.abort();
     this.#selectionController = null;
     this.#cancelController?.abort();
     this.#cancelController = null;
-    for (const source of Object.values(this.#sources)) source.close();
-    this.#sources = {};
+    this.#closeEventSource();
     this.stopQueuePoll();
-    if (this.#visibilityListener && typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.#visibilityListener);
-      this.#visibilityListener = null;
-    }
     if (this.#hashListener && typeof window !== "undefined") {
       window.removeEventListener("hashchange", this.#hashListener);
       this.#hashListener = null;
@@ -226,7 +227,7 @@ export class RunStore {
    * refresh follows so artifacts, prompts and metrics catch up.
    */
   async pollQueuePosition(runId: string): Promise<void> {
-    if (this.#queuePollInflight) return;
+    if (this.#destroyed || this.#queuePollInflight) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const tab = this.tabs[runId];
     if (!tab || runId !== this.currentRun || tab.runState !== "queued") {
@@ -283,6 +284,7 @@ export class RunStore {
 
   /** Start or reconcile the poll for the selected tab, and only that tab. */
   private syncQueuePoll(): void {
+    if (this.#destroyed) return;
     const current = this.currentRun ? this.tabs[this.currentRun] : undefined;
     if (!current || current.runState !== "queued" || current.runId.startsWith("pending-")) {
       this.stopQueuePoll();
@@ -544,6 +546,7 @@ export class RunStore {
   }
 
   selectTab(runId: string): void {
+    if (this.#destroyed) return;
     if (!this.tabs[runId]) return;
     const previous = this.currentRun;
     this.saveCurrentView();
@@ -870,7 +873,7 @@ export class RunStore {
         do {
           entry.again = false;
           const tab = this.tabs[runId];
-          if (!tab) return;
+          if (this.#destroyed || !tab) return;
           const version = ++tab.snapshotVersion;
           const snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(15000));
           const current = this.tabs[runId];
@@ -883,6 +886,7 @@ export class RunStore {
   }
 
   applySnapshot(snapshot: RunSnapshot): void {
+    if (this.#destroyed) return;
     let tab = this.tabs[snapshot.run_id];
     if (!tab) {
       // Snapshots always carry generator_id; a snapshot without one is a
@@ -910,6 +914,8 @@ export class RunStore {
     tab.queuedAt = snapshot.queued_at ?? null;
     this.tabs = { ...this.tabs };
     if (snapshot.run_id === this.currentRun) {
+      // Even at the same sequence a requeue supersedes an outstanding poll.
+      this.#queuePollGeneration++;
       this.restoreView(tab);
     }
     if (!isActive(snapshot.state) || snapshot.run_id !== this.currentRun) {
@@ -925,6 +931,7 @@ export class RunStore {
   }
 
   ensureSubscribed(runId: string): void {
+    if (this.#destroyed) return;
     const tab = this.tabs[runId];
     if (!tab || !isActive(tab.runState) || this.#sources[runId]) return;
     // Fetch-based SSE: EventSource cannot send the Authorization header an
