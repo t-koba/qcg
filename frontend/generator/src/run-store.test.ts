@@ -849,7 +849,7 @@ describe("queue position polling", () => {
   });
 });
 
-it.each(["open", "marker", "reopen", "silent", "empty", "leave"])(
+it.each(["open", "before marker", "repeat", "slow", "marker", "reopen", "silent", "empty", "leave"])(
   "drains history across terminal snapshots: %s", async (scenario) => {
     vi.useFakeTimers();
     const store = new RunStore();
@@ -866,8 +866,12 @@ it.each(["open", "marker", "reopen", "silent", "empty", "leave"])(
     store.api.events = vi.fn().mockResolvedValueOnce(new Response(first.body))
       .mockImplementationOnce(async () => new Response(replay.body));
     const terminal = snapshot(4, "succeeded");
-    store.api.get = vi.fn().mockResolvedValueOnce(lagged ? initial : terminal)
-      .mockResolvedValueOnce(scenario === "reopen" ? initial : terminal).mockResolvedValue(terminal);
+    const settledOnOpen = !lagged || scenario === "before marker" || scenario === "repeat";
+    const delayed = (ms: number) => () => new Promise(resolve => setTimeout(() => resolve(terminal), ms));
+    store.api.get = scenario === "slow"
+      ? vi.fn().mockImplementationOnce(delayed(50)).mockImplementationOnce(delayed(14000))
+      : vi.fn().mockResolvedValueOnce(settledOnOpen ? terminal : initial)
+        .mockResolvedValueOnce(scenario === "reopen" ? initial : terminal).mockResolvedValue(terminal);
     store.ensureSubscribed("test");
     await vi.advanceTimersByTimeAsync(0);
     const encode = (events: object[]) => new TextEncoder().encode(
@@ -878,7 +882,7 @@ it.each(["open", "marker", "reopen", "silent", "empty", "leave"])(
       first.stream.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(store.tabs.test.lastStreamSeq).toBe(1);
-      expect(store.api.get).toHaveBeenCalledTimes(2);
+      expect(store.api.get).toHaveBeenCalledTimes(settledOnOpen || scenario === "slow" ? 1 : 2);
       if (scenario === "leave") {
         store.showForm();
         await vi.advanceTimersByTimeAsync(30000);
@@ -886,10 +890,12 @@ it.each(["open", "marker", "reopen", "silent", "empty", "leave"])(
         return;
       }
       await vi.advanceTimersByTimeAsync(1500);
+      if (scenario === "slow") expect(store.api.get).toHaveBeenCalledTimes(2);
       expect(store.api.events).toHaveBeenNthCalledWith(2, "test", 1, expect.any(AbortSignal));
     }
     expect(store.runState).toBe("succeeded");
-    if (scenario === "empty") replay.stream.close();
+    if (scenario === "repeat") replay.stream.enqueue(encode([{ seq: 100, kind: "lagged" }]));
+    else if (scenario === "empty") replay.stream.close();
     else if (scenario !== "silent") {
       expect(replay.body.locked).toBe(true);
       replay.stream.enqueue(encode([

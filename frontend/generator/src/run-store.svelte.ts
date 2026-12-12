@@ -989,6 +989,7 @@ export class RunStore {
       while (!controller.signal.aborted) {
         const tab = this.tabs[runId];
         if (!tab || (!isActive(tab.runState) && !owesReplay)) break;
+        const replay: boolean = owesReplay;
         owesReplay = false;
         // Resume from the last stream position, not the last retained event:
         // the window is trimmed for display and its tail is not the cursor.
@@ -1005,7 +1006,7 @@ export class RunStore {
           controller.signal.addEventListener("abort", cancel, { once: true });
           const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
           const parser = new SseParser();
-          let resync: Promise<void> | undefined;
+          let interrupted = false;
           try {
             read: while (!controller.signal.aborted) {
               const { done, value } = await reader.read();
@@ -1016,10 +1017,10 @@ export class RunStore {
                   const event = JSON.parse(frame.data) as RunEvent;
                   // End markers replace EOF; neither is a journal position.
                   if (event.kind === "lagged" || event.kind === "stream_error") {
-                    if (isActive(tab.runState)) {
-                      owesReplay = event.kind === "lagged";
-                      resync = this.#refreshView(runId, !owesReplay);
-                    }
+                    interrupted = event.kind === "stream_error";
+                    // The open GET may have settled before this marker. Allow
+                    // one replay, but never chain replays after settlement.
+                    owesReplay = !interrupted && (isActive(tab.runState) || !replay);
                     break read;
                   }
                   this.#applyEvent(runId, event);
@@ -1035,8 +1036,11 @@ export class RunStore {
             reader.releaseLock();
           }
           if (controller.signal.aborted) return;
-          if (resync) await resync;
-          else if (source.deadline === undefined) await this.#refreshView(runId);
+          if (source.deadline === undefined) {
+            // A coalesced GET must not consume the terminal replay window.
+            const refresh = this.#refreshView(runId, interrupted);
+            if (!owesReplay) await refresh;
+          }
         } catch (error) {
           if (controller.signal.aborted) return;
           // A refusal the server keeps returning stops the loop and says why; a
