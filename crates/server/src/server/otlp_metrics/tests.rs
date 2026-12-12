@@ -742,9 +742,13 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     assert!(metrics.read_store(&service, &lease).await.is_err());
     assert!(marker.exists());
     fs::write(&marker, "1 1\n").unwrap();
-    fs::write(&journal, "malformed journal\n").unwrap();
-    assert!(metrics.read_store(&service, &lease).await.is_err());
-    assert!(marker.exists());
+    let audit = journal.with_file_name("audit.jsonl");
+    for path in [&journal, &audit] {
+        fs::write(path, "malformed event\n").unwrap();
+        assert!(metrics.read_store(&service, &lease).await.is_err());
+        assert!(marker.exists());
+        fs::write(path, "").unwrap();
+    }
     assert_eq!(counts(&metrics), (0, 0));
 
     let mut event = genai_trace::records().remove(2);
@@ -778,6 +782,17 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     assert_eq!(counts(&metrics), (1, 1));
 
     let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let mut run_failures = logs.lines().filter(|line| {
+        line.contains("otlp_metrics_run_read_error") && line.contains("parse_event")
+    });
+    for file in ["journal.jsonl", "audit.jsonl"] {
+        let line = run_failures.next().unwrap();
+        assert!(
+            line.contains(&format!("object={id}/meta/{file}")) && line.contains("cause=\"json\""),
+            "{line}"
+        );
+    }
+    assert!(run_failures.next().is_none());
     let failures: Vec<_> = logs
         .lines()
         .filter(|line| line.contains("otlp_metrics_index_read_error"))
@@ -800,6 +815,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
         "private contents",
         "hidden-value",
         "not a sequence",
+        "malformed event",
         "export_metrics",
     ] {
         assert!(!logs.contains(private));

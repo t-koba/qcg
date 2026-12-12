@@ -68,35 +68,43 @@ impl EventCursor {
         directory: &Utf8Path,
         limits: engine::JournalLimits,
     ) -> Result<EventBatch, ServiceError> {
-        self.read_boundary(directory, limits, None)
+        self.read_boundary(directory, limits, None, |_, _, error| error)
     }
 
-    fn read_boundary(
+    fn read_boundary<E>(
         &self,
         directory: &Utf8Path,
         limits: engine::JournalLimits,
         through_locked: Option<u64>,
-    ) -> Result<EventBatch, ServiceError> {
+        at: impl Fn(&'static str, &Utf8Path, ServiceError) -> E,
+    ) -> Result<EventBatch, E> {
+        let meta = run_meta_dir(directory);
         let mut cursor = self.clone();
-        let paths = [
-            run_meta_dir(directory).join("journal.jsonl"),
-            run_meta_dir(directory).join("audit.jsonl"),
-        ];
+        let paths = [meta.join("journal.jsonl"), meta.join("audit.jsonl")];
         // Ordinary readers pin both file boundaries, then parse outside the
         // lock. Metrics already holds the lock through parsing and ack.
         let guard = through_locked
             .is_none()
             .then(|| engine::acquire_journal_read_lock(&paths[0]))
-            .transpose()?;
+            .transpose()
+            .map_err(|e| {
+                at(
+                    "lock_journal",
+                    &engine::journal_lock_path(&paths[0]),
+                    e.into(),
+                )
+            })?;
         let mut readers = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let file = match File::open(path) {
                 Ok(file) => Some(file),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound && index == 1 => None,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(at("open_stream", path, error.into())),
             };
             readers.push(if let Some(mut file) = file {
-                let metadata = file.metadata()?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|e| at("stream_metadata", path, e.into()))?;
                 let size = metadata.len();
                 #[cfg(unix)]
                 let identity = {
@@ -121,9 +129,14 @@ impl EventCursor {
                     policy::DEFAULT_MAX_AUDIT_TOTAL_BYTES
                 };
                 if size > limit as u64 {
-                    return Err(ServiceError::Invalid(format!("{path} exceeds byte limit")));
+                    return Err(at(
+                        "stream_byte_limit",
+                        path,
+                        ServiceError::Invalid(format!("{path} exceeds byte limit")),
+                    ));
                 }
-                file.seek(std::io::SeekFrom::Start(cursor.offsets[index]))?;
+                file.seek(std::io::SeekFrom::Start(cursor.offsets[index]))
+                    .map_err(|e| at("seek_stream", path, e.into()))?;
                 Some(BufReader::new(file.take(size - cursor.offsets[index])))
             } else {
                 None
@@ -134,43 +147,45 @@ impl EventCursor {
             }
         }
         drop(guard);
-        let next = |reader: &mut Option<BufReader<std::io::Take<File>>>,
-                    max_event: usize|
-         -> Result<Option<(Value, usize)>, ServiceError> {
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            let mut line = Vec::new();
-            let bytes = reader
-                .take(max_event.saturating_add(2) as u64)
-                .read_until(b'\n', &mut line)?;
-            if bytes > max_event.saturating_add(1) {
-                return Err(ServiceError::Invalid(
-                    "journal event exceeds byte limit".into(),
-                ));
-            }
-            if bytes == 0 || line.last() != Some(&b'\n') {
-                return Ok(None);
-            }
-            let mut value: Value = serde_json::from_slice(&line)?;
-            if through_locked.is_some() {
-                validate_metrics_event(&mut value)
-            } else {
-                RunEvent::from_flat(&value).map(drop)
-            }
-            .map_err(ServiceError::Invalid)?;
-            Ok(Some((value, bytes)))
-        };
         let max_event = [
             limits
                 .max_event_bytes
                 .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES),
             policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES,
         ];
-        let mut heads = [
-            next(&mut readers[0], max_event[0])?,
-            next(&mut readers[1], max_event[1])?,
-        ];
+        let mut next = |index: usize| -> Result<Option<(Value, usize)>, E> {
+            let reader = &mut readers[index];
+            let max_event = max_event[index];
+            let path = &paths[index];
+            let Some(reader) = reader else {
+                return Ok(None);
+            };
+            let mut line = Vec::new();
+            let bytes = reader
+                .take(max_event.saturating_add(2) as u64)
+                .read_until(b'\n', &mut line)
+                .map_err(|e| at("read_stream", path, e.into()))?;
+            if bytes > max_event.saturating_add(1) {
+                return Err(at(
+                    "event_byte_limit",
+                    path,
+                    ServiceError::Invalid("journal event exceeds byte limit".into()),
+                ));
+            }
+            if bytes == 0 || line.last() != Some(&b'\n') {
+                return Ok(None);
+            }
+            let mut value: Value =
+                serde_json::from_slice(&line).map_err(|e| at("parse_event", path, e.into()))?;
+            if through_locked.is_some() {
+                validate_metrics_event(&mut value)
+            } else {
+                RunEvent::from_flat(&value).map(drop)
+            }
+            .map_err(|e| at("validate_event", path, ServiceError::Invalid(e)))?;
+            Ok(Some((value, bytes)))
+        };
+        let mut heads = [next(0)?, next(1)?];
         let mut events = Vec::new();
         let mut bytes = 0;
         let mut count = 0;
@@ -180,8 +195,12 @@ impl EventCursor {
                     let a = a["seq"].as_u64().unwrap();
                     let b = b["seq"].as_u64().unwrap();
                     if a == b {
-                        return Err(ServiceError::Invalid(
-                            "durable and audit events have duplicate seq".into(),
+                        return Err(at(
+                            "merge_streams",
+                            &meta,
+                            ServiceError::Invalid(
+                                "durable and audit events have duplicate seq".into(),
+                            ),
                         ));
                     }
                     usize::from(b < a)
@@ -210,13 +229,17 @@ impl EventCursor {
                     policy::DEFAULT_MAX_JOURNAL_EVENT_COUNT
                 }
             {
-                return Err(ServiceError::Invalid(
-                    "journal exceeds event count limit".into(),
+                return Err(at(
+                    "event_count_limit",
+                    &paths[index],
+                    ServiceError::Invalid("journal exceeds event count limit".into()),
                 ));
             }
             if seq <= cursor.stream_seq[index] {
-                return Err(ServiceError::Invalid(
-                    "journal seq is not strictly increasing".into(),
+                return Err(at(
+                    "validate_sequence",
+                    &paths[index],
+                    ServiceError::Invalid("journal seq is not strictly increasing".into()),
                 ));
             }
             cursor.stream_seq[index] = seq;
@@ -230,7 +253,7 @@ impl EventCursor {
                 heads = [None, None];
                 break;
             }
-            heads[index] = next(&mut readers[index], max_event[index])?;
+            heads[index] = next(index)?;
         }
         Ok(EventBatch {
             events,
@@ -458,13 +481,12 @@ fn read_pending(
             ));
         }
     }
-    let mut batch = cursor
-        .read_boundary(
-            &directory,
-            engine::JournalLimits::default(),
-            Some(*range.end()),
-        )
-        .map_err(|e| at("read_streams", &meta, e))?;
+    let mut batch = cursor.read_boundary(
+        &directory,
+        engine::JournalLimits::default(),
+        Some(*range.end()),
+        at,
+    )?;
     batch.events.retain(|event| {
         range.contains(&event["seq"].as_u64().unwrap())
             && index::relevant(event["t"].as_str().unwrap())
