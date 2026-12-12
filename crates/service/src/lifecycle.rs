@@ -36,6 +36,95 @@ use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+// Error displays can contain journal payloads, model data or arbitrary peer input.
+macro_rules! lifecycle_failure {
+    ($level:ident, $code:literal, $operation:literal, $field:ident = $id:expr,
+     $fields:expr, $message:literal $(, $key:ident = $value:expr)* $(,)?) => {{
+        let (cause, failure_kind, os_code) = $fields;
+        tracing::$level!(
+            diagnostic_code = $code,
+            operation = $operation,
+            $field = %policy::sanitize_diagnostic_value(&$id),
+            cause,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
+            $($key = $value,)*
+            $message
+        );
+    }};
+}
+
+type FailureFields = (&'static str, Option<std::io::ErrorKind>, Option<i32>);
+
+fn api_fields(error: &ApiError) -> FailureFields {
+    (crate::runs_api::api_error_cause(error), None, None)
+}
+
+fn cgroup_fields(error: &engine::host_cgroup::HostCgroupError) -> FailureFields {
+    use engine::host_cgroup::HostCgroupError::*;
+    let cause = match error {
+        Config(_) => "config",
+        Bind(_) => "bind",
+        Identity(_) => "identity",
+        Cleanup(_) => "cleanup",
+        Io(io) => return ("io", Some(io.kind()), io.raw_os_error()),
+        Json(e) => return ("json", e.io_error_kind(), None),
+    };
+    (cause, None, None)
+}
+
+fn journal_fields(error: &engine::JournalError) -> FailureFields {
+    use engine::JournalError::*;
+    let cause = match error {
+        Io(io) => return ("io", Some(io.kind()), io.raw_os_error()),
+        Json(e) | InvalidLine { source: e, .. } => return ("json", e.io_error_kind(), None),
+        InvalidPayload => "invalid_payload",
+        InvalidEvent(_) => "invalid_event",
+        PreconditionFailed(_) => "precondition_failed",
+        InvalidAnswer(_) => "invalid_answer",
+        LimitExceeded { .. } => "limit_exceeded",
+        EventCountExceeded { .. } => "event_count_exceeded",
+        InvalidLimit { .. } => "invalid_limit",
+    };
+    (cause, None, None)
+}
+
+fn log_lease_failure(run_id: &str, error: &ServiceError) {
+    lifecycle_failure!(
+        error,
+        "run_execution_lease_acquire_failed",
+        "try_lock_run_execution",
+        run_id = run_id,
+        error.diagnostic_fields(),
+        "failed to acquire run execution lease"
+    );
+}
+
+fn log_gc_failure(runs_dir: &Utf8Path, error: &ServiceError) {
+    lifecycle_failure!(
+        error,
+        "retention_gc_task_failed",
+        "collect_retained_runs_with_retry",
+        object = runs_dir.as_str(),
+        error.diagnostic_fields(),
+        "run retention failed; ending GC task"
+    );
+}
+
+fn warn_catalog_refresh(error: &str) {
+    let cause = match error {
+        "catalog source unavailable or invalid" => "source_unavailable_or_invalid",
+        message if message.starts_with("catalog cache ") => "cache_update_failed",
+        _ => "catalog_update_failed",
+    };
+    tracing::warn!(
+        diagnostic_code = "model_catalog_refresh_failed",
+        operation = "refresh_catalog",
+        object = "model_catalog",
+        cause,
+        "model catalog refresh failed; keeping cached metadata"
+    );
+}
 /// OAuth state held until its response has been successfully prepared.
 pub struct PreparedMcpAuthorization {
     prepared: llm::PreparedMcpAuthorization,
@@ -339,7 +428,13 @@ impl LocalService {
         // exit instead of pinning the run-store lock after abort (E05).
         self.inner.shutdown.cancel();
         let Ok(runs_guard) = self.inner.runs.try_read() else {
-            tracing::warn!("abort-path engine cleanup skipped: run map is locked");
+            tracing::warn!(
+                diagnostic_code = "abort_run_map_locked",
+                operation = "abort_engine_tasks",
+                object = "run_map",
+                cause = "run_map_locked",
+                "abort-path engine cleanup skipped: run map is locked"
+            );
             return;
         };
         Self::abort_guarded(&runs_guard);
@@ -351,12 +446,24 @@ impl LocalService {
             // executor here would stall the abort path itself (E05).
             // A contended slot is left for teardown.
             let Ok(mut slot) = record.task.try_lock() else {
-                tracing::warn!(run_id = %run_id, "abort-path engine cleanup skipped: task slot is locked");
+                tracing::warn!(
+                    diagnostic_code = "abort_task_slot_locked",
+                    operation = "abort_engine_task",
+                    run_id = %policy::sanitize_diagnostic_value(run_id),
+                    cause = "task_slot_locked",
+                    "abort-path engine cleanup skipped: task slot is locked"
+                );
                 continue;
             };
             if let Some(handle) = slot.take() {
                 if !handle.is_finished() {
-                    tracing::warn!(run_id = %run_id, "aborting engine task on serve abort");
+                    tracing::warn!(
+                        diagnostic_code = "engine_task_aborted",
+                        operation = "abort_engine_task",
+                        run_id = %policy::sanitize_diagnostic_value(run_id),
+                        cause = "serve_aborted",
+                        "aborting engine task on serve abort"
+                    );
                 }
                 handle.abort();
             }
@@ -378,10 +485,7 @@ impl LocalService {
                 result = service.collect_retained_runs_with_retry() => result,
             };
             if let Err(error) = first {
-                tracing::error!(
-                    diagnostic_code = "retention_gc_task_failed",
-                    "run retention failed; ending GC task"
-                );
+                log_gc_failure(&service.inner.runs_dir, &error);
                 return Err(error);
             }
             let interval_secs = service.inner.deployment_policy.gc_interval_secs.max(1);
@@ -394,10 +498,7 @@ impl LocalService {
                 }
                 let result = service.collect_retained_runs_with_retry().await;
                 if let Err(error) = result {
-                    tracing::error!(
-                        diagnostic_code = "retention_gc_task_failed",
-                        "run retention failed; ending GC task"
-                    );
+                    log_gc_failure(&service.inner.runs_dir, &error);
                     return Err(error);
                 }
             }
@@ -423,11 +524,15 @@ impl LocalService {
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) if attempt == policy.gc_retry_attempts => return Err(error),
-                Err(_) => {
-                    tracing::warn!(
-                        diagnostic_code = "retention_gc_pass_failed",
-                        attempt,
-                        "run retention pass failed; retrying"
+                Err(error) => {
+                    lifecycle_failure!(
+                        warn,
+                        "retention_gc_pass_failed",
+                        "collect_retained_runs",
+                        object = self.inner.runs_dir.as_str(),
+                        error.diagnostic_fields(),
+                        "run retention pass failed; retrying",
+                        attempt = attempt
                     );
                     tokio::time::sleep(std::time::Duration::from_millis(
                         policy.gc_retry_delay_ms.into(),
@@ -479,7 +584,7 @@ impl LocalService {
                     result = catalog.refresh() => result,
                 };
                 if let Err(error) = refreshed {
-                    tracing::warn!(%error, "model catalog refresh failed; keeping cached metadata");
+                    warn_catalog_refresh(&error);
                 }
             }
             let mut ticker = tokio::time::interval(interval);
@@ -497,10 +602,7 @@ impl LocalService {
                                 result = catalog.refresh() => result,
                             };
                             if let Err(error) = refreshed {
-                                tracing::warn!(
-                                    %error,
-                                    "model catalog refresh failed; keeping cached metadata"
-                                );
+                                warn_catalog_refresh(&error);
                             }
                         }
                     }
@@ -569,8 +671,17 @@ impl LocalService {
             }
             restarts = restarts.saturating_add(1);
             self.set_shared_recovery_status(SharedRecoveryStatus::Restarting);
+            let cause = match result {
+                Some(Err(error)) if error.is_panic() => "worker_panicked",
+                Some(Err(_)) => "worker_cancelled",
+                Some(Ok(())) => "worker_returned",
+                None => "worker_missing",
+            };
             tracing::error!(
-                ?result,
+                diagnostic_code = "shared_recovery_worker_exited",
+                operation = "supervise_shared_recovery",
+                object = "shared_recovery_worker",
+                cause,
                 restarts,
                 "shared recovery worker exited unexpectedly; restarting"
             );
@@ -601,15 +712,19 @@ impl LocalService {
                     delay = interval;
                     self.resume_recovered_runs().await;
                 }
-                Err(_) => {
+                Err(error) => {
                     failures = failures.saturating_add(1);
                     self.set_shared_recovery_status(SharedRecoveryStatus::Degraded);
                     delay = recovery_retry_delay(interval, failures);
-                    tracing::error!(
-                        diagnostic_category = "shared_run_store_refresh_failed",
-                        failures,
-                        retry_secs = delay.as_secs(),
-                        "failed to refresh shared run store; retrying"
+                    lifecycle_failure!(
+                        error,
+                        "shared_run_store_refresh_failed",
+                        "refresh_shared_runs",
+                        object = self.inner.runs_dir.as_str(),
+                        error.diagnostic_fields(),
+                        "failed to refresh shared run store; retrying",
+                        failures = failures,
+                        retry_secs = delay.as_secs()
                     );
                 }
             }
@@ -679,11 +794,14 @@ impl LocalService {
                 .await;
                 let (cancel_probe, state) = match observed {
                     Ok(observed) => observed,
-                    Err(_) => {
+                    Err(error) => {
                         failures += 1;
-                        tracing::warn!(
-                            run_id = %run_id,
-                            diagnostic_category = "shared_run_refresh_observation_failed",
+                        lifecycle_failure!(
+                            warn,
+                            "shared_run_refresh_observation_failed",
+                            "observe_shared_run",
+                            run_id = run_id,
+                            error.diagnostic_fields(),
                             "shared refresh skipped run; keeping tracked state"
                         );
                         continue;
@@ -704,7 +822,12 @@ impl LocalService {
                 if let Some(claimed) = read_run_execution_owner(&run_dir)
                     && claimed != record.owner_id
                 {
-                    tracing::info!(run_id = %run_id, old_owner = %record.owner_id, new_owner = %claimed, "shared refresh observed an execution owner change");
+                    tracing::info!(
+                        run_id = %policy::sanitize_diagnostic_value(run_id),
+                        old_owner = %policy::sanitize_diagnostic_value(&record.owner_id),
+                        new_owner = %policy::sanitize_diagnostic_value(&claimed),
+                        "shared refresh observed an execution owner change"
+                    );
                     record.owner_id = claimed;
                 }
                 if crate::types::task_slot_is_live(&record.task) {
@@ -829,20 +952,26 @@ impl LocalService {
         run_dir: &Utf8PathBuf,
         reason: &str,
     ) {
-        if self.drain_cancel_controls(run_id, run_dir).await.is_err() {
-            tracing::warn!(
-                run_id = %run_id,
-                diagnostic_category = "queued_cancel_control_drain_failed",
+        if let Err(error) = self.drain_cancel_controls(run_id, run_dir).await {
+            lifecycle_failure!(
+                warn,
+                "queued_cancel_control_drain_failed",
+                "drain_cancel_controls",
+                run_id = run_id,
+                error.diagnostic_fields(),
                 "cancel drain failed during queued settlement; mailbox retained"
             );
             return;
         }
         let state = match self.authoritative_state(run_dir).await {
             Ok(state) => state,
-            Err(_) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "queued_cancel_state_observation_failed",
+            Err(error) => {
+                lifecycle_failure!(
+                    error,
+                    "queued_cancel_state_observation_failed",
+                    "authoritative_state",
+                    run_id = run_id,
+                    api_fields(&error),
                     "state fold failed during queued settlement; acceptance retained for retry"
                 );
                 return;
@@ -879,10 +1008,13 @@ impl LocalService {
         } else {
             ("run_canceled", FailureCode::Canceled, RunStatus::Canceled)
         };
-        if crate::run_dirs::settle_active_elapsed(&record).is_err() {
-            tracing::error!(
-                run_id = %run_id,
-                diagnostic_category = "queued_cancel_elapsed_settlement_failed",
+        if let Err(error) = crate::run_dirs::settle_active_elapsed(&record) {
+            lifecycle_failure!(
+                error,
+                "queued_cancel_elapsed_settlement_failed",
+                "settle_active_elapsed",
+                run_id = run_id,
+                error.diagnostic_fields(),
                 "active elapsed settlement failed before queued terminal event"
             );
             return;
@@ -914,10 +1046,13 @@ impl LocalService {
                 }
                 true
             }
-            Err(_) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "queued_cancel_terminal_journal_write_failed",
+            Err(error) => {
+                lifecycle_failure!(
+                    error,
+                    "queued_cancel_terminal_journal_write_failed",
+                    "write_run_event",
+                    run_id = run_id,
+                    error.diagnostic_fields(),
                     "queued cancel settlement failed; acceptance retained for retry"
                 );
                 let mut runs = self.inner.runs.write().await;
@@ -1021,8 +1156,11 @@ impl LocalService {
                 Ok(_) => {
                     if !consume_cancel_control(run_dir, &operation_id) {
                         tracing::warn!(
-                            run_id = %run_id,
-                            diagnostic_category = "cancel_control_remove_after_journal_failed",
+                            diagnostic_code = "cancel_control_remove_after_journal_failed",
+                            operation = "consume_cancel_control",
+                            run_id = %policy::sanitize_diagnostic_value(run_id),
+                            operation_id = %policy::sanitize_diagnostic_value(&operation_id),
+                            cause = "control_retained",
                             "cancel control removal failed after journaling"
                         );
                     }
@@ -1030,8 +1168,11 @@ impl LocalService {
                 Err(crate::types::ServiceError::PreconditionFailed(_)) => {
                     if !consume_cancel_control(run_dir, &operation_id) {
                         tracing::warn!(
-                            run_id = %run_id,
-                            diagnostic_category = "cancel_control_remove_after_convergence_failed",
+                            diagnostic_code = "cancel_control_remove_after_convergence_failed",
+                            operation = "consume_cancel_control",
+                            run_id = %policy::sanitize_diagnostic_value(run_id),
+                            operation_id = %policy::sanitize_diagnostic_value(&operation_id),
+                            cause = "control_retained",
                             "cancel control removal failed after convergence"
                         );
                     }
@@ -1042,10 +1183,14 @@ impl LocalService {
                     // drain as a whole reports failure so the caller
                     // refuses to start execution past an unreadable cancel
                     // state (E05). Fail-closed, never warn-and-Ok.
-                    tracing::warn!(
-                        run_id = %run_id,
-                        diagnostic_category = "cancel_control_drain_failed",
-                        "cancel drain failed; control retained"
+                    lifecycle_failure!(
+                        warn,
+                        "cancel_control_drain_failed",
+                        "write_run_event_if",
+                        run_id = run_id,
+                        error.diagnostic_fields(),
+                        "cancel drain failed; control retained",
+                        operation_id = policy::sanitize_diagnostic_value(&operation_id)
                     );
                     return Err(error);
                 }
@@ -1105,9 +1250,13 @@ impl LocalService {
                         }
                     }
                 }
-                Err(_) => {
-                    tracing::warn!(
-                        diagnostic_category = "queued_orphan_scan_failed",
+                Err(error) => {
+                    lifecycle_failure!(
+                        warn,
+                        "queued_orphan_scan_failed",
+                        "rehydrate_runs_with_effects",
+                        object = self.inner.runs_dir.as_str(),
+                        error.diagnostic_fields(),
                         "resume disk scan for untracked queued orphans failed; memory-only resume proceeds"
                     );
                 }
@@ -1199,7 +1348,10 @@ impl LocalService {
                 .collect::<Vec<_>>()
         };
         for run in stuck {
-            tracing::info!(run_id = %run.run_id, "resuming run without an engine task");
+            tracing::info!(
+                run_id = %policy::sanitize_diagnostic_value(&run.run_id),
+                "resuming run without an engine task"
+            );
             self.clone().spawn_engine_run(run).await;
         }
     }
@@ -1500,7 +1652,10 @@ impl LocalService {
             // boot, and shutdown_active_runs settles it as interrupted (E05).
             if self.is_shutting_down() {
                 tracing::warn!(
-                    run_id = %request.run_id,
+                    diagnostic_code = "engine_spawn_refused",
+                    operation = "spawn_execution",
+                    run_id = %policy::sanitize_diagnostic_value(&request.run_id),
+                    cause = "service_shutdown",
                     "service is shutting down; refusing to spawn engine execution"
                 );
                 return;
@@ -1531,12 +1686,8 @@ impl LocalService {
                             Ok(Some(lock)) => break Some(lock),
                             Ok(None) if std::time::Instant::now() >= deadline => break None,
                             Ok(None) => continue,
-                            Err(_) => {
-                                tracing::error!(
-                                    run_id = %request.run_id,
-                                    diagnostic_category = "run_execution_lease_acquire_failed",
-                                    "failed to acquire run execution lease"
-                                );
+                            Err(error) => {
+                                log_lease_failure(&request.run_id, &error);
                                 self.inner.queue_notify.notify_waiters();
                                 return;
                             }
@@ -1546,8 +1697,10 @@ impl LocalService {
                         Some(lock) => lock,
                         None => {
                             tracing::warn!(
-                                run_id = %request.run_id,
-                                diagnostic_category = "run_execution_lease_held",
+                                diagnostic_code = "run_execution_lease_held",
+                                operation = "try_lock_run_execution",
+                                run_id = %policy::sanitize_diagnostic_value(&request.run_id),
+                                cause = "lease_contended",
                                 "run stays queued until the execution lease is released"
                             );
                             // Settlement belongs to the lease holder;
@@ -1559,21 +1712,20 @@ impl LocalService {
                         }
                     }
                 }
-                Err(_) => {
-                    tracing::error!(
-                        run_id = %request.run_id,
-                        diagnostic_category = "run_execution_lease_acquire_failed",
-                        "failed to acquire run execution lease"
-                    );
+                Err(error) => {
+                    log_lease_failure(&request.run_id, &error);
                     self.inner.queue_notify.notify_waiters();
                     return;
                 }
             };
             // Publish advisory ownership for peer refresh; the held flock is authority.
-            if claim_run_execution_owner(&execution_lock, &self.inner.owner_id).is_err() {
-                tracing::warn!(
-                    run_id = %request.run_id,
-                    diagnostic_category = "run_execution_owner_claim_failed",
+            if let Err(error) = claim_run_execution_owner(&execution_lock, &self.inner.owner_id) {
+                lifecycle_failure!(
+                    warn,
+                    "run_execution_owner_claim_failed",
+                    "claim_run_execution_owner",
+                    run_id = request.run_id,
+                    error.diagnostic_fields(),
                     "execution owner claim failed; lease authority is unaffected"
                 );
             }
@@ -1600,10 +1752,13 @@ impl LocalService {
                 // changing the last-known queued state or interaction.
                 let state = match fold_run_state(&run_dir) {
                     Ok(state) => state,
-                    Err(_) => {
-                        tracing::error!(
-                            run_id = %run_id,
-                            diagnostic_category = "pre_execution_journal_read_failed",
+                    Err(error) => {
+                        lifecycle_failure!(
+                            error,
+                            "pre_execution_journal_read_failed",
+                            "fold_run_state",
+                            run_id = run_id,
+                            error.diagnostic_fields(),
                             "journal read failed; retaining queued state"
                         );
                         return;
@@ -1615,19 +1770,21 @@ impl LocalService {
                 // when the current delegation was removed (a changed nonempty parent is refused); any
                 // identity ambiguity or cleanup failure blocks re-entry and
                 // preserves the journal.
-                if (|| {
-                    let config = engine::host_cgroup::host_cgroup_config_from_env()
-                        .map_err(ServiceError::invalid)?;
-                    let meta = run_meta_dir(&run_dir);
-                    engine::host_cgroup::reconcile_host_cgroup(&meta, &config, &run_id)
-                        .map_err(ServiceError::invalid)?;
-                    Ok::<_, ServiceError>(())
-                })()
-                .is_err()
+                if let Err(error) =
+                    engine::host_cgroup::host_cgroup_config_from_env().and_then(|config| {
+                        engine::host_cgroup::reconcile_host_cgroup(
+                            &run_meta_dir(&run_dir),
+                            &config,
+                            &run_id,
+                        )
+                    })
                 {
-                    tracing::error!(
-                        run_id = %run_id,
-                        diagnostic_category = "host_cgroup_reentry_refused",
+                    lifecycle_failure!(
+                        error,
+                        "host_cgroup_reentry_refused",
+                        "reconcile_host_cgroup",
+                        run_id = run_id,
+                        cgroup_fields(&error),
                         "host-cgroup reconciliation refused re-entry; journal retained"
                     );
                     if nonterminal {
@@ -1650,10 +1807,13 @@ impl LocalService {
                 .await
                 {
                     Ok(state) => state,
-                    Err(_) => {
-                        tracing::error!(
-                            run_id = %run_id,
-                            diagnostic_category = "container_effect_reentry_refused",
+                    Err(error) => {
+                        lifecycle_failure!(
+                            error,
+                            "container_effect_reentry_refused",
+                            "reconcile_run_effects_from_state",
+                            run_id = run_id,
+                            error.diagnostic_fields(),
                             "container effect reconciliation refused re-entry; journal retained"
                         );
                         // Journal the refusal for terminal runs too: the
@@ -1661,10 +1821,13 @@ impl LocalService {
                         // appends a static diagnostic. In-memory failure and
                         // wake-up stay limited to nonterminal runs, so startup
                         // convergence of a terminal run is untouched.
-                        if crate::run_dirs::settle_unresolved_effect(&run_dir).is_err() {
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "container_effect_refusal_record_failed",
+                        if let Err(error) = crate::run_dirs::settle_unresolved_effect(&run_dir) {
+                            lifecycle_failure!(
+                                error,
+                                "container_effect_refusal_record_failed",
+                                "settle_unresolved_effect",
+                                run_id = run_id,
+                                error.diagnostic_fields(),
                                 "unresolved-effect refusal record failed; retaining run"
                             );
                             return;
@@ -1686,17 +1849,18 @@ impl LocalService {
                     state.confirmations.iter().find(|(_, approved)| !**approved)
                 {
                     let limits = engine::JournalLimits::from(&contract.manifest.runtime);
-                    if crate::run_dirs::settle_confirmed_denial(
+                    if let Err(error) = crate::run_dirs::settle_confirmed_denial(
                         &run_dir,
                         confirmation_id,
                         limits,
                         Some(events.clone()),
-                    )
-                    .is_err()
-                    {
-                        tracing::error!(
-                            run_id = %run_id,
-                            diagnostic_category = "denial_reconciliation_refused",
+                    ) {
+                        lifecycle_failure!(
+                            error,
+                            "denial_reconciliation_refused",
+                            "settle_confirmed_denial",
+                            run_id = run_id,
+                            error.diagnostic_fields(),
                             "denial reconciliation refused execution; journal retained"
                         );
                         service.inner.queue_notify.notify_waiters();
@@ -1715,7 +1879,7 @@ impl LocalService {
                     // operation IDs or effect names. Keep it internal: the
                     // durable event and protected logs use static diagnostics.
                     if state.terminal.is_none()
-                        && engine::JournalWriter::append_single_event(
+                        && let Err(error) = engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
@@ -1723,18 +1887,22 @@ impl LocalService {
                             engine::JournalLimits::default(),
                             Some(events.clone()),
                         )
-                        .is_err()
                     {
-                        tracing::error!(
-                            run_id = %run_id,
-                            diagnostic_category = "run_ownership_reentry_refusal_record_failed",
+                        lifecycle_failure!(
+                            error,
+                            "run_ownership_reentry_refusal_record_failed",
+                            "append_single_event",
+                            run_id = run_id,
+                            journal_fields(&error),
                             "refusal record failed; retaining run"
                         );
                         return;
                     }
                     tracing::error!(
-                        run_id = %run_id,
-                        diagnostic_category = "run_ownership_reentry_refused",
+                        diagnostic_code = "run_ownership_reentry_refused",
+                        operation = "ensure_resumable_operations",
+                        run_id = %policy::sanitize_diagnostic_value(&run_id),
+                        cause = "non_resumable_operation",
                         "refusing run ownership re-entry; journal retained"
                     );
                     service.mark_spawn_failed(&run_id).await;
@@ -1744,14 +1912,13 @@ impl LocalService {
                 // under the execution lease so no owner appends concurrently (A01/A02).
                 // A failed drain refuses startup without inventing cancellation;
                 // the resumer retries observation after this task exits.
-                if service
-                    .drain_cancel_controls(&run_id, &run_dir)
-                    .await
-                    .is_err()
-                {
-                    tracing::error!(
-                        run_id = %run_id,
-                        diagnostic_category = "cancel_drain_refused_execution",
+                if let Err(error) = service.drain_cancel_controls(&run_id, &run_dir).await {
+                    lifecycle_failure!(
+                        error,
+                        "cancel_drain_refused_execution",
+                        "drain_cancel_controls",
+                        run_id = run_id,
+                        error.diagnostic_fields(),
                         "cancel drain failed; refusing to start execution"
                     );
                     return;
@@ -1766,10 +1933,13 @@ impl LocalService {
                     let queued_cancel = match crate::summaries::has_remote_cancel_request(&run_dir)
                     {
                         Ok(cancel) => cancel,
-                        Err(_) => {
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "cancel_observation_failed",
+                        Err(error) => {
+                            lifecycle_failure!(
+                                error,
+                                "cancel_observation_failed",
+                                "has_remote_cancel_request",
+                                run_id = run_id,
+                                error.diagnostic_fields(),
                                 "cancel check failed while queued; refusing to start execution"
                             );
                             return;
@@ -1825,10 +1995,13 @@ impl LocalService {
                     // resumer must re-read before execution or settlement.
                     let peer_cancel = match crate::summaries::has_remote_cancel_request(&run_dir) {
                         Ok(cancel) => cancel,
-                        Err(_) => {
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "cancel_observation_failed",
+                        Err(error) => {
+                            lifecycle_failure!(
+                                error,
+                                "cancel_observation_failed",
+                                "has_remote_cancel_request",
+                                run_id = run_id,
+                                error.diagnostic_fields(),
                                 "cancel check failed; refusing to start execution"
                             );
                             return;
@@ -1900,15 +2073,18 @@ impl LocalService {
                             return;
                         }
                         Ok((state, values)) => (state, values),
-                        Err(_) => {
+                        Err(error) => {
                             // Observation failure is not a settled run failure.
                             // Preserve the last-known state and interaction;
                             // the configured queued resumer can reread later.
                             // Never execute or append a terminal event while
                             // journal truth is unavailable.
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "pre_execution_journal_observation_failed",
+                            lifecycle_failure!(
+                                error,
+                                "pre_execution_journal_observation_failed",
+                                "observe_pre_execution_journal",
+                                run_id = run_id,
+                                error.diagnostic_fields(),
                                 "pre-execution journal observation failed; refusing execution and retaining retryable state"
                             );
                             return;
@@ -1928,10 +2104,13 @@ impl LocalService {
                             .await
                         {
                             Ok(values) => values,
-                            Err(_) => {
-                                tracing::error!(
-                                    run_id = %run_id,
-                                    diagnostic_category = "fork_tree_verification_refused",
+                            Err(error) => {
+                                lifecycle_failure!(
+                                    error,
+                                    "fork_tree_verification_refused",
+                                    "verify_fork_tree",
+                                    run_id = run_id,
+                                    error.diagnostic_fields(),
                                     "fork tree verification failed; refusing execution"
                                 );
                                 return;
@@ -1961,19 +2140,31 @@ impl LocalService {
                     });
                 let mut contract = match pinned {
                     Ok(pinned) => pinned,
-                    Err(_) => {
-                        tracing::error!(run_id = %run_id, "pinned generator verification failed; refusing execution");
-                        if engine::JournalWriter::append_single_event(
+                    Err(error) => {
+                        lifecycle_failure!(
+                            error,
+                            "pinned_generator_verification_failed",
+                            "load_pinned_generator",
+                            run_id = run_id,
+                            error.diagnostic_fields(),
+                            "pinned generator verification failed; refusing execution"
+                        );
+                        if let Err(error) = engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
                             serde_json::json!({"error": "pinned generator verification failed; refusing execution"}),
                             engine::JournalLimits::default(),
                             None,
-                        )
-                        .is_err()
-                        {
-                            tracing::error!(run_id = %run_id, "failed to journal package verification failure");
+                        ) {
+                            lifecycle_failure!(
+                                error,
+                                "package_verification_failure_record_failed",
+                                "append_single_event",
+                                run_id = run_id,
+                                journal_fields(&error),
+                                "failed to journal package verification failure"
+                            );
                         }
                         service.mark_spawn_failed(&run_id).await;
                         return;
@@ -2004,8 +2195,10 @@ impl LocalService {
                         // re-resolved one would silently diverge admission
                         // from execution (E04).
                         tracing::error!(
-                            run_id = %run_id,
-                            diagnostic_category = "admission_policy_missing_from_journal",
+                            diagnostic_code = "admission_policy_missing_from_journal",
+                            operation = "restore_admission_policy",
+                            run_id = %policy::sanitize_diagnostic_value(&run_id),
+                            cause = "missing_admission_policy",
                             "admission policy missing from journal; marking the run failed instead of re-resolving"
                         );
                         service.mark_spawn_failed(&run_id).await;
@@ -2024,7 +2217,14 @@ impl LocalService {
                 ) {
                     Ok(run_refs) => run_refs,
                     Err(resolve_error) => {
-                        tracing::error!(run_id = %run_id, "run reference resolution failed; marking the run failed instead of starting execution");
+                        lifecycle_failure!(
+                            error,
+                            "run_reference_resolution_failed",
+                            "load_or_resolve_run_refs",
+                            run_id = run_id,
+                            api_fields(&resolve_error.error),
+                            "run reference resolution failed; marking the run failed instead of starting execution"
+                        );
                         // The failure precedes the engine, so journal the
                         // terminal record here; a silent pre-engine failure
                         // would leave the run with no durable cause. The
@@ -2042,17 +2242,22 @@ impl LocalService {
                         {
                             payload["run_reference"] = reference;
                         }
-                        if engine::JournalWriter::append_single_event(
+                        if let Err(error) = engine::JournalWriter::append_single_event(
                             &run_meta_dir(&run_dir).join("journal.jsonl"),
                             &run_id,
                             "run_error",
                             payload,
                             engine::JournalLimits::default(),
                             None,
-                        )
-                        .is_err()
-                        {
-                            tracing::error!(run_id = %run_id, "failed to journal the run reference failure");
+                        ) {
+                            lifecycle_failure!(
+                                error,
+                                "run_reference_failure_record_failed",
+                                "append_single_event",
+                                run_id = run_id,
+                                journal_fields(&error),
+                                "failed to journal the run reference failure"
+                            );
                         }
                         service.mark_spawn_failed(&run_id).await;
                         return;
@@ -2665,12 +2870,15 @@ impl LocalService {
                     state.confirmations.contains_key(&confirm.id)
                 }
             },
-            Err(_) => {
+            Err(error) => {
                 // No evidence to requeue: preserve the suspension. A question's
                 // conditional append below rechecks under the journal lock.
-                tracing::warn!(
-                    run_id = %run_id,
-                    diagnostic_category = "suspension_race_state_observation_failed",
+                lifecycle_failure!(
+                    warn,
+                    "suspension_race_state_observation_failed",
+                    "authoritative_state",
+                    run_id = run_id,
+                    api_fields(&error),
                     "suspend race check failed; keeping suspension"
                 );
                 false
@@ -2704,10 +2912,13 @@ impl LocalService {
             let run_dir = record.run_dir.clone();
             drop(runs);
             self.requeue_answered_suspension(run_id, &run_dir).await;
-        } else if publication.is_err() {
-            tracing::error!(
-                run_id = %run_id,
-                diagnostic_category = "suspension_event_publication_failed",
+        } else if let Err(error) = publication {
+            lifecycle_failure!(
+                error,
+                "suspension_event_publication_failed",
+                "write_run_event_if",
+                run_id = run_id,
+                error.diagnostic_fields(),
                 "suspension publication failed; memory stays unadvanced"
             );
         } else {
@@ -2738,10 +2949,13 @@ impl LocalService {
         }
         let (answers, confirmations) = match self.authoritative_state(run_dir).await {
             Ok(state) => (state.answers, state.confirmations),
-            Err(_) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "early_answer_state_observation_failed",
+            Err(error) => {
+                lifecycle_failure!(
+                    error,
+                    "early_answer_state_observation_failed",
+                    "authoritative_state",
+                    run_id = run_id,
+                    api_fields(&error),
                     "early answer requeue failed to fold HITL maps"
                 );
                 return false;
@@ -2822,10 +3036,13 @@ impl LocalService {
                 Progress::Failed(error) => {
                     let terminal = match self.authoritative_state(&record.run_dir).await {
                         Ok(state) => state.terminal,
-                        Err(_) => {
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "run_failure_state_observation_failed",
+                        Err(error) => {
+                            lifecycle_failure!(
+                                error,
+                                "run_failure_state_observation_failed",
+                                "authoritative_state",
+                                run_id = run_id,
+                                api_fields(&error),
                                 "failed to read journal before failure settlement"
                             );
                             return;
@@ -2857,26 +3074,32 @@ impl LocalService {
                     *kind,
                     "run_finished" | "run_error" | "run_canceled" | "run_interrupted"
                 )
-            }) && crate::run_dirs::settle_active_elapsed(&record).is_err()
+            }) && let Err(error) = crate::run_dirs::settle_active_elapsed(&record)
             {
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "run_elapsed_settlement_failed",
+                lifecycle_failure!(
+                    error,
+                    "run_elapsed_settlement_failed",
+                    "settle_active_elapsed",
+                    run_id = run_id,
+                    error.diagnostic_fields(),
                     "active elapsed settlement failed before terminal event"
                 );
                 return;
             }
             for (kind, payload) in &transition.writes {
-                if write_run_event(&record, kind, payload.clone()).is_err() {
+                if let Err(error) = write_run_event(&record, kind, payload.clone()) {
                     // Journal failure with a finished engine: memory must NOT
                     // advance ahead of the journal. Reporting a terminal
                     // outcome that is not durable would let a restart
                     // re-execute after clients observed success (E03).
                     // The run stays in its pre-finish state so the resumer
                     // and restart replay retry settlement.
-                    tracing::error!(
-                        run_id = %run_id,
-                        diagnostic_category = "run_progress_event_write_failed",
+                    lifecycle_failure!(
+                        error,
+                        "run_progress_event_write_failed",
+                        "write_run_event",
+                        run_id = run_id,
+                        error.diagnostic_fields(),
                         "failed to record run progress event; memory stays unadvanced for retry"
                     );
                     {
@@ -2927,24 +3150,26 @@ impl LocalService {
         // `has_pending_cancel_control` never clears (A02). Against an
         // already-terminal journal the drain only consumes. This task holds
         // the execution lease, so no other owner appends concurrently.
-        if self
-            .drain_cancel_controls(run_id, &record.run_dir)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                run_id = %run_id,
-                diagnostic_category = "cancel_settlement_control_drain_failed",
+        if let Err(error) = self.drain_cancel_controls(run_id, &record.run_dir).await {
+            lifecycle_failure!(
+                warn,
+                "cancel_settlement_control_drain_failed",
+                "drain_cancel_controls",
+                run_id = run_id,
+                error.diagnostic_fields(),
                 "cancel drain failed during cancellation settlement; mailbox retained"
             );
             return;
         }
         let terminal = match self.authoritative_state(&record.run_dir).await {
             Ok(state) => state.terminal,
-            Err(_) => {
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "cancel_settlement_state_observation_failed",
+            Err(error) => {
+                lifecycle_failure!(
+                    error,
+                    "cancel_settlement_state_observation_failed",
+                    "authoritative_state",
+                    run_id = run_id,
+                    api_fields(&error),
                     "failed to read run state after cancellation"
                 );
                 None
@@ -2958,10 +3183,13 @@ impl LocalService {
                     Progress::Done(outputs) => Some(outputs.clone()),
                     _ => match read_optional_output_manifest(&record.run_dir) {
                         Ok(artifacts) => artifacts,
-                        Err(_) => {
-                            tracing::error!(
-                                run_id = %run_id,
-                                diagnostic_category = "cancel_settlement_output_manifest_read_failed",
+                        Err(error) => {
+                            lifecycle_failure!(
+                                error,
+                                "cancel_settlement_output_manifest_read_failed",
+                                "read_optional_output_manifest",
+                                run_id = run_id,
+                                error.diagnostic_fields(),
                                 "failed to read completed artifacts after cancellation race"
                             );
                             None
@@ -3013,26 +3241,32 @@ impl LocalService {
                 *kind,
                 "run_finished" | "run_error" | "run_canceled" | "run_interrupted"
             )
-        }) && crate::run_dirs::settle_active_elapsed(record).is_err()
+        }) && let Err(error) = crate::run_dirs::settle_active_elapsed(record)
         {
-            tracing::error!(
-                run_id = %run_id,
-                diagnostic_category = "cancel_elapsed_settlement_failed",
+            lifecycle_failure!(
+                error,
+                "cancel_elapsed_settlement_failed",
+                "settle_active_elapsed",
+                run_id = run_id,
+                error.diagnostic_fields(),
                 "active elapsed settlement failed before cancellation terminal event"
             );
             self.inner.queue_notify.notify_waiters();
             return;
         }
         for (kind, payload) in &transition.writes {
-            if write_run_event(record, kind, payload.clone()).is_err() {
+            if let Err(error) = write_run_event(record, kind, payload.clone()) {
                 // Journal failure must not advance memory ahead of the
                 // journal (same rule as the progress path above): a
                 // reported terminal state that is not durable would let a
                 // restart re-execute after clients observed settlement
                 // (E05). Stay in the pre-finish state for retry.
-                tracing::error!(
-                    run_id = %run_id,
-                    diagnostic_category = "cancel_terminal_event_write_failed",
+                lifecycle_failure!(
+                    error,
+                    "cancel_terminal_event_write_failed",
+                    "write_run_event",
+                    run_id = run_id,
+                    error.diagnostic_fields(),
                     "failed to record terminal cancellation event; memory stays unadvanced for retry"
                 );
                 self.inner.queue_notify.notify_waiters();
@@ -3115,6 +3349,35 @@ mod shared_recovery_tests;
 mod settlement_log_tests {
     use super::*;
     use crate::tests::cancel_observation::{ObservationDiagnostics, fail_once, waiting_run};
+
+    #[test]
+    fn lifecycle_diagnostics_keep_io_context_without_untrusted_values() {
+        let diagnostics = ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
+        let io = std::io::Error::from_raw_os_error(2);
+        let kind = io.kind();
+        log_lease_failure("example-run", &ServiceError::Io(io));
+        log_gc_failure(
+            Utf8Path::new("runs/password=PATH_MARKER"),
+            &ServiceError::invalid("ERROR_MARKER"),
+        );
+        warn_catalog_refresh("https://USER_MARKER@example.invalid/?key=QUERY_MARKER");
+        let events = diagnostics.0.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        for field in [
+            "diagnostic_code=\"run_execution_lease_acquire_failed\"",
+            "operation=\"try_lock_run_execution\"",
+            "run_id=example-run",
+            "cause=\"io\"",
+            &format!("failure_kind=Some({kind:?})"),
+            "os_code=Some(2)",
+        ] {
+            assert!(events[0].contains(field), "{events:?}");
+        }
+        assert!(events[1].contains("object=runs/"));
+        assert!(events[2].contains("model_catalog_refresh_failed"));
+        assert!(!events.join("\n").contains("_MARKER"));
+    }
 
     #[tokio::test]
     async fn settlement_logs_hide_untrusted_path_and_error_details() {

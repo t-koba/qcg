@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
-fn api_error_cause(error: &ApiError) -> &'static str {
+pub(crate) fn api_error_cause(error: &ApiError) -> &'static str {
     match error {
         ApiError::NotFound { .. } => "not_found",
         ApiError::Invalid { .. } => "invalid",
