@@ -124,9 +124,12 @@ pub(crate) fn parse_responses_response(
     for item in output_items.into_iter().flatten() {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                // Missing/null phases are legacy answers. Preliminary messages
+                // still suppress aggregate output_text and can carry refusals.
+                let answer = item["phase"].is_null() || item["phase"] == "final_answer";
                 for block in message_content_blocks(item) {
                     match block.get("type").and_then(Value::as_str) {
-                        Some("output_text") | Some("text") => {
+                        Some("output_text" | "text") if answer => {
                             push_nonempty_text(
                                 &mut content,
                                 block

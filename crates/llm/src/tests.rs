@@ -1024,26 +1024,66 @@ fn responses_payload_maps_reasoning_effort() {
     assert_eq!(payload["store"], false);
 }
 
-#[test]
-fn parses_responses_text_response() {
-    let response = parse_responses_response(
+#[tokio::test]
+async fn responses_only_return_answer_text() {
+    let draft = r#"{"answer":false}"#;
+    let answer = r#"{"answer":true}"#;
+    let message = |text: &str| {
         json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "hello" }]
-            }],
+            "type": "message", "content": [{"type": "output_text", "text": text}]
+        })
+    };
+    let mut commentary = message(draft);
+    commentary["phase"] = json!("commentary");
+    let mut final_message = message(answer);
+    final_message["phase"] = json!("final_answer");
+    let mut legacy = message(answer);
+    legacy["phase"] = Value::Null;
+    for (output, accepted) in [
+        (json!([commentary, final_message]), true),
+        (json!([message(answer)]), true),
+        (json!([legacy]), true),
+        (json!([commentary]), false),
+        (
+            json!([{"type":"message", "phase":"unknown", "content":[{"type":"text", "text":draft}]}]),
+            false,
+        ),
+    ] {
+        let terminal = json!({
+            "status": "completed", "output": output, "output_text": draft,
             "usage": { "input_tokens": 7, "output_tokens": 2 }
-        }),
-        false,
-        WebSearchBilling::Unknown,
-    )
-    .expect("response should parse");
-
-    assert_eq!(response.usage.input, 7);
-    assert_eq!(response.usage.output, 2);
-    assert!(matches!(response.stop, StopReason::EndTurn));
-    assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "hello"));
+        });
+        let billing = WebSearchBilling::Unknown;
+        let direct = parse_responses_response(terminal.clone(), false, billing);
+        let (events, _receiver) = mpsc::channel(4);
+        let mut stream = HttpStreamAccumulator::new(ApiFlavor::Responses, false, billing).unwrap();
+        stream
+            .ingest(
+                json!({"type":"response.output_text.delta", "delta":draft}),
+                &events,
+            )
+            .await
+            .unwrap();
+        let streamed = stream
+            .ingest(
+                json!({"type":"response.completed", "response":terminal}),
+                &events,
+            )
+            .await
+            .map(Option::unwrap);
+        for result in [direct, streamed] {
+            if !accepted {
+                assert!(result.is_err());
+                continue;
+            }
+            let response = result.unwrap();
+            assert_eq!((response.usage.input, response.usage.output), (7, 2));
+            assert_eq!(response.stop, StopReason::EndTurn);
+            assert!(
+                matches!(response.content.as_slice(), [ChatContent::Text(text)] if text == answer)
+            );
+        }
+    }
 }
 
 #[test]
