@@ -376,6 +376,35 @@ pub fn sanitized_metadata_mode(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
+/// Best-effort staging reclaim for [`stage_file_at`]: removes `staging`
+/// handle-relative to `parent_fd`. An `ENOENT` (already gone) is silent
+/// success; any other failure is reported with `tracing::warn!` and never
+/// replaces the caller's primary result. `file_name` names the publish target
+/// so the `object` field identifies both the staging entry and its target
+/// without inventing a parent path (the pinned-fd callers hold no parent
+/// path to pass cheaply).
+#[cfg(unix)]
+fn discard_staging(parent_fd: std::os::unix::io::RawFd, staging: &std::ffi::CStr, file_name: &str) {
+    // SAFETY: `parent_fd` is an open directory fd and `staging` is valid for
+    // this call (established by the caller).
+    let rc = unsafe { libc::unlinkat(parent_fd, staging.as_ptr(), 0) };
+    if rc != 0 {
+        let cleanup_error = std::io::Error::last_os_error();
+        if cleanup_error.raw_os_error() == Some(libc::ENOENT) {
+            return;
+        }
+        let staging_name = staging.to_string_lossy();
+        tracing::warn!(
+            diagnostic_code = "stage_cleanup_failed",
+            operation = "stage_file_cleanup",
+            object = format!("{staging_name} for {file_name}"),
+            failure_kind = format!("{:?}", cleanup_error.kind()),
+            os_code = cleanup_error.raw_os_error().unwrap_or(-1),
+            "failed to remove staging file `{staging_name}` for `{file_name}`: {cleanup_error}"
+        );
+    }
+}
+
 /// Stages one file under an already-pinned parent directory fd and
 /// publishes it with its final mode already applied (E15): the single home
 /// for the pack (`package_cmd`) and unpack (`package`) staging dance so the
@@ -437,10 +466,7 @@ pub fn stage_file_at(
         drop(file);
         let cleanup = |result: std::io::Result<()>| {
             if result.is_err() {
-                // SAFETY: `parent_fd` is an open directory fd.
-                unsafe {
-                    libc::unlinkat(parent_fd, staging_name.as_ptr(), 0);
-                }
+                discard_staging(parent_fd, &staging_name, file_name);
             }
             result
         };
@@ -462,10 +488,7 @@ pub fn stage_file_at(
         if stat_rc == 0 {
             let is_link = (existing.st_mode as u32 & 0o170000) == 0o120000;
             if is_link {
-                // SAFETY: `parent_fd` is an open directory fd.
-                unsafe {
-                    libc::unlinkat(parent_fd, staging_name.as_ptr(), 0);
-                }
+                discard_staging(parent_fd, &staging_name, file_name);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("refusing to replace symbolic link `{file_name}`"),
@@ -474,10 +497,7 @@ pub fn stage_file_at(
         } else {
             let stat_error = std::io::Error::last_os_error();
             if stat_error.kind() != std::io::ErrorKind::NotFound {
-                // SAFETY: `parent_fd` is an open directory fd.
-                unsafe {
-                    libc::unlinkat(parent_fd, staging_name.as_ptr(), 0);
-                }
+                discard_staging(parent_fd, &staging_name, file_name);
                 return Err(stat_error);
             }
         }
@@ -486,10 +506,7 @@ pub fn stage_file_at(
             < 0
         {
             let error = std::io::Error::last_os_error();
-            // SAFETY: `parent_fd` is an open directory fd.
-            unsafe {
-                libc::unlinkat(parent_fd, staging_name.as_ptr(), 0);
-            }
+            discard_staging(parent_fd, &staging_name, file_name);
             return Err(error);
         }
         // SAFETY: `parent_fd` is an open directory fd.
@@ -1128,6 +1145,131 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_file_at_reports_failed_cleanup() {
+        // A failed `write` closure still stages a file; revoking parent write
+        // permission makes the best-effort `unlinkat` reclaim fail with
+        // `EACCES`. The primary error must survive and the cleanup failure
+        // must be reported as a `stage_cleanup_failed` warning.
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::{Arc, Mutex};
+
+        struct Capture {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        struct Collector<'a> {
+            events: &'a Mutex<Vec<String>>,
+        }
+        impl tracing::field::Visit for Collector<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.events
+                    .lock()
+                    .expect("capture buffer should lock")
+                    .push(format!("{}={value:?}", field.name()));
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut collector = Collector {
+                    events: &self.events,
+                };
+                event.record(&mut collector);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let dir = test_dir("stage-cleanup-warn");
+        let name = CString::new(dir.as_std_path().as_os_str().as_bytes())
+            .expect("test dir name should be NUL-free");
+        // SAFETY: `name` is a valid NUL-terminated path to an existing dir.
+        let raw = unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw >= 0, "parent dir should pin");
+        // SAFETY: `open` returned a valid fd, exclusively owned here.
+        let parent = unsafe { OwnedFd::from_raw_fd(raw) };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            events: events.clone(),
+        };
+        let outcome = tracing::subscriber::with_default(capture, || {
+            super::stage_file_at(parent.as_raw_fd(), "output.bin", 0o644, 3, |file| {
+                use std::io::Write as _;
+                file.write_all(b"staged")?;
+                file.flush()?;
+                // Revoke parent write permission so the reclaim `unlinkat`
+                // fails with `EACCES` while the staging file still exists.
+                let mut permissions = std::fs::metadata(&dir)
+                    .expect("test dir should be statable")
+                    .permissions();
+                permissions.set_mode(0o555);
+                std::fs::set_permissions(&dir, permissions).expect("test dir should be chmodable");
+                Err(std::io::Error::other("synthetic stage failure"))
+            })
+        });
+        // Restore write permission immediately so later cleanup succeeds even
+        // when an assertion below fails.
+        let mut permissions = std::fs::metadata(&dir)
+            .expect("test dir should be statable")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&dir, permissions).expect("test dir should be chmodable");
+        let error = outcome.expect_err("failing write must fail");
+        assert!(
+            error.to_string().contains("synthetic stage failure"),
+            "primary error must be preserved, got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("stage_cleanup_failed"),
+            "cleanup failure must never replace the primary error, got: {error}"
+        );
+        let logged = events
+            .lock()
+            .expect("capture buffer should lock")
+            .join("\n");
+        assert!(
+            logged.contains("stage_cleanup_failed"),
+            "cleanup failure must warn with diagnostic_code, got: {logged}"
+        );
+        assert!(
+            logged.contains("output.bin"),
+            "warning must name the target file, got: {logged}"
+        );
+        // The failed reclaim leaves the staging file behind; now that the
+        // directory is writable again, removing it proves cleanup can succeed.
+        let leftover = staging_files(&dir);
+        assert!(
+            !leftover.is_empty(),
+            "a failed reclaim must leave the staging file behind"
+        );
+        for staging in &leftover {
+            std::fs::remove_file(staging).expect("cleanup must succeed after restore");
+        }
+        assert!(
+            staging_files(&dir).is_empty(),
+            "no staging files should remain after restore"
+        );
+        drop(parent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_dir(name: &str) -> Utf8PathBuf {
