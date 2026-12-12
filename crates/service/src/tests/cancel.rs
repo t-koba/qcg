@@ -1325,7 +1325,17 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
             .filter(|e| e.contains("shutdown_orphan_state_failed"))
             .collect();
         assert_eq!(failures.len(), 1, "{events:?}");
-        for field in ["fold_run_journal", "[REDACTED]", "journal.jsonl", "Other"] {
+        let journal = run_meta_dir(
+            &camino::Utf8PathBuf::from(policy::sanitize_diagnostic_value(runs.as_str()))
+                .join("[REDACTED]"),
+        )
+        .join("journal.jsonl");
+        for field in [
+            r#"operation="fold_run_journal""#,
+            &format!("object={journal} "),
+            r#"cause="io""#,
+            "failure_kind=Some(Other)",
+        ] {
             assert!(failures[0].contains(field), "{failures:?}");
         }
         assert!(!failures[0].contains("PRIVATE") && !failures[0].contains("SENTINEL"));

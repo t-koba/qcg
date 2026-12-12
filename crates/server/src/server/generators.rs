@@ -320,11 +320,20 @@ mod generators_list_response_tests {
             .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
     }
 
+    fn os_cause(error: std::io::Error) -> String {
+        format!(
+            "{:?} (os error {})",
+            error.kind(),
+            error.raw_os_error().unwrap()
+        )
+    }
+
     fn check_failure(
         runtime: &tokio::runtime::Runtime,
         request: impl Future<Output = Result<Response, ApiHttpError>>,
         code: &str,
-        suffix: &str,
+        operation: &str,
+        path: &str,
         cause: &str,
     ) {
         let (result, logs) = crate::server::error::capture_logs(|| runtime.block_on(request));
@@ -332,8 +341,13 @@ mod generators_list_response_tests {
         assert_eq!(error.problem.status, 500);
         assert_eq!(error.problem.detail, "An internal error occurred.");
         assert_eq!(logs.matches("diagnostic_code").count(), 1, "{logs}");
-        for field in [code, suffix, cause] {
-            assert!(logs.contains(field), "{logs}");
+        for field in [
+            format!("diagnostic_code={code:?}"),
+            format!("operation={operation:?}"),
+            format!("generator_path={path:?}"),
+            format!("cause={cause:?}"),
+        ] {
+            assert!(logs.contains(&field), "missing {field}: {logs}");
         }
         assert!(!logs.contains("PRIVATE"));
     }
@@ -367,6 +381,7 @@ mod generators_list_response_tests {
                 &runtime,
                 async { Err(ApiHttpError::from_api("describe_generator", error)) },
                 "generator_package_identity_error",
+                "describe_generator",
                 "[REDACTED]/demo/data.txt",
                 &cause,
             );
@@ -409,19 +424,24 @@ mod generators_list_response_tests {
             );
         }
         symlink("qcg.toml", &manifest).unwrap();
+        let logged = camino::Utf8PathBuf::from(policy::sanitize_diagnostic_value(root.as_str()))
+            .join("[REDACTED]/assets-demo");
+        let lookup_error = os_cause(fs::metadata(&manifest).unwrap_err());
         check_failure(
             &runtime,
             list(),
             "generator_manifest_lookup_error",
-            "[REDACTED]/assets-demo/qcg.toml",
-            "os error",
+            "list_generators",
+            logged.join("qcg.toml").as_str(),
+            &lookup_error,
         );
         check_failure(
             &runtime,
             detail("assets-demo"),
             "generator_manifest_lookup_error",
-            "[REDACTED]/assets-demo/qcg.toml",
-            "os error",
+            "describe_generator",
+            logged.join("qcg.toml").as_str(),
+            &lookup_error,
         );
         fs::remove_file(&manifest).unwrap();
         fs::create_dir(package.join("ui")).unwrap();
@@ -437,14 +457,16 @@ mod generators_list_response_tests {
             &runtime,
             asset(),
             "generator_asset_resolve_error",
-            "[REDACTED]/assets-demo/ui/index.html",
-            "os error",
+            "read_generator_asset",
+            logged.join("ui/index.html").as_str(),
+            &os_cause(fs::canonicalize(package.join("ui/index.html")).unwrap_err()),
         );
         check_failure(
             &runtime,
             detail("assets-demo"),
             "generator_package_identity_error",
-            "[REDACTED]/assets-demo/ui/index.html",
+            "describe_generator",
+            logged.join("ui/index.html").as_str(),
             "validate_entry: package source contains a symbolic link",
         );
         drop(state);
@@ -463,17 +485,20 @@ mod generators_list_response_tests {
         let generators = root.join("credential-PRIVATE");
         let relative = camino::Utf8Path::new("daily-report").join("qcg.toml");
         let manifest = generators.join(&relative);
-        let logged = camino::Utf8Path::new("[REDACTED]").join(relative);
+        let logged = camino::Utf8PathBuf::from(policy::sanitize_diagnostic_value(root.as_str()))
+            .join("[REDACTED]")
+            .join(relative);
         fs::create_dir_all(&manifest).unwrap();
         let runs = root.join("runs");
         let service = crate::test_service(generators, runs.clone(), None).unwrap();
         let state = Arc::new(crate::test_state(service, runs, None, Default::default()));
+        let read_error = os_cause(fs::read(&manifest).unwrap_err());
         for (source, code, reason) in [
-            (None, "generator_manifest_read_error", "os error"),
+            (None, "generator_manifest_read_error", read_error.as_str()),
             (
                 Some("PRIVATE = ["),
                 "generator_manifest_parse_error",
-                "toml at byte",
+                "toml at byte 11",
             ),
             (
                 Some("[generator]\nid=''\nversion='PRIVATE'"),
@@ -506,6 +531,11 @@ mod generators_list_response_tests {
                     }
                 },
                 code,
+                if source.is_none() {
+                    "describe_generator"
+                } else {
+                    "list_generators"
+                },
                 logged.as_str(),
                 reason,
             );
