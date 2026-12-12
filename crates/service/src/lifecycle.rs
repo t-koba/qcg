@@ -1591,7 +1591,7 @@ impl LocalService {
         for root in &self.inner.generator_roots {
             let path = root.join(id);
             if path.join(contract::MANIFEST_FILE).exists() {
-                let mut contract = Contract::load(path).map_err(api_internal)?;
+                let mut contract = crate::catalog::load_contract(&path)?;
                 contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
                 return Ok(contract);
             }
@@ -2406,7 +2406,7 @@ impl LocalService {
         crate::runs_api::reject_preprovisioned_mcp_url_answers(&run.answers)?;
         self.inner.read_store.disable_index();
         self.ensure_running()?;
-        let mut contract = Contract::load(&run.generator_path).map_err(api_internal)?;
+        let mut contract = crate::catalog::load_contract(&run.generator_path)?;
         contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
         // Admission canonicalization matches the API path so memory records
         // and journal execution observe identical inputs.

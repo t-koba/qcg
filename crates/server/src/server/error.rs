@@ -49,22 +49,23 @@ pub(super) struct ReadContext {
     artifact_path: Option<String>,
 }
 
+fn sanitized(value: &str) -> String {
+    // Strip even relative queries and remove controls before checking names.
+    let path = value.split(['?', '#']).next().unwrap_or_default();
+    let safe = if path.contains(char::is_control) {
+        policy::sanitize_diagnostic_value(&path.replace(char::is_control, ""))
+    } else {
+        policy::sanitize_diagnostic_value(path)
+    };
+    // Policy recognizes HTTP(S); fail closed on other URL-like userinfo.
+    if safe.contains("//") && safe.contains('@') {
+        return "[REDACTED]".into();
+    }
+    safe
+}
+
 impl ReadContext {
     pub(super) fn new(id: &str, artifact: Option<&str>) -> Self {
-        fn sanitized(value: &str) -> String {
-            // Strip even relative queries and remove controls before checking names.
-            let path = value.split(['?', '#']).next().unwrap_or_default();
-            let safe = if path.contains(char::is_control) {
-                policy::sanitize_diagnostic_value(&path.replace(char::is_control, ""))
-            } else {
-                policy::sanitize_diagnostic_value(path)
-            };
-            // Policy recognizes HTTP(S); fail closed on other URL-like userinfo.
-            if safe.contains("//") && safe.contains('@') {
-                return "[REDACTED]".into();
-            }
-            safe
-        }
         Self {
             run_id: sanitized(id),
             artifact_path: artifact.map(sanitized),
@@ -159,33 +160,24 @@ impl ApiHttpError {
 
     #[track_caller]
     pub(super) fn internal(operation: &'static str, error: impl HttpCause) -> Self {
-        let cause = error.safe_cause();
-        Self::report(operation, internal_diagnostic_code(&cause), &cause)
+        Self::report(operation, "internal_error", &error.safe_cause(), None)
     }
 
     #[track_caller]
-    pub(super) fn classified(
+    pub(super) fn artifact_mismatch(operation: &'static str, cause: &'static str) -> Self {
+        Self::report(operation, "artifact_integrity_mismatch", cause, None)
+    }
+
+    #[track_caller]
+    fn report(
         operation: &'static str,
-        detail: &str,
-        fallback: &'static str,
+        diagnostic_code: &'static str,
+        cause: &str,
+        generator_path: Option<&str>,
     ) -> Self {
-        let code = internal_diagnostic_code(detail);
-        Self::report(
-            operation,
-            code,
-            if code == "internal_error" {
-                fallback
-            } else {
-                code
-            },
-        )
-    }
-
-    #[track_caller]
-    fn report(operation: &'static str, diagnostic_code: &'static str, cause: &str) -> Self {
         let read = READ.try_with(Arc::clone).ok();
         tracing::error!(
-            diagnostic_code, operation,
+            diagnostic_code, operation, generator_path,
             run_id = read.as_ref().map(|r| r.run_id.as_str()),
             artifact_path = read.as_ref().and_then(|r| r.artifact_path.as_deref()),
             route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
@@ -315,7 +307,21 @@ impl ApiHttpError {
                 Vec::new(),
             ),
             ApiError::Unavailable { detail } => Self::service_unavailable(detail),
-            ApiError::Internal { detail } => Self::classified(operation, &detail, "api_internal"),
+            ApiError::Internal { .. } => Self::internal(operation, "api_internal"),
+            ApiError::Generator { path, failure } => {
+                use api::GeneratorFailure::*;
+                let (code, cause) = match failure {
+                    Read(error) => ("generator_manifest_read_error", io_cause(&error)),
+                    Parse(offset) => (
+                        "generator_manifest_parse_error",
+                        offset.map_or_else(|| "toml".into(), |n| format!("toml at byte {n}")),
+                    ),
+                    Manifest(rule) => ("generator_manifest_validation_error", format!("{rule:?}")),
+                    Graph(rule) => ("generator_graph_validation_error", format!("{rule:?}")),
+                    Io(error) => ("internal_error", io_cause(&error)),
+                };
+                Self::report(operation, code, &cause, Some(&sanitized(&path)))
+            }
         }
     }
 
@@ -365,94 +371,50 @@ impl axum::response::IntoResponse for ApiHttpError {
     }
 }
 
-pub(crate) const ARTIFACT_INTEGRITY_MISMATCH: &str = "artifact integrity mismatch";
-
-fn internal_diagnostic_code(prefix: &str) -> &'static str {
-    if prefix.starts_with("expired legacy idempotency claim has no operation identity") {
-        "idempotency_reconciliation_required"
-    } else if prefix.starts_with("failed to load idempotency record") {
-        "idempotency_record_load_error"
-    } else if prefix.starts_with(ARTIFACT_INTEGRITY_MISMATCH) {
-        "artifact_integrity_mismatch"
-    } else if prefix.starts_with("failed to parse manifest") {
-        "generator_manifest_parse_error"
-    } else if prefix.starts_with("failed to read manifest") {
-        "generator_manifest_read_error"
-    } else if prefix.starts_with("invalid manifest") {
-        "generator_manifest_validation_error"
-    } else if prefix.starts_with("invalid graph") {
-        "generator_graph_validation_error"
-    } else {
-        "internal_error"
-    }
-}
-
 #[cfg(test)]
-mod internal_diagnostic_tests {
-    use super::*;
+pub(super) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+    #[derive(Clone)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
-    #[test]
-    fn manifest_parse_code_hides_path_and_arbitrary_source_text() {
-        let raw = "failed to parse manifest `/private/root/qcg.toml`: TOML parse error\nprompt = \"confidential customer text\"";
-        assert_eq!(
-            internal_diagnostic_code(raw),
-            "generator_manifest_parse_error"
-        );
-    }
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer should not be poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
 
-    #[test]
-    fn manifest_load_and_validation_failures_have_safe_categories() {
-        for (raw, expected) in [
-            (
-                "failed to read manifest `/private/root/qcg.toml`: permission denied",
-                "generator_manifest_read_error",
-            ),
-            (
-                "invalid manifest: confidential source line",
-                "generator_manifest_validation_error",
-            ),
-            (
-                "invalid graph: confidential source line",
-                "generator_graph_validation_error",
-            ),
-        ] {
-            assert_eq!(internal_diagnostic_code(raw), expected);
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
-    #[test]
-    fn corrupt_idempotency_record_has_a_static_category() {
-        let raw =
-            "failed to load idempotency record: /private/runs/record.json contains secret=canary";
-        assert_eq!(
-            internal_diagnostic_code(raw),
-            "idempotency_record_load_error"
-        );
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
-    #[test]
-    fn artifact_integrity_failure_has_a_static_category() {
-        let raw =
-            format!("{ARTIFACT_INTEGRITY_MISMATCH}: /private/artifact; customer bytes are secret");
-        assert_eq!(
-            internal_diagnostic_code(&raw),
-            "artifact_integrity_mismatch"
-        );
-    }
-
-    #[test]
-    fn manual_reconciliation_has_a_distinguishable_static_code() {
-        let raw = "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required";
-        assert_eq!(
-            internal_diagnostic_code(raw),
-            "idempotency_reconciliation_required"
-        );
-    }
-
-    #[test]
-    fn unknown_diagnostics_never_reach_the_log_code() {
-        let raw =
-            "internal failure with token=secret and https://example.invalid/path?api_key=secret";
-        assert_eq!(internal_diagnostic_code(raw), "internal_error");
-    }
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(CapturedLogs(std::sync::Arc::clone(&buffer)))
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        operation()
+    });
+    let logs = String::from_utf8(
+        buffer
+            .lock()
+            .expect("log buffer should not be poisoned")
+            .clone(),
+    )
+    .expect("log output should be UTF-8");
+    (result, logs)
 }

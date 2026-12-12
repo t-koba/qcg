@@ -716,7 +716,12 @@ pub(crate) fn claim_pending_bound(
                 return Ok(ClaimOutcome::Conflict);
             }
             let accepted_id = record.operation_id.as_deref().ok_or_else(|| {
-                invalid("expired legacy idempotency claim has no operation identity; quiescence and reconciliation required")
+                StoreError::invalid(
+                    "validate_pending",
+                    &path,
+                    "expired legacy claim lacks operation identity; quiesce before reconciliation",
+                )
+                .http("idempotency_reconciliation_required")
             })?;
             if !uuid::Uuid::parse_str(accepted_id).is_ok_and(|id| id.to_string() == accepted_id) {
                 return Err(invalid("invalid idempotency operation identity"));
@@ -1881,8 +1886,8 @@ pub(crate) fn find_orphan_bound(
 }
 #[cfg(test)]
 mod tests {
-
     use super::*;
+    pub(super) use crate::server::error::capture_logs;
 
     fn temp_runs_dir(name: &str) -> Utf8PathBuf {
         let dir = Utf8PathBuf::from_path_buf(
@@ -2863,53 +2868,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
     }
 
-    #[derive(Clone)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("log buffer should not be poisoned")
-                .extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    pub(super) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .without_time()
-            .with_writer(CapturedLogs(std::sync::Arc::clone(&buffer)))
-            .finish();
-        let result = tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            operation()
-        });
-        let logs = String::from_utf8(
-            buffer
-                .lock()
-                .expect("log buffer should not be poisoned")
-                .clone(),
-        )
-        .expect("log output should be UTF-8");
-        (result, logs)
-    }
-
     #[test]
     fn execution_error_crosses_worker_with_safe_context_and_generic_response() {
         let root = TempGuard(temp_runs_dir("gate-log"));
@@ -2962,7 +2920,10 @@ mod tests {
                 "list_mcp_servers",
                 service::ServiceError::Io(io::Error::other(sentinel)),
             );
-            ApiHttpError::from_api("read_generator_asset", api::ApiError::internal(sentinel));
+            ApiHttpError::from_api(
+                "read_generator_asset",
+                api::ApiError::internal(format!("invalid graph: {sentinel}")),
+            );
             use crate::server::artifact_response::{ArtifactResponseBudget, serialize_json};
             let invalid = std::collections::BTreeMap::from([((1, 2), sentinel)]);
             let err = serialize_json(&invalid, 1024, &ArtifactResponseBudget::new(None).unwrap())
@@ -2979,7 +2940,11 @@ mod tests {
         ] {
             assert!(logs.contains(field), "{logs}");
         }
-        assert!(!logs.contains("core/src") && !logs.contains(sentinel));
+        assert!(
+            !logs.contains("core/src")
+                && !logs.contains(sentinel)
+                && !logs.contains("generator_graph_validation_error")
+        );
     }
 
     #[test]
@@ -3601,12 +3566,21 @@ mod tests {
             Some(serde_json::json!(7)),
         ] {
             record.as_object_mut().unwrap().remove("operation_id");
+            let legacy = invalid.is_none();
             if let Some(invalid) = invalid {
                 record["operation_id"] = invalid;
             }
             let bytes = serde_json::to_vec(&record).unwrap();
             std::fs::write(&path, &bytes).unwrap();
-            assert!(claim_pending(&runs_dir, key, "digest", "run-2").is_err());
+            let (result, logs) = capture_logs(|| claim_pending(&runs_dir, key, "digest", "run-2"));
+            assert!(result.is_err());
+            if legacy {
+                assert_eq!(
+                    logs.matches("idempotency_reconciliation_required").count(),
+                    1,
+                    "{logs}"
+                );
+            }
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
         std::fs::remove_dir_all(&runs_dir).unwrap();

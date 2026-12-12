@@ -320,6 +320,74 @@ mod generators_list_response_tests {
             .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
     }
 
+    #[test]
+    fn generator_failures_log_one_safe_source_and_keep_generic_response() {
+        use std::fs;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let root = temp_runs_dir("generator-log");
+        let generators = root.join("credential-PRIVATE");
+        let manifest = generators.join("daily-report/qcg.toml");
+        fs::create_dir_all(&manifest).unwrap();
+        let runs = root.join("runs");
+        let service = crate::test_service(generators, runs.clone(), None).unwrap();
+        let state = Arc::new(crate::test_state(service, runs, None, Default::default()));
+        for (source, code, reason) in [
+            (None, "generator_manifest_read_error", "os error"),
+            (
+                Some("PRIVATE = ["),
+                "generator_manifest_parse_error",
+                "toml at byte",
+            ),
+            (
+                Some("[generator]\nid=''\nversion='PRIVATE'"),
+                "generator_manifest_validation_error",
+                "GeneratorMetadata",
+            ),
+            (
+                Some(
+                    "[generator]\nid='x'\nversion='1'\n[[flow]]\nid='a'\ntype='write.file'\nneeds=['PRIVATE']",
+                ),
+                "generator_graph_validation_error",
+                "UnknownDependency",
+            ),
+        ] {
+            if let Some(source) = source {
+                fs::write(&manifest, source).unwrap();
+            }
+            let (result, logs) = crate::server::error::capture_logs(|| {
+                runtime.block_on(async {
+                    if source.is_none() {
+                        describe_generator(
+                            State(state.clone()),
+                            Path("daily-report".into()),
+                            HeaderMap::new(),
+                        )
+                        .await
+                    } else {
+                        list_generators(State(state.clone())).await
+                    }
+                })
+            });
+            let error = result.unwrap_err();
+            assert_eq!(error.problem.status, 500);
+            assert_eq!(error.problem.detail, "An internal error occurred.");
+            assert_eq!(logs.matches("diagnostic_code").count(), 1, "{logs}");
+            for field in [code, reason, "[REDACTED]/daily-report/qcg.toml"] {
+                assert!(logs.contains(field), "{logs}");
+            }
+            assert!(!logs.contains("PRIVATE"));
+            if source.is_none() {
+                fs::remove_dir(&manifest).unwrap();
+            }
+        }
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn generators_list_within_budget_serves_json_body() {
         let workspace = test_workspace_root();

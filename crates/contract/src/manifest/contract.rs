@@ -5,6 +5,36 @@ use std::io::Read as _;
 
 use super::validate::{Manifest, validate_asset_files, validate_resource_files};
 
+/// Source-free classification of a failing generator load check.
+#[derive(Debug, Clone, Copy)]
+pub enum LoadRule {
+    ManifestSize,
+    Toml,
+    AssetFiles,
+    ResourceFiles,
+    Audit,
+    GeneratorMetadata,
+    Inputs,
+    Resources,
+    Flow,
+    Hooks,
+    CommandPermission,
+    ContainerNetwork,
+    ContainerResources,
+    Tools,
+    Outputs,
+    Assets,
+    Parallel,
+    ImplicitDependencies,
+    DuplicateNode,
+    UnknownDependency,
+    OnFailReference,
+    MissingSubflow,
+    UnknownBlock,
+    BlockChildDependencies,
+    DependencyCycle,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ContractError {
     #[error("failed to read manifest `{path}`: {source}")]
@@ -72,21 +102,36 @@ impl Contract {
         root: impl AsRef<Utf8Path>,
         max_bytes: Option<usize>,
     ) -> Result<Self, ContractError> {
+        Self::load_classified(root, max_bytes).map_err(|(error, _)| error)
+    }
+
+    /// The static rule identifies the failing check without exposing source text.
+    pub fn load_classified(
+        root: impl AsRef<Utf8Path>,
+        max_bytes: Option<usize>,
+    ) -> Result<Self, (ContractError, LoadRule)> {
         let root = root.as_ref().to_path_buf();
         let manifest_path = root.join(crate::MANIFEST_FILE);
-        let source = read_manifest_with_limit(&manifest_path, max_bytes)?;
-        let manifest: Manifest =
-            toml::from_str(&source).map_err(|source| ContractError::Parse {
-                path: manifest_path.clone(),
-                source,
-            })?;
-        let graph = Graph::build(&manifest)
-            .map_err(|error| ContractError::Graph(with_line_hint(&source, &error)))?;
+        let source = read_manifest_with_limit(&manifest_path, max_bytes)
+            .map_err(|e| (e, LoadRule::ManifestSize))?;
+        let manifest: Manifest = toml::from_str(&source).map_err(|source| {
+            (
+                ContractError::Parse {
+                    path: manifest_path.clone(),
+                    source,
+                },
+                LoadRule::Toml,
+            )
+        })?;
+        let graph = Graph::build_classified(&manifest).map_err(|(error, rule)| {
+            (ContractError::Graph(with_line_hint(&source, &error)), rule)
+        })?;
         manifest
-            .validate()
-            .map_err(|error| error.with_line_hint(&source))?;
-        validate_asset_files(&root, &manifest.assets)?;
-        validate_resource_files(&root, &manifest.resources)?;
+            .validate_classified()
+            .map_err(|(error, rule)| (error.with_line_hint(&source), rule))?;
+        validate_asset_files(&root, &manifest.assets).map_err(|e| (e, LoadRule::AssetFiles))?;
+        validate_resource_files(&root, &manifest.resources)
+            .map_err(|e| (e, LoadRule::ResourceFiles))?;
         let sha256 = hex::encode(Sha256::digest(source.as_bytes()));
         Ok(Self {
             root,

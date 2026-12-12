@@ -1,3 +1,4 @@
+use crate::LoadRule;
 use crate::{
     AssetSpec, FieldType, GeneratorMeta, InputField, InputSpec, is_skill_library_entry,
     parse_skill_doc, validate_skill_doc,
@@ -135,28 +136,44 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<(), ContractError> {
+        self.validate_classified().map_err(|(error, _)| error)
+    }
+
+    pub(super) fn validate_classified(&self) -> Result<(), (ContractError, LoadRule)> {
         let mut errors = Vec::new();
-        let mut check = |result: Result<(), ContractError>| {
+        let mut first_rule = None;
+        let mut check = |rule: LoadRule, result: Result<(), ContractError>| {
             if let Err(error) = result {
+                first_rule.get_or_insert(rule);
                 errors.push(stripped_error_message(error));
             }
         };
         check(
+            LoadRule::Audit,
             policy::AuditPolicy::from_config(&self.audit)
                 .map(|_| ())
                 .map_err(ContractError::Invalid),
         );
-        check(GeneratorMetadataRule.validate(self));
-        check(InputRule.validate(self));
-        check(ResourceRule.validate(self));
-        check(FlowNodeRule.validate(self));
-        check(HooksRule::validate(self));
-        check(CommandPermissionRule.validate(self));
-        check(validate_container_network(self));
-        check(validate_container_resources(self));
-        check(ToolRule.validate(self));
-        check(OutputArtifactRule.validate(self));
-        check(AssetRule.validate(self));
+        check(
+            LoadRule::GeneratorMetadata,
+            GeneratorMetadataRule.validate(self),
+        );
+        check(LoadRule::Inputs, InputRule.validate(self));
+        check(LoadRule::Resources, ResourceRule.validate(self));
+        check(LoadRule::Flow, FlowNodeRule.validate(self));
+        check(LoadRule::Hooks, HooksRule::validate(self));
+        check(
+            LoadRule::CommandPermission,
+            CommandPermissionRule.validate(self),
+        );
+        check(LoadRule::ContainerNetwork, validate_container_network(self));
+        check(
+            LoadRule::ContainerResources,
+            validate_container_resources(self),
+        );
+        check(LoadRule::Tools, ToolRule.validate(self));
+        check(LoadRule::Outputs, OutputArtifactRule.validate(self));
+        check(LoadRule::Assets, AssetRule.validate(self));
         // Colon ambiguity backstop (Q1): `parallel` entries name flow nodes,
         // so they share the node-id `:` ban. Flow and block ids are checked
         // in `FlowNodeRule`; this covers the parallel list itself.
@@ -180,6 +197,7 @@ impl Manifest {
                     .join("\n")
             ))),
         }
+        .map_err(|error| (error, first_rule.unwrap_or(LoadRule::Parallel)))
     }
 }
 

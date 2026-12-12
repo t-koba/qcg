@@ -20,6 +20,20 @@ pub enum ApiError {
     Unavailable { detail: String },
     #[error("{detail}")]
     Internal { detail: String },
+    #[error("generator load failed")]
+    Generator {
+        path: String,
+        failure: GeneratorFailure,
+    },
+}
+
+#[derive(Debug)]
+pub enum GeneratorFailure {
+    Read(std::io::Error),
+    Parse(Option<usize>),
+    Manifest(contract::LoadRule),
+    Graph(contract::LoadRule),
+    Io(std::io::Error),
 }
 
 impl ApiError {
@@ -32,7 +46,7 @@ impl ApiError {
             Self::Conflict { .. } => "conflict",
             Self::Unsupported { .. } => "unsupported",
             Self::Unavailable { .. } => "unavailable",
-            Self::Internal { .. } => "internal",
+            Self::Internal { .. } | Self::Generator { .. } => "internal",
         }
     }
 

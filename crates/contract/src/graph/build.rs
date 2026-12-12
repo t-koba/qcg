@@ -1,3 +1,4 @@
+use crate::LoadRule;
 use crate::manifest::{Manifest, NodeDef, OnDeps};
 use model::{FailureCode, FailureDetail};
 use std::collections::BTreeMap;
@@ -9,31 +10,45 @@ use super::types::{Graph, NodeState};
 
 impl Graph {
     pub fn build(manifest: &Manifest) -> Result<Self, String> {
-        let flow = flow_with_implicit_dependencies(manifest)?;
+        Self::build_classified(manifest).map_err(|(error, _)| error)
+    }
+
+    pub(crate) fn build_classified(manifest: &Manifest) -> Result<Self, (String, LoadRule)> {
+        let flow = flow_with_implicit_dependencies(manifest)
+            .map_err(|e| (e, LoadRule::ImplicitDependencies))?;
         let mut nodes = BTreeMap::<String, NodeDef>::new();
         for node in flow {
             if nodes.insert(node.id.clone(), node.clone()).is_some() {
-                return Err(format!("duplicate node `{}`", node.id));
+                return Err((
+                    format!("duplicate node `{}`", node.id),
+                    LoadRule::DuplicateNode,
+                ));
             }
         }
         for node in nodes.values() {
             for need in &node.needs {
                 if !nodes.contains_key(need) {
-                    return Err(format!(
-                        "node `{}` depends on unknown node `{need}`",
-                        node.id
+                    return Err((
+                        format!("node `{}` depends on unknown node `{need}`", node.id),
+                        LoadRule::UnknownDependency,
                     ));
                 }
             }
-            validate_on_fail_refs(node, &nodes)?;
+            validate_on_fail_refs(node, &nodes).map_err(|e| (e, LoadRule::OnFailReference))?;
             if node.kind.as_str() == "foreach" {
-                let subflow = node
-                    .param_str("subflow")
-                    .ok_or_else(|| format!("foreach node `{}` must declare subflow", node.id))?;
+                let subflow = node.param_str("subflow").ok_or_else(|| {
+                    (
+                        format!("foreach node `{}` must declare subflow", node.id),
+                        LoadRule::MissingSubflow,
+                    )
+                })?;
                 let Some(block) = manifest.blocks.get(subflow) else {
-                    return Err(format!(
-                        "foreach node `{}` references unknown block `{subflow}`",
-                        node.id
+                    return Err((
+                        format!(
+                            "foreach node `{}` references unknown block `{subflow}`",
+                            node.id
+                        ),
+                        LoadRule::UnknownBlock,
                     ));
                 };
                 // Block children run in declared order; dependency edges
@@ -42,15 +57,18 @@ impl Graph {
                 // running a different order than the manifest states.
                 for child in block {
                     if !child.needs.is_empty() {
-                        return Err(format!(
-                            "foreach block `{subflow}` child `{}` must not declare `needs`; block children run in declared order",
-                            child.id
+                        return Err((
+                            format!(
+                                "foreach block `{subflow}` child `{}` must not declare `needs`; block children run in declared order",
+                                child.id
+                            ),
+                            LoadRule::BlockChildDependencies,
                         ));
                     }
                 }
             }
         }
-        let order = topo_sort(&nodes)?;
+        let order = topo_sort(&nodes).map_err(|e| (e, LoadRule::DependencyCycle))?;
         Ok(Self { nodes, order })
     }
 

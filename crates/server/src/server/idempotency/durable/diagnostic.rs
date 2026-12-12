@@ -80,7 +80,7 @@ impl StoreError {
     pub(crate) fn record_http(self) -> ApiHttpError {
         self.http("idempotency_record_load_error")
     }
-    fn http(self, diagnostic_code: &'static str) -> ApiHttpError {
+    pub(super) fn http(self, diagnostic_code: &'static str) -> ApiHttpError {
         tracing::error!(diagnostic_code, operation = self.operation,
             path = %self.path, cause = %self, "idempotency record access failed");
         ApiHttpError::internal_response()

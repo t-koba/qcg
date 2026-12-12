@@ -180,7 +180,7 @@ impl LocalService {
         } else {
             // Read-only access to historical/direct journals is not recovery.
             let generator_path = read_run_generator_path(&run_dir).map_err(api_internal)?;
-            Contract::load(&generator_path).map_err(api_internal)?
+            crate::catalog::load_contract(&generator_path)?
         };
         let limits = JournalLimits::from(&contract.manifest.runtime);
         let path = run_meta_dir(&run_dir).join("journal.jsonl");

@@ -6,7 +6,7 @@ use api::{
     LlmCatalogModel, LlmCatalogProvider, LlmCatalogResponse, LlmCatalogSource,
 };
 use camino::Utf8PathBuf;
-use contract::{Contract, PackagePathError};
+use contract::{Contract, ContractError, PackagePathError};
 use policy::is_safe_relative_path;
 use tokio::io::AsyncReadExt as _;
 
@@ -88,6 +88,26 @@ mod generator_asset_read_tests {
     }
 }
 
+pub(crate) fn load_contract(root: &camino::Utf8Path) -> Result<Contract, ApiError> {
+    use api::GeneratorFailure::*;
+    Contract::load_classified(root, None).map_err(|(error, rule)| ApiError::Generator {
+        path: root.join(contract::MANIFEST_FILE).into_string(),
+        failure: match error {
+            ContractError::Read { source, .. } => Read(source),
+            ContractError::Parse { source, .. } => Parse(source.span().map(|span| span.start)),
+            ContractError::Invalid(_) | ContractError::PayloadTooLarge { .. } => Manifest(rule),
+            ContractError::Graph(_) => Graph(rule),
+        },
+    })
+}
+
+fn generator_io(path: &camino::Utf8Path) -> impl FnOnce(std::io::Error) -> ApiError + '_ {
+    |error| ApiError::Generator {
+        path: path.to_string(),
+        failure: api::GeneratorFailure::Io(error),
+    }
+}
+
 impl LocalService {
     pub async fn list_generators(&self) -> Result<Vec<GeneratorSummary>, ApiError> {
         let mut generators = Vec::new();
@@ -97,7 +117,7 @@ impl LocalService {
                 continue;
             }
             let limit = self.inner.deployment_policy.max_directory_scan_entries;
-            let entries = std::fs::read_dir(root).map_err(api_internal)?;
+            let entries = std::fs::read_dir(root).map_err(generator_io(root))?;
             let mut entry_count = 0_usize;
             for entry in entries {
                 entry_count = entry_count.saturating_add(1);
@@ -106,7 +126,7 @@ impl LocalService {
                         "generator directory `{root}` contains more than {limit} entries"
                     )));
                 }
-                let entry = entry.map_err(api_internal)?;
+                let entry = entry.map_err(generator_io(root))?;
                 let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
                     api_internal(format!(
                         "generator path is not valid UTF-8: {}",
@@ -116,7 +136,7 @@ impl LocalService {
                 if !path.join(contract::MANIFEST_FILE).exists() {
                     continue;
                 }
-                let contract = Contract::load(&path).map_err(api_internal)?;
+                let contract = load_contract(&path)?;
                 if seen.insert(contract.manifest.generator.id.clone()) {
                     generators.push(GeneratorSummary {
                         id: contract.manifest.generator.id,
@@ -205,14 +225,14 @@ impl LocalService {
                 "generator asset `{path}` was not found"
             )));
         }
-        let file = tokio::fs::File::open(requested).await.map_err(|error| {
+        let file = tokio::fs::File::open(&requested).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 ApiError::not_found(format!("generator asset `{path}` was not found"))
             } else {
-                api_internal(error)
+                generator_io(&requested)(error)
             }
         })?;
-        let metadata = file.metadata().await.map_err(api_internal)?;
+        let metadata = file.metadata().await.map_err(generator_io(&requested))?;
         if !metadata.is_file() {
             return Err(ApiError::not_found(format!(
                 "generator asset `{path}` was not found"

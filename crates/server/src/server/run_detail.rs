@@ -1,5 +1,5 @@
 use super::config::AppState;
-use super::error::{ARTIFACT_INTEGRITY_MISMATCH, ApiHttpError, ReadContext};
+use super::error::{ApiHttpError, ReadContext};
 use super::idempotency::{IdempotentCall, with_idempotency};
 use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
@@ -856,9 +856,9 @@ async fn read_artifact_response(
         ));
     }
     if metadata.len() != artifact.bytes {
-        return Err(ApiHttpError::internal(
+        return Err(ApiHttpError::artifact_mismatch(
             "artifact_metadata",
-            ARTIFACT_INTEGRITY_MISMATCH,
+            "bytes mismatch",
         ));
     }
     // Conditional responses verify without retaining a snapshot. All other
@@ -905,7 +905,7 @@ async fn read_artifact_response(
             remaining = remaining.saturating_sub(read as u64);
         }
         verify_artifact_measurement(&artifact, seen, &hex::encode(hasher.finalize()))
-            .map_err(|e| ApiHttpError::internal("verify_artifact", e))?;
+            .map_err(|e| ApiHttpError::artifact_mismatch("verify_artifact", e))?;
     }
     drop(file);
     if not_modified {
@@ -2033,10 +2033,10 @@ pub(crate) fn verify_artifact_measurement(
     actual_sha256: &str,
 ) -> Result<(), &'static str> {
     if actual_len != artifact.bytes {
-        return Err("artifact integrity mismatch: bytes mismatch");
+        return Err("bytes mismatch");
     }
     if actual_sha256 != artifact.sha256 {
-        return Err("artifact integrity mismatch: content mismatch");
+        return Err("content mismatch");
     }
     Ok(())
 }
