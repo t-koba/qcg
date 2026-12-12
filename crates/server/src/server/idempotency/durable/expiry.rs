@@ -979,6 +979,22 @@ mod tests {
         fs::remove_dir_all(runs).unwrap();
     }
 
+    fn scan_damaged(sweep: &IdempotencySweep, runs: &Utf8PathBuf, ttl: Duration, passes: usize) {
+        let stop = CancellationToken::new();
+        let mut corrupt = false;
+        let mut traversal_failed = false;
+        for _ in 0..passes {
+            if let Err(error) = sweep.pass_at(runs, ttl, || Ok(100), &stop) {
+                match error.to_string().as_str() {
+                    "invalid_json_record" => corrupt = true,
+                    "migration_traversal" => traversal_failed = true,
+                    _ => panic!("unexpected maintenance error: {error}"),
+                }
+            }
+        }
+        assert!(corrupt && traversal_failed);
+    }
+
     #[test]
     fn pending_evidence_and_corrupt_or_foreign_ready_survive_errors_and_retry() {
         let runs = runs();
@@ -987,13 +1003,7 @@ mod tests {
         let bad = idempotency_path(&runs, "bad");
         fs::write(&bad, b"broken").unwrap();
         let valid = ready(&runs, "valid", 90, false);
-        for _ in 0..8 {
-            assert!(
-                sweep
-                    .pass_at(&runs, ttl, || Ok(100), &CancellationToken::new())
-                    .is_err()
-            );
-        }
+        scan_damaged(&sweep, &runs, ttl, 8);
         assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
         assert!(
             !valid.exists(),
@@ -1400,21 +1410,7 @@ mod tests {
             .collect();
         let old = ready(&runs, "old-legacy", 90, false);
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let stop = CancellationToken::new();
-        let scan_damaged = |passes| {
-            let mut corrupt = false;
-            let mut traversal_failed = false;
-            for _ in 0..passes {
-                if let Err(error) = sweep.pass_at(&runs, ttl, || Ok(100), &stop) {
-                    match error.to_string().as_str() {
-                        "invalid_json_record" => corrupt = true,
-                        "migration_traversal" => traversal_failed = true,
-                        _ => panic!("unexpected maintenance error: {error}"),
-                    }
-                }
-            }
-            assert!(corrupt && traversal_failed);
-        };
+        let scan_damaged = |passes| scan_damaged(&sweep, &runs, ttl, passes);
         scan_damaged(16);
         assert!(!old.exists(), "failed paths must not monopolize discovery");
         let fresh = ready(&runs, "fresh-indexed", 90, true);
