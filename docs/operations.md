@@ -1647,9 +1647,12 @@ Correct the problem (for 401, enter a valid API token in the sidebar), then
 select the run tab again to retry.
 
 On dequeue or a terminal event, the SPA shows the new state immediately
-and fetches the full snapshot for prompts and artifacts. The same transient
-failures trigger up to four retries after 0.5, 1, 2 and 4 seconds. Switching
-tabs or receiving a fresh snapshot supersedes recovery. Other HTTP errors
+and fetches the full snapshot for prompts and artifacts. `run_waiting` and
+`confirm_request` also trigger a snapshot fetch: the SPA takes prompts only
+from the authorized snapshot, not from potentially redacted events. For all
+these fetches, the same transient failures trigger up to four retries after
+0.5, 1, 2 and 4 seconds, even if the stream stays silent. A new such transition,
+a tab switch or a fresh snapshot supersedes recovery. Other HTTP errors
 or exhausted retries leave the state visible; correct any access problem
 and reselect the run tab to reload the snapshot.
 

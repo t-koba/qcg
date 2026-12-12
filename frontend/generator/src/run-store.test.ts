@@ -114,6 +114,53 @@ it("terminal notification settles immediately and recovers snapshot failure; rea
   expect(store.api.events).toHaveBeenCalledTimes(1);
 });
 
+it("recovers snapshot-only prompts on an open stream and supersedes older retries", async () => {
+  vi.useFakeTimers();
+  const store = new RunStore();
+  const initial = snapshot(1, "running");
+  store.applySnapshot(initial);
+  store.currentRun = "test";
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; } });
+  const emit = (seq: number, kind: string) => stream.enqueue(new TextEncoder().encode(
+    `data: ${JSON.stringify({ seq, kind, data: {} })}\n\n`,
+  ));
+  store.api.events = vi.fn(async () => new Response(body));
+  const question = { id: "mcp-url:test", title: "Connect", fields: [], mcp_urls: [] };
+  const confirm = {
+    id: "approval", title: "Approve", kind: "write", target: "output",
+    dry_run: false, operation_digest: "digest", scope: "invocation",
+  };
+  const failure = new Error("temporary snapshot failure");
+  store.api.get = vi.fn()
+    .mockResolvedValueOnce(initial)
+    .mockRejectedValueOnce(failure)
+    .mockResolvedValueOnce({ ...snapshot(2, "waiting"), question })
+    .mockRejectedValueOnce(failure)
+    .mockRejectedValueOnce(failure)
+    .mockResolvedValueOnce({ ...snapshot(4, "confirming"), confirm });
+  store.ensureSubscribed("test");
+  await vi.advanceTimersByTimeAsync(0);
+  emit(2, "run_waiting");
+  await vi.advanceTimersByTimeAsync(499);
+  expect(store.question).toBeNull();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.question).toEqual(question);
+
+  emit(3, "run_waiting");
+  await vi.advanceTimersByTimeAsync(100);
+  emit(4, "confirm_request");
+  await vi.advanceTimersByTimeAsync(499);
+  expect(store.api.get).toHaveBeenCalledTimes(5);
+  expect(store.confirm).toBeNull();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.confirm).toEqual(confirm);
+  expect(store.question).toBeNull();
+  expect(store.api.events).toHaveBeenCalledTimes(1);
+  store.destroy();
+  stream.close();
+});
+
 it("an old subscription cleanup preserves the replacement subscription", async () => {
   const store = new RunStore();
   store.applySnapshot(snapshot(1, "running"));

@@ -19,21 +19,6 @@ import {
 } from "./view-persistence";
 
 const CANCEL_REQUEST_TIMEOUT_MS = 15_000;
-// Run-level state (status, pending question or confirmation, artifacts, queue
-// position) only arrives on the snapshot, so these kinds require a refresh. The
-// four terminal kinds are the server's stream-ending contract: a terminal event
-// is the last frame a stream delivers, so a missed refresh freezes the tab.
-const SNAPSHOT_REFRESH_EVENT_KINDS = new Set([
-  "run_finished",
-  "run_error",
-  "run_canceled",
-  "run_interrupted",
-  "run_queued",
-  "run_started",
-  "run_resumed",
-  "run_waiting", // MCP URL questions are redacted on the stream; fetch the authorized snapshot.
-  "confirm_request",
-]);
 const RETRYABLE_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 function refusalStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status;
@@ -1078,16 +1063,19 @@ export class RunStore {
       if (runId === this.currentRun) this.restoreView(tab);
       this.syncQueuePoll();
       void this.#syncSnapshot(runId);
-    } else if (SNAPSHOT_REFRESH_EVENT_KINDS.has(event.kind)) {
+    } else if (event.kind === "run_waiting" || event.kind === "confirm_request") {
+      // Prompts may be redacted and the stream can stay silent until answered.
+      void this.#syncSnapshot(runId);
+    } else if (["run_queued", "run_started", "run_resumed"].includes(event.kind)) {
       void this.withError(() => this.refreshRun(runId));
     }
   }
 
   async #syncSnapshot(runId: string): Promise<void> {
-    // Dequeue and terminal events carry status but not prompts or artifacts.
+    if (runId !== this.currentRun) return;
     // A coalesced GET started before the transition must not restore the old view.
     this.tabs[runId].snapshotVersion++;
-    const generation = this.#viewGeneration;
+    const generation = ++this.#viewGeneration;
     const current = () => !this.#destroyed && this.currentRun === runId &&
       generation === this.#viewGeneration && this.tabs[runId];
     for (let attempt = 0; current(); attempt++) {
