@@ -519,6 +519,71 @@ describe("queue position polling", () => {
     store.destroy();
   });
 
+  function waitingDequeue() {
+    vi.useFakeTimers();
+    const store = queuedStore();
+    store.api.queuePosition = vi.fn().mockResolvedValue(snapshot(2, "waiting"));
+    store.refreshRun = RunStore.prototype.refreshRun.bind(store);
+    return store;
+  }
+
+  it("recovers the waiting prompt without polling again", async () => {
+    const store = waitingDequeue();
+    const question = { id: "approval", title: "Proceed?", fields: [] };
+    store.api.get = vi.fn().mockRejectedValueOnce({ status: 503 })
+      .mockResolvedValue({ ...snapshot(2, "waiting"), question });
+    await vi.advanceTimersByTimeAsync(5_499);
+    expect(store.runState).toBe("waiting");
+    expect(store.question).toBeNull();
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(store.question?.id).toBe(question.id);
+    expect(store.errorText).toBe("");
+    expect(store.api.get).toHaveBeenCalledTimes(2);
+    expect(store.api.queuePosition).toHaveBeenCalledOnce();
+    store.destroy();
+  });
+
+  it.each([[403, 1], [503, 5]])("reports snapshot HTTP %i safely after %i attempts", async (status, attempts) => {
+    const store = waitingDequeue();
+    store.api.get = vi.fn().mockRejectedValue({ status, message: "private" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(store.api.get).toHaveBeenCalledTimes(attempts);
+    expect(store.errorText).toMatch(/snapshot.*retry/);
+    expect(store.errorText).not.toContain("private");
+    expect(store.tabs.test.queuePollRefused).toBeUndefined();
+    store.destroy();
+  });
+
+  it.each(["snapshot", "destroy"])("drops pending retries after %s", async reason => {
+    const store = waitingDequeue();
+    store.api.get = vi.fn().mockRejectedValue(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    if (reason === "destroy") store.destroy();
+    else store.applySnapshot(snapshot(1, "running"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.api.get).toHaveBeenCalledOnce();
+    expect(store.errorText).toBe("");
+    store.destroy();
+  });
+
+  it("allows another tab to poll and ignores a late snapshot refusal", async () => {
+    const store = waitingDequeue();
+    const other = queuedSnapshot("other", 1, 1);
+    store.applySnapshot(other);
+    let reject!: (error: unknown) => void;
+    store.api.get = vi.fn().mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValue(other);
+    await vi.advanceTimersByTimeAsync(5_000);
+    store.selectTab("other");
+    vi.mocked(store.api.queuePosition).mockResolvedValue(other);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store.api.queuePosition).toHaveBeenLastCalledWith("other", expect.any(AbortSignal));
+    reject({ status: 403 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.errorText).toBe("");
+    store.destroy();
+  });
+
   it("applies dequeue, performs one snapshot refresh, then stops", async () => {
     vi.useFakeTimers();
     try {
@@ -530,7 +595,7 @@ describe("queue position polling", () => {
         queue_position_quality: "unavailable",
       });
       store.api.queuePosition = queuePosition as typeof store.api.queuePosition;
-      vi.mocked(store.refreshRun).mockClear().mockRejectedValueOnce({ status: 403 });
+      vi.mocked(store.refreshRun).mockClear();
       await vi.advanceTimersByTimeAsync(5_000);
       expect(store.errorText).toBe("");
       expect(queuePosition).toHaveBeenCalledTimes(1);

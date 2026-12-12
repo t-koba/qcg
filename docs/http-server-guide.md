@@ -449,8 +449,8 @@ Snapshots of a `Queued` run additionally expose `queued_at` (RFC 3339) and
 display-only `queue_position`/`queue_position_quality` without materializing
 artifacts or metrics; poll it for a selected visible queued run instead of
 refetching its snapshot. The bundled SPA polls this read every 5 seconds
-(single-flight, paused while the document is hidden) and performs one full
-snapshot refresh once the state is no longer queued.
+(single-flight, paused while the document is hidden) and starts a full
+snapshot refresh on dequeue, with bounded retries for transient failures.
 The cancel response is returned after the active engine task has stopped. If a
 run committed completion before the cancellation request won the race, the
 response preserves that completed state instead of writing a second terminal

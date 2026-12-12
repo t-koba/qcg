@@ -169,6 +169,7 @@ export class RunStore {
   #queuePollInflight = false;
   #queuePollRunId: string | null = null;
   #queuePollGeneration = 0;
+  #viewGeneration = 0;
   #visibilityListener: (() => void) | null = null;
 
   orderedTabs(): RunTab[] {
@@ -229,8 +230,7 @@ export class RunStore {
    * Only that tab polls, every 5 s, single-flight; the timer pauses while
    * the document is hidden and resumes with an immediate refresh when
    * visible. Stops on tab switch, destruction, or once the state is no
-   * longer queued. On dequeue the state is applied and one full snapshot
-   * refresh follows so artifacts, prompts and metrics catch up.
+   * longer queued. Dequeue applies state before recovering snapshot fields.
    */
   async pollQueuePosition(runId: string): Promise<void> {
     if (this.#destroyed || this.#queuePollInflight) return;
@@ -257,8 +257,8 @@ export class RunStore {
         this.tabs = { ...this.tabs };
         this.restoreView(current);
         this.stopQueuePoll();
-        await this.refreshRun(runId);
-        return;
+        // Return without awaiting: release the poll slot in finally now.
+        return this.#syncSnapshot(runId);
       }
       current.queuePosition = position.queue_position ?? null;
       current.queuePositionQuality = position.queue_position_quality ?? "unavailable";
@@ -268,7 +268,6 @@ export class RunStore {
         this.queuePositionQuality = current.queuePositionQuality;
       }
     } catch (error) {
-      // Dequeue stops this generation before the separate snapshot request.
       if (generation !== this.#queuePollGeneration || runId !== this.currentRun) return;
       const status = refusalStatus(error);
       const current = this.tabs[runId];
@@ -1068,19 +1067,31 @@ export class RunStore {
       tab.runState = event.kind === "run_canceled" ? "canceled" : event.kind === "run_interrupted" ? "interrupted" : event.kind === "run_error" ? "failed" : data.status === "success" ? "succeeded" : "failed";
       if (runId === this.currentRun) this.restoreView(tab);
       this.syncQueuePoll();
-      void this.#syncTerminalSnapshot(runId);
+      void this.#syncSnapshot(runId);
     } else if (SNAPSHOT_REFRESH_EVENT_KINDS.has(event.kind)) {
       void this.withError(() => this.refreshRun(runId));
     }
   }
 
-  async #syncTerminalSnapshot(runId: string): Promise<void> {
-    // A durable terminal event updates status immediately; recover the other
-    // snapshot fields after transient HTTP failures without reopening SSE.
-    for (let attempt = 0; attempt < 5 && this.tabs[runId]; attempt++) {
-      try { await this.refreshRun(runId); return; }
-      catch (error) { if (runId === this.currentRun) this.errorText = error instanceof Error ? error.message : String(error); }
-      await new Promise(resolve => setTimeout(resolve, Math.min(500 * 2 ** attempt, 4000)));
+  async #syncSnapshot(runId: string): Promise<void> {
+    // Dequeue and terminal events carry status but not prompts or artifacts.
+    const generation = this.#viewGeneration;
+    const current = () => !this.#destroyed && this.currentRun === runId &&
+      generation === this.#viewGeneration && this.tabs[runId];
+    for (let attempt = 0; current(); attempt++) {
+      try {
+        await this.refreshRun(runId);
+        return;
+      } catch (error) {
+        if (!current()) return;
+        const status = refusalStatus(error);
+        if (status !== undefined || attempt === 4) {
+          this.errorText = status === 401 ? this.tokenRequiredMessage()
+            : `Run snapshot refresh failed${status === undefined ? "" : ` (${status})`}. Select this run tab again to retry.`;
+          return;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
     }
   }
 
@@ -1197,6 +1208,8 @@ export class RunStore {
 
   /** Mirror a tab into the selected top-level view fields. */
   private restoreView(tab: RunTab): void {
+    // Selection and accepted snapshots (even at equal sequence) supersede recovery.
+    this.#viewGeneration++;
     this.runState = tab.runState;
     this.events = tab.events;
     this.artifacts = tab.artifacts;
