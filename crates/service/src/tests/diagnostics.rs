@@ -3,12 +3,20 @@ use api::{RunDiagnosticCause, RunStatus, StartRun};
 use camino::Utf8PathBuf;
 use std::collections::BTreeMap;
 
-/// Writes a generator whose only node is a `fail` step carrying `content`.
+/// Writes a generator with a `fail` step carrying `content` and an optional static reason.
 /// Ordinary step failures settle as the joined generic `EngineError::Failed`
 /// completion, which the service records as `engine_failed` in memory only.
-fn write_fail_generator(root: &Utf8PathBuf, id: &str, content: &str) {
+fn write_fail_generator(root: &Utf8PathBuf, id: &str, content: &str, reason: Option<&str>) {
     let dir = root.join(id);
     std::fs::create_dir_all(&dir).expect("package directory should be created");
+    let reason = reason
+        .map(|reason| {
+            format!(
+                "reason = {}\n",
+                serde_json::to_string(reason).expect("reason must serialize")
+            )
+        })
+        .unwrap_or_default();
     std::fs::write(
         dir.join(contract::MANIFEST_FILE),
         format!(
@@ -35,8 +43,10 @@ type = "fail"
 
 [flow.params]
 content = {content}
+{reason}
 "#,
             content = serde_json::to_string(content).expect("content must serialize"),
+            reason = reason,
         ),
     )
     .expect("manifest should be written");
@@ -169,7 +179,7 @@ async fn two_runs_carry_distinct_per_run_causes() {
     let _guard = TempGuard(root.clone());
     let generators = root.join("generators");
     let sentinel = format!("diag-sentinel-{}", uuid::Uuid::now_v7().simple());
-    write_fail_generator(&generators, "diag-fail", &sentinel);
+    write_fail_generator(&generators, "diag-fail", &sentinel, None);
     write_budget_generator(&generators, "diag-budget");
     let service = test_service(vec![generators], root.join("runs"));
 
@@ -236,7 +246,7 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     // Failure content is generator-controlled and must not be echoed into
     // durable events or the operator diagnostics response.
     let sentinel = format!("diag-secret-{}-token", uuid::Uuid::now_v7().simple());
-    write_fail_generator(&generators, "diag-fail", &sentinel);
+    write_fail_generator(&generators, "diag-fail", &sentinel, None);
     let service = test_service(vec![generators], root.join("runs"));
     let id = service
         .start_run(fail_start("diag-fail"))
@@ -357,6 +367,131 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     let rendered = error.to_string();
     assert!(!rendered.contains(&sentinel));
     assert!(!rendered.contains("engine_failed"));
+}
+
+#[tokio::test]
+async fn fail_reason_categories_are_static_in_service_failure_evidence() {
+    let root = temp_run_dir("fail-reason-evidence");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let cases = [
+        (
+            "fail-assertion",
+            "assertion",
+            "fail step reached: assertion failed",
+        ),
+        (
+            "fail-rejected",
+            "rejected",
+            "fail step reached: input rejected",
+        ),
+    ];
+    let secrets =
+        cases.map(|(id, _, _)| format!("failure-content-{}-{id}", uuid::Uuid::now_v7().simple()));
+    for ((id, reason, _), content) in cases.into_iter().zip(&secrets) {
+        write_fail_generator(&generators, id, content, Some(reason));
+    }
+    let service = test_service(vec![generators], root.join("runs"));
+
+    for ((id, _, expected), secret) in cases.into_iter().zip(&secrets) {
+        let run_id = service
+            .start_run(fail_start(id))
+            .await
+            .expect("run should start");
+        let snapshot = wait_for_terminal_snapshot(&service, &run_id).await;
+        assert_eq!(snapshot.state, RunStatus::Failed);
+
+        let journal = read_journal_string(&service, run_id.clone()).await;
+        assert!(
+            journal.contains(expected),
+            "journal must retain the safe category: {journal}"
+        );
+        assert!(
+            !journal.contains(secret),
+            "journal leaked fail content: {journal}"
+        );
+
+        let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
+        assert!(
+            !snapshot_json.contains(secret),
+            "snapshot leaked fail content: {snapshot_json}"
+        );
+
+        let mut stream = service
+            .subscribe(run_id.clone())
+            .await
+            .expect("events should subscribe");
+        let mut events = Vec::new();
+        while let Some(event) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut stream),
+        )
+        .await
+        .expect("event stream must terminate")
+        {
+            events.push(serde_json::to_string(&event).expect("event must serialize"));
+        }
+        let events = events.join("\n");
+        assert!(
+            events.contains(expected),
+            "event stream must retain safe category: {events}"
+        );
+        assert!(
+            !events.contains(secret),
+            "event stream leaked fail content: {events}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fail_unknown_reason_is_rejected_without_echo_during_execution() {
+    let root = temp_run_dir("fail-reason-invalid");
+    let _guard = TempGuard(root.clone());
+    let generators = root.join("generators");
+    let secret = format!("invalid-fail-reason-{}", uuid::Uuid::now_v7().simple());
+    write_fail_generator(&generators, "fail-invalid", &secret, Some(&secret));
+    let service = test_service(vec![generators], root.join("runs"));
+
+    let run_id = service
+        .start_run(fail_start("fail-invalid"))
+        .await
+        .expect("the executor rejects unknown reason labels safely");
+    let snapshot = wait_for_terminal_snapshot(&service, &run_id).await;
+    assert_eq!(snapshot.state, RunStatus::Failed);
+    let journal = read_journal_string(&service, run_id.clone()).await;
+    assert!(
+        journal.contains("invalid fail params"),
+        "the failure stays diagnosable: {journal}"
+    );
+    assert!(
+        !journal.contains(&secret),
+        "journal leaked an arbitrary reason: {journal}"
+    );
+    let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
+    assert!(!snapshot_json.contains(&secret));
+    let mut stream = service
+        .subscribe(run_id)
+        .await
+        .expect("events should subscribe");
+    let mut events = Vec::new();
+    while let Some(event) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::StreamExt::next(&mut stream),
+    )
+    .await
+    .expect("event stream must terminate")
+    {
+        events.push(serde_json::to_string(&event).expect("event must serialize"));
+    }
+    let events = events.join("\n");
+    assert!(
+        events.contains("invalid fail params"),
+        "failure must stay diagnosable: {events}"
+    );
+    assert!(
+        !events.contains(&secret),
+        "event stream leaked an arbitrary reason: {events}"
+    );
 }
 
 // --- Typed wipe-site cleanup failure diagnostics (auditor seq 721) ---
@@ -673,7 +808,7 @@ async fn same_cleanup_site_failures_distinguish_kinds_per_run() {
         "diag-cleanup-secret-{}-token",
         uuid::Uuid::now_v7().simple()
     );
-    write_fail_generator(&generators, "diag-fail", &sentinel);
+    write_fail_generator(&generators, "diag-fail", &sentinel, None);
     let service = test_service(vec![generators], root.join("runs"));
 
     // Both stale directories are incomplete without a cancel mailbox, so the
