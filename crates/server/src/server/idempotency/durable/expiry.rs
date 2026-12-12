@@ -287,7 +287,8 @@ fn migrate(
             return Err(error);
         }
     }
-    Err(StoreError::invalid("migrate", &dir, "migration_incomplete"))
+    // Yield without probing past the budget. Only EOF can certify completion.
+    Ok(())
 }
 fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
     let name = path.file_name().unwrap();
@@ -787,6 +788,27 @@ mod tests {
     }
 
     #[test]
+    fn exact_budget_yields_until_the_next_pass_observes_eof() {
+        let runs = runs();
+        temp_dir(&runs).unwrap();
+        let dir = idempotency_dir(&runs);
+        let budget = fs::read_dir(&dir).unwrap().count();
+        let marker = dir.join(".expiry-complete");
+        let stop = CancellationToken::new();
+        let mut cursor = None;
+        reset_scanned_entries();
+        super::migrate(&runs, &stop, &mut cursor, budget).unwrap();
+        assert_eq!(scanned_entries(), budget);
+        assert!(cursor.is_some());
+        assert!(!marker.exists());
+        super::migrate(&runs, &stop, &mut cursor, budget).unwrap();
+        assert_eq!(scanned_entries(), budget);
+        assert!(cursor.is_none());
+        assert_eq!(fs::read(marker).unwrap(), b"1");
+        fs::remove_dir_all(runs).unwrap();
+    }
+
+    #[test]
     fn bounded_idle_passes_migrate_once_and_recover_after_restart() {
         let runs = runs();
         let ttl = Duration::from_secs(10);
@@ -800,7 +822,7 @@ mod tests {
         let marker = idempotency_dir(&runs).join(".expiry-complete");
         let mut indexed = 0;
         for _ in 0..10 {
-            let result = sweep.pass_at(&runs, ttl, || Ok(90), &stop);
+            assert_eq!(sweep.pass_at(&runs, ttl, || Ok(90), &stop).unwrap(), 0);
             let next = index_files(&root).len();
             assert!(
                 next - indexed <= 2,
@@ -809,10 +831,9 @@ mod tests {
             indexed = next;
             assert!(old.iter().all(|p| p.exists()));
             if marker.exists() {
-                assert_eq!(result.unwrap(), 0);
                 break;
             }
-            assert!(result.is_err());
+            assert!(sweep.migration.lock().unwrap().is_some());
         }
         assert!(marker.exists());
         assert_eq!(indexed, 6);
@@ -857,10 +878,11 @@ mod tests {
         let stop = CancellationToken::new();
         reset_scanned_entries();
         for scanned in 1..=32 {
-            assert!(
+            assert_eq!(
                 sweep
                     .pass_at(&runs, Duration::from_secs(10), || Ok(90), &stop)
-                    .is_err()
+                    .unwrap(),
+                0
             );
             // Instrument actual yielded entries, not just successful registrations:
             // ignored files must consume budget too, with no eager enumeration.
@@ -1379,14 +1401,24 @@ mod tests {
         let old = ready(&runs, "old-legacy", 90, false);
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
         let stop = CancellationToken::new();
-        for _ in 0..16 {
-            assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        }
+        let scan_damaged = |passes| {
+            let mut corrupt = false;
+            let mut traversal_failed = false;
+            for _ in 0..passes {
+                if let Err(error) = sweep.pass_at(&runs, ttl, || Ok(100), &stop) {
+                    match error.to_string().as_str() {
+                        "invalid_json_record" => corrupt = true,
+                        "migration_traversal" => traversal_failed = true,
+                        _ => panic!("unexpected maintenance error: {error}"),
+                    }
+                }
+            }
+            assert!(corrupt && traversal_failed);
+        };
+        scan_damaged(16);
         assert!(!old.exists(), "failed paths must not monopolize discovery");
         let fresh = ready(&runs, "fresh-indexed", 90, true);
-        for _ in 0..16 {
-            assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        }
+        scan_damaged(16);
         assert!(
             !fresh.exists(),
             "indexed expiry is independent of migration errors"
@@ -1398,9 +1430,7 @@ mod tests {
         // Repair one obligation; the other must still prevent completion across
         // multiple traversals, then both must resolve without restarting the owner.
         ready(&runs, "bad-legacy-1", 90, false);
-        for _ in 0..24 {
-            assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        }
+        scan_damaged(24);
         assert!(!bad[0].exists());
         assert_eq!(fs::read(&bad[1]).unwrap(), b"broken");
         assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
@@ -1420,8 +1450,8 @@ mod tests {
         let stop = CancellationToken::new();
         let mut saw_damage = false;
         for _ in 0..8 {
-            let error = a.pass_at(&runs, ttl, || Ok(100), &stop).unwrap_err();
-            if error.to_string() != "migration_incomplete" {
+            if let Err(error) = a.pass_at(&runs, ttl, || Ok(100), &stop) {
+                assert_eq!(error.to_string(), "invalid_json_record");
                 saw_damage = true;
                 break;
             }
