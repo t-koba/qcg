@@ -12,7 +12,9 @@ use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, open_optional, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
-use super::types::{JournalError, JournalIo, JournalLimits, JournalWriter, WriterResult};
+use super::types::{
+    JournalError, JournalIo, JournalLimits, JournalScan, JournalStats, JournalWriter, WriterResult,
+};
 
 /// Adopts a matching ordinary cache. Reset children refold from durable events
 /// because their scheduler gates are intentionally not serialized in state.json.
@@ -21,7 +23,7 @@ fn resync_durable_state(
     state_path: &Utf8Path,
     limits: JournalLimits,
     durable_seq: u64,
-) -> Result<crate::RunState, JournalError> {
+) -> Result<(crate::RunState, JournalStats), JournalError> {
     let cache = match read_state_file(state_path, limits.max_state_bytes) {
         Ok(bytes) => {
             ensure_supported_state_schema(&bytes)?;
@@ -30,9 +32,8 @@ fn resync_durable_state(
         Err(error @ JournalError::LimitExceeded { .. }) => return Err(error),
         Err(_) => None,
     };
-    let events = read_journal_values(journal_path, limits)
-        .at("read_journal", journal_path)?
-        .events;
+    let JournalScan { events, stats } =
+        read_journal_values(journal_path, limits).at("read_journal", journal_path)?;
     let reset_admission = events.iter().any(|event| {
         event["t"] == super::traces::overlay::KIND
             || (event["t"] == "run_forked"
@@ -42,18 +43,18 @@ fn resync_durable_state(
                         .and_then(|binding| binding.as_object())
                         .is_some_and(|binding| binding.contains_key("reset_candidate_sha256"))))
     });
-    let mut state = if reset_admission {
-        crate::RunState::fold_values(&events)?
-    } else if let Some(mut persisted) = cache.filter(|state| {
-        state.schema_version == crate::RUN_STATE_SCHEMA_VERSION && state.last_seq == durable_seq
-    }) {
-        super::traces::TraceJournal::restore(&mut persisted, &events, journal_path, limits);
-        return Ok(persisted);
-    } else {
-        crate::RunState::fold_values(&events)?
+    let mut state = match cache {
+        Some(state)
+            if !reset_admission
+                && state.schema_version == crate::RUN_STATE_SCHEMA_VERSION
+                && state.last_seq == durable_seq =>
+        {
+            state
+        }
+        _ => crate::RunState::fold_values(&events)?,
     };
     super::traces::TraceJournal::restore(&mut state, &events, journal_path, limits);
-    Ok(state)
+    Ok((state, stats))
 }
 
 /// Rejects newer schemas, including integers serde_json represents as f64.
@@ -989,27 +990,14 @@ impl JournalWriter {
             // duplicates and last-writer-wins state.
             let durable_seq = read_last_seq_from_tail(&self.journal_path, self.limits)?;
             if durable_seq > state.last_seq {
-                *state = resync_durable_state(
+                // Sequence numbers include observations; only the durable
+                // scan measures the events and bytes subject to these limits.
+                (*state, *stats) = resync_durable_state(
                     &self.journal_path,
                     &self.state_path,
                     self.limits,
                     durable_seq,
                 )?;
-                // Rebuild stats from durable truth: limits below must
-                // enforce against what is on disk, not what this writer
-                // last wrote itself. Otherwise a peer's appends let this
-                // writer exceed configured event/byte caps (B09).
-                // Unrepresentable counters fail closed instead of
-                // saturating to a wrong bound (E13).
-                let bytes = std::fs::metadata(&self.journal_path)
-                    .map(|metadata| metadata.len())
-                    .at("journal_metadata", &self.journal_path)?;
-                stats.bytes = usize::try_from(bytes).map_err(|_| {
-                    JournalError::InvalidEvent("journal byte count is not representable".into())
-                })?;
-                stats.events = usize::try_from(state.last_seq).map_err(|_| {
-                    JournalError::InvalidEvent("journal event count is not representable".into())
-                })?;
             }
             // Durable and observation records share one seq space. After a
             // resync (or refold) the in-memory audit counter may lag the
@@ -1282,8 +1270,9 @@ impl JournalWriter {
         }
         let _journal_guard = acquire_journal_lock(journal_path)?;
         repair_truncated_tail_locked(journal_path, limits)?;
-        let mut state = crate::RunState::fold_journal_admission_with_limits(journal_path, limits)
-            .at("fold_run_journal", journal_path)?;
+        let (mut state, mut stats) =
+            crate::RunState::fold_admission_with_stats(journal_path, limits)
+                .at("fold_run_journal", journal_path)?;
         let reset_queue_required = state.reset_queue_required;
         if !reset_queue_required || state.pending_reset.is_some() {
             super::traces::overlay::complete(&state)?;
@@ -1347,20 +1336,6 @@ impl JournalWriter {
         if !batch_seals_run {
             clear_clean_shutdown_marker(journal_path)?;
         }
-        // Stats without a second full scan: strict seq monotonicity plus
-        // refold-on-truncate keeps event count exactly at last_seq, and the
-        // file length is the byte total.
-        let file_len = std::fs::metadata(journal_path)
-            .at("journal_metadata", journal_path)?
-            .len();
-        let mut stats = super::types::JournalStats {
-            bytes: usize::try_from(file_len).map_err(|_| {
-                JournalError::InvalidEvent("journal byte count is not representable".into())
-            })?,
-            events: usize::try_from(state.last_seq).map_err(|_| {
-                JournalError::InvalidEvent("journal event count is not representable".into())
-            })?,
-        };
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1818,7 +1793,7 @@ mod tests {
                 .expect("run_started should append");
         }
         let current = persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION);
-        let current_fold =
+        let (current_fold, _) =
             super::resync_durable_state(&path, &current, JournalLimits::default(), 1)
                 .expect("a current-schema ordinary cache should be adopted");
         assert_eq!(
@@ -1826,8 +1801,9 @@ mod tests {
             std::collections::BTreeSet::from(["out/stale.txt".to_string()])
         );
         let older = persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION - 1);
-        let recomputed = super::resync_durable_state(&path, &older, JournalLimits::default(), 1)
-            .expect("an older state must be recomputed from the journal");
+        let (recomputed, _) =
+            super::resync_durable_state(&path, &older, JournalLimits::default(), 1)
+                .expect("an older state must be recomputed from the journal");
         assert!(
             recomputed.removed_files.is_empty(),
             "an older state is not adopted, the journal decides: {recomputed:?}"

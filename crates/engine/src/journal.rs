@@ -233,35 +233,61 @@ mod tests {
     }
 
     #[test]
-    fn resync_rebuilds_stats_from_durable_truth() {
-        // B09: a long-lived writer whose peer appended behind its back must
-        // enforce limits against what is on disk, not its stale counters.
-        // Event cap 2: A writes 1, B writes 1 externally, A's next write
-        // must be rejected (3rd event), not admitted on stale stats.
-        let (dir, path) = test_journal_paths("resync-stats");
-        let limits = test_limits(64 * 1024, 1024 * 1024, 2, 128 * 1024);
-        let writer_a =
-            crate::JournalWriter::create_with_limits(&path, "resync-stats", false, None, limits)
-                .expect("writer A should open");
-        writer_a
-            .event(BOOKKEEPING_KIND, json!({"reason": "test", "n": 1}))
-            .expect("first event should append");
-        // Peer append bypassing A's memory.
-        crate::JournalWriter::append_single_event(
-            &path,
-            "resync-stats",
-            BOOKKEEPING_KIND,
-            json!({"reason": "test", "n": 2}),
-            limits,
-            None,
-        )
-        .expect("peer event should append");
-        let error = writer_a
-            .event(BOOKKEEPING_KIND, json!({"reason": "test", "n": 3}))
-            .expect_err("third event must breach the cap of 2");
-        assert!(
-            matches!(error, JournalError::EventCountExceeded { .. }),
-            "stale stats must not admit over-cap appends, got: {error}"
+    fn control_counts_only_durable_events() {
+        check_durable_cap("control-stats", |path, id, limits, _| {
+            JournalWriter::append_single_event(
+                path,
+                id,
+                BOOKKEEPING_KIND,
+                json!({"reason":"test"}),
+                limits,
+                None,
+            )
+            .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn resync_counts_only_durable_events() {
+        check_durable_cap("resync-stats", |_, _, _, writer| {
+            writer.event(BOOKKEEPING_KIND, json!({"reason":"test"}))
+        });
+    }
+
+    fn check_durable_cap(
+        id: &str,
+        append: impl Fn(&Utf8Path, &str, JournalLimits, &JournalWriter) -> Result<(), JournalError>,
+    ) {
+        let (dir, path) = test_journal_paths(id);
+        let limits = test_limits(64 * 1024, 1024 * 1024, 3, 128 * 1024);
+        let open = || JournalWriter::create_with_limits(&path, id, false, None, limits).unwrap();
+        let writer = open();
+        let peer = open();
+        peer.event(BOOKKEEPING_KIND, json!({"reason":"test"}))
+            .unwrap();
+        peer.event("graph_resolved", json!({"nodes":[]})).unwrap();
+        peer.event(BOOKKEEPING_KIND, json!({"reason":"test"}))
+            .unwrap();
+        assert_eq!(
+            read_last_seq_from_file_tail(&peer.audit_path, limits).unwrap(),
+            2
+        );
+        let append = || append(&path, id, limits, &writer);
+        append().expect("seq 4 is only the third durable event");
+        assert!(matches!(
+            append(),
+            Err(JournalError::EventCountExceeded {
+                actual: 4,
+                limit: 3
+            })
+        ));
+        let scan = read_journal_values(&path, limits).unwrap();
+        assert_eq!(
+            scan.events
+                .iter()
+                .map(|event| event["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
         );
         let _ = std::fs::remove_dir_all(dir);
     }

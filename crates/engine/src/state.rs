@@ -565,6 +565,7 @@ impl RunState {
         limits: JournalLimits,
     ) -> Result<Self, crate::JournalError> {
         Self::fold_journal_through_with_limits_mode(path, through_seq, limits, true)
+            .map(|(state, _)| state)
     }
 
     /// Fold that can represent the single pre-queue reset admission state,
@@ -576,6 +577,13 @@ impl RunState {
         path: &Utf8Path,
         limits: JournalLimits,
     ) -> Result<Self, crate::JournalError> {
+        Self::fold_admission_with_stats(path, limits).map(|(state, _)| state)
+    }
+
+    pub(crate) fn fold_admission_with_stats(
+        path: &Utf8Path,
+        limits: JournalLimits,
+    ) -> Result<(Self, crate::journal::JournalStats), crate::JournalError> {
         Self::fold_journal_through_with_limits_mode(path, None, limits, false)
     }
 
@@ -584,9 +592,10 @@ impl RunState {
         through_seq: Option<u64>,
         limits: JournalLimits,
         require_complete_overlay: bool,
-    ) -> Result<Self, crate::JournalError> {
+    ) -> Result<(Self, crate::journal::JournalStats), crate::JournalError> {
         let mut state = Self::default();
-        let events = read_journal_values_through(path, through_seq, limits)?.events;
+        let crate::journal::JournalScan { events, stats } =
+            read_journal_values_through(path, through_seq, limits)?;
         for event in &events {
             let parsed = api::RunEvent::from_flat(event).map_err(|message| {
                 crate::JournalError::InvalidEvent(format!("invalid journal event: {message}"))
@@ -600,7 +609,7 @@ impl RunState {
             crate::journal::traces::overlay::complete(&state)?;
         }
         crate::journal::traces::TraceJournal::restore(&mut state, &events, path, limits);
-        Ok(state)
+        Ok((state, stats))
     }
 
     /// Folds already-read values with the same typed validation as [`Self::fold_journal`].
