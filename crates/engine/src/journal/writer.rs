@@ -12,29 +12,7 @@ use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, open_optional, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
-use super::types::{JournalError, JournalIo, JournalLimits, JournalWriter};
-
-trait WriterResult<T> {
-    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError>;
-}
-
-impl<T, E: Into<JournalError>> WriterResult<T> for Result<T, E> {
-    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError> {
-        self.map_err(|error| match error.into() {
-            JournalError::Io(source) if JournalIo::context(&source).is_none() => {
-                JournalError::Io(std::io::Error::new(
-                    source.kind(),
-                    JournalIo {
-                        operation,
-                        path: path.to_owned(),
-                        source,
-                    },
-                ))
-            }
-            other => other,
-        })
-    }
-}
+use super::types::{JournalError, JournalIo, JournalLimits, JournalWriter, WriterResult};
 
 /// Adopts a matching ordinary cache. Reset children refold from durable events
 /// because their scheduler gates are intentionally not serialized in state.json.
@@ -2296,6 +2274,54 @@ mod tests {
         assert!(audit.contains("first"));
         assert!(!audit.contains("second"));
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
+    #[test]
+    fn terminal_append_reports_metrics_targets_before_writing_journal() {
+        use super::metrics_index::{DIRECTORY, Lease};
+        use std::fs;
+
+        let (dir, standalone) = marker_fail_dir("metrics-targets");
+        let root = standalone.parent().unwrap();
+        let path = root.join("run/meta/journal.jsonl");
+        start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
+        let original = fs::read(&path).unwrap();
+        let check = |operation: &str, target: &camino::Utf8Path| {
+            let error = JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_finished",
+                json!({"status":"success", "metrics":{}}),
+                JournalLimits::default(),
+                None,
+            )
+            .unwrap_err();
+            let crate::JournalError::Io(io) = &error else {
+                panic!("{error}")
+            };
+            let context = super::JournalIo::context(io).unwrap();
+            assert_eq!(context.operation, operation);
+            assert_eq!(context.path, target);
+            assert_eq!(io.kind(), context.source.kind());
+            assert_eq!(error.os_code(), context.source.raw_os_error());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            error.os_code()
+        };
+        let lock = root.join(".otlp-metrics.lock");
+        fs::create_dir(&lock).unwrap();
+        assert!(check("open_metrics_lock", &lock).is_some());
+        fs::remove_dir(lock).unwrap();
+
+        let lease = Lease::acquire(root).unwrap();
+        let pending = root.join(DIRECTORY).join("run.pending");
+        fs::write(&pending, "invalid").unwrap();
+        assert_eq!(check("read_metrics_marker", &pending), None);
+        fs::remove_file(pending).unwrap();
+        let staged = root.join(DIRECTORY).join("run.staged");
+        fs::create_dir(&staged).unwrap();
+        assert!(check("remove_staged_metrics_marker", &staged).is_some());
+        drop(lease);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

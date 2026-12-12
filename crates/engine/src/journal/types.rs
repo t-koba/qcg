@@ -1,5 +1,5 @@
 use api::RunEvent;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use contract::RuntimeLimits;
 use policy::{
     AuditLimits, AuditPolicy, DEFAULT_JOURNAL_SCAN_WINDOW_BYTES, DEFAULT_MAX_JOURNAL_EVENT_BYTES,
@@ -106,6 +106,28 @@ pub struct JournalIo {
     pub operation: &'static str,
     pub path: Utf8PathBuf,
     pub source: std::io::Error,
+}
+
+pub(super) trait WriterResult<T> {
+    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError>;
+}
+
+impl<T, E: Into<JournalError>> WriterResult<T> for Result<T, E> {
+    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError> {
+        self.map_err(|error| match error.into() {
+            JournalError::Io(source) if JournalIo::context(&source).is_none() => {
+                JournalError::Io(std::io::Error::new(
+                    source.kind(),
+                    JournalIo {
+                        operation,
+                        path: path.to_owned(),
+                        source,
+                    },
+                ))
+            }
+            other => other,
+        })
+    }
 }
 
 impl JournalIo {

@@ -1,4 +1,5 @@
 //! Run-store index shared by journal writers and the resident metrics reader.
+use super::types::{JournalError, WriterResult};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -10,13 +11,15 @@ pub const DIRECTORY: &str = ".otlp-metrics-pending";
 const PENDING: &str = ".pending";
 const STAGED: &str = ".staged";
 
-fn open_lease_file(root: &Utf8Path) -> io::Result<File> {
+const LOCK: &str = ".otlp-metrics.lock";
+
+fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join(".otlp-metrics.lock"))
+        .open(path)
 }
 
 /// The exclusive lock stays alive until the last in-flight index read ends,
@@ -34,7 +37,7 @@ impl Lease {
             Err(error) => Err(error),
         }
         .map_err(|error| format!("cannot initialize OTLP metrics index: {error}"))?;
-        let file = open_lease_file(runs_dir)
+        let file = open_lease_file(&runs_dir.join(LOCK))
             .map_err(|error| format!("cannot open OTLP metrics store lock: {error}"))?;
         let lock_error = |error| format!("cannot acquire OTLP metrics store lock: {error}");
         for attempt in 0..=10 {
@@ -137,8 +140,11 @@ impl Marker {
     }
 
     pub fn read(&self) -> io::Result<Option<RangeInclusive<u64>>> {
-        let path = self.path(PENDING);
-        match fs::symlink_metadata(&path) {
+        Self::read_path(&self.path(PENDING))
+    }
+
+    fn read_path(path: &Utf8Path) -> io::Result<Option<RangeInclusive<u64>>> {
+        match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -148,7 +154,7 @@ impl Marker {
         // to detect oversize input. Keep the first pending seq so a fresh
         // cursor never re-counts old routes after terminal cursor eviction.
         let mut text = String::new();
-        File::open(&path)?.take(43).read_to_string(&mut text)?;
+        File::open(path)?.take(43).read_to_string(&mut text)?;
         let range = text
             .strip_suffix('\n')
             .and_then(|line| line.split_once(' '))
@@ -165,25 +171,30 @@ impl Marker {
         }
     }
 
-    fn update(&self, seq: u64) -> io::Result<()> {
-        let range = self.read()?.unwrap_or(seq..=seq);
+    fn update(&self, seq: u64) -> Result<(), JournalError> {
+        let pending = self.path(PENDING);
+        let range = Self::read_path(&pending)
+            .at("read_metrics_marker", &pending)?
+            .unwrap_or(seq..=seq);
         let (first, through) = ((*range.start()).min(seq), (*range.end()).max(seq));
         // Fixed per-run staging slot: a killed process cannot tear the old
         // marker or strand unbounded scratch files. The reader can reclaim
         // an abandoned slot once it owns the journal lock.
-        self.clear_staged()?;
         let staged = self.path(STAGED);
+        let clear = || files::remove_reporting(&staged).at("remove_staged_metrics_marker", &staged);
+        clear()?;
         let result = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&staged)?;
-            writeln!(file, "{first} {through}")?;
+                .open(&staged)
+                .at("create_metrics_marker", &staged)?;
+            writeln!(file, "{first} {through}").at("write_metrics_marker", &staged)?;
             drop(file);
-            fs::rename(&staged, self.path(PENDING))
+            fs::rename(&staged, &pending).at("rename_metrics_marker", &pending)
         })();
         if result.is_err() {
-            self.clear_staged()?;
+            clear()?;
         }
         result
     }
@@ -205,7 +216,7 @@ pub(super) enum WriteGuard {
 impl WriteGuard {
     /// Acquire before stamping a relevant event, inside its journal lock.
     /// Standalone journals outside the run-store layout have no exporter.
-    pub(super) fn acquire(path: &Utf8Path, id: &str) -> io::Result<Option<Self>> {
+    pub(super) fn acquire(path: &Utf8Path, id: &str) -> Result<Option<Self>, JournalError> {
         let Some(meta) = path.parent().filter(|p| p.file_name() == Some("meta")) else {
             return Ok(None);
         };
@@ -218,15 +229,18 @@ impl WriteGuard {
         else {
             return Ok(None);
         };
-        let file = open_lease_file(root)?;
+        let lock = root.join(LOCK);
+        let file = open_lease_file(&lock).at("open_metrics_lock", &lock)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Some(Self::Shared(file))),
-            Err(TryLockError::WouldBlock) => Ok(Some(Self::Indexed(Marker::new(root, id)?))),
-            Err(TryLockError::Error(error)) => Err(error),
+            Err(TryLockError::WouldBlock) => Ok(Some(Self::Indexed(
+                Marker::new(root, id).at("check_metrics_directory", &root.join(DIRECTORY))?,
+            ))),
+            Err(TryLockError::Error(error)) => Err(error).at("lock_metrics_store", &lock),
         }
     }
 
-    pub(super) fn before_append(guard: Option<&Self>, seq: u64) -> io::Result<()> {
+    pub(super) fn before_append(guard: Option<&Self>, seq: u64) -> Result<(), JournalError> {
         if let Some(Self::Indexed(marker)) = guard {
             marker.update(seq)?;
         }
