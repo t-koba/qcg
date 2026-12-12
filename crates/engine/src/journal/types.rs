@@ -108,7 +108,7 @@ pub struct JournalIo {
     pub source: std::io::Error,
 }
 
-pub(super) trait WriterResult<T> {
+pub(crate) trait WriterResult<T> {
     fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError>;
 }
 

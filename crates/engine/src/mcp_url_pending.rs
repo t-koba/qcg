@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
 use api::FormSpec;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::journal::WriterResult;
 use crate::{JournalError, McpInputMode, RunState, is_mcp_url_question_id};
 
 const PRIVATE_DIR: &str = "mcp-url";
@@ -103,23 +104,26 @@ impl PrivateMcpInteraction {
 
 type Entries = BTreeMap<String, Value>;
 
-pub(crate) fn exists(metadata: &Utf8Path) -> std::io::Result<bool> {
-    match std::fs::symlink_metadata(metadata.join(PRIVATE_DIR)) {
+pub(crate) fn exists(metadata: &Utf8Path) -> Result<bool, JournalError> {
+    let dir = metadata.join(PRIVATE_DIR);
+    match std::fs::symlink_metadata(&dir) {
         Ok(info) if info.is_dir() => Ok(true),
-        Ok(_) => Err(std::io::Error::other(UNAVAILABLE)),
+        Ok(_) => Err(std::io::Error::other(UNAVAILABLE)).at("check_private_mcp_dir", &dir),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Err(error) => Err(error).at("check_private_mcp_dir", &dir),
     }
 }
 
-fn read(metadata: &Utf8Path) -> Result<Entries, &'static str> {
-    if !exists(metadata).map_err(|_| UNAVAILABLE)? {
+fn read(metadata: &Utf8Path) -> Result<Entries, JournalError> {
+    if !exists(metadata)? {
         return Ok(Entries::new());
     }
-    match files::read_nofollow_bounded(&metadata.join(PRIVATE_DIR).join(SIDECAR), Some(MAX_BYTES)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE),
+    let sidecar = metadata.join(PRIVATE_DIR).join(SIDECAR);
+    match files::read_nofollow_bounded(&sidecar, Some(MAX_BYTES)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| JournalError::InvalidEvent(UNAVAILABLE.into())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Entries::new()),
-        Err(_) => Err(UNAVAILABLE),
+        Err(error) => Err(error).at("read_private_mcp_sidecar", &sidecar),
     }
 }
 
@@ -137,13 +141,17 @@ pub(crate) fn write(metadata: &Utf8Path, entries: &Entries) -> Result<(), Journa
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .at("create_private_mcp_dir", &dir)?;
         }
         #[cfg(not(unix))]
-        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&dir).at("create_private_mcp_dir", &dir)?;
         crate::journal::sync_parent_dir(&dir)?;
     }
-    files::write_sidecar_atomic(&dir.join(SIDECAR), &bytes)?;
+    let sidecar = dir.join(SIDECAR);
+    files::write_sidecar_atomic(&sidecar, &bytes).at("write_private_mcp_sidecar", &sidecar)?;
     Ok(())
 }
 
@@ -152,7 +160,7 @@ fn remove(metadata: &Utf8Path) -> Result<(), JournalError> {
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => crate::journal::sync_parent_dir(&dir),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error).at("remove_private_mcp_dir", &dir),
     }
 }
 
@@ -163,10 +171,15 @@ pub(crate) fn recover(metadata: &Utf8Path, state: &RunState) -> Result<(), Journ
         return Ok(());
     }
     let dir = metadata.join(PRIVATE_DIR);
-    for item in std::fs::read_dir(&dir)? {
-        let item = item?;
+    for item in std::fs::read_dir(&dir).at("list_private_mcp_dir", &dir)? {
+        let item = item.at("list_private_mcp_dir", &dir)?;
         if item.file_name() != SIDECAR {
-            std::fs::remove_file(item.path())?;
+            // Operate on the real directory entry; the UTF-8 copy below is
+            // diagnostics only and never a removal target.
+            let real = item.path();
+            let diagnostic = Utf8PathBuf::from_path_buf(real.clone())
+                .unwrap_or_else(|path| Utf8PathBuf::from(path.to_string_lossy().into_owned()));
+            std::fs::remove_file(&real).at("remove_private_mcp_staging", &diagnostic)?;
         }
     }
     prune(metadata, state)
@@ -187,7 +200,7 @@ pub(crate) fn put(
     entry: Value,
     state: &RunState,
 ) -> Result<(), JournalError> {
-    let mut entries = read(metadata).map_err(|error| JournalError::InvalidEvent(error.into()))?;
+    let mut entries = read(metadata)?;
     retain_pending(&mut entries, state);
     if entries.insert(id, entry).is_some() {
         return Err(JournalError::InvalidEvent(
@@ -213,7 +226,7 @@ pub(crate) fn prune(metadata: &Utf8Path, state: &RunState) -> Result<(), Journal
     ) {
         return remove(metadata);
     }
-    let mut entries = read(metadata).map_err(|error| JournalError::InvalidEvent(error.into()))?;
+    let mut entries = read(metadata)?;
     let before = entries.len();
     retain_pending(&mut entries, state);
     let mut changed = entries.len() != before;
@@ -281,7 +294,7 @@ pub(crate) fn prepare_answer(
             "question was already answered".into(),
         ));
     }
-    let mut entries = read(metadata).map_err(|_| invalid())?;
+    let mut entries = read(metadata)?;
     let entry = entries.get_mut(id).ok_or_else(invalid)?;
     let private = decode(entry.clone(), key, descriptor, id).map_err(|_| invalid())?;
     let entry = entry.as_object_mut().ok_or_else(invalid)?;
@@ -314,7 +327,7 @@ pub(crate) fn load(
     descriptor: &Value,
     id: &str,
 ) -> Result<PrivateMcpInteraction, &'static str> {
-    let mut entries = read(metadata)?;
+    let mut entries = read(metadata).map_err(|_| UNAVAILABLE)?;
     decode(
         entries.remove(id).ok_or(UNAVAILABLE)?,
         pending_key,
@@ -454,7 +467,7 @@ pub(crate) fn resumable_operations<'a>(
         if descriptor_pin(descriptor).is_some() {
             let entries = match &mut entries {
                 Some(entries) => entries,
-                slot @ None => slot.insert(read(metadata)?),
+                slot @ None => slot.insert(read(metadata).map_err(|_| UNAVAILABLE)?),
             };
             decode(entries.remove(id).ok_or(UNAVAILABLE)?, key, descriptor, id)?
                 .accepted_values(state)?;
@@ -539,7 +552,7 @@ pub fn validate_pending_question_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OperationRecord, OperationStatus};
+    use crate::{JournalIo, OperationRecord, OperationStatus};
 
     fn form_pending_state() -> RunState {
         let mut state = RunState::default();
@@ -607,5 +620,119 @@ mod tests {
                 .ensure_resumable_operations(metadata)
                 .is_err()
         );
+    }
+
+    fn temp_metadata(label: &str) -> Utf8PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-url-pending-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let path = Utf8PathBuf::from_path_buf(dir).expect("temp path must be UTF-8");
+        std::fs::create_dir_all(&path).expect("temp metadata dir should be created");
+        path
+    }
+
+    /// Shared typed-I/O assertions: operation/path context, OS cause, and no
+    /// private-planted text in the display.
+    fn assert_typed_io(error: &JournalError, operation: &str, path: &Utf8Path, secret: &str) {
+        let JournalError::Io(io) = error else {
+            panic!("I/O must stay typed, got {error:?}");
+        };
+        let context = JournalIo::context(io).expect("I/O must carry operation and path");
+        assert_eq!(context.operation, operation);
+        assert_eq!(context.path, path);
+        assert_eq!(error.os_code(), context.source.raw_os_error());
+        assert!(
+            !error.to_string().contains(secret),
+            "typed I/O display must not echo private content"
+        );
+    }
+
+    #[test]
+    fn private_sidecar_io_failures_stay_typed_without_private_leak() {
+        let secret = "https://example.test/secret-token-io-failure";
+        let mut entries = Entries::new();
+        entries.insert("question".into(), json!({"url": secret}));
+
+        // A regular file where the private directory belongs fails the
+        // existence probe before any payload is touched.
+        let blocked = temp_metadata("io-blocked");
+        std::fs::write(blocked.join(PRIVATE_DIR), b"not-a-directory").unwrap();
+        let error = write(&blocked, &entries).expect_err("file dir must fail the write");
+        assert_typed_io(
+            &error,
+            "check_private_mcp_dir",
+            &blocked.join(PRIVATE_DIR),
+            secret,
+        );
+
+        // A directory at the sidecar path fails the atomic replacement.
+        let occupied = temp_metadata("io-occupied");
+        let dir = occupied.join(PRIVATE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(SIDECAR)).unwrap();
+        let error = write(&occupied, &entries).expect_err("directory sidecar must fail");
+        assert_typed_io(
+            &error,
+            "write_private_mcp_sidecar",
+            &dir.join(SIDECAR),
+            secret,
+        );
+
+        // The same unreadable sidecar surfaces through answer preparation.
+        let answer_dir = temp_metadata("io-answer-read");
+        let dir = answer_dir.join(PRIVATE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(SIDECAR)).unwrap();
+        let mut state = RunState::default();
+        state.mcp_pending.insert(
+            "pending-key".into(),
+            json!({
+                "question_id": "question",
+                "operation_id": "operation",
+                "call_id": "invocation",
+                "task": false,
+                "private_mcp_interaction_sha256": "pinned",
+            }),
+        );
+        let mut event = json!({"question_id": "question", "values": {"response_0": secret}});
+        let error = prepare_answer(&answer_dir, &state, &mut event)
+            .expect_err("sidecar I/O must fail answer preparation");
+        assert_typed_io(
+            &error,
+            "read_private_mcp_sidecar",
+            &dir.join(SIDECAR),
+            secret,
+        );
+
+        std::fs::remove_dir_all(&blocked).unwrap();
+        std::fs::remove_dir_all(&occupied).unwrap();
+        std::fs::remove_dir_all(&answer_dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_sidecar_stays_generic_without_private_leak() {
+        let secret = "https://example.test/secret-token-corrupt";
+        let metadata = temp_metadata("corrupt");
+        let dir = metadata.join(PRIVATE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SIDECAR), format!("{{\"leak\": \"{secret}\"")).unwrap();
+        let error = read(&metadata).expect_err("corrupt sidecar must be rejected");
+        assert!(
+            matches!(error, JournalError::InvalidEvent(_)),
+            "corrupt content must stay generic InvalidEvent, got {error:?}"
+        );
+        assert!(
+            !error.to_string().contains(secret),
+            "generic InvalidEvent must not echo private content"
+        );
+        // Query helpers collapse every read failure to the same generic
+        // sentinel so callers never observe payload bytes.
+        assert_eq!(
+            load(&metadata, "pending-key", &json!({}), "id").err(),
+            Some(UNAVAILABLE)
+        );
+        std::fs::remove_dir_all(&metadata).unwrap();
     }
 }
