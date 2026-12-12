@@ -613,6 +613,7 @@ type QcgModel65 = {
     file_input: boolean;
     image_input: boolean;
     json_schema: boolean;
+    json_schema_string_length: boolean;
     parallel_tool_calls: boolean;
     seed: boolean;
     stop_sequences: boolean;

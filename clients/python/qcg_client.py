@@ -207,6 +207,7 @@ class LlmCatalogCapabilities(TypedDict):
     file_input: builtins.bool
     image_input: builtins.bool
     json_schema: builtins.bool
+    json_schema_string_length: builtins.bool
     parallel_tool_calls: builtins.bool
     seed: builtins.bool
     stop_sequences: builtins.bool

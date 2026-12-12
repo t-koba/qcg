@@ -565,6 +565,7 @@ pub struct LlmCatalogModel {
 pub struct LlmCatalogCapabilities {
     pub tool_use: bool,
     pub json_schema: bool,
+    pub json_schema_string_length: bool,
     pub structured_output_with_tools: bool,
     pub seed: bool,
     pub image_input: bool,

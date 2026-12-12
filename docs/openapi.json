@@ -1898,6 +1898,9 @@
           "json_schema": {
             "type": "boolean"
           },
+          "json_schema_string_length": {
+            "type": "boolean"
+          },
           "parallel_tool_calls": {
             "type": "boolean"
           },
@@ -1932,6 +1935,7 @@
         "required": [
           "tool_use",
           "json_schema",
+          "json_schema_string_length",
           "structured_output_with_tools",
           "seed",
           "image_input",

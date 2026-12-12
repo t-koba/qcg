@@ -578,6 +578,10 @@ failure is best-effort; filesystem permissions may prevent removal.
 prices, and limits. Credentials and environment-variable values are never
 returned.
 
+The HTTP catalog reports each model’s effective `capabilities.json_schema_string_length`
+separately from `capabilities.json_schema`. Check both before requesting a schema
+with `minLength` or `maxLength`.
+
 Each model exposes `cost_tiers` in threshold order (`[]` for no schedule).
 Each row has `threshold_tokens` and nullable `input_cost_per_million_usd`,
 `cache_read_input_cost_per_million_usd`,

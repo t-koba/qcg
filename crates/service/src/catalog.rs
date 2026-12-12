@@ -378,6 +378,7 @@ fn map_llm_catalog(view: llm::CatalogView) -> LlmCatalogResponse {
                         capabilities: LlmCatalogCapabilities {
                             tool_use: model.capabilities.tool_use,
                             json_schema: model.capabilities.json_schema,
+                            json_schema_string_length: model.capabilities.json_schema_string_length,
                             structured_output_with_tools: model
                                 .capabilities
                                 .structured_output_with_tools,
@@ -436,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn model_warning_and_effective_tiers_are_preserved_in_catalog_response() {
+    fn catalog_preserves_model_capabilities_warnings_and_effective_tiers() {
         let warning = "external tier schedule could not be used".to_string();
         let response = map_llm_catalog(llm::CatalogView {
             fetched_at: None,
@@ -448,34 +449,47 @@ mod tests {
                 available: true,
                 discovery: false,
                 error: None,
-                models: vec![llm::CatalogModelView {
-                    id: "tiered-model".into(),
-                    warning: Some(warning.clone()),
-                    label: None,
-                    enabled: true,
-                    source: "external".into(),
-                    capabilities: llm::Capabilities::default(),
-                    reasoning_effort: Vec::new(),
-                    input_cost_per_million_usd: None,
-                    cache_creation_input_cost_per_million_usd: None,
-                    cache_read_input_cost_per_million_usd: None,
-                    output_cost_per_million_usd: None,
-                    cost_tiers: vec![llm::CatalogCostTierView {
-                        threshold_tokens: 200_000,
-                        input_cost_per_million_usd: Some(6.0),
-                        cache_read_input_cost_per_million_usd: Some(0.0),
-                        cache_creation_input_cost_per_million_usd: Some(3.0),
+                models: [("tiered-model", false), ("bounded-model", true)]
+                    .into_iter()
+                    .map(|(id, json_schema_string_length)| llm::CatalogModelView {
+                        id: id.into(),
+                        warning: Some(warning.clone()),
+                        label: None,
+                        enabled: true,
+                        source: "external".into(),
+                        capabilities: llm::Capabilities {
+                            json_schema: true,
+                            json_schema_string_length,
+                            ..Default::default()
+                        },
+                        reasoning_effort: Vec::new(),
+                        input_cost_per_million_usd: None,
+                        cache_creation_input_cost_per_million_usd: None,
+                        cache_read_input_cost_per_million_usd: None,
                         output_cost_per_million_usd: None,
-                    }],
-                    context_tokens: None,
-                    max_output_tokens: None,
-                }],
+                        cost_tiers: vec![llm::CatalogCostTierView {
+                            threshold_tokens: 200_000,
+                            input_cost_per_million_usd: Some(6.0),
+                            cache_read_input_cost_per_million_usd: Some(0.0),
+                            cache_creation_input_cost_per_million_usd: Some(3.0),
+                            output_cost_per_million_usd: None,
+                        }],
+                        context_tokens: None,
+                        max_output_tokens: None,
+                    })
+                    .collect(),
             }],
         });
 
         let mut json = serde_json::to_value(&response).unwrap();
+        let models = &json["providers"][0]["models"];
+        for (index, supported) in [false, true].into_iter().enumerate() {
+            let capabilities = &models[index]["capabilities"];
+            assert_eq!(capabilities["json_schema"], true);
+            assert_eq!(capabilities["json_schema_string_length"], supported);
+        }
         assert_eq!(
-            json["providers"][0]["models"][0]["cost_tiers"],
+            models[0]["cost_tiers"],
             serde_json::json!([{
                 "threshold_tokens": 200_000,
                 "input_cost_per_million_usd": 6.0,
