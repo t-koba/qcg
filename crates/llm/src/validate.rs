@@ -1,13 +1,19 @@
 use model::{StructuredOutputMode, ToolChoice, ToolChoiceMode};
 use serde_json::Value;
 
-use crate::payload::{
-    native_response_schema, native_schema_syntax_compatible, strict_schema_syntax_compatible,
-};
+use crate::payload::native_response_schema;
 use crate::provider::ApiFlavor;
 use crate::types::{Capabilities, ChatContentPart, ChatRequest, LlmError};
 
 pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result<(), LlmError> {
+    validate_profile_request(req, api, &Capabilities::default()).map(|_| ())
+}
+
+pub(crate) fn validate_profile_request(
+    req: &ChatRequest,
+    api: ApiFlavor,
+    capabilities: &Capabilities,
+) -> Result<StructuredOutputMode, LlmError> {
     reject_if(
         api == ApiFlavor::SystemOne,
         "system_one requires llm.decide, not a chat request",
@@ -69,20 +75,8 @@ pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result
     if let Some(schema) = &req.response_schema {
         policy::compile_bounded_validator(schema)
             .map_err(|error| LlmError::new(format!("response_schema is invalid: {error}")))?;
-        match req.structured_output {
-            StructuredOutputMode::NativeStrict if !strict_schema_syntax_compatible(schema) => {
-                return Err(LlmError::new(
-                    "native_strict response_schema contains unsupported keywords or is not fully closed",
-                ));
-            }
-            StructuredOutputMode::NativeCompatible if !native_schema_syntax_compatible(schema) => {
-                return Err(LlmError::new(
-                    "native_compatible response_schema contains unsupported keywords",
-                ));
-            }
-            _ => {}
-        }
     }
+    let mode = profile_mode(req, capabilities)?;
     let mut tool_names = std::collections::BTreeSet::new();
     for tool in &req.tools {
         reject_if(tool.name.trim().is_empty(), "tool name must not be empty")?;
@@ -148,7 +142,31 @@ pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result
             )?;
         }
     }
-    Ok(())
+    Ok(mode)
+}
+
+fn profile_mode(
+    req: &ChatRequest,
+    capabilities: &Capabilities,
+) -> Result<StructuredOutputMode, LlmError> {
+    use StructuredOutputMode::*;
+    let Some(schema) = &req.response_schema else {
+        return Ok(req.structured_output);
+    };
+    if req.structured_output == Prompt {
+        return Ok(Prompt);
+    }
+    let native = capabilities.native_schema_syntax(schema);
+    match req.structured_output {
+        Auto => Ok(native.unwrap_or(Prompt)),
+        NativeStrict if native != Some(NativeStrict) => Err(LlmError::new(
+            "native_strict response_schema contains unsupported keywords or is not fully closed",
+        )),
+        NativeCompatible if native.is_none() => Err(LlmError::new(
+            "native_compatible response_schema contains unsupported keywords",
+        )),
+        mode => Ok(mode),
+    }
 }
 
 fn validate_tool_input_schema(name: &str, schema: &Value, api: ApiFlavor) -> Result<(), LlmError> {
@@ -265,7 +283,8 @@ pub(crate) fn validate_request_capabilities(
     capabilities: &Capabilities,
 ) -> Result<(), LlmError> {
     validate_multimodal_capabilities(req, capabilities)?;
-    let native = native_response_schema(req).is_some();
+    let native = req.response_schema.is_some()
+        && profile_mode(req, capabilities)? != StructuredOutputMode::Prompt;
     for (required, supported, name) in [
         (!req.tools.is_empty(), capabilities.tool_use, "tool_use"),
         (native, capabilities.json_schema, "json_schema"),

@@ -265,7 +265,12 @@ Fields:
   accepted by the model or deployment used through this row. Set
   `structured_output_with_tools` only when the endpoint can combine native
   schema output with external tool calls in one request. Missing capabilities
-  default to disabled. Streaming consumes
+  default to disabled. Set `json_schema_string_length = true` alongside
+  `json_schema = true` only for providers or models that accept both `minLength`
+  and `maxLength` on strings, including in nested response schemas. Otherwise
+  `auto` uses prompt transport for these schemas and explicit native modes fail
+  before dispatch. qcg always validates responses locally, counting Unicode
+  code points, not UTF-8 bytes. Streaming consumes
   provider SSE incrementally and journals bounded `llm_delta` events. Once a
   delta is emitted, route fallback is refused to prevent mixed-model output.
   `verbosity` is currently valid only for Responses rows. Capability flags

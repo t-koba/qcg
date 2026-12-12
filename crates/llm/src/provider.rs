@@ -1197,6 +1197,7 @@ impl LlmProvider for FakeLlmProvider {
         Capabilities {
             tool_use: true,
             json_schema: true,
+            json_schema_string_length: false,
             structured_output_with_tools: true,
             seed: true,
             image_input: true,

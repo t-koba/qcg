@@ -58,6 +58,8 @@
 #                 reasoning_effort values. Leave
 #                 structured_output_with_tools false unless the endpoint can
 #                 combine native schema output with external tool calls.
+#                 Set json_schema_string_length = true alongside json_schema
+#                 only for native minLength and maxLength support (default false).
 #                 web_search advertises the provider's own hosted web
 #                 search (currently Responses or Anthropic Messages); a
 #                 contract still has to opt in before a request carries it.

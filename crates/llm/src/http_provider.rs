@@ -31,7 +31,7 @@ use crate::types::{
     LlmErrorKind, PromptCache,
 };
 use crate::validate::{
-    validate_chat_request, validate_multimodal_capabilities,
+    validate_multimodal_capabilities, validate_profile_request,
     validate_structured_output_capabilities,
 };
 
@@ -717,9 +717,9 @@ impl HttpProvider {
         error
     }
 
-    fn prepare_request(&self, req: &ChatRequest) -> Result<Value, LlmError> {
-        validate_chat_request(req, self.spec.api)?;
+    fn prepare_request(&self, req: &mut ChatRequest) -> Result<Value, LlmError> {
         let capabilities = self.capabilities_for_model(&req.model);
+        req.structured_output = validate_profile_request(req, self.spec.api, &capabilities)?;
         validate_multimodal_capabilities(req, &capabilities)?;
         validate_structured_output_capabilities(req, self.spec.api, &capabilities)?;
         let payload = self.request_payload(req, &capabilities)?;
@@ -1057,8 +1057,8 @@ impl LlmProvider for HttpProvider {
         .await
     }
 
-    async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let payload = self.prepare_request(&req)?;
+    async fn complete(&self, mut req: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let payload = self.prepare_request(&mut req)?;
         self.with_request_slot(async {
             self.send(payload, &req)
                 .await
@@ -1069,10 +1069,10 @@ impl LlmProvider for HttpProvider {
 
     async fn stream(
         &self,
-        req: ChatRequest,
+        mut req: ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<(), LlmError> {
-        let mut payload = self.prepare_request(&req)?;
+        let mut payload = self.prepare_request(&mut req)?;
         payload["stream"] = Value::Bool(true);
         if self.spec.api == ApiFlavor::ChatCompletions {
             payload["stream_options"] = json!({ "include_usage": true });
@@ -1421,6 +1421,45 @@ mod loopback_stream_tests {
         }))
         .expect("test provider spec should parse");
         HttpProvider::from_spec(spec)
+    }
+
+    #[test]
+    fn native_schema_string_length_is_checked_per_route_and_forwarded_verbatim() {
+        use StructuredOutputMode::*;
+        let mut provider = loopback_provider("https://example.test".into(), "TEST_KEY");
+        provider.spec.capabilities.json_schema = true;
+        let mut req = sample_stream_request();
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["names"],
+            "properties":{"names":{"type":"array", "items":{"$ref":"#/$defs/name"}}},
+            "$defs":{"name":{"anyOf":[{"type":"string","minLength":1,"maxLength":3},{"type":"null"}]}}
+        });
+        req.response_schema = Some(schema.clone());
+        assert!(
+            provider
+                .prepare_request(&mut req)
+                .unwrap()
+                .get("response_format")
+                .is_none()
+        );
+        provider.spec.capabilities.json_schema_string_length = true;
+        for mode in [Auto, NativeStrict, NativeCompatible] {
+            req.structured_output = mode;
+            let payload = provider.prepare_request(&mut req).unwrap();
+            let format = &payload["response_format"]["json_schema"];
+            assert_eq!(format["schema"], schema);
+            assert_eq!(format["strict"], mode != NativeCompatible);
+            provider.spec.capabilities.json_schema_string_length = false;
+            assert!(crate::validate_route_capabilities(&provider, &req).is_err());
+            provider.spec.capabilities.json_schema_string_length = true;
+        }
+        for invalid in [
+            json!({"type":"integer","minLength":1}),
+            json!({"type":"string","maxLength":-1}),
+        ] {
+            req.response_schema.as_mut().unwrap()["$defs"]["name"] = invalid;
+            assert!(provider.prepare_request(&mut req).is_err());
+        }
     }
 
     fn sample_stream_request() -> ChatRequest {

@@ -205,8 +205,10 @@ Fields:
   invalid value.
 - `structured_output`: `auto` by default. `auto` uses strict native JSON Schema
   only when the Schema is compatible, otherwise uses the provider's compatible
-  native mode, and falls back to prompt transport when the provider has no
-  native Schema capability. `native_strict`, `native_compatible`, and `prompt`
+  native mode, and falls back to prompt transport when the provider lacks
+  native support for the Schema. In particular, `minLength` and `maxLength`
+  require the provider or model capability `json_schema_string_length` for
+  native transport. `native_strict`, `native_compatible`, and `prompt`
   are explicit overrides. Every mode is followed by qcg's own Schema
   validation, so provider transport never becomes the correctness boundary.
   An explicit `native_strict` contract is rejected locally when any object

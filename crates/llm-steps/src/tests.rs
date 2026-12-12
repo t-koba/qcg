@@ -2089,6 +2089,52 @@ fn unsupported_native_schema_keywords_use_prompt_or_fail_explicit_mode() {
 }
 
 #[test]
+fn native_schema_string_length_keeps_local_unicode_validation() {
+    use StructuredOutputMode::*;
+    let runtime = llm::LlmRouter::parse_text(
+        r#"
+[[provider]]
+id = "bounded"
+api = "responses"
+base_url = "https://api.example.test"
+capabilities = { json_schema = true, json_schema_string_length = true }
+"#,
+    )
+    .unwrap()
+    .into_runtime();
+    let mut schema = json!({
+        "type":"object", "additionalProperties":false, "required":["name"],
+        "properties":{"name":{"type":["string","null"],"minLength":2,"maxLength":2}}
+    });
+    let resolve = |mode, schema: &serde_json::Value| {
+        resolve_structured_output_mode(
+            &runtime,
+            &agent_node(),
+            "bounded",
+            "test-model",
+            mode,
+            Some(schema),
+            false,
+        )
+    };
+    assert_eq!(resolve(Auto, &schema).unwrap(), NativeStrict);
+    assert_eq!(
+        resolve(NativeCompatible, &schema).unwrap(),
+        NativeCompatible
+    );
+    for (name, valid) in [("猫", false), ("猫🌿", true), ("猫🌿木", false)] {
+        let response = json!({"name":name}).to_string();
+        assert_eq!(
+            parse_agent_final("test", &response, Some(&schema)).is_ok(),
+            valid
+        );
+    }
+    schema["required"] = json!([]);
+    assert_eq!(resolve(Auto, &schema).unwrap(), NativeCompatible);
+    assert!(resolve(NativeStrict, &schema).is_err());
+}
+
+#[test]
 fn structured_output_with_tools_respects_the_provider_capability() {
     let router = llm::LlmRouter::parse_text(
         r#"

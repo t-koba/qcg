@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 
 use crate::provider::{ChatTokenLimitField, PromptCacheField, PromptCacheRetention};
 use crate::types::{
-    CacheRetention, CacheWritePolicy, ChatContentPart, ChatMessage, ChatRequest, ImageDetail,
-    PromptCache, ToolSpec,
+    CacheRetention, CacheWritePolicy, Capabilities, ChatContentPart, ChatMessage, ChatRequest,
+    ImageDetail, PromptCache, ToolSpec,
 };
 
 pub(crate) fn chat_completions_payload(
@@ -314,24 +314,40 @@ pub(crate) fn native_response_schema(req: &ChatRequest) -> Option<(&Value, bool)
         StructuredOutputMode::NativeStrict => Some((schema, true)),
         StructuredOutputMode::NativeCompatible => Some((schema, false)),
         StructuredOutputMode::Auto => {
-            native_schema_classification(schema).map(|strict| (schema, strict))
+            native_schema_analysis(schema, false).map(|strict| (schema, strict))
         }
     }
 }
 
+impl Capabilities {
+    /// Best schema transport within the native keyword subset. Callers also
+    /// check json_schema and structured_output_with_tools for the route.
+    pub fn native_schema_mode(&self, schema: &Value) -> Option<StructuredOutputMode> {
+        let mode = self.native_schema_syntax(schema)?;
+        policy::compile_bounded_validator(schema).ok()?;
+        Some(mode)
+    }
+
+    pub(crate) fn native_schema_syntax(&self, schema: &Value) -> Option<StructuredOutputMode> {
+        native_schema_analysis(schema, self.json_schema_string_length).map(|strict| {
+            if strict {
+                StructuredOutputMode::NativeStrict
+            } else {
+                StructuredOutputMode::NativeCompatible
+            }
+        })
+    }
+}
+
 pub fn native_schema_compatible(schema: &Value) -> bool {
-    native_schema_syntax_compatible(schema) && policy::compile_bounded_validator(schema).is_ok()
+    Capabilities::default().native_schema_mode(schema).is_some()
 }
 
-pub(crate) fn native_schema_syntax_compatible(schema: &Value) -> bool {
-    native_schema_analysis(schema, false).is_some()
+pub fn strict_schema_compatible(schema: &Value) -> bool {
+    Capabilities::default().native_schema_mode(schema) == Some(StructuredOutputMode::NativeStrict)
 }
 
-fn native_schema_classification(schema: &Value) -> Option<bool> {
-    native_schema_analysis(schema, true)
-}
-
-fn native_schema_analysis(schema: &Value, classify_strict: bool) -> Option<bool> {
+fn native_schema_analysis(schema: &Value, string_length: bool) -> Option<bool> {
     let Value::Object(root) = schema else {
         return None;
     };
@@ -339,7 +355,7 @@ fn native_schema_analysis(schema: &Value, classify_strict: bool) -> Option<bool>
         return None;
     }
     let mut limits = NativeSchemaLimits::default();
-    native_schema_node_compatible(schema, 1, &mut limits, classify_strict)
+    native_schema_node_compatible(schema, 1, &mut limits, string_length)
 }
 
 #[derive(Default)]
@@ -353,7 +369,7 @@ fn native_schema_node_compatible(
     schema: &Value,
     depth: usize,
     limits: &mut NativeSchemaLimits,
-    classify_strict: bool,
+    string_length: bool,
 ) -> Option<bool> {
     let Value::Object(object) = schema else {
         return None;
@@ -361,7 +377,7 @@ fn native_schema_node_compatible(
     if depth > 10 {
         return None;
     }
-    let mut strict = classify_strict;
+    let mut strict = true;
     const SUPPORTED: &[&str] = &[
         "$defs",
         "$ref",
@@ -385,7 +401,10 @@ fn native_schema_node_compatible(
         "title",
         "type",
     ];
-    if object.keys().any(|key| !SUPPORTED.contains(&key.as_str())) {
+    if object.keys().any(|key| match key.as_str() {
+        "minLength" | "maxLength" => !string_length,
+        other => !SUPPORTED.contains(&other),
+    }) {
         return None;
     }
     let supported_type = |kind: &str| {
@@ -418,7 +437,10 @@ fn native_schema_node_compatible(
             &["object"],
         ),
         (&["items", "minItems", "maxItems"], &["array"]),
-        (&["pattern", "format"], &["string"]),
+        (
+            &["pattern", "format", "minLength", "maxLength"],
+            &["string"],
+        ),
         (
             &[
                 "minimum",
@@ -494,8 +516,7 @@ fn native_schema_node_compatible(
                     .sum::<usize>(),
             );
             for schema in children.values() {
-                strict &=
-                    native_schema_node_compatible(schema, depth + 1, limits, classify_strict)?;
+                strict &= native_schema_node_compatible(schema, depth + 1, limits, string_length)?;
             }
         }
     }
@@ -520,7 +541,7 @@ fn native_schema_node_compatible(
     if let Some(nested) = object.get("items")
         && !nested.is_boolean()
     {
-        strict &= native_schema_node_compatible(nested, depth + 1, limits, classify_strict)?;
+        strict &= native_schema_node_compatible(nested, depth + 1, limits, string_length)?;
     }
     if let Some(additional) = object.get("additionalProperties")
         && !additional.is_boolean()
@@ -538,7 +559,7 @@ fn native_schema_node_compatible(
     }
     if let Some(schemas) = object.get("anyOf").and_then(Value::as_array) {
         for schema in schemas {
-            strict &= native_schema_node_compatible(schema, depth + 1, limits, classify_strict)?;
+            strict &= native_schema_node_compatible(schema, depth + 1, limits, string_length)?;
         }
     }
     Some(
@@ -564,14 +585,6 @@ fn native_schema_node_compatible(
                                 .all(|name| required.contains(name.as_str()))
                         }))),
     )
-}
-
-pub(crate) fn strict_schema_syntax_compatible(schema: &Value) -> bool {
-    native_schema_classification(schema) == Some(true)
-}
-
-pub fn strict_schema_compatible(schema: &Value) -> bool {
-    strict_schema_syntax_compatible(schema) && policy::compile_bounded_validator(schema).is_ok()
 }
 
 fn schema_allows_object(schema: &serde_json::Map<String, Value>) -> bool {

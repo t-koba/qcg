@@ -500,7 +500,9 @@ fn documents_nested_anyof_with_siblings_forwarded_openai_compatible() {
         }
     });
     assert!(
-        native_schema_syntax_compatible(&input_schema),
+        Capabilities::default()
+            .native_schema_syntax(&input_schema)
+            .is_some(),
         "nested anyOf-with-siblings still passes the native syntax gate"
     );
     for api in [ApiFlavor::ChatCompletions, ApiFlavor::Responses] {

@@ -289,58 +289,39 @@ pub(crate) fn resolve_structured_output_mode(
     schema: Option<&Value>,
     has_tools: bool,
 ) -> Result<StructuredOutputMode, StepError> {
-    if schema.is_none() {
+    use StructuredOutputMode::*;
+    let Some(schema) = schema else {
         return Ok(configured);
+    };
+    if configured == Prompt {
+        return Ok(Prompt);
     }
-    let capabilities = capabilities_for(runtime, provider, Some(model));
-    if configured != StructuredOutputMode::Auto {
-        if has_tools
-            && matches!(
-                configured,
-                StructuredOutputMode::NativeStrict | StructuredOutputMode::NativeCompatible
-            )
-            && !capabilities
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.structured_output_with_tools)
-        {
-            return Err(StepError::failed(
+    let capabilities = capabilities_for(runtime, provider, Some(model)).unwrap_or_default();
+    if has_tools && !capabilities.structured_output_with_tools {
+        return if configured == Auto {
+            Ok(Prompt)
+        } else {
+            Err(StepError::failed(
                 &node.id,
                 "native structured output requires provider support for structured output with tools",
-            ));
-        }
-        if configured == StructuredOutputMode::NativeStrict
-            && schema.is_some_and(|schema| !llm::strict_schema_compatible(schema))
-        {
-            return Err(StepError::failed(
-                &node.id,
-                "structured_output native_strict requires a supported native schema with closed objects and every property required",
-            ));
-        }
-        if configured == StructuredOutputMode::NativeCompatible
-            && schema.is_some_and(|schema| !llm::native_schema_compatible(schema))
-        {
-            return Err(StepError::failed(
-                &node.id,
-                "structured_output native_compatible does not support one or more schema keywords; use auto or prompt",
-            ));
-        }
-        return Ok(configured);
+            ))
+        };
     }
-    let supports_schema = capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.json_schema);
-    let supports_schema_with_tools = capabilities
-        .as_ref()
-        .is_some_and(|capabilities| capabilities.structured_output_with_tools);
-    if !supports_schema
-        || (has_tools && !supports_schema_with_tools)
-        || schema.is_some_and(|schema| !llm::native_schema_compatible(schema))
-    {
-        Ok(StructuredOutputMode::Prompt)
-    } else if schema.is_some_and(llm::strict_schema_compatible) {
-        Ok(StructuredOutputMode::NativeStrict)
-    } else {
-        Ok(StructuredOutputMode::NativeCompatible)
+    if configured == Auto && !capabilities.json_schema {
+        return Ok(Prompt);
+    }
+    let native = capabilities.native_schema_mode(schema);
+    match configured {
+        Auto => Ok(native.unwrap_or(Prompt)),
+        NativeStrict if native != Some(NativeStrict) => Err(StepError::failed(
+            &node.id,
+            "structured_output native_strict requires a supported native schema with closed objects and every property required",
+        )),
+        NativeCompatible if native.is_none() => Err(StepError::failed(
+            &node.id,
+            "structured_output native_compatible does not support one or more schema keywords; use auto or prompt",
+        )),
+        _ => Ok(configured),
     }
 }
 
