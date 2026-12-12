@@ -1412,6 +1412,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn read_failures_stay_out_of_export_diagnostics() {
+        if crate::tests::isolate_environment_test(
+            "server::otlp::tests::read_failures_stay_out_of_export_diagnostics",
+        ) {
+            return;
+        }
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("qcg-otlp-read-{}", uuid::Uuid::now_v7()));

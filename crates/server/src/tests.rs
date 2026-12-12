@@ -2577,7 +2577,10 @@ async fn ready_persist_failure_then_retry_reuses_the_original_run() {
 }
 
 /// Process environment behavior runs alone so parallel server tests cannot
-/// observe an invalid transient deployment policy.
+/// observe an invalid transient deployment policy. OTLP log assertions also
+/// need a private process: tracing-core's single-dispatch fast path caches
+/// callsite interest globally using the registering thread's default, which
+/// can be a parallel exporter's no-op subscriber.
 pub(crate) fn isolate_environment_test(name: &str) -> bool {
     if std::env::var("QCG_ENV_TEST_CHILD").as_deref() == Ok(name) {
         return false;

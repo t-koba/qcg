@@ -233,6 +233,13 @@ async fn check_unrelated_absence_phrases_fail(sync: bool) {
 
 #[tokio::test]
 async fn unrelated_absence_phrases_fail_teardown() {
+    // A parallel teardown can register the shared warning callsite under
+    // its no-op dispatcher, caching `never` despite our thread-local capture.
+    let Some(_daemon) = super::daemon_policy_test_support::Daemon::isolated(
+        "session::cleanup_stderr_tests::unrelated_absence_phrases_fail_teardown",
+    ) else {
+        return;
+    };
     check_unrelated_absence_phrases_fail(false).await;
     check_unrelated_absence_phrases_fail(true).await;
 }

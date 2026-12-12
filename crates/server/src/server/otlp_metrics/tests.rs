@@ -663,6 +663,11 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
 
 #[tokio::test]
 async fn metrics_run_read_logs_do_not_expose_store_paths() {
+    if crate::tests::isolate_environment_test(
+        "server::otlp_metrics::tests::metrics_run_read_logs_do_not_expose_store_paths",
+    ) {
+        return;
+    }
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
     let lease = MetricsLease::acquire(&store.runs()).unwrap();
@@ -724,6 +729,11 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
 
 #[tokio::test]
 async fn broken_index_and_journal_fail_closed_and_retry() {
+    if crate::tests::isolate_environment_test(
+        "server::otlp_metrics::tests::broken_index_and_journal_fail_closed_and_retry",
+    ) {
+        return;
+    }
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
     let lease = MetricsLease::acquire(&store.runs()).unwrap();
