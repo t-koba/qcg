@@ -885,13 +885,23 @@ export class RunStore {
     if (pending) { pending.again = true; return pending.promise; }
     const entry = { again: false, promise: Promise.resolve() };
     entry.promise = Promise.resolve().then(async () => {
+      let previousGetFailed = false;
       try {
         do {
           entry.again = false;
           const tab = this.tabs[runId];
           if (this.#destroyed || !tab) return;
           const version = ++tab.snapshotVersion;
-          const snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(15000));
+          let snapshot: RunSnapshot;
+          try {
+            snapshot = await this.api.get<RunSnapshot>(`/api/runs/${encodeURIComponent(runId)}`, AbortSignal.timeout(15000));
+          } catch (error) {
+            // Serve queued demand once, even if more events arrive during recovery.
+            if (!entry.again || previousGetFailed || refusalStatus(error) !== undefined) throw error;
+            previousGetFailed = true;
+            continue;
+          }
+          previousGetFailed = false;
           const current = this.tabs[runId];
           if (current && version === current.snapshotVersion) this.applySnapshot(snapshot);
         } while (entry.again);

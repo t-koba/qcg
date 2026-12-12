@@ -37,6 +37,41 @@ it("snapshot requests coalesce and concurrent updates add one followup", async (
   expect(store.api.get).toHaveBeenCalledTimes(2);
   expect(store.tabs.test.runState).toBe("succeeded");
 });
+it.each([
+  [503, true, 2, "waiting prompt"],
+  [403, true, 1, "permanent failure"],
+  [503, false, 1, "no queued demand"],
+  [503, true, 2, "final failure"],
+] as const)("snapshot recovery: %i, queued=%s, gets=%i (%s)", async (status, queued, calls, outcome) => {
+  const store = new RunStore();
+  store.applySnapshot(snapshot(1, "running"));
+  store.currentRun = "test";
+  const question = { id: "approval", title: "Proceed?", fields: [] };
+  const final = { status: 502 };
+  let reject!: (error: unknown) => void;
+  store.api.get = vi.fn()
+    .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockImplementationOnce(async () => {
+      if (outcome === "final failure") {
+        store.refreshRun("test"); // More demand cannot mask consecutive failures.
+        throw final;
+      }
+      return { ...snapshot(2, "waiting"), question };
+    });
+  const pending = store.refreshRun("test");
+  await Promise.resolve();
+  if (queued) expect(store.refreshRun("test")).toBe(pending);
+  const first = { status };
+  reject(first);
+  if (outcome === "waiting prompt") {
+    await pending;
+    expect(store.question).toEqual(question);
+    store.destroy();
+  } else {
+    await expect(pending).rejects.toBe(calls === 1 ? first : final);
+  }
+  expect(store.api.get).toHaveBeenCalledTimes(calls);
+});
 it("terminal notification settles immediately and recovers snapshot failure; reader releases", async () => {
   vi.useFakeTimers();
   const store = new RunStore();
