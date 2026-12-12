@@ -102,6 +102,10 @@ describe("queue status", () => {
     const body = render(App).body;
     const status = body.match(/<div role="status">([\s\S]*?)<\/div>/)?.[1];
     expect(status).toContain(`<p class="queue-note">${label}</p>`);
+    expect(body).toContain(`role="group" aria-label="${messages.openRuns}"`);
+    expect(body).not.toContain('role="tab"');
+    expect(body).toMatch(/<button[^>]*run-tab-open[^>]*aria-current="true"/);
+    expect(body).toContain(`aria-label="${messages.closeRun} test"`);
     expect(body).toContain(`aria-label="demo test, ${label}"`);
     expect(body).toContain(`aria-hidden="true">${badge}</small>`);
   });

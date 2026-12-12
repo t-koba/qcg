@@ -12,20 +12,19 @@
 </script>
 
 {#if tabs.length > 0}
-  <div class="run-tabs" role="tablist" aria-label={messages.openRuns}>
+  <div class="run-tabs" role="group" aria-label={messages.openRuns}>
     {#each tabs as tab (tab.runId)}
       {@const queue = queueStatus(tab, messages)}
       <div
         class="run-tab"
         class:selected={store.currentRun === tab.runId}
         class:run-active={["queued", "running", "waiting", "confirming", "cancel_requested"].includes(tab.runState)}
-        role="tab"
-        aria-selected={store.currentRun === tab.runId}
       >
         <button
           class="run-tab-open"
           type="button"
           title={tab.runId}
+          aria-current={store.currentRun === tab.runId ? "true" : undefined}
           aria-label={queue ? `${tab.generatorName} ${shortId(tab.runId)}, ${queue.label}` : undefined}
           onclick={() => store.selectTab(tab.runId)}
         >
