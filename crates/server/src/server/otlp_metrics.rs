@@ -185,13 +185,7 @@ impl Metrics {
             {
                 Ok(Some(batch)) => batch,
                 Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(
-                        run_id = %policy::sanitize_diagnostic_value(&run),
-                        diagnostic_code = "otlp_metrics_run_read_error",
-                        operation = "read_metrics_events", cause = error.diagnostic_cause(),
-                        "OTLP metrics could not read an indexed run"
-                    );
+                Err(_) => {
                     failed = true;
                     continue;
                 }

@@ -504,10 +504,16 @@ pub(crate) fn bump_scan_count(scanned: &mut usize, max: usize) -> Result<(), Ser
     Ok(())
 }
 
+pub(crate) const ADMISSION_SHARDS: &str = ".admission-shards";
+
+pub(crate) fn shard_name(run_id: &str) -> String {
+    format!("shard-{:02x}.lock", run_coordination_shard_index(run_id))
+}
+
 pub(crate) fn try_lock_run_admission(
     run_dir: &Utf8Path,
 ) -> Result<Option<RunAdmissionLock>, ServiceError> {
-    Ok(try_lock_run_shard(run_dir, ".admission-shards")?.map(RunAdmissionLock))
+    Ok(try_lock_run_shard(run_dir, ADMISSION_SHARDS)?.map(RunAdmissionLock))
 }
 
 /// Permanent, bounded handoff shards outside deletable run directories.
@@ -575,8 +581,7 @@ fn try_lock_run_shard(run_dir: &Utf8Path, directory: &str) -> Result<Option<File
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid(format!("run directory `{run_dir}` has no name")))?;
-    let shard = run_coordination_shard_index(run_id);
-    let file = open_lock_file(&shards_dir.join(format!("shard-{shard:02x}.lock")))?;
+    let file = open_lock_file(&shards_dir.join(shard_name(run_id)))?;
     try_lock_file(file)
 }
 

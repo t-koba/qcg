@@ -256,11 +256,53 @@ fn run_exists(directory: &Utf8Path) -> Result<bool, ServiceError> {
 
 // Keep the store-relative object and typed failure until back on the
 // exporter task, before ServiceError is flattened into an API response.
-struct IndexFailure(&'static str, String, ServiceError);
+enum MetricsFailure {
+    At(&'static str, String, ServiceError),
+    AdmissionBusy(String),
+}
+use MetricsFailure::At;
 
-impl From<ServiceError> for IndexFailure {
+impl From<ServiceError> for MetricsFailure {
     fn from(error: ServiceError) -> Self {
-        Self("scan_directory", index::DIRECTORY.into(), error)
+        At("scan_directory", index::DIRECTORY.into(), error)
+    }
+}
+
+impl MetricsFailure {
+    fn report(self, run: Option<&str>) -> ApiError {
+        let (step, object, error, (cause, failure_kind, os_code)) = match self {
+            Self::AdmissionBusy(object) => (
+                "lock_admission",
+                object,
+                ServiceError::Invalid("OTLP metrics run admission is busy; retry".into()),
+                ("busy", None, None),
+            ),
+            At(step, object, error) => {
+                let fields = match &error {
+                    ServiceError::Io(io)
+                        if io
+                            .get_ref()
+                            .is_some_and(|e| e.is::<index::NonPlainDirectory>()) =>
+                    {
+                        ("not_plain_directory", None, None)
+                    }
+                    _ => error.diagnostic_fields(),
+                };
+                (step, object, error, fields)
+            }
+        };
+        let (diagnostic_code, operation) = match run {
+            Some(_) => ("otlp_metrics_run_read_error", "read_metrics_events"),
+            None => ("otlp_metrics_index_read_error", "read_metrics_index"),
+        };
+        tracing::warn!(
+            diagnostic_code, operation, step,
+            run_id = run.map(policy::sanitize_diagnostic_value),
+            object = %policy::sanitize_diagnostic_value(&object),
+            cause, failure_kind = ?failure_kind, os_code = ?os_code,
+            "OTLP metrics read failed; export skipped until retry"
+        );
+        error.into()
     }
 }
 
@@ -270,7 +312,7 @@ fn scan_index(
     root: &Utf8Path,
     prior: Option<ReadDir>,
     active: Vec<String>,
-) -> Result<IndexPage, IndexFailure> {
+) -> Result<IndexPage, MetricsFailure> {
     let directory = root.join(index::DIRECTORY);
     index::require_directory(&directory).map_err(ServiceError::from)?;
     let mut entries = match prior {
@@ -286,14 +328,14 @@ fn scan_index(
         };
         let name = entry.map_err(ServiceError::from)?.file_name();
         let name = name.to_str().ok_or_else(|| {
-            IndexFailure(
+            At(
                 "non_utf8_entry",
                 format!("{}/{}", index::DIRECTORY, name.to_string_lossy()),
                 ServiceError::Invalid("non-UTF-8 OTLP metrics index entry".into()),
             )
         })?;
         let id = index::entry_id(name).map_err(|error| {
-            IndexFailure(
+            At(
                 "invalid_entry_name",
                 format!("{}/{name}", index::DIRECTORY),
                 error.into(),
@@ -304,14 +346,14 @@ fn scan_index(
     let mut deleted = Vec::new();
     for id in active {
         if !policy::is_safe_path_component(&id) {
-            return Err(IndexFailure(
+            return Err(At(
                 "invalid_active_id",
                 index::DIRECTORY.into(),
                 ServiceError::Invalid("invalid active metrics run ID".into()),
             ));
         }
         if !run_exists(&root.join(&id))
-            .map_err(|error| IndexFailure("check_active_run", id.clone(), error))?
+            .map_err(|error| At("check_active_run", id.clone(), error))?
         {
             deleted.push(id);
         }
@@ -321,6 +363,121 @@ fn scan_index(
         pending.into_iter().collect(),
         deleted,
     ))
+}
+
+fn read_pending(
+    root: &Utf8Path,
+    id: &str,
+    cursor: EventCursor,
+    _lease: Arc<index::Lease>,
+) -> Result<Option<(EventBatch, u64)>, MetricsFailure> {
+    use crate::run_dirs;
+    // Detached blocking work must retain the lease through acknowledgement.
+    let marker = index::Marker::new(root, id)
+        .map_err(|e| At("open_index", index::DIRECTORY.into(), e.into()))?;
+    let directory = root.join(id);
+    let shard = || {
+        format!(
+            "{}/{}",
+            run_dirs::ADMISSION_SHARDS,
+            run_dirs::shard_name(id)
+        )
+    };
+    // Admission/retention share this stable shard. Without it, deletion
+    // and recreation could split the journal lock across two inodes.
+    let _admission = run_dirs::try_lock_run_admission(&directory)
+        .map_err(|e| At("lock_admission", shard(), e))?
+        .ok_or_else(|| MetricsFailure::AdmissionBusy(shard()))?;
+    let pending = |step, error: std::io::Error| {
+        At(
+            step,
+            format!("{}/{id}.pending", index::DIRECTORY),
+            error.into(),
+        )
+    };
+    let read_marker = || {
+        let range = marker.read().map_err(|e| pending("read_marker", e))?;
+        marker.clear_staged().map_err(|e| {
+            At(
+                "clear_staged",
+                format!("{}/{id}.staged", index::DIRECTORY),
+                e.into(),
+            )
+        })?;
+        Ok::<_, MetricsFailure>(range)
+    };
+    let acknowledge = || marker.acknowledge().map_err(|e| pending("acknowledge", e));
+    if !run_exists(&directory).map_err(|e| At("check_run", id.into(), e))? {
+        // No writer can publish for this absent run while the shard is held.
+        read_marker()?;
+        acknowledge()?;
+        return Ok(None);
+    }
+    let meta = run_meta_dir(&directory);
+    let journal = meta.join("journal.jsonl");
+    let lock = engine::journal_lock_path(&journal);
+    let at = |step, path: &Utf8Path, error| {
+        At(
+            step,
+            path.strip_prefix(root).unwrap().as_str().replace('\\', "/"),
+            error,
+        )
+    };
+    let invalid_lock =
+        || ServiceError::Invalid(format!("invalid journal lock for OTLP metrics run {id}"));
+    if run_dirs::fork_admission_pending(&directory)
+        .map_err(|e| at("check_fork_admission", &meta, e))?
+    {
+        return Err(at("fork_admission_pending", &meta, invalid_lock()));
+    }
+    if !run_dirs::is_regular_file(&lock).map_err(|e| at("check_journal_lock", &lock, e))? {
+        return Err(at("invalid_journal_lock", &lock, invalid_lock()));
+    }
+    let _journal = engine::acquire_journal_read_lock(&journal)
+        .map_err(|e| at("lock_journal", &lock, e.into()))?;
+    let Some(range) = read_marker()? else {
+        return Ok(None);
+    };
+    if !run_dirs::is_regular_file(&journal).map_err(|e| at("check_journal", &journal, e))? {
+        return Err(at(
+            "invalid_journal",
+            &journal,
+            ServiceError::Invalid(format!("invalid journal for OTLP metrics run {id}")),
+        ));
+    }
+    let audit = meta.join("audit.jsonl");
+    match fs::symlink_metadata(&audit) {
+        Ok(info) if info.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(at("check_audit", &audit, error.into())),
+        Ok(_) => {
+            return Err(at(
+                "invalid_audit",
+                &audit,
+                ServiceError::Invalid(format!("{audit} is not a plain file")),
+            ));
+        }
+    }
+    let mut batch = cursor
+        .read_boundary(
+            &directory,
+            engine::JournalLimits::default(),
+            Some(*range.end()),
+        )
+        .map_err(|e| at("read_streams", &meta, e))?;
+    batch.events.retain(|event| {
+        range.contains(&event["seq"].as_u64().unwrap())
+            && index::relevant(event["t"].as_str().unwrap())
+    });
+    let observed_at =
+        index::Lease::now().map_err(|e| At("observation_time", id.into(), e.into()))?;
+    if batch.exhausted {
+        // Either reached the high water, or proved the remaining
+        // append never committed by reading both streams to their
+        // complete-line boundaries while no writer can proceed.
+        acknowledge()?;
+    }
+    Ok(Some((batch, observed_at)))
 }
 
 impl LocalService {
@@ -334,28 +491,9 @@ impl LocalService {
         let (next, pending, deleted) = self
             .blocking_work(move || Ok(scan_index(&root, prior, active)))
             .await
-            .map_err(IndexFailure::from)
+            .map_err(MetricsFailure::from)
             .flatten()
-            .map_err(|IndexFailure(step, object, error)| {
-                let (cause, failure_kind, os_code) = match &error {
-                    ServiceError::Io(io)
-                        if io
-                            .get_ref()
-                            .is_some_and(|e| e.is::<index::NonPlainDirectory>()) =>
-                    {
-                        ("not_plain_directory", None, None)
-                    }
-                    _ => error.diagnostic_fields(),
-                };
-                tracing::warn!(
-                    diagnostic_code = "otlp_metrics_index_read_error",
-                    operation = "read_metrics_index", step,
-                    object = %policy::sanitize_diagnostic_value(&object),
-                    cause, failure_kind = ?failure_kind, os_code = ?os_code,
-                    "OTLP metrics index read failed; export skipped until retry"
-                );
-                ApiError::from(error)
-            })?;
+            .map_err(|failure| failure.report(None))?;
         traversal.0 = next;
         Ok((pending, deleted))
     }
@@ -367,72 +505,12 @@ impl LocalService {
         lease: Arc<index::Lease>,
     ) -> Result<Option<(EventBatch, u64)>, ApiError> {
         let root = self.inner.runs_dir.clone();
-        let id = id.to_owned();
-        self.blocking_read(move || {
-            let _lease = lease; // Detached blocking work must not outlive its lease.
-            let marker = index::Marker::new(&root, &id)?;
-            let directory = root.join(&id);
-            // Admission/retention share this stable shard. Without it, deletion
-            // and recreation could split the journal lock across two inodes.
-            let _admission =
-                crate::run_dirs::try_lock_run_admission(&directory)?.ok_or_else(|| {
-                    ServiceError::Invalid("OTLP metrics run admission is busy; retry".into())
-                })?;
-            if !run_exists(&directory)? {
-                // No writer can publish for this absent run while the shard is held.
-                marker.read()?;
-                marker.clear_staged()?;
-                marker.acknowledge()?;
-                return Ok(None);
-            }
-            let meta = run_meta_dir(&directory);
-            let journal = meta.join("journal.jsonl");
-            if crate::run_dirs::fork_admission_pending(&directory)?
-                || !crate::run_dirs::is_regular_file(&engine::journal_lock_path(&journal))?
-            {
-                return Err(ServiceError::Invalid(format!(
-                    "invalid journal lock for OTLP metrics run {id}"
-                )));
-            }
-            let _journal = engine::acquire_journal_read_lock(&journal)?;
-            let range = marker.read()?;
-            marker.clear_staged()?;
-            let Some(range) = range else { return Ok(None) };
-            if !crate::run_dirs::is_regular_file(&journal)? {
-                return Err(ServiceError::Invalid(format!(
-                    "invalid journal for OTLP metrics run {id}"
-                )));
-            }
-            let audit = meta.join("audit.jsonl");
-            match fs::symlink_metadata(&audit) {
-                Ok(info) if info.is_file() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-                Ok(_) => {
-                    return Err(ServiceError::Invalid(format!(
-                        "{audit} is not a plain file"
-                    )));
-                }
-            }
-            let mut batch = cursor.read_boundary(
-                &directory,
-                engine::JournalLimits::default(),
-                Some(*range.end()),
-            )?;
-            batch.events.retain(|event| {
-                range.contains(&event["seq"].as_u64().unwrap())
-                    && index::relevant(event["t"].as_str().unwrap())
-            });
-            let observed_at = index::Lease::now()?;
-            if batch.exhausted {
-                // Either reached the high water, or proved the remaining
-                // append never committed by reading both streams to their
-                // complete-line boundaries while no writer can proceed.
-                marker.acknowledge()?;
-            }
-            Ok(Some((batch, observed_at)))
-        })
-        .await
+        let run = id.to_owned();
+        self.blocking_work(move || Ok(read_pending(&root, &run, cursor, lease)))
+            .await
+            .map_err(|error| At("blocking_work", id.into(), error))
+            .flatten()
+            .map_err(|failure| failure.report(Some(id)))
     }
 
     /// Export enumerates without folding; read_event_batch isolates damaged journals.

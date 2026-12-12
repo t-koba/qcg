@@ -687,15 +687,39 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
     let audit_path = audit.as_str().replace('\\', "/");
     assert!(raw_error.contains(audit_path.as_str()));
 
+    // The first probe created this run's stable admission shard.
+    let shard = fs::read_dir(store.runs().join(".admission-shards"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let lock = fs::File::open(shard.path()).unwrap();
+    lock.lock().unwrap();
     let (output, _subscriber) = capture_logs();
     assert!(metrics.read_store(&service, &lease).await.is_err());
-    drop(_subscriber);
+    lock.unlock().unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(store.marker(run_id).exists());
 
     let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    assert!(output.contains("otlp_metrics_run_read_error"), "{output}");
-    assert!(output.contains(run_id), "{output}");
-    assert!(!output.contains(store.0.as_str()), "{output}");
-    assert!(!output.contains("audit.jsonl"), "{output}");
+    let failures: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("otlp_metrics_run_read_error"))
+        .collect();
+    assert_eq!(failures.len(), 2, "{output}");
+    assert!(
+        failures
+            .iter()
+            .all(|line| line.contains(run_id) && line.contains("read_metrics_events"))
+    );
+    assert!(failures[0].contains("lock_admission") && failures[0].contains("cause=\"busy\""));
+    assert!(failures[0].contains(shard.file_name().to_str().unwrap()));
+    assert!(
+        failures[1].contains("invalid_audit") && failures[1].contains("run-1/meta/audit.jsonl")
+    );
+    for private in [store.0.as_str(), "is not a plain file", "admission is busy"] {
+        assert!(!output.contains(private), "{output}");
+    }
 }
 
 #[tokio::test]
