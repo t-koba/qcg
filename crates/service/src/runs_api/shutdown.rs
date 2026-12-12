@@ -211,13 +211,13 @@ impl LocalService {
             move || -> Vec<(String, Utf8PathBuf)> {
                 let mut orphans = Vec::new();
                 let Some(read_dir) =
-                    orphan_scan_result(&runs_dir, "read_dir", std::fs::read_dir(&runs_dir))
+                    orphan_scan_result(&runs_dir, "read_dir", std::fs::read_dir(&runs_dir), true)
                 else {
                     return orphans;
                 };
-                for entry in read_dir
-                    .filter_map(|entry| orphan_scan_result(&runs_dir, "read_dir_entry", entry))
-                {
+                for entry in read_dir.filter_map(|entry| {
+                    orphan_scan_result(&runs_dir, "read_dir_entry", entry, false)
+                }) {
                     let Ok(run_dir) = Utf8PathBuf::from_path_buf(entry.path()) else {
                         continue;
                     };
@@ -319,23 +319,27 @@ impl LocalService {
 }
 
 // A failed iterator item carries no child path; report the directory being read.
+// A missing run-store root is unexpected at shutdown, so the root open reports
+// NotFound while a vanishing entry during iteration stays silent.
 fn orphan_scan_result<T>(
     runs_dir: &Utf8Path,
     operation: &'static str,
     result: std::io::Result<T>,
+    report_missing: bool,
 ) -> Option<T> {
     result
         .inspect_err(|error| {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                lifecycle_failure!(
-                    warn,
-                    "shutdown_orphan_scan_failed",
-                    operation,
-                    object = runs_dir.as_str(),
-                    crate::lifecycle::io_fields(error),
-                    "shutdown orphan scan incomplete"
-                );
+            if error.kind() == std::io::ErrorKind::NotFound && !report_missing {
+                return;
             }
+            lifecycle_failure!(
+                warn,
+                "shutdown_orphan_scan_failed",
+                operation,
+                object = runs_dir.as_str(),
+                crate::lifecycle::io_fields(error),
+                "shutdown orphan scan incomplete"
+            );
         })
         .ok()
 }
@@ -345,28 +349,53 @@ fn orphan_scan_reports_only_unexpected_io() {
     let logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
     let _subscriber = tracing::subscriber::set_default(logs.clone());
     let root = Utf8Path::new("credential-PRIVATE/runs");
-    for operation in ["read_dir", "read_dir_entry"] {
-        for kind in [
-            std::io::ErrorKind::NotFound,
-            std::io::ErrorKind::PermissionDenied,
-        ] {
-            assert!(
-                orphan_scan_result::<()>(
-                    root,
-                    operation,
-                    Err(std::io::Error::new(kind, "PRIVATE"))
-                )
-                .is_none()
-            );
-        }
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        assert!(
+            orphan_scan_result::<()>(
+                root,
+                "read_dir",
+                Err(std::io::Error::new(kind, "PRIVATE")),
+                true,
+            )
+            .is_none()
+        );
     }
+    // A vanishing entry during iteration stays silent.
+    assert!(
+        orphan_scan_result::<()>(
+            root,
+            "read_dir_entry",
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "PRIVATE")),
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        orphan_scan_result::<()>(
+            root,
+            "read_dir_entry",
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "PRIVATE"
+            )),
+            false,
+        )
+        .is_none()
+    );
     let events = logs.0.lock().unwrap();
-    assert_eq!(events.len(), 2);
-    for (event, operation) in events.iter().zip(["read_dir", "read_dir_entry"]) {
+    assert_eq!(events.len(), 3);
+    for (event, (operation, kind)) in events.iter().zip([
+        ("read_dir", "NotFound"),
+        ("read_dir", "PermissionDenied"),
+        ("read_dir_entry", "PermissionDenied"),
+    ]) {
         for field in [
             "shutdown_orphan_scan_failed",
             operation,
-            "PermissionDenied",
+            kind,
             "[REDACTED]/runs",
         ] {
             assert!(event.contains(field), "{event}");
