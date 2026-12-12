@@ -33,12 +33,12 @@ use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::sync::CancellationToken;
 
-// Carry only static labels and typed fields alongside the unchanged response.
+// Carry static operations, safe object labels and typed fields alongside the unchanged response.
 #[derive(Debug)]
 pub(crate) struct RunFailure {
     pub api: ApiError,
     pub operation: &'static str,
-    pub object: &'static str,
+    pub object: Box<str>,
     pub fields: FailureFields,
 }
 
@@ -53,7 +53,7 @@ impl RunFailure {
     ) -> impl FnOnce(ServiceError) -> Self {
         move |error| Self {
             operation,
-            object,
+            object: object.into(),
             fields: error.diagnostic_fields(),
             api: api_internal(error),
         }
@@ -62,7 +62,7 @@ impl RunFailure {
     pub(crate) fn api(operation: &'static str, object: &'static str, api: ApiError) -> Self {
         Self {
             operation,
-            object,
+            object: object.into(),
             fields: (api_error_cause(&api), None, None),
             api,
         }

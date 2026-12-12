@@ -43,21 +43,30 @@ pub(crate) struct RunRefResolveError {
 }
 
 impl RunRefResolveError {
-    fn io(
+    fn persisted(
         operation: &'static str,
-        object: &'static str,
-        detail: &str,
-        error: std::io::Error,
+        object: &str,
+        fields: crate::lifecycle::FailureFields,
+        detail: String,
     ) -> Self {
         Self {
             failure: Box::new(RunFailure {
                 operation,
-                object,
-                fields: ("io", Some(error.kind()), error.raw_os_error()),
-                api: ApiError::internal(format!("{detail}: {error}")),
+                object: policy::sanitize_diagnostic_value(object).into(),
+                fields,
+                api: ApiError::internal(detail),
             }),
             context: None,
         }
+    }
+
+    fn io(operation: &'static str, object: &str, detail: &str, error: std::io::Error) -> Self {
+        Self::persisted(
+            operation,
+            object,
+            ("io", Some(error.kind()), error.raw_os_error()),
+            format!("{detail}: {error}"),
+        )
     }
 
     fn without_context(error: ApiError) -> Self {
@@ -156,14 +165,7 @@ pub(crate) fn load_or_resolve_run_refs(
             },
         );
     }
-    if let Err(error) = persist(metadata_dir, &resolved) {
-        return Err(RunRefResolveError::io(
-            "persist_run_refs",
-            RUN_REF_DIR,
-            "failed to persist run references",
-            error,
-        ));
-    }
+    persist(metadata_dir, &resolved)?;
     Ok(resolved)
 }
 
@@ -432,31 +434,41 @@ fn load_persisted(
     };
     let index: BTreeMap<String, PersistedRunRef> =
         serde_json::from_slice(&bytes).map_err(|error| {
-            RunRefResolveError::without_context(ApiError::internal(format!(
-                "run reference index is corrupt: {error}"
-            )))
+            RunRefResolveError::persisted(
+                "parse_run_ref_index",
+                RUN_REF_INDEX,
+                ("parse", None, None),
+                format!("run reference index is corrupt: {error}"),
+            )
         })?;
     let mut materials = BTreeMap::new();
     for (name, _resource) in referenced {
         let Some(entry) = index.get(*name) else {
-            return Err(RunRefResolveError::without_context(ApiError::internal(
+            return Err(RunRefResolveError::persisted(
+                "lookup_run_ref_entry",
+                RUN_REF_INDEX,
+                ("missing_entry", None, None),
                 format!("run reference `{name}` is missing from the persisted index"),
-            )));
+            ));
         };
-        let path = metadata_dir.join(RUN_REF_DIR).join(format!("{name}.bin"));
+        let object = format!("{RUN_REF_DIR}/{name}.bin");
+        let path = metadata_dir.join(&object);
         let bytes = files::read_nofollow_bounded(&path, Some(entry.bytes)).map_err(|error| {
             RunRefResolveError::io(
                 "read_run_ref_material",
-                RUN_REF_DIR,
+                &object,
                 &format!("run reference `{name}` bytes are unreadable"),
                 error,
             )
         })?;
         let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
         if sha256 != entry.sha256 || bytes.len() != entry.bytes {
-            return Err(RunRefResolveError::without_context(ApiError::internal(
+            return Err(RunRefResolveError::persisted(
+                "verify_run_ref_material",
+                &object,
+                ("revision_mismatch", None, None),
                 format!("run reference `{name}` bytes do not match the persisted revision"),
-            )));
+            ));
         }
         materials.insert(
             (*name).to_string(),
@@ -474,13 +486,19 @@ fn load_persisted(
 fn persist(
     metadata_dir: &Utf8Path,
     materials: &BTreeMap<String, RunRefMaterial>,
-) -> Result<(), std::io::Error> {
-    let dir = metadata_dir.join(RUN_REF_DIR);
-    std::fs::create_dir_all(&dir)?;
+) -> Result<(), RunRefResolveError> {
+    let failure = |operation, object: &str, error| {
+        RunRefResolveError::io(operation, object, "failed to persist run references", error)
+    };
+    std::fs::create_dir_all(metadata_dir.join(RUN_REF_DIR))
+        .map_err(|e| failure("create_run_ref_dir", RUN_REF_DIR, e))?;
     let mut index = BTreeMap::new();
     for (name, material) in materials {
-        let path = dir.join(format!("{name}.bin"));
-        files::write_file_atomic(&path, |file| file.write_all(&material.bytes))?;
+        let object = format!("{RUN_REF_DIR}/{name}.bin");
+        files::write_file_atomic(&metadata_dir.join(&object), |file| {
+            file.write_all(&material.bytes)
+        })
+        .map_err(|e| failure("write_run_ref_material", &object, e))?;
         index.insert(
             name.clone(),
             PersistedRunRef {
@@ -491,9 +509,11 @@ fn persist(
             },
         );
     }
-    let encoded = serde_json::to_vec_pretty(&index)?;
+    let encoded = serde_json::to_vec_pretty(&index)
+        .map_err(|e| failure("encode_run_ref_index", RUN_REF_INDEX, e.into()))?;
     let target = metadata_dir.join(RUN_REF_INDEX);
     files::write_file_atomic(&target, |file| file.write_all(&encoded))
+        .map_err(|e| failure("write_run_ref_index", RUN_REF_INDEX, e))
 }
 
 #[cfg(test)]
@@ -772,6 +792,49 @@ mod tests {
             .unwrap()
             .expect("consumer copy should survive source-run removal");
         assert_eq!(loaded["source"].bytes, b"saved");
+    }
+
+    #[test]
+    fn persisted_failures_identify_only_safe_files_and_typed_causes() {
+        let (dir, _guard) = test_runs_dir("run-ref-diagnostics");
+        let index = dir.join(RUN_REF_INDEX);
+        std::fs::create_dir_all(&index).unwrap();
+        let write = persist(&dir, &BTreeMap::new()).unwrap_err().failure;
+        assert_eq!(write.operation, "write_run_ref_index");
+        assert_eq!(&*write.object, RUN_REF_INDEX);
+        assert_eq!(write.fields.0, "io");
+        std::fs::remove_dir(&index).unwrap();
+
+        let resource = serde_json::from_value(json!({"type": "run_ref"})).unwrap();
+        let failure = |name: &str| {
+            load_persisted(&dir, &[(name, &resource)])
+                .unwrap_err()
+                .failure
+        };
+        for (text, cause) in [(r#"{"PARSER_MARKER":1}"#, "parse"), ("{}", "missing_entry")] {
+            std::fs::write(&index, text).unwrap();
+            let error = failure("source");
+            assert_eq!(&*error.object, RUN_REF_INDEX);
+            assert_eq!(error.fields, (cause, None, None));
+        }
+        for name in ["first", "second", "password=PRIVATE_MARKER"] {
+            let entry = json!({"source_run_id":"id","artifact":"file","sha256":"wrong","bytes":1});
+            std::fs::write(&index, json!({(name): entry}).to_string()).unwrap();
+            let object = format!("run-refs/{name}.bin");
+            let path = dir.join(&object);
+            let io = std::fs::read(&path).unwrap_err();
+            let error = failure(name);
+            assert_eq!(error.operation, "read_run_ref_material");
+            assert_eq!(error.fields, ("io", Some(io.kind()), io.raw_os_error()));
+            assert!(!error.object.contains("PRIVATE_MARKER"));
+            if !name.contains('=') {
+                assert_eq!(&*error.object, object);
+            }
+            std::fs::write(path, "x").unwrap();
+            let mismatch = failure(name);
+            assert_eq!(mismatch.object, error.object);
+            assert_eq!(mismatch.fields, ("revision_mismatch", None, None));
+        }
     }
 
     #[test]
