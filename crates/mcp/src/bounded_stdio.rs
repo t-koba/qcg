@@ -398,11 +398,8 @@ impl BoundedChildTransport {
             return;
         };
         // Best effort across every backend family. Timeouts are short
-        // because this also runs on Drop. Failures keep the session
-        // identity in the error for operator retry.
-        if let Err(error) = container::teardown_sync(&session) {
-            tracing::warn!(%error, "container teardown failed");
-        }
+        // because this also runs on Drop. The container layer logs failures.
+        let _ = container::teardown_sync(&session);
     }
 }
 

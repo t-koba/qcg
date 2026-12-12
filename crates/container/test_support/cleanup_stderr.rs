@@ -199,6 +199,13 @@ async fn check_unrelated_absence_phrases_fail(sync: bool) {
         for docker in [false, true] {
             let client = Client::new(mode);
             let session = client.session(docker);
+            let path = client.root.join("warnings");
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(std::fs::File::create(&path).unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
             let result = if sync {
                 teardown_sync(&session)
             } else {
@@ -209,6 +216,13 @@ async fn check_unrelated_absence_phrases_fail(sync: bool) {
                 matches!(result, Err(ContainerError::StageFailed { stage, .. }) if stage == final_stage),
                 "{mode}, docker={docker}, sync={sync}: unrelated absence phrase must fail: {result:?}"
             );
+            let log = std::fs::read_to_string(path).unwrap();
+            let operation = if sync { "teardown_sync" } else { "teardown" };
+            assert_eq!(log.matches("container_teardown_failed").count(), 1);
+            assert!(log.contains(&format!(r#"operation="{operation}""#)));
+            assert!(log.contains(&format!(r#"stage="{final_stage}""#)));
+            assert!(log.contains("instance=owned-id") && log.contains(&client.binary));
+            assert!(!log.contains("Failed deleting") && !log.contains("project default"));
             assert_eq!(
                 std::fs::read_to_string(client.root.join("log")).unwrap(),
                 format!("{}\n{final_stage}\n", if docker { "kill" } else { "stop" })

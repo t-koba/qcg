@@ -62,6 +62,17 @@ impl Session {
         );
     }
 
+    // Public errors retain daemon stderr for callers, never for tracing.
+    fn teardown_error(&self, operation: &'static str, error: TeardownFailure) -> ContainerError {
+        self.warn_teardown(
+            "container_teardown_failed",
+            operation,
+            &error,
+            "container teardown failed",
+        );
+        error.into_error(&self.name)
+    }
+
     fn close(&self, outcome: &str) {
         if let Some(ledger) = &self.ledger
             && let Err(error) = ledger.close(&self.name, outcome)
@@ -501,7 +512,7 @@ fn is_instance_exists_report(stderr: &str, instance: &str) -> bool {
 pub async fn teardown(session: &Session) -> Result<(), ContainerError> {
     teardown_inner(session)
         .await
-        .map_err(|error| error.into_error(&session.name))
+        .map_err(|error| session.teardown_error("teardown", error))
 }
 
 async fn teardown_inner(session: &Session) -> Result<(), TeardownFailure> {
@@ -639,7 +650,7 @@ fn only_report_punctuation(text: &str) -> bool {
 /// [`teardown`]: stop failures never abort the delete, and an
 /// already-absent instance is success.
 pub fn teardown_sync(session: &Session) -> Result<(), ContainerError> {
-    teardown_sync_inner(session).map_err(|error| error.into_error(&session.name))
+    teardown_sync_inner(session).map_err(|error| session.teardown_error("teardown_sync", error))
 }
 
 fn teardown_sync_inner(session: &Session) -> Result<(), TeardownFailure> {

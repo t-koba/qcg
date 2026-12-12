@@ -347,10 +347,7 @@ impl CmdGateway {
         // visible for shutdown reporting (B06, C05).
         match teardown(&session).await {
             Ok(()) => guard.disarm(),
-            Err(error) => {
-                container::record_cleanup_failure();
-                tracing::warn!(%error, "container teardown failed; guard backstop remains armed");
-            }
+            Err(_) => container::record_cleanup_failure(),
         }
         result
     }
