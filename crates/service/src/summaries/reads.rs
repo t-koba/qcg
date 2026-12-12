@@ -27,47 +27,20 @@ pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceErro
     read_events_from_meta(&run_meta_dir(run_dir))
 }
 
-/// Drop trailing `run_canceled` bookkeeping events written by an engine task
-/// that was preempted before terminal settlement. Returns whether anything
-/// was removed. Never touches a journal whose tail is anything else, so a
-/// genuine user cancellation is preserved.
-///
-/// Holds the cross-process journal lock and inspects only the bounded tail.
-/// Integrity comes from the journal lock, which every writer takes: no
-/// append can interleave with the probe or the cut. Callers additionally
-/// hold (or have awaited the release of) the run execution lease as
-/// settlement authority, proving no owner is mid-flight while history is
-/// rewritten. Full-file reads never happen; the cut offset resolves from a
-/// backward bounded scan.
-pub(crate) fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<bool, ServiceError> {
-    let path = run_meta_dir(run_dir).join("journal.jsonl");
-    // Serialize with all journal appends; without this a live engine writer
-    // could interleave and lose events (A01).
-    let lock_path = path.with_file_name(".journal.lock");
-    if let Some(parent) = lock_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    lock_file.lock().map_err(ServiceError::Io)?;
-    // The open handle itself holds the lock; dropping it at function end
-    // releases, so no explicit unlock dance is needed.
-    let _lock_held = lock_file;
+/// Probe and cut only a trailing run_canceled suffix. The caller must hold
+/// the execution lease and journal lock through the subsequent state refresh.
+pub(crate) fn truncate_canceled_tail_locked(path: &Utf8Path) -> Result<bool, ServiceError> {
     // Bounded tail probe first: read only the final 64 KiB to decide whether
     // a full rewrite is needed (C05).
     let needs_rewrite = {
-        let metadata = std::fs::metadata(&path)?;
+        let metadata = std::fs::metadata(path)?;
         let len = metadata.len();
         if len == 0 {
             return Ok(false);
         }
         const PROBE: u64 = 64 * 1024;
         let start = len.saturating_sub(PROBE);
-        let mut file = std::fs::File::open(&path)?;
+        let mut file = std::fs::File::open(path)?;
         use std::io::{Read as _, Seek as _};
         file.seek(std::io::SeekFrom::Start(start))?;
         let mut buf = Vec::with_capacity(PROBE.min(len) as usize);
@@ -113,16 +86,7 @@ pub(crate) fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<bo
     // Rewrite by truncation offset, never by loading the whole journal:
     // walk backward to the end of the last non-canceled line and cut there.
     // Memory stays bounded by the scan window regardless of journal size.
-    let removed = truncate_to_last_non_canceled(&path)?;
-    if removed {
-        // Re-fold to refresh state.json after truncation; failures fail
-        // closed instead of leaving state.json ahead of the journal.
-        let state = engine::RunState::fold_journal(&path).map_err(ServiceError::journal)?;
-        state
-            .persist_atomic(&path.with_file_name("state.json"))
-            .map_err(ServiceError::journal)?;
-    }
-    Ok(removed)
+    truncate_to_last_non_canceled(path)
 }
 
 /// Finds the cut offset just past the last newline-terminated line that is

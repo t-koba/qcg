@@ -238,3 +238,42 @@ async fn retained_gc_retires_a_deleted_record_even_if_memory_lags() {
     assert!(!run_dir.exists());
     assert!(!service.inner.runs.read().await.contains_key(&id));
 }
+
+#[cfg(unix)]
+#[test]
+fn truncation_reports_lock_and_post_cut_state_failures() {
+    let root = temp_run_dir("preemption-truncation");
+    let _temp = TempGuard(root.clone());
+    let record = synthetic_hitl_record(&root, "victim");
+    let meta = run_meta_dir(&record.run_dir);
+    let journal = meta.join("journal.jsonl");
+    let before = std::fs::read(&journal).unwrap();
+    write_run_event(
+        &record,
+        "run_canceled",
+        json!({"reason": FailureDetail::new(FailureCode::Canceled, "preempted")}),
+    )
+    .unwrap();
+    let canceled = std::fs::read(&journal).unwrap();
+    for (name, operation, expected) in [
+        (".journal.lock", "open_journal_lock", &canceled),
+        ("state.json", "persist_run_state", &before),
+    ] {
+        let path = meta.join(name);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let failure = truncate_trailing_canceled_events(&record.run_dir).unwrap_err();
+        assert_eq!(failure.operation, operation);
+        assert_eq!(&*failure.object, name);
+        assert_eq!(
+            failure.fields,
+            (
+                "io",
+                Some(std::io::ErrorKind::IsADirectory),
+                Some(libc::EISDIR)
+            )
+        );
+        assert_eq!(&std::fs::read(&journal).unwrap(), expected);
+        std::fs::remove_dir(path).unwrap();
+    }
+}

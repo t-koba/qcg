@@ -1,6 +1,39 @@
 //! Preemption operations.
 use super::*;
 
+/// Under the execution lease, serialize the probe, cut and state refresh
+/// with journal appends. A failed refresh must stop the requeue.
+fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<(), RunFailure> {
+    let meta = run_meta_dir(run_dir);
+    let path = meta.join("journal.jsonl");
+    std::fs::create_dir_all(&meta)
+        .map_err(ServiceError::Io)
+        .map_err(RunFailure::internal("create_run_meta_dir", "meta"))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(engine::journal_lock_path(&path))
+        .map_err(ServiceError::Io)
+        .map_err(RunFailure::internal("open_journal_lock", ".journal.lock"))?;
+    lock.lock()
+        .map_err(ServiceError::Io)
+        .map_err(RunFailure::internal("lock_journal", ".journal.lock"))?;
+    if crate::summaries::truncate_canceled_tail_locked(&path)
+        .map_err(RunFailure::journal("truncate_trailing_canceled_events"))?
+    {
+        let state = RunState::fold_journal(&path)
+            .map_err(ServiceError::journal)
+            .map_err(RunFailure::journal("fold_run_journal"))?;
+        state
+            .persist_atomic(&meta.join("state.json"))
+            .map_err(ServiceError::journal)
+            .map_err(RunFailure::internal("persist_run_state", "state.json"))?;
+    }
+    Ok(())
+}
+
 impl LocalService {
     /// Preempt one running run for an incoming higher-priority run. The victim
     /// keeps its journal and returns to Queued; already finished steps replay
@@ -244,7 +277,7 @@ impl LocalService {
         let mut staged = staged;
         let requeue: Result<Option<bool>, RunFailure> = async {
             if !boundary {
-                truncate_trailing_canceled_events(&staged.run_dir).map_err(RunFailure::journal("truncate_trailing_canceled_events"))?;
+                truncate_trailing_canceled_events(&staged.run_dir)?;
             }
             // The task is gone and any trailing canceled events have been
             // truncated. Close a forced-abort episode at this known handoff so
