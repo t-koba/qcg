@@ -5,11 +5,14 @@
 //! stop/delete with a guard that cleans up even when the awaiting future is
 //! dropped by an outer timeout or abort.
 
+use std::io;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use policy::sanitize_diagnostic_value as safe;
 use tokio_util::sync::CancellationToken;
 
 use super::backend::Backend;
@@ -40,12 +43,96 @@ impl Session {
             .unwrap_or_default()
     }
 
+    fn warn_teardown(
+        &self,
+        diagnostic_code: &'static str,
+        operation: &'static str,
+        error: &TeardownFailure,
+        message: &'static str,
+    ) {
+        let (Backend::Docker { binary, .. } | Backend::Incus { binary }) = &self.backend;
+        tracing::warn!(
+            diagnostic_code,
+            operation,
+            instance = %safe(&self.name),
+            client = %safe(binary),
+            stage = error.stage,
+            error = %error.cause,
+            "{message}"
+        );
+    }
+
     fn close(&self, outcome: &str) {
         if let Some(ledger) = &self.ledger
             && let Err(error) = ledger.close(&self.name, outcome)
         {
             // The intent stays open; the next reconciliation closes it.
-            tracing::warn!(%error, instance = self.name.as_str(), "effect closure was not journaled");
+            tracing::warn!(
+                diagnostic_code = "container_effect_close_failed",
+                operation = "close_effect",
+                instance = %safe(&self.name),
+                outcome,
+                error_kind = ?error.kind(),
+                os_error = error.raw_os_error(),
+                "effect closure was not journaled"
+            );
+        }
+    }
+}
+
+// Display is for local diagnostics only. Keep the client output and any
+// custom I/O error text out of logs, but preserve both for the caller.
+#[derive(Debug, thiserror::Error)]
+enum TeardownCause {
+    #[error("admin command is empty")]
+    Empty,
+    #[error("teardown worker panicked")]
+    WorkerPanicked,
+    #[error("teardown command failed to spawn: {}", local_io(.0))]
+    Spawn(io::Error),
+    #[error("teardown wait failed: {}", local_io(.0))]
+    Wait(io::Error),
+    #[error("{0}")]
+    Exit(ExitStatus, String),
+    #[error("timed out after {0}s")]
+    TimedOut(u64),
+    #[error("instance already absent")]
+    Absent,
+}
+
+fn local_io(error: &io::Error) -> io::Error {
+    error
+        .raw_os_error()
+        .map_or_else(|| error.kind().into(), io::Error::from_raw_os_error)
+}
+
+struct TeardownFailure {
+    stage: &'static str,
+    cause: TeardownCause,
+}
+
+impl TeardownFailure {
+    fn into_error(self, instance: &str) -> ContainerError {
+        let stage = self.stage;
+        let instance = instance.to_owned();
+        let detail = match self.cause {
+            TeardownCause::TimedOut(timeout_secs) => {
+                return ContainerError::StageTimedOut {
+                    stage,
+                    instance,
+                    timeout_secs,
+                };
+            }
+            TeardownCause::Absent => return ContainerError::InstanceAbsent { stage, instance },
+            TeardownCause::Exit(status, stderr) => format!("exit {status}: {stderr}"),
+            TeardownCause::Spawn(error) => format!("teardown command failed to spawn: {error}"),
+            TeardownCause::Wait(error) => format!("teardown wait failed: {error}"),
+            cause => cause.to_string(),
+        };
+        ContainerError::StageFailed {
+            stage,
+            instance,
+            detail,
         }
     }
 }
@@ -119,6 +206,9 @@ pub async fn await_outstanding_cleanups(timeout: Duration) -> CleanupWaitOutcome
         }
         if std::time::Instant::now() >= deadline {
             tracing::warn!(
+                diagnostic_code = "container_cleanup_deadline_exceeded",
+                operation = "await_outstanding_cleanups",
+                timeout_ms = timeout.as_millis(),
                 remaining,
                 "container cleanups still outstanding past shutdown deadline"
             );
@@ -153,9 +243,14 @@ fn spawn_cleanup_with(
     let thread_session = session.clone();
     let thread_config = config_path.clone();
     let spawned = spawn(Box::new(move || {
-        if let Err(error) = teardown_sync(&thread_session) {
+        if let Err(error) = teardown_sync_inner(&thread_session) {
             record_cleanup_failure();
-            tracing::warn!(%error, "detached container teardown failed");
+            thread_session.warn_teardown(
+                "container_teardown_failed",
+                "detached_teardown",
+                &error,
+                "detached container teardown failed",
+            );
         }
         if let Some(path) = &thread_config {
             let _ = std::fs::remove_file(path);
@@ -169,9 +264,14 @@ fn spawn_cleanup_with(
                 hook();
             }
         });
-        if let Err(error) = teardown_sync(&session) {
+        if let Err(error) = teardown_sync_inner(&session) {
             record_cleanup_failure();
-            tracing::warn!(%error, "inline container teardown failed");
+            session.warn_teardown(
+                "container_teardown_failed",
+                "inline_teardown",
+                &error,
+                "inline container teardown failed",
+            );
         }
         if let Some(path) = config_path {
             let _ = std::fs::remove_file(path);
@@ -362,11 +462,13 @@ async fn provision_incus(
             // Awaited cleanup first for observability; the guard backstop
             // stays armed only if this fails, so a settled provision is
             // never torn down twice.
-            if teardown(&session).await.is_err() {
+            if let Err(cleanup_error) = teardown_inner(&session).await {
                 record_cleanup_failure();
-                tracing::warn!(
-                    instance = name.as_str(),
-                    "provision cleanup failed; guard backstop remains armed"
+                session.warn_teardown(
+                    "container_provision_cleanup_failed",
+                    "provision_cleanup",
+                    &cleanup_error,
+                    "provision cleanup failed; guard backstop remains armed",
                 );
             } else {
                 guard.disarm();
@@ -395,23 +497,45 @@ fn is_instance_exists_report(stderr: &str, instance: &str) -> bool {
 /// [`teardown_sync`]. Stop/kill failures never abort the subsequent
 /// delete/remove: teardown is idempotent, so "already stopped" must not
 /// strand the instance. A daemon-confirmed absent instance
-/// ([`ContainerError::InstanceAbsent`]) is success; any other failure keeps
-/// the tracking identity for retry.
+/// is success; any other failure keeps the tracking identity for retry.
 pub async fn teardown(session: &Session) -> Result<(), ContainerError> {
+    teardown_inner(session)
+        .await
+        .map_err(|error| error.into_error(&session.name))
+}
+
+async fn teardown_inner(session: &Session) -> Result<(), TeardownFailure> {
     for (index, (argv, stage)) in plans::teardown_argvs(&session.backend, &session.name)
         .into_iter()
         .enumerate()
     {
-        match run_admin_timed_vec(&argv, session.timeouts.stop(), &session.name, stage).await {
-            Ok(()) | Err(ContainerError::InstanceAbsent { .. }) => {}
-            Err(error) if index == 0 => {
-                tracing::warn!(%error, instance = session.name.as_str(), "instance stop failed; continuing to delete");
-            }
-            Err(error) => return Err(error),
-        }
+        let result =
+            run_admin_timed_vec(&argv, session.timeouts.stop(), &session.name, stage).await;
+        check_teardown_step(session, index, stage, result)?;
     }
     session.close("released");
     Ok(())
+}
+
+fn check_teardown_step(
+    session: &Session,
+    index: usize,
+    stage: &'static str,
+    result: Result<(), TeardownCause>,
+) -> Result<(), TeardownFailure> {
+    match result {
+        Ok(()) | Err(TeardownCause::Absent) => Ok(()),
+        Err(cause) if index == 0 => {
+            session.warn_teardown(
+                "container_stop_failed",
+                "stop_instance",
+                &TeardownFailure { stage, cause },
+                "instance stop failed; continuing to delete",
+            );
+            Ok(())
+        }
+        Err(cause) => Err(TeardownFailure { stage, cause }),
+    }
 }
 
 /// Whether daemon stderr proves the instance itself is absent (C05).
@@ -515,6 +639,10 @@ fn only_report_punctuation(text: &str) -> bool {
 /// [`teardown`]: stop failures never abort the delete, and an
 /// already-absent instance is success.
 pub fn teardown_sync(session: &Session) -> Result<(), ContainerError> {
+    teardown_sync_inner(session).map_err(|error| error.into_error(&session.name))
+}
+
+fn teardown_sync_inner(session: &Session) -> Result<(), TeardownFailure> {
     for (index, (argv, stage)) in plans::teardown_argvs(&session.backend, &session.name)
         .into_iter()
         .enumerate()
@@ -523,13 +651,8 @@ pub fn teardown_sync(session: &Session) -> Result<(), ContainerError> {
             continue;
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run_sync_bounded(bin, &args, session.timeouts.stop(), &session.name, stage) {
-            Ok(_) | Err(ContainerError::InstanceAbsent { .. }) => {}
-            Err(error) if index == 0 => {
-                tracing::warn!(%error, instance = session.name.as_str(), "instance stop failed; continuing to delete");
-            }
-            Err(error) => return Err(error),
-        }
+        let result = run_sync_bounded(bin, &args, session.timeouts.stop(), &session.name, stage);
+        check_teardown_step(session, index, stage, result)?;
     }
     session.close("released");
     Ok(())
@@ -647,14 +770,10 @@ async fn run_admin_timed(
     timeout: std::time::Duration,
     instance: &str,
     stage: &'static str,
-) -> Result<(), ContainerError> {
+) -> Result<(), TeardownCause> {
     reap_pending_children();
     let Some((bin, args)) = cmd.split_first() else {
-        return Err(ContainerError::StageFailed {
-            stage,
-            instance: instance.to_string(),
-            detail: "admin command is empty".into(),
-        });
+        return Err(TeardownCause::Empty);
     };
     let mut command = tokio::process::Command::new(*bin);
     command
@@ -670,13 +789,7 @@ async fn run_admin_timed(
         command.env("HOME", home);
     }
     command.kill_on_drop(true);
-    let child = command
-        .spawn()
-        .map_err(|error| ContainerError::StageFailed {
-            stage,
-            instance: instance.to_string(),
-            detail: format!("teardown command failed to spawn: {error}"),
-        })?;
+    let child = command.spawn().map_err(TeardownCause::Spawn)?;
     let mut child = AsyncChild::new(child);
     // Drain while waiting: even a healthy client can fill its stderr pipe.
     // EOF is part of completion, since descendants can inherit that pipe.
@@ -684,45 +797,36 @@ async fn run_admin_timed(
     let completion = async { tokio::join!(child.wait(), collect_teardown_stderr(stderr)) };
     let (status, stderr) = match tokio::time::timeout(timeout, completion).await {
         Ok((Ok(status), stderr)) => (status, stderr),
-        Ok((Err(error), _)) => {
-            return Err(ContainerError::StageFailed {
-                stage,
-                instance: instance.to_string(),
-                detail: format!("teardown wait failed: {error}"),
-            });
-        }
+        Ok((Err(error), _)) => return Err(TeardownCause::Wait(error)),
         Err(_) => {
             // The daemon deadline has expired; the collector (and its pipe)
             // is already dropped. Only local kill/reap work remains. Do not
             // leave reaping to a runtime that sync cleanup is about to destroy.
             if let Some(process) = child.child.as_mut() {
                 if let Err(error) = process.start_kill() {
-                    tracing::warn!(%error, instance, "timed-out teardown child kill failed");
+                    tracing::warn!(
+                        diagnostic_code = "container_teardown_kill_failed",
+                        operation = "kill_cli_child",
+                        instance = %safe(instance),
+                        stage,
+                        pid = process.id(),
+                        error = %local_io(&error),
+                        "timed-out teardown child kill failed"
+                    );
                 }
                 let _ = tokio::time::timeout(POST_KILL_REAP_TIMEOUT, child.wait()).await;
             }
             // Any unreaped child is transferred by Drop, including if this
             // post-kill wait is itself canceled. A reaped child waiting only
             // for inherited stderr needs no further local cleanup.
-            return Err(ContainerError::StageTimedOut {
-                stage,
-                instance: instance.to_string(),
-                timeout_secs: timeout.as_secs(),
-            });
+            return Err(TeardownCause::TimedOut(timeout.as_secs()));
         }
     };
     if !status.success() {
         if stderr.proves_absent(instance) {
-            return Err(ContainerError::InstanceAbsent {
-                stage,
-                instance: instance.to_string(),
-            });
+            return Err(TeardownCause::Absent);
         }
-        return Err(ContainerError::StageFailed {
-            stage,
-            instance: instance.to_string(),
-            detail: format!("exit {status}: {}", stderr.detail()),
-        });
+        return Err(TeardownCause::Exit(status, stderr.detail()));
     }
     Ok(())
 }
@@ -810,7 +914,7 @@ async fn run_admin_timed_vec(
     timeout: std::time::Duration,
     instance: &str,
     stage: &'static str,
-) -> Result<(), ContainerError> {
+) -> Result<(), TeardownCause> {
     let parts: Vec<&str> = argv.iter().map(String::as_str).collect();
     run_admin_timed(&parts, timeout, instance, stage).await
 }
@@ -905,7 +1009,7 @@ impl AsyncChild {
         Self { child: Some(child) }
     }
 
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    async fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.as_mut().unwrap().wait().await?;
         self.child = None;
         Ok(status)
@@ -916,7 +1020,13 @@ impl Drop for AsyncChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             if let Err(error) = child.start_kill() {
-                tracing::warn!(%error, "unreaped CLI child kill failed");
+                tracing::warn!(
+                    diagnostic_code = "container_child_kill_failed",
+                    operation = "kill_cli_child",
+                    pid = child.id(),
+                    error = %local_io(&error),
+                    "unreaped CLI child kill failed"
+                );
             }
             retain_for_reaping(ReapChild::Async(Box::new(child)));
         }
@@ -929,7 +1039,7 @@ enum ReapChild {
 }
 
 impl ReapChild {
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match self {
             Self::Async(child) => child.try_wait(),
             Self::Sync(child) => child.try_wait(),
@@ -938,7 +1048,16 @@ impl ReapChild {
 }
 
 fn retain_for_reaping(child: ReapChild) {
-    tracing::warn!("killed CLI child not yet reaped; retaining for shutdown join");
+    let pid = match &child {
+        ReapChild::Async(child) => child.id(),
+        ReapChild::Sync(child) => Some(child.id()),
+    };
+    tracing::warn!(
+        diagnostic_code = "container_child_reap_pending",
+        operation = "reap_cli_child",
+        pid,
+        "CLI child not reaped before cleanup ended; retaining for shutdown join"
+    );
     PENDING_REAPS.lock().unwrap().push(child);
 }
 
@@ -963,16 +1082,11 @@ fn run_sync_bounded(
     timeout: std::time::Duration,
     instance: &str,
     stage: &'static str,
-) -> Result<(), ContainerError> {
+) -> Result<(), TeardownCause> {
     reap_pending_children();
     // A blocking pipe reader cannot be canceled portably when a descendant
     // inherits stderr. Reuse the async collector on a short-lived thread,
     // permitting sync cleanup from inside an existing Tokio runtime too.
-    let failed = |detail: String| ContainerError::StageFailed {
-        stage,
-        instance: instance.to_string(),
-        detail,
-    };
     std::thread::scope(|scope| {
         let work = || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -981,7 +1095,14 @@ fn run_sync_bounded(
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    tracing::warn!(%error, "teardown runtime unavailable; attempting command without stderr");
+                    tracing::warn!(
+                        diagnostic_code = "container_teardown_runtime_unavailable",
+                        operation = "start_teardown_runtime",
+                        instance = %safe(instance),
+                        stage,
+                        error = %local_io(&error),
+                        "teardown runtime unavailable; attempting command without stderr"
+                    );
                     return run_sync_without_stderr(binary, args, timeout, instance, stage);
                 }
             };
@@ -1004,11 +1125,16 @@ fn run_sync_bounded(
                 .spawn_scoped(scope, work)
         };
         match worker {
-            Ok(worker) => worker
-                .join()
-                .map_err(|_| failed("teardown worker panicked".into()))?,
+            Ok(worker) => worker.join().map_err(|_| TeardownCause::WorkerPanicked)?,
             Err(error) => {
-                tracing::warn!(%error, "teardown worker unavailable; attempting command without stderr");
+                tracing::warn!(
+                    diagnostic_code = "container_teardown_worker_unavailable",
+                    operation = "start_teardown_worker",
+                    instance = %safe(instance),
+                    stage,
+                    error = %local_io(&error),
+                    "teardown worker unavailable; attempting command without stderr"
+                );
                 run_sync_without_stderr(binary, args, timeout, instance, stage)
             }
         }
@@ -1024,12 +1150,7 @@ fn run_sync_without_stderr(
     timeout: Duration,
     instance: &str,
     stage: &'static str,
-) -> Result<(), ContainerError> {
-    let failed = |detail: String| ContainerError::StageFailed {
-        stage,
-        instance: instance.to_string(),
-        detail,
-    };
+) -> Result<(), TeardownCause> {
     let mut command = std::process::Command::new(binary);
     command
         .args(args)
@@ -1043,15 +1164,13 @@ fn run_sync_without_stderr(
     if let Ok(home) = std::env::var("HOME") {
         command.env("HOME", home);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| failed(format!("teardown command failed to spawn: {error}")))?;
+    let mut child = command.spawn().map_err(TeardownCause::Spawn)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(failed(format!("exit {status}: [stderr unavailable]")));
+                return Err(TeardownCause::Exit(status, "[stderr unavailable]".into()));
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(
@@ -1061,15 +1180,19 @@ fn run_sync_without_stderr(
             }
             outcome => {
                 let result = match outcome {
-                    Err(error) => failed(format!("teardown wait failed: {error}")),
-                    _ => ContainerError::StageTimedOut {
-                        stage,
-                        instance: instance.to_string(),
-                        timeout_secs: timeout.as_secs(),
-                    },
+                    Err(error) => TeardownCause::Wait(error),
+                    _ => TeardownCause::TimedOut(timeout.as_secs()),
                 };
                 if let Err(error) = child.kill() {
-                    tracing::warn!(%error, instance, "teardown child kill failed");
+                    tracing::warn!(
+                        diagnostic_code = "container_teardown_kill_failed",
+                        operation = "kill_cli_child",
+                        instance = %safe(instance),
+                        stage,
+                        pid = child.id(),
+                        error = %local_io(&error),
+                        "teardown child kill failed"
+                    );
                 }
                 let reap_deadline = std::time::Instant::now() + POST_KILL_REAP_TIMEOUT;
                 loop {
@@ -1091,6 +1214,46 @@ fn run_sync_without_stderr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_log_keeps_local_cause_not_daemon_output() {
+        let cause = run_admin_timed(
+            &["/bin/sh", "-c", "echo private-message >&2; exit 7"],
+            Duration::from_secs(5),
+            "test-instance",
+            "delete",
+        )
+        .await
+        .unwrap_err();
+        let TeardownCause::Exit(status, _) = &cause else {
+            panic!("expected nonzero exit")
+        };
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(cause.to_string(), status.to_string());
+        let failure = TeardownFailure {
+            stage: "delete",
+            cause,
+        };
+        let error = failure.into_error("test-instance");
+        assert!(
+            matches!(error, ContainerError::StageFailed { stage: "delete", detail, .. } if detail.ends_with(": private-message"))
+        );
+
+        use std::os::unix::process::ExitStatusExt as _;
+        let signal = ExitStatus::from_raw(9);
+        let cause = TeardownCause::Exit(signal, "private-message".into());
+        assert_eq!(cause.to_string(), signal.to_string());
+    }
+
+    #[test]
+    fn teardown_log_keeps_os_errors_not_custom_text() {
+        let os = io::Error::from_raw_os_error(13);
+        let expected = format!("teardown command failed to spawn: {os}");
+        assert_eq!(TeardownCause::Spawn(os).to_string(), expected);
+        let wait = TeardownCause::Wait(io::Error::other("private-message"));
+        assert!(!wait.to_string().contains("private-message"));
+    }
 
     #[tokio::test]
     async fn stderr_proof_requires_complete_readable_untruncated_output() {

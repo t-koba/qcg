@@ -310,7 +310,7 @@ async fn check_large_stderr(sync: bool) {
         if exit == 0 {
             result.expect("large stderr must not stall a healthy client");
         } else {
-            let Err(ContainerError::StageFailed { detail, .. }) = result else {
+            let Err(TeardownCause::Exit(_, detail)) = result else {
                 panic!("truncated output must not prove absence: {result:?}");
             };
             assert!(detail.contains("[stderr truncated]"), "{detail}");
@@ -340,7 +340,7 @@ async fn check_large_stderr(sync: bool) {
             .await
         };
         assert_eq!(
-            matches!(result, Err(ContainerError::InstanceAbsent { .. })),
+            matches!(result, Err(TeardownCause::Absent)),
             absent,
             "{result:?}"
         );
@@ -408,7 +408,7 @@ async fn inline_cleanup_attempts_both_commands_when_command_worker_cannot_spawn(
         "owned-id",
         "delete",
     );
-    assert!(matches!(result, Err(ContainerError::StageFailed { .. })));
+    assert!(matches!(result, Err(TeardownCause::Exit(..))));
 }
 
 #[cfg(target_os = "linux")]
@@ -430,7 +430,7 @@ fn sync_timeout_reaps_live_direct_child_before_runtime_is_destroyed() {
                 "owned-id",
                 "delete",
             );
-            assert!(matches!(result, Err(ContainerError::StageTimedOut { .. })));
+            assert!(matches!(result, Err(TeardownCause::TimedOut(_))));
             // The timeout must be honored rather than merely short: the
             // command may return at its deadline, but not later.
             assert!(start.elapsed() < CLIENT_START_BUDGET + Duration::from_secs(1));
