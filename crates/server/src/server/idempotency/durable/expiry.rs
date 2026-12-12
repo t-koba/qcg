@@ -216,10 +216,9 @@ fn publish(runs: &Utf8PathBuf, path: &Utf8PathBuf, bytes: &[u8]) -> Result<(), S
         hex::encode(Sha256::digest(bytes)),
         uuid::Uuid::now_v7()
     ));
-    let mut file = open_no_follow(&tmp, false, true, false, true).at("create_file", &tmp)?;
-    file.write_all(bytes).at("write_file", &tmp)?;
-    file.sync_all().at("sync_file", &tmp)?;
-    super::rename_verified(&tmp, path).at("rename", path)?;
+    let file = open_no_follow(&tmp, false, true, false, true).at("create_file", &tmp)?;
+    write_stage(file, &tmp, bytes)?;
+    publish_stage(&tmp, path, "rename")?;
     sync_store_dir(path.parent().unwrap())
 }
 fn required_bytes(path: &camino::Utf8Path) -> Result<Vec<u8>, StoreError> {

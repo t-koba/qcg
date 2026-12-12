@@ -22,6 +22,7 @@ fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
 }
 #[cfg(test)]
 thread_local! {
+    static FAIL_STAGE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_READY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_READY_SYNC_AFTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -849,16 +850,14 @@ fn replace_pending(runs: &Utf8PathBuf, path: &Utf8Path, bytes: &[u8]) -> Result<
         }
         retries -= 1;
     };
-    rename_verified(&tmp, path)
-        .at("rename_pending", path)
-        .inspect_err(|_| remove_pending_stage(&tmp))?;
+    publish_stage(&tmp, path, "rename_pending")?;
     ready_sync(runs)
 }
 
 /// False means retry an exclusive-create collision. Only successful creation
 /// transfers cleanup responsibility; the predecessor survives until rename.
 fn stage_pending(tmp: &Utf8Path, bytes: &[u8], retry_collision: bool) -> Result<bool, StoreError> {
-    let mut file = match open_no_follow(tmp, false, true, false, true) {
+    let file = match open_no_follow(tmp, false, true, false, true) {
         Ok(file) => file,
         Err(e) => {
             let retry = retry_collision && e.kind() == io::ErrorKind::AlreadyExists;
@@ -872,20 +871,38 @@ fn stage_pending(tmp: &Utf8Path, bytes: &[u8], retry_collision: bool) -> Result<
             return Ok(false);
         }
     };
-    let result = file
-        .write_all(bytes)
-        .at("write_pending_stage", tmp)
-        .and_then(|()| file.sync_all().at("sync_pending_stage", tmp));
-    drop(file);
-    result.inspect_err(|_| remove_pending_stage(tmp))?;
+    write_stage(file, tmp, bytes)?;
     Ok(true)
 }
 
-fn remove_pending_stage(tmp: &Utf8Path) {
-    if let Err(error) = std::fs::remove_file(tmp).at("remove_pending_stage", tmp) {
-        tracing::warn!(diagnostic_code = "idempotency_pending_stage_cleanup_failed",
+/// Only an exclusive create transfers ownership. Close before unlink or rename.
+fn write_stage(mut file: File, tmp: &Utf8Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let result = file.write_all(bytes).at("write_file", tmp).and_then(|()| {
+        #[cfg(test)]
+        if FAIL_STAGE_SYNC.with(|fail| fail.replace(false)) {
+            return Err(io::Error::other("injected sync failure")).at("sync_file", tmp);
+        }
+        file.sync_all().at("sync_file", tmp)
+    });
+    drop(file);
+    result.inspect_err(|_| remove_stage(tmp))
+}
+
+fn publish_stage(
+    tmp: &Utf8Path,
+    path: &Utf8Path,
+    operation: &'static str,
+) -> Result<(), StoreError> {
+    rename_verified(tmp, path)
+        .at(operation, path)
+        .inspect_err(|_| remove_stage(tmp))
+}
+
+fn remove_stage(tmp: &Utf8Path) {
+    if let Err(error) = std::fs::remove_file(tmp).at("remove_stage", tmp) {
+        tracing::warn!(diagnostic_code = "idempotency_stage_cleanup_failed",
             operation = error.operation, path = %error.path, cause = %error,
-            "claim staging cleanup failed");
+            "idempotency staging cleanup failed");
     }
 }
 
@@ -1463,37 +1480,23 @@ pub(crate) fn store_ready_bound(
                 .file_name()
                 .unwrap(),
         );
-        {
-            let open_result = open_no_follow(&tmp, false, true, false, true);
-            match open_result {
-                Ok(mut file) => {
-                    if let Err(error) = write_synced(&mut file, &bytes, &tmp) {
-                        let _ = std::fs::remove_file(tmp.as_std_path());
-                        return Err(error.into());
-                    }
-                    break tmp;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if attempts >= 3 {
-                        return Err(StoreError::io("stage_ready", &tmp, error).into());
-                    }
-                    tracing::warn!(
-                        diagnostic_code = "idempotency_ready_staging_collision",
-                        operation = "stage_ready", file = tmp.file_name(),
-                        cause = %io_cause(&error),
-                        "ready staging collision; retrying with a fresh id"
-                    );
-                    continue;
-                }
-                Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
+        match open_no_follow(&tmp, false, true, false, true) {
+            Ok(file) => {
+                write_stage(file, &tmp, &bytes)?;
+                break tmp;
             }
+            Err(error) if attempts < 3 && error.kind() == io::ErrorKind::AlreadyExists => {
+                tracing::warn!(
+                    diagnostic_code = "idempotency_ready_staging_collision",
+                    operation = "stage_ready", file = tmp.file_name(),
+                    cause = %io_cause(&error),
+                    "ready staging collision; retrying with a fresh id"
+                );
+            }
+            Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
         }
     };
-    if let Err(error) = rename_verified(&tmp, &path) {
-        // Failed rename leaves a temp; successful rename consumes it.
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(StoreError::io("rename", &path, error).into());
-    }
+    publish_stage(&tmp, &path, "rename")?;
     // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
     // until directory sync succeeds, so Pending must remain on this failure.
     if let Err(error) = ready_sync(runs_dir) {
@@ -1511,10 +1514,6 @@ pub(crate) fn store_ready_bound(
     // retryable mutation. Exact Ready expiry can retry leftover retirement.
     retire(&record)?;
     Ok(record)
-}
-fn write_synced(file: &mut File, bytes: &[u8], path: &camino::Utf8Path) -> Result<(), StoreError> {
-    file.write_all(bytes).at("write_file", path)?;
-    file.sync_all().at("sync_file", path)
 }
 /// Best-effort reverse association beside the journal, used only without
 /// Ready. Unreadable sidecars fail closed rather than risk duplicate execution.
@@ -1598,14 +1597,9 @@ pub(crate) fn write_orphan_bound(
         ));
     }
     let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
-    {
-        let mut file = open_no_follow(&tmp, false, true, false, true).at("open_file", &tmp)?;
-        write_synced(&mut file, &bytes, &tmp)?;
-    }
-    if let Err(error) = rename_verified(&tmp, &path) {
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(StoreError::io("rename", &path, error));
-    }
+    let file = open_no_follow(&tmp, false, true, false, true).at("open_file", &tmp)?;
+    write_stage(file, &tmp, &bytes)?;
+    publish_stage(&tmp, &path, "rename")?;
     if let Some(parent) = path.parent() {
         sync_store_dir(parent)?;
     }
@@ -3520,6 +3514,18 @@ mod tests {
             other => panic!("expected adopting owner, got {}", outcome_name(&other)),
         }
         let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
+    }
+
+    #[test]
+    fn orphan_sync_failure_leaves_no_private_stage() {
+        let root = TempGuard(temp_runs_dir("orphan-stage"));
+        FAIL_STAGE_SYNC.with(|fail| fail.set(true));
+        let error = write_orphan_bound(&root.0, "PRIVATE_KEY", "digest", "run", None).unwrap_err();
+        assert_eq!(error.operation, "sync_file");
+        assert_eq!(
+            std::fs::read_dir(root.0.join("run/meta")).unwrap().count(),
+            0
+        );
     }
 
     #[test]
