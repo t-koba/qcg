@@ -1085,6 +1085,8 @@ export class RunStore {
 
   async #syncSnapshot(runId: string): Promise<void> {
     // Dequeue and terminal events carry status but not prompts or artifacts.
+    // A coalesced GET started before the transition must not restore the old view.
+    this.tabs[runId].snapshotVersion++;
     const generation = this.#viewGeneration;
     const current = () => !this.#destroyed && this.currentRun === runId &&
       generation === this.#viewGeneration && this.tabs[runId];

@@ -46,6 +46,7 @@ it.each([
   const store = new RunStore();
   store.applySnapshot(snapshot(1, "running"));
   store.currentRun = "test";
+  store.ensureSubscribed = vi.fn();
   const question = { id: "approval", title: "Proceed?", fields: [] };
   const final = { status: 502 };
   let reject!: (error: unknown) => void;
@@ -565,15 +566,23 @@ describe("queue position polling", () => {
   it("recovers the waiting prompt without polling again", async () => {
     const store = waitingDequeue();
     const question = { id: "approval", title: "Proceed?", fields: [] };
-    store.api.get = vi.fn().mockRejectedValueOnce({ status: 503 })
-      .mockResolvedValue({ ...snapshot(2, "waiting"), question });
-    await vi.advanceTimersByTimeAsync(5_499);
+    let resolveEarlier!: (snapshot: RunSnapshot) => void;
+    store.api.get = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => { resolveEarlier = resolve; }))
+      .mockRejectedValueOnce({ status: 503 })
+      .mockResolvedValue({ ...snapshot(3, "waiting"), question });
+    const pending = store.refreshRun("test");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(store.runState).toBe("waiting");
+    resolveEarlier(snapshot(2, "running"));
+    await expect(pending).rejects.toEqual({ status: 503 });
+    await vi.advanceTimersByTimeAsync(499);
     expect(store.runState).toBe("waiting");
     expect(store.question).toBeNull();
     await vi.advanceTimersByTimeAsync(5_001);
     expect(store.question?.id).toBe(question.id);
     expect(store.errorText).toBe("");
-    expect(store.api.get).toHaveBeenCalledTimes(2);
+    expect(store.api.get).toHaveBeenCalledTimes(3);
     expect(store.api.queuePosition).toHaveBeenCalledOnce();
     store.destroy();
   });
