@@ -24,6 +24,17 @@ impl StoreError {
     pub(super) fn invalid(operation: &'static str, path: &Utf8Path, reason: &'static str) -> Self {
         Self::new(operation, path, Cause::Safe(reason.into()))
     }
+    pub(super) fn service(
+        operation: &'static str,
+        path: &Utf8Path,
+        error: service::ServiceError,
+    ) -> Self {
+        Self::new(
+            operation,
+            path,
+            Cause::Safe(crate::server::error::service_cause(&error)),
+        )
+    }
     pub(super) fn json(operation: &'static str, path: &Utf8Path, error: serde_json::Error) -> Self {
         use crate::server::error::HttpCause;
         Self::new(operation, path, Cause::Safe(error.safe_cause()))

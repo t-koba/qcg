@@ -1,7 +1,7 @@
 //! Cross-process Pending/Ready: gated ownership, conservative reads and locked atomic publication.
 use super::{config::IdempotencyTiming, idempotency_conflict};
 use crate::server::error::{ApiHttpError, io_cause};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use service::sync_dir_entry as sync_dir;
 fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), StoreError> {
@@ -559,7 +559,7 @@ pub(crate) fn claim_pending_bound(
     // Do not wait for maintenance while holding the key gate. GC snapshots
     // associations under this lease, then releases metadata before run locks.
     let _maintenance = service::try_lock_store_maintenance(runs_dir)
-        .map_err(|e| ApiHttpError::internal("lock_store_maintenance", e))?
+        .map_err(|e| StoreError::service("lock_store_maintenance", runs_dir, e).internal_http())?
         .ok_or_else(|| {
             ApiHttpError::service_unavailable(
                 "run store maintenance is busy; retry with the same key",
@@ -578,6 +578,8 @@ pub(crate) fn claim_pending_bound(
     }
     // Expired Pending adopts only for its original digest and run; a foreign
     // digest conflicts rather than replacing unresolved evidence.
+    let path = pending_path(runs_dir, key);
+    let invalid = |reason| StoreError::invalid("validate_pending", &path, reason).internal_http();
     let mut adopted_binding = None;
     let mut adopted: Option<String> = None;
     let mut operation_id = uuid::Uuid::now_v7().to_string();
@@ -600,13 +602,10 @@ pub(crate) fn claim_pending_bound(
                 return Ok(ClaimOutcome::Conflict);
             }
             let accepted_id = record.operation_id.as_deref().ok_or_else(|| {
-                ApiHttpError::internal("claim_pending", "expired legacy idempotency claim has no operation identity; quiescence and reconciliation required")
+                invalid("expired legacy idempotency claim has no operation identity; quiescence and reconciliation required")
             })?;
             if !uuid::Uuid::parse_str(accepted_id).is_ok_and(|id| id.to_string() == accepted_id) {
-                return Err(ApiHttpError::internal(
-                    "claim_pending",
-                    "invalid idempotency operation identity",
-                ));
+                return Err(invalid("invalid idempotency operation identity"));
             }
             let generation = record.generation;
             operation_id = accepted_id.to_string();
@@ -619,18 +618,19 @@ pub(crate) fn claim_pending_bound(
             return Err(detail.record_http());
         }
     };
-    let path = pending_path(runs_dir, key);
     let run_id = adopted.or(reserved_run_id);
     if require_target {
         let id = run_id
             .as_deref()
             .filter(|id| policy::is_safe_path_component(id))
-            .ok_or_else(|| {
-                ApiHttpError::internal("claim_pending", "mutation claim lacks target")
-            })?;
+            .ok_or_else(|| invalid("mutation claim lacks target"))?;
         let run_dir = runs_dir.join(id);
-        service::require_run_directory(&run_dir)
-            .map_err(|e| ApiHttpError::from_api("claim_pending", e))?;
+        service::require_run_directory(&run_dir).map_err(|e| match e {
+            api::ApiError::Internal { .. } => {
+                StoreError::invalid("validate_target", &run_dir, "api_internal").internal_http()
+            }
+            other => ApiHttpError::from_api("claim_pending", other),
+        })?;
         let journal = run_dir.join("meta/journal.jsonl");
         // Revalidate under maintenance: a target deleted after route preflight
         // must not acquire a dangling Pending association. No run lock needed.
@@ -641,7 +641,7 @@ pub(crate) fn claim_pending_bound(
                     api::ApiError::not_found(format!("run `{id}` was not found")),
                 )
             } else {
-                ApiHttpError::internal("open_target_journal", e)
+                StoreError::io("open_target_journal", &journal, e).internal_http()
             }
         })?;
     }
@@ -658,65 +658,15 @@ pub(crate) fn claim_pending_bound(
         generation,
     };
     let bytes = serde_json::to_vec(&record)
-        .map_err(|error| ApiHttpError::internal("serialize_pending", error))?;
-    // Exclusive staging preserves the predecessor; resident maintenance owns leftovers.
-    let mut attempts = 0;
-    let tmp = loop {
-        if attempts >= 3 {
-            return Err(ApiHttpError::internal(
-                "claim_pending",
-                "failed to persist idempotency record: claim temp collided repeatedly; refusing to overwrite",
-            ));
-        }
-        attempts += 1;
-        let tmp = expiry::temp_dir(runs_dir)
-            .map_err(StoreError::record_http)?
-            .join(
-                path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
-                    .file_name()
-                    .unwrap(),
-            );
-        match stage_pending(&tmp, &bytes) {
-            Ok(()) => break tmp,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                tracing::warn!(
-                    diagnostic_code = "idempotency_claim_staging_collision",
-                    operation = "stage_claim", file = tmp.file_name(), cause = %io_cause(&error),
-                    "claim staging collision; retrying with a fresh id"
-                );
-                continue;
-            }
-            Err(error) => {
-                return Err(ApiHttpError::internal("stage_pending", error));
-            }
-        }
-    };
-    // Only failed rename leaves a temp; sync failure is still a persistence error.
-    if let Err(error) = rename_verified(&tmp, &path) {
-        if let Err(cleanup) = std::fs::remove_file(tmp.as_std_path()) {
-            tracing::warn!(operation="remove_pending_stage",cause=%io_cause(&cleanup),"claim staging cleanup failed");
-        }
-        return Err(ApiHttpError::internal("rename_pending", error));
-    }
-    match sync_ready_directory(runs_dir) {
-        Ok(()) => {
-            // The locked predecessor is expired/absent; live claims returned Peer.
-            Ok(ClaimOutcome::Owner {
-                operation_id,
-                run_id,
-                owner,
-                generation,
-            })
-        }
-        Err(error) => Err(ApiHttpError::internal("sync_pending_directory", error)),
-    }
-}
-/// Stage with exclusive no-follow creation; until rename the
-/// predecessor remains authoritative.
-fn stage_pending(tmp: &camino::Utf8Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open_no_follow(tmp, false, true, false, true)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+        .map_err(|e| StoreError::json("serialize_pending", &path, e).internal_http())?;
+    replace_pending(runs_dir, &path, &bytes).map_err(StoreError::internal_http)?;
+    // The locked predecessor is expired/absent; live claims returned Peer.
+    Ok(ClaimOutcome::Owner {
+        operation_id,
+        run_id,
+        owner,
+        generation,
+    })
 }
 fn sync_store_dir(dir: &camino::Utf8Path) -> Result<(), StoreError> {
     sync_dir(dir).at("sync_directory", dir)
@@ -878,30 +828,65 @@ pub(crate) fn bind_pending_gated(
     }
     if current.binding.is_none() {
         current.binding = Some(binding.clone());
+        let path = pending_path(runs, key);
         let bytes = serde_json::to_vec(&current)
-            .map_err(|e| StoreError::json("serialize_pending", &pending_path(runs, key), e))?;
-        return replace_pending(runs, key, &bytes).map_err(Into::into);
+            .map_err(|e| StoreError::json("serialize_pending", &path, e))?;
+        return replace_pending(runs, &path, &bytes).map_err(Into::into);
     }
     // Exact replay retries the same directory sync if the original was unresolved.
     sync_store_dir(&idempotency_dir(runs)).map_err(Into::into)
 }
 
 /// Caller owns the metadata lock; failed staging never replaces the predecessor.
-fn replace_pending(runs: &Utf8PathBuf, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-    let tmp = expiry::temp_dir(runs)?.join(format!(
-        "{}.pending.tmp-{}",
-        hex::encode(Sha256::digest(key)),
-        uuid::Uuid::now_v7()
-    ));
-    let path = pending_path(runs, key);
-    if let Err(error) = stage_pending(&tmp, bytes)
-        .at("stage_pending", &tmp)
-        .and_then(|()| rename_verified(&tmp, &path).at("rename", &path))
-    {
-        let _ = std::fs::remove_file(tmp);
-        return Err(error);
+fn replace_pending(runs: &Utf8PathBuf, path: &Utf8Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let dir = expiry::temp_dir(runs)?;
+    let mut retries = 2;
+    let tmp = loop {
+        let name = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
+        let tmp = dir.join(name.file_name().unwrap());
+        if stage_pending(&tmp, bytes, retries > 0)? {
+            break tmp;
+        }
+        retries -= 1;
+    };
+    rename_verified(&tmp, path)
+        .at("rename_pending", path)
+        .inspect_err(|_| remove_pending_stage(&tmp))?;
+    ready_sync(runs)
+}
+
+/// False means retry an exclusive-create collision. Only successful creation
+/// transfers cleanup responsibility; the predecessor survives until rename.
+fn stage_pending(tmp: &Utf8Path, bytes: &[u8], retry_collision: bool) -> Result<bool, StoreError> {
+    let mut file = match open_no_follow(tmp, false, true, false, true) {
+        Ok(file) => file,
+        Err(e) => {
+            let retry = retry_collision && e.kind() == io::ErrorKind::AlreadyExists;
+            let error = StoreError::io("open_pending_stage", tmp, e);
+            if !retry {
+                return Err(error);
+            }
+            tracing::warn!(diagnostic_code = "idempotency_claim_staging_collision",
+                operation = error.operation, path = %error.path, cause = %error,
+                "claim staging collision; retrying with a fresh id");
+            return Ok(false);
+        }
+    };
+    let result = file
+        .write_all(bytes)
+        .at("write_pending_stage", tmp)
+        .and_then(|()| file.sync_all().at("sync_pending_stage", tmp));
+    drop(file);
+    result.inspect_err(|_| remove_pending_stage(tmp))?;
+    Ok(true)
+}
+
+fn remove_pending_stage(tmp: &Utf8Path) {
+    if let Err(error) = std::fs::remove_file(tmp).at("remove_pending_stage", tmp) {
+        tracing::warn!(diagnostic_code = "idempotency_pending_stage_cleanup_failed",
+            operation = error.operation, path = %error.path, cause = %error,
+            "claim staging cleanup failed");
     }
-    sync_store_dir(&idempotency_dir(runs))
 }
 
 /// What a pre-execution ownership recheck found (E02).
@@ -1063,7 +1048,7 @@ fn retire_ready_pending(
     if let Err(error) = ready_sync(runs_dir) {
         if ready.binding.is_some() {
             // Restore exact Pending evidence if its retirement sync is unresolved.
-            replace_pending(runs_dir, &ready.key, &bytes)?;
+            replace_pending(runs_dir, &path, &bytes)?;
         }
         return Err(error);
     }
@@ -3538,6 +3523,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_stage_failure_reports_object_and_preserves_foreign_file() {
+        let root = TempGuard(temp_runs_dir("stage"));
+        let path = pending_path(&root.0, "PRIVATE_KEY");
+        std::fs::create_dir_all(&path).unwrap();
+        let tmp = expiry::temp_dir(&root.0).unwrap().join("occupied");
+        std::fs::write(&tmp, b"PRIVATE_OTHER").unwrap();
+        let (response, logs) = capture_logs(|| {
+            assert!(!stage_pending(&tmp, b"PRIVATE_NEW", true).unwrap());
+            stage_pending(&tmp, b"PRIVATE_NEW", false)
+                .unwrap_err()
+                .internal_http()
+        });
+        assert_eq!(response.problem.detail, "An internal error occurred.");
+        assert!(
+            logs.contains("open_pending_stage") && logs.contains("occupied"),
+            "{logs}"
+        );
+        assert!(!logs.contains("PRIVATE_"));
+        let error = replace_pending(&root.0, &path, b"PRIVATE_NEW").unwrap_err();
+        assert_eq!(error.operation, "rename_pending");
+        assert_eq!(error.file(), path.file_name());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"PRIVATE_OTHER");
+        assert_eq!(std::fs::read_dir(tmp.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn staged_adoption_leaves_the_predecessor_until_replacement() {
         // D04: staging the successor must not touch the predecessor; only
         // the atomic replacement changes the mapping. This simulates a
@@ -3577,6 +3588,7 @@ mod tests {
         stage_pending(
             &tmp,
             &serde_json::to_vec(&successor).expect("record should serialize"),
+            false,
         )
         .expect("staging the successor should succeed");
         // Crash before replacement: the predecessor mapping is intact.
