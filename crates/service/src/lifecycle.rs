@@ -59,7 +59,7 @@ pub(crate) use lifecycle_failure;
 pub(crate) type FailureFields = (&'static str, Option<std::io::ErrorKind>, Option<i32>);
 
 pub(crate) fn io_fields(error: &std::io::Error) -> FailureFields {
-    ("io", Some(error.kind()), error.raw_os_error())
+    ("io", Some(error.kind()), engine::JournalIo::os_code(error))
 }
 
 pub(crate) fn cgroup_fields(error: &engine::host_cgroup::HostCgroupError) -> FailureFields {
@@ -89,6 +89,35 @@ pub(crate) fn journal_fields(error: &engine::JournalError) -> FailureFields {
         InvalidLimit { .. } => "invalid_limit",
     };
     (cause, None, None)
+}
+
+pub(crate) fn writer_target(io: &std::io::Error) -> Option<(&'static str, Box<str>)> {
+    let context = engine::JournalIo::context(io)?;
+    Some((
+        context.operation,
+        policy::sanitize_diagnostic_value(context.path.as_str()).into(),
+    ))
+}
+
+macro_rules! log_append_failure {
+    ($code:literal, $run_id:expr, $error:expr, $message:literal $(,)?) => {{
+        let error = $error;
+        let target = match error {
+            engine::JournalError::Io(io) => writer_target(io),
+            _ => None,
+        };
+        let (operation, object) =
+            target.unwrap_or_else(|| ("append_single_event", "journal.jsonl".into()));
+        lifecycle_failure!(
+            error,
+            $code,
+            operation,
+            run_id = $run_id,
+            journal_fields(error),
+            $message,
+            object = object
+        );
+    }};
 }
 
 fn log_lease_failure(run_id: &str, error: &ServiceError) {
@@ -1872,13 +1901,11 @@ impl LocalService {
                             Some(events.clone()),
                         )
                     {
-                        lifecycle_failure!(
-                            error,
+                        log_append_failure!(
                             "run_ownership_reentry_refusal_record_failed",
-                            "append_single_event",
-                            run_id = run_id,
-                            journal_fields(&error),
-                            "refusal record failed; retaining run"
+                            &run_id,
+                            &error,
+                            "refusal record failed; retaining run",
                         );
                         return;
                     }
@@ -2141,13 +2168,11 @@ impl LocalService {
                             engine::JournalLimits::default(),
                             None,
                         ) {
-                            lifecycle_failure!(
-                                error,
+                            log_append_failure!(
                                 "package_verification_failure_record_failed",
-                                "append_single_event",
-                                run_id = run_id,
-                                journal_fields(&error),
-                                "failed to journal package verification failure"
+                                &run_id,
+                                &error,
+                                "failed to journal package verification failure",
                             );
                         }
                         service.mark_spawn_failed(&run_id).await;
@@ -2235,13 +2260,11 @@ impl LocalService {
                             engine::JournalLimits::default(),
                             None,
                         ) {
-                            lifecycle_failure!(
-                                error,
+                            log_append_failure!(
                                 "run_reference_failure_record_failed",
-                                "append_single_event",
-                                run_id = run_id,
-                                journal_fields(&error),
-                                "failed to journal the run reference failure"
+                                &run_id,
+                                &error,
+                                "failed to journal the run reference failure",
                             );
                         }
                         service.mark_spawn_failed(&run_id).await;
@@ -3338,6 +3361,45 @@ mod shared_recovery_tests;
 mod settlement_log_tests {
     use super::*;
     use crate::tests::cancel_observation::{ObservationDiagnostics, fail_once, waiting_run};
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_writer_diagnostics_distinguish_files_without_exposing_paths_or_io_text() {
+        use crate::tests::support::{TempGuard, temp_run_dir};
+        let root = temp_run_dir("journal-writer");
+        let _guard = TempGuard(root.clone());
+        let id = "readable-run";
+        let meta = root.join("secret-SENTINEL").join(id);
+        std::fs::create_dir_all(&meta).unwrap();
+        let journal = meta.join("journal.jsonl");
+        let logs = ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        for (file, operation) in [
+            (".journal.lock", "open_journal_lock"),
+            ("audit.jsonl", "repair_tail"),
+            ("state.json", "read_state"),
+        ] {
+            let path = meta.join(file);
+            std::fs::create_dir(&path).unwrap();
+            let error = engine::JournalWriter::create(&journal, id, false, None)
+                .err()
+                .unwrap();
+            log_append_failure!("test_append", id, &error, "append failed");
+            let event = logs.0.lock().unwrap().pop().unwrap();
+            for field in [
+                operation,
+                "run_id=readable-run",
+                "[REDACTED]",
+                file,
+                "IsADirectory",
+                &format!("os_code=Some({})", libc::EISDIR),
+            ] {
+                assert!(event.contains(field), "{event}");
+            }
+            assert!(!event.contains("SENTINEL") && !event.contains(&error.to_string()));
+            std::fs::remove_dir(path).unwrap();
+        }
+    }
 
     #[test]
     fn lifecycle_diagnostics_keep_io_context_without_untrusted_values() {

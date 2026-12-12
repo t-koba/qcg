@@ -51,11 +51,18 @@ impl RunFailure {
         operation: &'static str,
         object: &'static str,
     ) -> impl FnOnce(ServiceError) -> Self {
-        move |error| Self {
-            operation,
-            object: object.into(),
-            fields: error.diagnostic_fields(),
-            api: api_internal(error),
+        move |error| {
+            let target = match &error {
+                ServiceError::Io(io) => crate::lifecycle::writer_target(io),
+                _ => None,
+            };
+            let (operation, object) = target.unwrap_or_else(|| (operation, object.into()));
+            Self {
+                operation,
+                object,
+                fields: error.diagnostic_fields(),
+                api: api_internal(error),
+            }
         }
     }
 

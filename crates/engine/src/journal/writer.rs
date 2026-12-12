@@ -12,7 +12,29 @@ use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, open_optional, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
-use super::types::{JournalError, JournalLimits, JournalWriter};
+use super::types::{JournalError, JournalIo, JournalLimits, JournalWriter};
+
+trait WriterResult<T> {
+    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError>;
+}
+
+impl<T, E: Into<JournalError>> WriterResult<T> for Result<T, E> {
+    fn at(self, operation: &'static str, path: &Utf8Path) -> Result<T, JournalError> {
+        self.map_err(|error| match error.into() {
+            JournalError::Io(source) if JournalIo::context(&source).is_none() => {
+                JournalError::Io(std::io::Error::new(
+                    source.kind(),
+                    JournalIo {
+                        operation,
+                        path: path.to_owned(),
+                        source,
+                    },
+                ))
+            }
+            other => other,
+        })
+    }
+}
 
 /// Adopts a matching ordinary cache. Reset children refold from durable events
 /// because their scheduler gates are intentionally not serialized in state.json.
@@ -30,7 +52,9 @@ fn resync_durable_state(
         Err(error @ JournalError::LimitExceeded { .. }) => return Err(error),
         Err(_) => None,
     };
-    let events = read_journal_values(journal_path, limits)?.events;
+    let events = read_journal_values(journal_path, limits)
+        .at("read_journal", journal_path)?
+        .events;
     let reset_admission = events.iter().any(|event| {
         event["t"] == super::traces::overlay::KIND
             || (event["t"] == "run_forked"
@@ -103,11 +127,8 @@ pub fn clean_shutdown_marker_path(journal_path: &Utf8Path) -> Utf8PathBuf {
 const CLEAN_SHUTDOWN_MAGIC: &[u8] = b"clean-shutdown-v1\n";
 
 pub(crate) fn write_clean_shutdown_marker(journal_path: &Utf8Path) -> Result<(), JournalError> {
-    std::fs::write(
-        clean_shutdown_marker_path(journal_path),
-        CLEAN_SHUTDOWN_MAGIC,
-    )?;
-    Ok(())
+    let marker = clean_shutdown_marker_path(journal_path);
+    std::fs::write(&marker, CLEAN_SHUTDOWN_MAGIC).at("write_shutdown_marker", &marker)
 }
 
 /// Reads only enough bytes to recognize the terminal marker. Missing or
@@ -117,7 +138,11 @@ pub(crate) fn clean_shutdown_marker_is_valid(
     journal_path: &Utf8Path,
 ) -> Result<bool, JournalError> {
     let marker = clean_shutdown_marker_path(journal_path);
-    let metadata = match std::fs::symlink_metadata(&marker) {
+    read_shutdown_marker(&marker).at("read_shutdown_marker", &marker)
+}
+
+fn read_shutdown_marker(marker: &Utf8Path) -> Result<bool, JournalError> {
+    let metadata = match std::fs::symlink_metadata(marker) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(JournalError::Io(error)),
@@ -136,7 +161,7 @@ pub(crate) fn clean_shutdown_marker_is_valid(
     if metadata.len() != CLEAN_SHUTDOWN_MAGIC.len() as u64 {
         return Ok(false);
     }
-    let mut file = File::open(&marker)?;
+    let mut file = File::open(marker)?;
     let opened = file.metadata()?;
     if !opened.is_file() || opened.len() != CLEAN_SHUTDOWN_MAGIC.len() as u64 {
         return Ok(false);
@@ -152,13 +177,14 @@ pub(crate) fn clean_shutdown_marker_is_valid(
 }
 
 fn clear_clean_shutdown_marker(journal_path: &Utf8Path) -> Result<(), JournalError> {
-    match std::fs::remove_file(clean_shutdown_marker_path(journal_path)) {
+    let marker = clean_shutdown_marker_path(journal_path);
+    match std::fs::remove_file(&marker) {
         Ok(()) => Ok(()),
         // Absence is the common case (runs that never terminated cleanly);
         // any other removal failure propagates so a stale marker can never
         // silently survive into a continued run.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(JournalError::Io(error)),
+        Err(error) => Err(error).at("remove_shutdown_marker", &marker),
     }
 }
 
@@ -176,7 +202,9 @@ pub(crate) fn sync_parent_dir(journal_path: &Utf8Path) -> Result<(), JournalErro
         let Some(parent) = journal_path.parent() else {
             return Ok(());
         };
-        std::fs::File::open(parent).and_then(|dir| dir.sync_all())?;
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .at("sync_journal_directory", parent)?;
     }
     Ok(())
 }
@@ -210,22 +238,24 @@ fn fail_next_journal_sync_for_test() {
 fn sync_journal(file: &File, journal_path: &Utf8Path) -> Result<(), JournalError> {
     #[cfg(test)]
     if FAIL_NEXT_JOURNAL_SYNC.with(|fail| fail.replace(false)) {
-        return Err(JournalError::Io(std::io::Error::other(
-            "injected journal sync failure",
-        )));
+        return Err(std::io::Error::other("injected journal sync failure"))
+            .at("sync_journal", journal_path);
     }
-    file.sync_data()?;
+    file.sync_data().at("sync_journal", journal_path)?;
     sync_parent_dir(journal_path)
 }
 
-fn acquire_journal_lock(journal_path: &Utf8Path) -> std::io::Result<File> {
+fn acquire_journal_lock(journal_path: &Utf8Path) -> Result<File, JournalError> {
+    let path = journal_lock_path(journal_path);
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(journal_lock_path(journal_path))?;
-    file.lock().map(|()| file)
+        .open(&path)
+        .at("open_journal_lock", &path)?;
+    file.lock().at("lock_journal", &path)?;
+    Ok(file)
 }
 
 /// Acquires an exclusive boundary lock through the read-only lock-file handle.
@@ -254,6 +284,10 @@ pub fn read_last_seq_from_file_tail(
     journal_path: &Utf8Path,
     limits: JournalLimits,
 ) -> Result<u64, JournalError> {
+    read_tail(journal_path, limits).at("read_tail", journal_path)
+}
+
+fn read_tail(journal_path: &Utf8Path, limits: JournalLimits) -> Result<u64, JournalError> {
     let Some(mut file) = open_optional(journal_path)? else {
         return Ok(0);
     };
@@ -455,7 +489,7 @@ fn state_json_seq_floor(
     max_state_bytes: Option<usize>,
 ) -> Result<u64, JournalError> {
     let state_path = journal_path.with_file_name("state.json");
-    match read_state_file(&state_path, max_state_bytes) {
+    match read_state_file(&state_path, max_state_bytes).at("read_state", &state_path) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
                 JournalError::InvalidEvent(format!(
@@ -584,24 +618,28 @@ impl JournalWriter {
             ));
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).at("create_journal_directory", parent)?;
         }
         let audit_path = audit_path_for(path);
         // Repair and initial fold hold the cross-process journal lock so a
         // live writer can never race with torn-tail truncation.
         let _journal_guard = acquire_journal_lock(path)?;
         let state_path = path.with_file_name("state.json");
-        match read_state_file(&state_path, limits.max_state_bytes) {
+        match read_state_file(&state_path, limits.max_state_bytes).at("read_state", &state_path) {
             Ok(bytes) => ensure_supported_state_schema(&bytes)?,
             Err(JournalError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         repair_truncated_tail_locked(path, limits)?;
         repair_truncated_tail_locked(&audit_path, limits)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .at("open_journal", path)?;
         // Single scan feeds both stats and the fold; a second full read
         // would double I/O on every open.
-        let scan = read_journal_values(path, limits)?;
+        let scan = read_journal_values(path, limits).at("read_journal", path)?;
         let mut state = crate::RunState::fold_values(&scan.events)?;
         // The folded state's schema version is the constant it was built
         // from, so it carries no information here: the journal's own
@@ -663,7 +701,9 @@ impl JournalWriter {
         state.audit_seq = audit_tail;
         let trace_journal =
             super::traces::TraceJournal::restore(&mut state, &scan.events, path, limits);
-        state.persist_atomic_with_limits(&state_path, limits.max_state_bytes)?;
+        state
+            .persist_atomic_with_limits(&state_path, limits.max_state_bytes)
+            .at("persist_run_state", &state_path)?;
         Ok(Self {
             trace_journal: Arc::new(Mutex::new(trace_journal)),
             read_recorder: None,
@@ -784,7 +824,7 @@ impl JournalWriter {
                 },
             };
             if let Some(error) = open_error {
-                outcome = Err(JournalError::Io(error));
+                outcome = Err(error).at("open_audit", &self.audit_path);
             } else {
                 let mut audit_stats = self
                     .audit_stats
@@ -794,7 +834,9 @@ impl JournalWriter {
                 let mut stats = audit_stats.take().unwrap_or_default();
                 let limits = audit_append_limits(self.audit_limits);
                 let file = audit_file.as_mut().ok_or(JournalError::InvalidPayload)?;
-                match append_serialized_json_line(file, bytes, &mut stats, limits) {
+                match append_serialized_json_line(file, bytes, &mut stats, limits)
+                    .at("append_audit", &self.audit_path)
+                {
                     Ok(()) => {
                         state.audit_seq = seq;
                         *audit_stats = Some(stats);
@@ -828,6 +870,15 @@ impl JournalWriter {
                 first
             };
             if first {
+                if let Err(JournalError::Io(error)) = &outcome
+                    && let Some(io) = JournalIo::context(error)
+                {
+                    tracing::warn!(diagnostic_code = "audit_write_failed", operation = io.operation,
+                        run_id = %policy::sanitize_diagnostic_value(&self.run_id),
+                        object = %policy::sanitize_diagnostic_value(io.path.as_str()),
+                        failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
+                        "audit write failed; degrading observation records");
+                }
                 let reason = match &outcome {
                     Err(JournalError::LimitExceeded { .. })
                     | Err(JournalError::EventCountExceeded { .. }) => "limit",
@@ -971,7 +1022,7 @@ impl JournalWriter {
             // seq values, so fail closed instead.
             let repaired_len = std::fs::metadata(&self.journal_path)
                 .map(|metadata| metadata.len())
-                .map_err(JournalError::Io)?;
+                .at("journal_metadata", &self.journal_path)?;
             if let Some(min_len) = *floor
                 && repaired_len < min_len
             {
@@ -1001,7 +1052,7 @@ impl JournalWriter {
                 // saturating to a wrong bound (E13).
                 let bytes = std::fs::metadata(&self.journal_path)
                     .map(|metadata| metadata.len())
-                    .map_err(JournalError::Io)?;
+                    .at("journal_metadata", &self.journal_path)?;
                 stats.bytes = usize::try_from(bytes).map_err(|_| {
                     JournalError::InvalidEvent("journal byte count is not representable".into())
                 })?;
@@ -1088,7 +1139,8 @@ impl JournalWriter {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
             WriteGuard::before_append(metrics.as_ref(), seq)?;
-            append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)?;
+            append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)
+                .at("append_journal", &self.journal_path)?;
             drop(metrics);
             super::counters::observe(kind, &value, first_queued);
             // Q2: commit admission, effect/operation mappings, scheduler
@@ -1106,7 +1158,8 @@ impl JournalWriter {
             if api::is_terminal_event_kind(kind) && kind != "run_interrupted" {
                 crate::engine::prune_pending_payloads(metadata);
             }
-            crate::RunState::persist_serialized_atomic(&self.state_path, &state_bytes)?;
+            crate::RunState::persist_serialized_atomic(&self.state_path, &state_bytes)
+                .at("persist_run_state", &self.state_path)?;
             self.trace_journal
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1129,7 +1182,7 @@ impl JournalWriter {
             // future truncation.
             let appended_len = std::fs::metadata(&self.journal_path)
                 .map(|metadata| metadata.len())
-                .map_err(JournalError::Io)?;
+                .at("journal_metadata", &self.journal_path)?;
             *floor = Some(appended_len);
             // Clean-shutdown marker (Sensitive-8): a terminal event seals
             // the journal, so the marker is written; any other event means
@@ -1254,11 +1307,12 @@ impl JournalWriter {
             ));
         }
         if let Some(parent) = journal_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).at("create_journal_directory", parent)?;
         }
         let _journal_guard = acquire_journal_lock(journal_path)?;
         repair_truncated_tail_locked(journal_path, limits)?;
-        let mut state = crate::RunState::fold_journal_admission_with_limits(journal_path, limits)?;
+        let mut state = crate::RunState::fold_journal_admission_with_limits(journal_path, limits)
+            .at("fold_run_journal", journal_path)?;
         let reset_queue_required = state.reset_queue_required;
         if !reset_queue_required || state.pending_reset.is_some() {
             super::traces::overlay::complete(&state)?;
@@ -1325,7 +1379,9 @@ impl JournalWriter {
         // Stats without a second full scan: strict seq monotonicity plus
         // refold-on-truncate keeps event count exactly at last_seq, and the
         // file length is the byte total.
-        let file_len = std::fs::metadata(journal_path)?.len();
+        let file_len = std::fs::metadata(journal_path)
+            .at("journal_metadata", journal_path)?
+            .len();
         let mut stats = super::types::JournalStats {
             bytes: usize::try_from(file_len).map_err(|_| {
                 JournalError::InvalidEvent("journal byte count is not representable".into())
@@ -1337,7 +1393,8 @@ impl JournalWriter {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(journal_path)?;
+            .open(journal_path)
+            .at("open_journal", journal_path)?;
         let event_run_id = run_id.to_string();
         let mut appended = Vec::with_capacity(normalized.len());
         let mut needs_sync = false;
@@ -1379,7 +1436,8 @@ impl JournalWriter {
                 mcp_url_pending::write(metadata, &entries)?;
                 needs_sync = true;
             }
-            append_serialized_json_line(&mut file, bytes, &mut stats, limits)?;
+            append_serialized_json_line(&mut file, bytes, &mut stats, limits)
+                .at("append_journal", journal_path)?;
             super::counters::observe(kind, &value, first_queued);
             needs_sync |= event_requires_journal_sync(kind);
             if kind != super::traces::overlay::KIND {
@@ -1392,7 +1450,8 @@ impl JournalWriter {
         }
         let state_bytes = serialize_bounded(&state, limits.max_state_bytes, "state")?;
         let state_path = journal_path.with_file_name("state.json");
-        crate::RunState::persist_serialized_atomic(&state_path, &state_bytes)?;
+        crate::RunState::persist_serialized_atomic(&state_path, &state_bytes)
+            .at("persist_run_state", &state_path)?;
         // A sealing batch writes the clean-shutdown marker after the state
         // persist (Sensitive-8). A marker failure is a durability hole and
         // fails the batch (Q2): warn-only would leave a sealed run without
@@ -1548,6 +1607,10 @@ pub fn repair_truncated_tail_locked(
     path: &Utf8Path,
     limits: JournalLimits,
 ) -> Result<(), JournalError> {
+    repair_tail(path, limits).at("repair_tail", path)
+}
+
+fn repair_tail(path: &Utf8Path, limits: JournalLimits) -> Result<(), JournalError> {
     let Some(mut file) = open_optional(path)? else {
         return Ok(());
     };
@@ -2244,10 +2307,13 @@ mod tests {
             None,
         )
         .expect_err("a failed batch terminal marker must fail the operation");
-        assert!(
-            matches!(error, crate::JournalError::Io(_)),
-            "the batch marker write failure must propagate as an error: {error}"
-        );
+        let crate::JournalError::Io(io) = error else {
+            panic!("expected marker I/O failure: {error}");
+        };
+        let context = super::JournalIo::context(&io).unwrap();
+        assert_eq!(context.operation, "write_shutdown_marker");
+        assert_eq!(context.path, clean_shutdown_marker_path(&path));
+        assert_eq!(io.to_string(), context.source.to_string());
         std::fs::remove_dir(clean_shutdown_marker_path(&path))
             .expect("marker-path directory should be removable");
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");

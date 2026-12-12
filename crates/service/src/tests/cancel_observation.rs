@@ -778,9 +778,11 @@ async fn shutdown_cancel_signal_keeps_io_evidence_out_of_response() {
     assert_eq!(failures.len(), 2, "{events:?}");
     assert!(failures[0].contains(&format!("failure_kind=Some({:?})", expected.kind())));
     assert!(failures[0].contains(&format!("os_code={:?}", expected.raw_os_error())));
+    assert!(!failures[0].contains(directory.as_str()));
+    let redacted = policy::sanitize_diagnostic_value(journal.as_str());
     for (failure, operation, object) in [
         (failures[0], "publish_cancel_control", "cancel_control"),
-        (failures[1], "append_cancel_acceptance", "journal.jsonl"),
+        (failures[1], "repair_tail", redacted.as_str()),
     ] {
         for field in [
             &id,
@@ -790,6 +792,6 @@ async fn shutdown_cancel_signal_keeps_io_evidence_out_of_response() {
         ] {
             assert!(failure.contains(field), "{failure}");
         }
-        assert!(!failure.contains(directory.as_str()) && !failure.contains("SENTINEL_MAILBOX"));
+        assert!(!failure.contains("SENTINEL_MAILBOX"));
     }
 }

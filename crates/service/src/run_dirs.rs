@@ -109,7 +109,10 @@ pub(crate) fn settle_active_elapsed(record: &RunRecord) -> Result<(), ServiceErr
         limits,
     )
     .map_err(ServiceError::journal)?;
-    engine::settle_active_elapsed(&journal, chrono::Utc::now()).map_err(ServiceError::invalid)
+    engine::settle_active_elapsed(&journal, chrono::Utc::now()).map_err(|error| match error {
+        engine::EngineError::Journal(error) => ServiceError::journal(error),
+        other => ServiceError::invalid(other),
+    })
 }
 
 pub(crate) fn write_run_event(

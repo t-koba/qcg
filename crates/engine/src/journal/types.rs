@@ -98,6 +98,28 @@ pub enum JournalError {
     InvalidLimit { resource: &'static str },
 }
 
+/// Writer context survives conversion through io::Error. Display remains
+/// transparent; redact the path before logging and never log source text.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct JournalIo {
+    pub operation: &'static str,
+    pub path: Utf8PathBuf,
+    pub source: std::io::Error,
+}
+
+impl JournalIo {
+    pub fn context(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    pub fn os_code(error: &std::io::Error) -> Option<i32> {
+        Self::context(error)
+            .map_or(error, |io| &io.source)
+            .raw_os_error()
+    }
+}
+
 impl JournalError {
     /// Typed local diagnostic category; never includes payload or error text.
     pub(crate) fn failure_kind(&self) -> &'static str {
@@ -118,7 +140,7 @@ impl JournalError {
     /// Numeric OS code only; never formats the error display.
     pub(crate) fn os_code(&self) -> Option<i32> {
         match self {
-            Self::Io(error) => error.raw_os_error(),
+            Self::Io(error) => JournalIo::os_code(error),
             _ => None,
         }
     }
