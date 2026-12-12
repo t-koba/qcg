@@ -1138,7 +1138,7 @@ mod tests {
         assert!(
             events.iter().any(|e| e.contains("queued_at_scan_failed")
                 && e.contains("read_last_queued_at")
-                && e.contains(journal.as_str())
+                && e.contains(&policy::sanitize_diagnostic_value(journal.as_str()))
                 && e.contains("cause=\"io\"")
                 && e.contains(&format!("failure_kind=Some({:?})", error.kind()))
                 && e.contains(&format!("os_code={:?}", error.raw_os_error()))),
