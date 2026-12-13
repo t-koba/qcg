@@ -1400,7 +1400,12 @@ cursors for deleted active runs. A busy backlog can span multiple intervals.
 The index is optional for writers: a marker write failure never blocks the
 durable journal append (the writer logs `otlp_metrics_marker_update_failed`
 with the operation, path and cause) and leaves a `.failed` recovery record
-instead. Before reading, the exporter consolidates any recovery record into
+instead. If that record cannot be written either — for example a full or
+read-only pending directory — the writer logs
+`otlp_metrics_failure_record_failed` and the run's observations may remain
+undiscovered by the exporter (its journal stays durable and readable, but
+its metrics are missing): repair the pending directory promptly when either
+diagnostic appears. Before reading, the exporter consolidates any recovery record into
 the pending marker; a torn recovery record repairs conservatively rather than
 wedging. While an established index or journal read failure remains
 unresolved — across backlog pages too — no fresh export is published; other
