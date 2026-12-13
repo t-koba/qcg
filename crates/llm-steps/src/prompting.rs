@@ -20,7 +20,7 @@ use policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES;
 
 pub(crate) fn render_prompt(ctx: &StepContext<'_>, node: &NodeDef) -> Result<String, StepError> {
     let (rendered, pending) = render_prompt_inner(ctx, node)?;
-    emit_pending_skill_reads(ctx, node, &rendered, pending)?;
+    emit_pending_skill_reads(ctx, node, pending)?;
     Ok(rendered)
 }
 
@@ -41,21 +41,31 @@ fn render_prompt_inner(
     let mut pending = Vec::new();
     if !params.context.is_empty() {
         rendered.push_str("\n\n<DECLARED_CONTEXT>\n");
-        manage_context_limits(ctx, node, &mut rendered)?;
+        let _ = manage_context_limits(ctx, node, &mut rendered)?;
         pending = append_declared_context(ctx, node, &params.context, &mut rendered)?;
         rendered.push_str("</DECLARED_CONTEXT>\n");
     }
-    manage_context_limits(ctx, node, &mut rendered)?;
+    let kept = manage_context_limits(ctx, node, &mut rendered)?;
+    apply_kept_window(&mut pending, kept);
     Ok((rendered, pending))
 }
 
+/// Compaction marker spliced into the prompt when it exceeds its byte
+/// limit. Its length participates in the kept-window computation below.
+const CONTEXT_TRUNCATED_MARKER: &str = "\n[CONTEXT_TRUNCATED]\n";
+
+/// Compacts `prompt` to its byte limit and reports which original bytes
+/// survived as `[lo, hi)`. A no-op keeps the whole prompt; a tail
+/// truncation keeps `[0, hi)`; a head truncation keeps `[lo, original_len)`.
+/// Callers remap pending skill-read ranges through this window so
+/// truncation flags track occurrences, never content presence.
 pub(crate) fn manage_context_limits(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     prompt: &mut String,
-) -> Result<(), StepError> {
+) -> Result<(usize, usize), StepError> {
     let Some(llm) = &ctx.run.contract.manifest.llm else {
-        return Ok(());
+        return Ok((0, prompt.len()));
     };
     let policy = effective_request_policy(node, llm, None)?;
     let byte_limit = effective_context_byte_limit(&policy);
@@ -78,13 +88,13 @@ pub(crate) fn manage_context_limits(
                 ));
             }
         }
-        return Ok(());
+        return Ok((0, prompt.len()));
     }
     if prompt.len() <= byte_limit {
-        return Ok(());
+        return Ok((0, prompt.len()));
     }
     let original_bytes = prompt.len();
-    let marker = "\n[CONTEXT_TRUNCATED]\n";
+    let marker = CONTEXT_TRUNCATED_MARKER;
     if byte_limit < marker.len() {
         return Err(StepError::failed(
             &node.id,
@@ -92,12 +102,16 @@ pub(crate) fn manage_context_limits(
         ));
     }
     let content_limit = byte_limit.saturating_sub(marker.len());
-    let compacted = match policy.context_overflow {
+    let (compacted, kept) = match policy.context_overflow {
         ContextOverflowPolicy::TruncateHead => {
-            format!("{marker}{}", utf8_tail(prompt, content_limit))
+            let tail = utf8_tail(prompt, content_limit);
+            let lo = original_bytes - tail.len();
+            (format!("{marker}{tail}"), (lo, original_bytes))
         }
         ContextOverflowPolicy::TruncateTail => {
-            format!("{}{marker}", utf8_head(prompt, content_limit))
+            let head = utf8_head(prompt, content_limit);
+            let hi = head.len();
+            (format!("{head}{marker}"), (0, hi))
         }
         // Guarded by the early return above; a future refactor reaching
         // here must fail the step, never panic.
@@ -121,7 +135,28 @@ pub(crate) fn manage_context_limits(
             }),
         )
         .step_err(&node.id)?;
-    Ok(())
+    Ok(kept)
+}
+
+/// Remaps pending skill-read ranges through one compaction window
+/// `[lo, hi)` over the pre-compaction prompt. A read whose range is not
+/// fully inside the kept window was cut and latches `truncated`; a
+/// head-truncation survivor shifts past the inserted marker so later
+/// windows stay in current-prompt coordinates. Tail survivors keep their
+/// offsets. Already-truncated reads stay latched.
+fn apply_kept_window(pending: &mut [PendingSkillRead], kept: (usize, usize)) {
+    let (lo, hi) = kept;
+    for read in pending.iter_mut() {
+        if read.truncated {
+            continue;
+        }
+        if read.start < lo || read.end > hi {
+            read.truncated = true;
+        } else if lo > 0 {
+            read.start = read.start - lo + CONTEXT_TRUNCATED_MARKER.len();
+            read.end = read.end - lo + CONTEXT_TRUNCATED_MARKER.len();
+        }
+    }
 }
 
 pub(crate) fn utf8_head(value: &str, max_bytes: usize) -> &str {
@@ -165,16 +200,17 @@ pub(crate) fn render_repair_prompt_with(
     node: &NodeDef,
     snapshot: Option<&RepairSourceSnapshot>,
 ) -> Result<String, StepError> {
-    let (mut prompt, pending) = render_prompt_inner(ctx, node)?;
+    let (mut prompt, mut pending) = render_prompt_inner(ctx, node)?;
     if let Some(snapshot) = snapshot {
         prompt.push_str("\n\n<REPAIR_SOURCE path=\"");
         prompt.push_str(&snapshot.path);
         prompt.push_str("\">\n");
         prompt.push_str(&snapshot.text);
         prompt.push_str("\n</REPAIR_SOURCE>\n");
-        manage_context_limits(ctx, node, &mut prompt)?;
+        let kept = manage_context_limits(ctx, node, &mut prompt)?;
+        apply_kept_window(&mut pending, kept);
     }
-    emit_pending_skill_reads(ctx, node, &prompt, pending)?;
+    emit_pending_skill_reads(ctx, node, pending)?;
     Ok(prompt)
 }
 
@@ -187,7 +223,7 @@ pub(crate) fn render_repair_patch_prompt(
     node: &NodeDef,
     snapshot: &RepairSourceSnapshot,
 ) -> Result<String, StepError> {
-    let (mut prompt, pending) = render_prompt_inner(ctx, node)?;
+    let (mut prompt, mut pending) = render_prompt_inner(ctx, node)?;
     prompt.push_str("\n\n<REPAIR_ANCHORED_SOURCE path=\"");
     prompt.push_str(&snapshot.path);
     prompt.push_str("\" base_sha256=\"");
@@ -203,8 +239,9 @@ pub(crate) fn render_repair_patch_prompt(
     prompt.push_str(
         "Respond with a single JSON object {\"edits\": [{\"op\": \"replace\"|\"append\"|\"prepend\", \"anchor\": \"LINE:HASH\", \"lines\": [\"...\"]}]} and nothing else.\n",
     );
-    manage_context_limits(ctx, node, &mut prompt)?;
-    emit_pending_skill_reads(ctx, node, &prompt, pending)?;
+    let kept = manage_context_limits(ctx, node, &mut prompt)?;
+    apply_kept_window(&mut pending, kept);
+    emit_pending_skill_reads(ctx, node, pending)?;
     Ok(prompt)
 }
 
@@ -431,9 +468,9 @@ pub(crate) fn append_declared_context(
                 format_context_value(item, value)?
             } else if let Some(resource_ref) = item.strip_prefix("resources.") {
                 let (resource_name, selector) = short_resource_selector(node, resource_ref)?;
-                let (part, read) =
+                let (part, identity) =
                     format_resource_context(ctx, node, resource_name, selector.as_ref())?;
-                pending.extend(read);
+                pending.extend(pending_skill_read_for(identity, rendered.len(), part.len()));
                 part
             } else {
                 return Err(StepError::failed(
@@ -444,16 +481,17 @@ pub(crate) fn append_declared_context(
         } else {
             if let ContextRef::Resource(reference) = item {
                 let selector = structured_resource_selector(node, reference)?;
-                let (part, read) =
+                let (part, identity) =
                     format_resource_context(ctx, node, &reference.resource, selector.as_ref())?;
-                pending.extend(read);
+                pending.extend(pending_skill_read_for(identity, rendered.len(), part.len()));
                 part
             } else {
                 continue;
             }
         };
         rendered.push_str(&part);
-        manage_context_limits(ctx, node, rendered)?;
+        let kept = manage_context_limits(ctx, node, rendered)?;
+        apply_kept_window(&mut pending, kept);
     }
     Ok(pending)
 }
@@ -474,7 +512,7 @@ pub(crate) fn format_resource_context(
     node: &NodeDef,
     resource_name: &str,
     selector: Option<&ResourceSelector>,
-) -> Result<(String, Option<PendingSkillRead>), StepError> {
+) -> Result<(String, Option<PendingSkillIdentity>), StepError> {
     let resource = ctx
         .run
         .contract
@@ -502,54 +540,73 @@ pub(crate) fn format_resource_context(
         "<context ref=\"resources.{resource_name}\" type=\"resource\" trust=\"{trust}\">\n{}\n</context>\n",
         text
     );
-    // The read is journaled only after the final prompt compaction, so the
-    // event can report whether this exact segment survived into the prompt
-    // the model receives.
-    let pending =
-        pending_skill_identity(ctx, node, resource_name, resource, selector).map(|identity| {
-            PendingSkillRead {
-                resource: identity.resource,
-                skill: identity.skill,
-                selector: identity.selector,
-                file: identity.file,
-                segment: segment.clone(),
-            }
-        });
+    // The read is journaled only after the final prompt compaction. The
+    // caller records the byte range this segment occupies in the
+    // pre-compaction prompt; later compactions remap that range through
+    // their kept windows so truncation tracks occurrences, never content.
+    let pending = pending_skill_identity(ctx, node, resource_name, resource, selector);
     Ok((segment, pending))
 }
 
 /// A successful static-context skill select awaiting its trace event. The
 /// event is emitted after the final prompt compaction with `truncated` set
-/// from whether `segment` survives intact in the prompt the model receives.
+/// from whether the recorded byte range `[start, end)` survived compaction:
+/// the range is taken at the append site in the pre-truncation prompt and
+/// remapped through every later kept window, so identical segments stay
+/// distinct occurrences.
 pub(crate) struct PendingSkillRead {
     resource: String,
     skill: String,
     selector: SkillReadSelector,
     file: Option<String>,
-    segment: String,
+    start: usize,
+    end: usize,
+    truncated: bool,
 }
 
-struct PendingSkillIdentity {
+/// Builds the pending trace entry for one appended resource segment.
+/// `base_len` is the prompt length before the append and `segment_len` the
+/// appended length, so the occurrence occupies `[base_len, base_len +
+/// segment_len)` in the pre-compaction prompt. Non-skill resources yield no
+/// entry.
+fn pending_skill_read_for(
+    identity: Option<PendingSkillIdentity>,
+    base_len: usize,
+    segment_len: usize,
+) -> Option<PendingSkillRead> {
+    let identity = identity?;
+    Some(PendingSkillRead {
+        resource: identity.resource,
+        skill: identity.skill,
+        selector: identity.selector,
+        file: identity.file,
+        start: base_len,
+        end: base_len + segment_len,
+        truncated: false,
+    })
+}
+
+pub(crate) struct PendingSkillIdentity {
     resource: String,
     skill: String,
     selector: SkillReadSelector,
     file: Option<String>,
 }
 
-/// Journals the collected `skill_read` trace events against the final
-/// prompt. Context compaction truncates the prompt head or tail as a whole,
-/// so a read is intact exactly when its formatted segment still appears
-/// verbatim in the prompt the model receives; otherwise the model got
-/// partial or none of it. Static context selects never activate a skill, so
-/// `already_active` stays false. Identity only, never content bytes.
+/// Journals the collected `skill_read` trace events. Each read carries the
+/// byte range its segment occupied at its append site, remapped through
+/// every compaction kept window; a read is truncated exactly when its range
+/// was not fully inside some kept window. Occurrence ranges keep identical
+/// segments distinct and ignore pre-existing copies elsewhere in the prompt.
+/// Static context selects never activate a skill, so `already_active` stays
+/// false. Identity only, never content bytes.
 fn emit_pending_skill_reads(
     ctx: &StepContext<'_>,
     node: &NodeDef,
-    prompt: &str,
     pending: Vec<PendingSkillRead>,
 ) -> Result<(), StepError> {
     for read in pending {
-        let truncated = !prompt.contains(&read.segment);
+        let truncated = read.truncated;
         ctx.journal
             .event(
                 "skill_read",

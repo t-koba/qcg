@@ -1,11 +1,16 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// Renders one skill instructions select under the given context policy and
-/// returns the final prompt plus every journaled `skill_read` event. The
-/// manifest carries no byte bound in the control case; the tight case caps
-/// the prompt far below the formatted skill segment.
-fn render_skill_prompt_with_limit(limit_toml: &str) -> (String, Vec<Value>) {
+/// Renders the skill fixture under the given context policy and returns the
+/// final prompt plus every journaled `skill_read` event. `prompt_text`
+/// becomes `prompt.j2` and `context` becomes the node's `context` param.
+/// The manifest carries no byte bound in the control case; tight cases cap
+/// the prompt so compaction must cut into the declared context.
+fn render_skill_prompt_generic(
+    limit_toml: &str,
+    prompt_text: &str,
+    context: Value,
+) -> (String, Vec<Value>) {
     let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
         "llm-skill-read-truncation-{}-{}",
         std::process::id(),
@@ -44,8 +49,7 @@ llm_visible = true
         ),
     )
     .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
+    std::fs::write(root.join("prompt.j2"), prompt_text).expect("prompt should be written");
     let skill_dir = root.join("demo");
     std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
     std::fs::write(
@@ -59,7 +63,7 @@ llm_visible = true
         "type": "llm.generate",
         "params": {
             "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
+            "context": context
         }
     }))
     .expect("node should deserialize");
@@ -98,6 +102,25 @@ llm_visible = true
         .collect();
     let _ = std::fs::remove_dir_all(&root);
     (prompt, events)
+}
+
+/// Renders one skill instructions select under the given context policy and
+/// returns the final prompt plus every journaled `skill_read` event. The
+/// manifest carries no byte bound in the control case; the tight case caps
+/// the prompt far below the formatted skill segment.
+fn render_skill_prompt_with_limit(limit_toml: &str) -> (String, Vec<Value>) {
+    render_skill_prompt_generic(
+        limit_toml,
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
+    )
+}
+
+fn duplicate_instructions_context() -> Value {
+    json!([
+        { "resource": "demo", "select": "instructions" },
+        { "resource": "demo", "select": "instructions" }
+    ])
 }
 
 #[test]
@@ -145,4 +168,99 @@ fn skill_context_read_marks_an_intact_segment_untruncated() {
         "an intact segment must not report truncation"
     );
     assert_eq!(events[0]["already_active"], false);
+}
+
+#[test]
+fn duplicate_select_of_same_skill_flags_only_the_truncated_occurrence() {
+    let context = duplicate_instructions_context();
+    let (control_prompt, control_events) =
+        render_skill_prompt_generic("", "Use the demo skill.", context.clone());
+    assert_eq!(
+        control_events.len(),
+        2,
+        "both identical selects should be traced: {control_events:?}"
+    );
+    assert!(
+        control_events
+            .iter()
+            .all(|event| event["truncated"] == false),
+        "without compaction both occurrences stay intact: {control_events:?}"
+    );
+    let limit = control_prompt.len().saturating_sub(500);
+    assert!(
+        limit > 200,
+        "the control prompt must dwarf the truncation slack: {limit}"
+    );
+    let (prompt, events) = render_skill_prompt_generic(
+        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        "Use the demo skill.",
+        context,
+    );
+    assert_eq!(events.len(), 2, "both selects should be traced: {events:?}");
+    assert!(
+        prompt.contains("[CONTEXT_TRUNCATED]"),
+        "the fixture limit must actually compact the prompt"
+    );
+    assert!(
+        prompt.contains("Follow the demo skill instructions"),
+        "the surviving first occurrence must keep the skill text in the prompt"
+    );
+    let truncated: Vec<bool> = events
+        .iter()
+        .map(|event| event["truncated"].as_bool().unwrap_or(true))
+        .collect();
+    assert_eq!(
+        truncated,
+        vec![false, true],
+        "occurrence ranges must stay distinct when segments are identical: {events:?}"
+    );
+}
+
+#[test]
+fn preexisting_copy_does_not_mask_a_truncated_append() {
+    let single = json!([{ "resource": "demo", "select": "instructions" }]);
+    let (control_prompt, _) =
+        render_skill_prompt_generic("", "Use the demo skill.", single.clone());
+    let anchor = "<context ref=\"resources.demo\"";
+    let start = control_prompt
+        .find(anchor)
+        .expect("control prompt should contain the formatted segment");
+    let end_marker = "</context>\n";
+    let end_rel = control_prompt[start..]
+        .find(end_marker)
+        .expect("control prompt should close the formatted segment")
+        + end_marker.len();
+    let segment = control_prompt[start..start + end_rel].to_string();
+    assert!(
+        segment.contains("Follow the demo skill instructions"),
+        "the extracted segment must carry the skill body"
+    );
+    let (prefixed_control, _) = render_skill_prompt_generic("", &segment, single.clone());
+    let limit = prefixed_control.len().saturating_sub(500);
+    assert!(
+        limit > 200,
+        "the prefixed control prompt must dwarf the truncation slack: {limit}"
+    );
+    let (prompt, events) = render_skill_prompt_generic(
+        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        &segment,
+        single,
+    );
+    assert_eq!(
+        events.len(),
+        1,
+        "one skill read should be traced: {events:?}"
+    );
+    assert!(
+        prompt.contains("[CONTEXT_TRUNCATED]"),
+        "the fixture limit must actually compact the prompt"
+    );
+    assert!(
+        prompt.contains(&segment),
+        "the pre-existing base copy must survive so content presence alone would mislead"
+    );
+    assert_eq!(
+        events[0]["truncated"], true,
+        "the appended occurrence range decides, not the surviving pre-existing copy: {events:?}"
+    );
 }
