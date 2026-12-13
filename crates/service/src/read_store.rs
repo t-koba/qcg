@@ -11,7 +11,9 @@ pub async fn with_acceptance_guard<T>(
     ACCEPTANCE_GUARD.scope(guard, work).await
 }
 
-use crate::file_info::{FileIdentity, file_identity};
+use crate::file_info::FileIdentity;
+#[cfg(not(windows))]
+use crate::file_info::file_identity;
 use crate::summaries::{run_identity_event, status_from_journal, status_name_from_state};
 use crate::{LocalService, ServiceError, run_meta_dir};
 use api::{ApiError, RunEvent};
@@ -64,13 +66,25 @@ struct Revision {
 }
 impl Revision {
     fn of(file: &File) -> std::io::Result<Self> {
-        let meta = file.metadata()?;
-        let identity = file_identity(file, &meta)?;
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified()?,
-            identity,
-        })
+        #[cfg(windows)]
+        {
+            let (identity, len, modified) = crate::file_info::windows_file_revision(file)?;
+            Ok(Self {
+                len,
+                modified,
+                identity,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = file.metadata()?;
+            let identity = file_identity(file, &meta)?;
+            Ok(Self {
+                len: meta.len(),
+                modified: meta.modified()?,
+                identity,
+            })
+        }
     }
 }
 
