@@ -354,6 +354,11 @@ mod generators_list_response_tests {
 
     #[test]
     fn package_identity_io_diagnostic_omits_arbitrary_error_text() {
+        if crate::tests::isolate_environment_test(
+            "server::generators::generators_list_response_tests::package_identity_io_diagnostic_omits_arbitrary_error_text",
+        ) {
+            return;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -391,6 +396,11 @@ mod generators_list_response_tests {
     #[cfg(unix)]
     #[test]
     fn generator_lookup_distinguishes_absence_from_io_and_package_failures() {
+        if crate::tests::isolate_environment_test(
+            "server::generators::generators_list_response_tests::generator_lookup_distinguishes_absence_from_io_and_package_failures",
+        ) {
+            return;
+        }
         use std::{fs, os::unix::fs::symlink};
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -475,6 +485,11 @@ mod generators_list_response_tests {
 
     #[test]
     fn generator_failures_log_one_safe_source_and_keep_generic_response() {
+        if crate::tests::isolate_environment_test(
+            "server::generators::generators_list_response_tests::generator_failures_log_one_safe_source_and_keep_generic_response",
+        ) {
+            return;
+        }
         use std::fs;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
