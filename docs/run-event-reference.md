@@ -168,6 +168,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `run_resumed` | none; optional: `step_budget_baseline` (`version`, `used`, `charged`) |
 | `graph_resolved` | `nodes` |
 | `resource` | `name`, `type`, `source`, `sha256`, `bytes`, `cache`, `trust`, `llm_visible` |
+| `skill_read` | `resource`, `skill`, `selector`, `already_active`, `truncated` |
 | `step_started` | `type`, `attempt` |
 | `step_retry` | `attempt`, `max_attempts`, `error` |
 | `step_finished` | `status` |

@@ -1,3 +1,4 @@
+use api::{SkillReadEventData, SkillReadSelector};
 use contract::{Contract, NodeDef, ResourceKind, ToolDecl};
 use engine::{
     ResourceSelector, ResultExt, StepContext, StepError, discover_skill_docs, select_resource,
@@ -126,6 +127,29 @@ pub(crate) fn skill_tool_spec(
     })
 }
 
+/// Builds the node-scoped `skill_read` trace event for one skill content
+/// selection. The record carries identity only (resource, skill, selector
+/// kind, already_active), never instruction bytes.
+pub(crate) fn skill_read_event(
+    node: &str,
+    resource: &str,
+    skill: &str,
+    selector: SkillReadSelector,
+    file: Option<&str>,
+    already_active: bool,
+) -> Result<Value, serde_json::Error> {
+    let mut event = serde_json::to_value(SkillReadEventData {
+        resource: resource.to_string(),
+        skill: skill.to_string(),
+        selector,
+        file: file.map(str::to_string),
+        already_active,
+        truncated: false,
+    })?;
+    event["node"] = Value::String(node.to_string());
+    Ok(event)
+}
+
 pub(crate) fn execute_skill_tool(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
@@ -174,6 +198,20 @@ pub(crate) fn execute_skill_tool(
     let already_active = activated.contains(&key);
     let file = args.get("file").and_then(Value::as_str);
     if already_active && file.is_none() {
+        ctx.journal
+            .event(
+                "skill_read",
+                skill_read_event(
+                    &node.id,
+                    &binding.resource,
+                    &binding.name,
+                    SkillReadSelector::Instructions,
+                    None,
+                    true,
+                )
+                .step_err(&node.id)?,
+            )
+            .step_err(&node.id)?;
         return Ok(json!({
             "skill": binding.name,
             "already_active": true,
@@ -198,6 +236,20 @@ pub(crate) fn execute_skill_tool(
             Some(&instructions_selector),
         )
         .step_err(&node.id)?;
+        ctx.journal
+            .event(
+                "skill_read",
+                skill_read_event(
+                    &node.id,
+                    &binding.resource,
+                    &binding.name,
+                    SkillReadSelector::Instructions,
+                    None,
+                    already_active,
+                )
+                .step_err(&node.id)?,
+            )
+            .step_err(&node.id)?;
         if let Some(object) = result.as_object_mut() {
             object.insert("instructions".into(), instructions.into());
         }
@@ -208,6 +260,20 @@ pub(crate) fn execute_skill_tool(
             None => ResourceSelector::Named("tree".into()),
         };
         let tree = select_resource(ctx.run, &binding.resource, resource, Some(&tree_selector))
+            .step_err(&node.id)?;
+        ctx.journal
+            .event(
+                "skill_read",
+                skill_read_event(
+                    &node.id,
+                    &binding.resource,
+                    &binding.name,
+                    SkillReadSelector::Tree,
+                    None,
+                    already_active,
+                )
+                .step_err(&node.id)?,
+            )
             .step_err(&node.id)?;
         let resources = skill_resource_paths(&tree);
         if let Some(object) = result.as_object_mut() {
@@ -224,6 +290,20 @@ pub(crate) fn execute_skill_tool(
             },
         };
         let content = select_resource(ctx.run, &binding.resource, resource, Some(&selector))
+            .step_err(&node.id)?;
+        ctx.journal
+            .event(
+                "skill_read",
+                skill_read_event(
+                    &node.id,
+                    &binding.resource,
+                    &binding.name,
+                    SkillReadSelector::File,
+                    Some(file),
+                    already_active,
+                )
+                .step_err(&node.id)?,
+            )
             .step_err(&node.id)?;
         if let Some(object) = result.as_object_mut() {
             object.insert("file".into(), json!({ "path": file, "content": content }));

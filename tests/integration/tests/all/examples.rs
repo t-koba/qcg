@@ -3646,6 +3646,22 @@ async fn skill_context_fixture_renders_spec_metadata_instructions_and_references
         output.contains("Detailed workflow from the demo skill reference."),
         "{output}"
     );
+    // Static context selects are traced per skill without copying content:
+    // meta, instructions, tree, and the skill-relative file read.
+    for selector in ["meta", "instructions", "tree", "file"] {
+        assert_journal_has(&run, |event| {
+            event.get("t").and_then(Value::as_str) == Some("skill_read")
+                && event.get("resource").and_then(Value::as_str) == Some("local_skill")
+                && event.get("skill").and_then(Value::as_str) == Some("demo-skill")
+                && event.get("selector").and_then(Value::as_str) == Some(selector)
+        });
+    }
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("skill").and_then(Value::as_str) == Some("demo-skill")
+            && event.get("selector").and_then(Value::as_str) == Some("file")
+            && event.get("file").and_then(Value::as_str) == Some("references/guide.md")
+    });
 }
 
 #[tokio::test]
@@ -3666,6 +3682,27 @@ async fn skill_library_fixture_scans_child_skills() {
     assert!(output.contains("Alpha instructions."), "{output}");
     assert!(output.contains("references/notes.md"), "{output}");
     assert!(output.contains("Alpha reference notes."), "{output}");
+    // Static library selects trace the read skill: instructions, tree, and
+    // the skill-relative file read. The catalog listing names no single
+    // skill, and the available-but-unread beta skill emits nothing.
+    for selector in ["instructions", "tree", "file"] {
+        assert_journal_has(&run, |event| {
+            event.get("t").and_then(Value::as_str) == Some("skill_read")
+                && event.get("resource").and_then(Value::as_str) == Some("skills")
+                && event.get("skill").and_then(Value::as_str) == Some("alpha")
+                && event.get("selector").and_then(Value::as_str) == Some(selector)
+        });
+    }
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("skill").and_then(Value::as_str) == Some("alpha")
+            && event.get("selector").and_then(Value::as_str) == Some("file")
+            && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
+    });
+    assert_journal_has_none(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("skill").and_then(Value::as_str) == Some("beta")
+    });
 }
 
 #[tokio::test]
@@ -3713,6 +3750,45 @@ async fn agent_skill_tool_activates_a_skill_and_reads_references() {
                 .pointer("/result/file/content")
                 .and_then(Value::as_str)
                 .is_some_and(|content| content.contains("Alpha agent reference notes."))
+    });
+    // The durable skill-read trace names each selection without copying
+    // content bytes: first activation reads instructions, the dedup repeat
+    // records already_active, and each file selection is traced.
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("resource").and_then(Value::as_str) == Some("skills")
+            && event.get("skill").and_then(Value::as_str) == Some("alpha")
+            && event.get("selector").and_then(Value::as_str) == Some("instructions")
+            && event.get("already_active").and_then(Value::as_bool) == Some(false)
+            && event.get("file").is_none()
+    });
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("skill").and_then(Value::as_str) == Some("alpha")
+            && event.get("selector").and_then(Value::as_str) == Some("instructions")
+            && event.get("already_active").and_then(Value::as_bool) == Some(true)
+    });
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("resource").and_then(Value::as_str) == Some("skills")
+            && event.get("skill").and_then(Value::as_str) == Some("alpha")
+            && event.get("selector").and_then(Value::as_str) == Some("file")
+            && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
+            && event.get("already_active").and_then(Value::as_bool) == Some(false)
+    });
+    assert_journal_has(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event.get("skill").and_then(Value::as_str) == Some("alpha")
+            && event.get("selector").and_then(Value::as_str) == Some("file")
+            && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
+            && event.get("already_active").and_then(Value::as_bool) == Some(true)
+    });
+    assert_journal_has_none(&run, |event| {
+        event.get("t").and_then(Value::as_str) == Some("skill_read")
+            && event
+                .get("selector")
+                .and_then(Value::as_str)
+                .is_some_and(|selector| selector == "meta")
     });
 }
 

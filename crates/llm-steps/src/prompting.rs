@@ -1,8 +1,11 @@
+use api::SkillReadSelector;
 use contract::{
-    ContextOverflowPolicy, ContextRef, Contract, NodeDef, ResourceContextRef,
+    ContextOverflowPolicy, ContextRef, Contract, NodeDef, ResourceContextRef, ResourceKind,
     validate_json_number_tokens,
 };
-use engine::{ResourceSelector, ResultExt, StepContext, StepError, select_resource};
+use engine::{
+    ResourceSelector, ResultExt, StepContext, StepError, discover_skill_docs, select_resource,
+};
 use jsonschema::error::ValidationErrorKind;
 use llm::{ChatContent, ChatMessage, StopReason};
 use policy::{MAX_JSON_SCHEMA_BYTES, validate_bounded_json_schema};
@@ -468,6 +471,7 @@ pub(crate) fn format_resource_context(
         ));
     }
     let text = select_resource(ctx.run, resource_name, resource, selector).step_err(&node.id)?;
+    emit_skill_context_read(ctx, node, resource_name, resource, selector)?;
     let trust = match &resource.trust {
         contract::Trust::Trusted => "trusted",
         contract::Trust::Untrusted => "untrusted",
@@ -476,6 +480,126 @@ pub(crate) fn format_resource_context(
         "<context ref=\"resources.{resource_name}\" type=\"resource\" trust=\"{trust}\">\n{}\n</context>\n",
         text
     ))
+}
+
+/// Journals one `skill_read` trace event for a successful static-context
+/// skill select. Non-skill resources never emit. Library catalog and
+/// whole-tree listings name no single skill and emit nothing; every other
+/// successful select maps to exactly one skill. Identity only, never content
+/// bytes. A trace-naming failure never fails the read itself.
+fn emit_skill_context_read(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    resource_name: &str,
+    resource: &contract::ResourceDef,
+    selector: Option<&ResourceSelector>,
+) -> Result<(), StepError> {
+    let is_library = match resource.kind {
+        ResourceKind::Skill => false,
+        ResourceKind::SkillLibrary => true,
+        _ => return Ok(()),
+    };
+    let Some((skill, selector_kind, file)) =
+        context_skill_identity(ctx, node, resource_name, resource, is_library, selector)
+    else {
+        return Ok(());
+    };
+    ctx.journal
+        .event(
+            "skill_read",
+            crate::skill_tool::skill_read_event(
+                &node.id,
+                resource_name,
+                &skill,
+                selector_kind,
+                file.as_deref(),
+                false,
+            )
+            .step_err(&node.id)?,
+        )
+        .step_err(&node.id)
+}
+
+/// Maps a successful static-context select to the skill it read. Returns
+/// `None` for listings that name no single skill (library catalog and
+/// whole-tree reads).
+fn context_skill_identity(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    resource_name: &str,
+    resource: &contract::ResourceDef,
+    is_library: bool,
+    selector: Option<&ResourceSelector>,
+) -> Option<(String, SkillReadSelector, Option<String>)> {
+    if !is_library {
+        let skill = single_skill_name(ctx, node, resource_name, resource)?;
+        let (selector_kind, file) = match selector {
+            None => (SkillReadSelector::Instructions, None),
+            Some(ResourceSelector::Named(name)) => match name.as_str() {
+                "meta" => (SkillReadSelector::Meta, None),
+                "instructions" => (SkillReadSelector::Instructions, None),
+                "tree" | "files" => (SkillReadSelector::Tree, None),
+                _ => return None,
+            },
+            Some(ResourceSelector::File { path }) => (SkillReadSelector::File, Some(path.clone())),
+            Some(_) => return None,
+        };
+        return Some((skill, selector_kind, file));
+    }
+    match selector {
+        None => None,
+        Some(ResourceSelector::Named(name)) => {
+            let (kind, skill) = match name.as_str() {
+                "catalog" | "tree" | "files" => return None,
+                _ => match name.split_once('/') {
+                    Some(("meta", skill)) if !skill.is_empty() => (SkillReadSelector::Meta, skill),
+                    Some(("instructions", skill)) if !skill.is_empty() => {
+                        (SkillReadSelector::Instructions, skill)
+                    }
+                    Some(("tree", skill)) if !skill.is_empty() => (SkillReadSelector::Tree, skill),
+                    _ => return None,
+                },
+            };
+            Some((skill.to_string(), kind, None))
+        }
+        Some(ResourceSelector::File { path }) => {
+            let (skill, relative) = path.split_once('/')?;
+            if skill.is_empty() || relative.is_empty() {
+                return None;
+            }
+            Some((
+                skill.to_string(),
+                SkillReadSelector::File,
+                Some(relative.to_string()),
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Resolves the single skill name of a `skill` resource through the same
+/// bounded discovery the skill tool uses. Returns `None` instead of failing
+/// so a trace-naming miss never fails the read itself.
+fn single_skill_name(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    resource_name: &str,
+    resource: &contract::ResourceDef,
+) -> Option<String> {
+    let path = resource.path.as_deref()?;
+    let root = ctx
+        .run
+        .contract
+        .resolve_package_path(path)
+        .map_err(|error| {
+            StepError::failed(
+                &node.id,
+                format!("skill resource `{resource_name}` path is invalid: {error}"),
+            )
+        })
+        .ok()?;
+    let discovered = discover_skill_docs(resource_name, resource, &root).ok()?;
+    discovered.into_iter().next().map(|item| item.doc.name)
 }
 
 pub(crate) fn short_resource_selector<'a>(

@@ -13,7 +13,7 @@ use super::llm::{
     ContextCompactedEventData, LlmCallEventData, LlmDeltaEventData, LlmMemoEventData,
     LlmRouteFailedEventData, LlmValidationFailedEventData,
 };
-use super::resources::ResourceEventData;
+use super::resources::{ResourceEventData, SkillReadEventData};
 use super::run::{GraphResolvedEventData, RunResumedEventData, RunStartedEventData};
 use super::steps::{
     ForeachBudgetEventData, ForeachIterationEventData, ReasonEventData,
@@ -90,6 +90,7 @@ run_event_data_registry! {
     "run_resumed" => RunResumed: RunResumedEventData,
     "graph_resolved" => GraphResolved: GraphResolvedEventData,
     "resource" => Resource: ResourceEventData,
+    "skill_read" => SkillRead: SkillReadEventData,
     "step_started" => StepStarted: StepStartedEventData,
     "step_retry" => StepRetry: StepRetryEventData,
     "step_finished" => StepFinished: StepFinishedEventData,

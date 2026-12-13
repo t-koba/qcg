@@ -134,6 +134,8 @@
   "SideEffectEventData",
   "SideEffectScope",
   "SideEffects",
+  "SkillReadEventData",
+  "SkillReadSelector",
   "StartRun",
   "StepBudgetBaseline",
   "StepFinishedEventData",
