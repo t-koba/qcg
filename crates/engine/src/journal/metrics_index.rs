@@ -9,6 +9,7 @@ use std::{
 
 pub const DIRECTORY: &str = ".otlp-metrics-pending";
 const PENDING: &str = ".pending";
+const FAILED: &str = ".failed";
 const STAGED: &str = ".staged";
 
 const LOCK: &str = ".otlp-metrics.lock";
@@ -108,6 +109,7 @@ fn valid_id(id: &str) -> bool {
 pub fn entry_id(name: &str) -> io::Result<&str> {
     name.strip_suffix(PENDING)
         .or_else(|| name.strip_suffix(STAGED))
+        .or_else(|| name.strip_suffix(FAILED))
         .filter(|id| valid_id(id))
         .ok_or_else(|| {
             io::Error::new(
@@ -171,12 +173,53 @@ impl Marker {
         }
     }
 
-    fn update(&self, seq: u64) -> Result<(), JournalError> {
+    // A separate create-only slot survives acknowledgement of an older
+    // pending range. Later failures need no rewrite: MAX tells the locked
+    // reader to drain both streams to their complete-line boundaries.
+    fn record_failure(&self, seq: u64) -> Result<(), JournalError> {
+        let path = self.path(FAILED);
+        match File::create_new(&path) {
+            Ok(mut file) => writeln!(file, "{seq} {}", u64::MAX).at("write_metrics_failure", &path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.failure_range().at("read_metrics_failure", &path)?;
+                Ok(())
+            }
+            Err(error) => Err(error).at("create_metrics_failure", &path),
+        }
+    }
+
+    fn failure_range(&self) -> io::Result<Option<RangeInclusive<u64>>> {
+        let range = Self::read_path(&self.path(FAILED))?;
+        if range.as_ref().is_some_and(|r| *r.end() != u64::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid metrics recovery boundary",
+            ));
+        }
+        Ok(range)
+    }
+
+    /// Consolidate before reading, even if the run has ended. Never delete
+    /// either range until one atomic pending marker covers both: a partial
+    /// two-file acknowledgement could otherwise lose unobserved events.
+    pub fn recover(&self) -> io::Result<()> {
+        if let Some(range) = self.failure_range()? {
+            self.update(range).map_err(|error| match error {
+                JournalError::Io(io) => io,
+                other => io::Error::other(other),
+            })?;
+            files::remove_reporting(&self.path(FAILED))?;
+        }
+        Ok(())
+    }
+
+    fn update(&self, range: RangeInclusive<u64>) -> Result<(), JournalError> {
         let pending = self.path(PENDING);
-        let range = Self::read_path(&pending)
-            .at("read_metrics_marker", &pending)?
-            .unwrap_or(seq..=seq);
-        let (first, through) = ((*range.start()).min(seq), (*range.end()).max(seq));
+        let (mut first, mut through) = range.into_inner();
+        if let Some(old) = self.read().at("read_metrics_marker", &pending)? {
+            first = first.min(*old.start());
+            through = through.max(*old.end());
+        }
         // Fixed per-run staging slot: a killed process cannot tear the old
         // marker or strand unbounded scratch files. The reader can reclaim
         // an abandoned slot once it owns the journal lock.
@@ -207,7 +250,7 @@ impl Marker {
         files::remove_reporting(&self.path(PENDING))
     }
 
-    /// Remove both marker slots for a deleted run. A missing index
+    /// Remove all marker slots for a deleted run. A missing index
     /// directory or missing slots are success (nothing was ever indexed);
     /// every other failure (a non-plain directory, a symlinked slot, an
     /// I/O error) is reported so the deleter can log it. Removing a
@@ -220,9 +263,10 @@ impl Marker {
             Ok(()) => {}
         }
         let marker = Self::new(root, id)?;
-        marker.clear_staged()?;
-        marker.acknowledge()?;
-        Ok(())
+        marker
+            .clear_staged()
+            .and(marker.acknowledge())
+            .and(files::remove_reporting(&marker.path(FAILED)))
     }
 }
 
@@ -260,39 +304,41 @@ impl WriteGuard {
 
     /// Best-effort marker cover for one durable seq. The journal is
     /// authoritative: a marker failure is logged with typed operator fields
-    /// and never fails the append. The marker stays truthful (the old range
-    /// or an unreadable file the reader fail-closes on), so a later success
-    /// unions over the gap instead of silently skipping it.
+    /// and never fails the append. If neither slot can be written, only
+    /// the diagnostics remain; the reader cannot discover an unindexed run.
     pub(super) fn before_append(guard: Option<&Self>, seq: u64) {
         if let Some(Self::Indexed(marker)) = guard
-            && let Err(error) = marker.update(seq)
+            && let Err(error) = marker.update(seq..=seq)
         {
-            marker.report_update_failure(&error);
+            marker.report_update_failure("otlp_metrics_marker_update_failed", &error);
+            if let Err(error) = marker.record_failure(seq) {
+                marker.report_update_failure("otlp_metrics_failure_record_failed", &error);
+            }
         }
     }
 }
 
 impl Marker {
-    fn report_update_failure(&self, error: &JournalError) {
+    fn report_update_failure(&self, diagnostic_code: &'static str, error: &JournalError) {
         if let JournalError::Io(io) = error
             && let Some(context) = JournalIo::context(io)
         {
             tracing::warn!(
-                diagnostic_code = "otlp_metrics_marker_update_failed",
+                diagnostic_code,
                 operation = context.operation,
                 object = %policy::sanitize_diagnostic_value(context.path.as_str()),
                 failure_kind = ?io.kind(),
                 os_code = ?context.source.raw_os_error(),
-                "OTLP metrics marker update failed; journal append continues without index cover"
+                "OTLP metrics marker update failed; journal append continues"
             );
         } else {
             tracing::warn!(
-                diagnostic_code = "otlp_metrics_marker_update_failed",
+                diagnostic_code,
                 operation = "update_metrics_marker",
                 object = %policy::sanitize_diagnostic_value(self.0.as_str()),
                 failure_kind = error.failure_kind(),
                 os_code = ?error.os_code(),
-                "OTLP metrics marker update failed; journal append continues without index cover"
+                "OTLP metrics marker update failed; journal append continues"
             );
         }
     }

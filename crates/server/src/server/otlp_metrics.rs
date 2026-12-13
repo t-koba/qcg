@@ -136,8 +136,8 @@ struct Metrics {
     // Retain only active route cursors and temporary progress through a
     // multi-batch marker. Commit on observation, never on a POST.
     cursors: BTreeMap<String, RunCursor>,
-    // Runs whose marker/journal observation has failed and neither succeeded
-    // since nor been reported deleted. While non-empty no fresh export is
+    // Runs with a marker or read failure not yet drained or reported
+    // deleted. While non-empty no fresh export is
     // authorized; other runs still ingest above, only the publish is held.
     // One entry per failed run, so the set holds at most a page of new IDs
     // per tick (the 32-entry index page) and drains as runs resolve. A failed
@@ -212,7 +212,11 @@ impl Metrics {
                     continue;
                 }
             };
-            self.unresolved.remove(&run);
+            if batch.exhausted {
+                self.unresolved.remove(&run);
+            } else if batch.recovering_metrics {
+                self.unresolved.insert(run.clone());
+            }
             for event in batch.events {
                 let kind = event["t"].as_str().unwrap();
                 if api::is_terminal_event_kind(kind) {

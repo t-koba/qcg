@@ -611,6 +611,65 @@ async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_reco
 }
 
 #[tokio::test]
+async fn failed_first_marker_holds_publish_and_recovers_through_terminal() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let writer = store.writer("run");
+    let staged = store.index().join("run.staged");
+    fs::create_dir(&staged).unwrap();
+    writer.event("llm_call", route(2)).unwrap();
+    assert!(!store.marker("run").exists());
+    // read_store's error gates the POST while clear_staged fails.
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(metrics.unresolved.contains("run"));
+    fs::remove_dir(&staged).unwrap();
+    writer.event("llm_route_failed", route(0)).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (2, 12));
+    assert!(metrics.cursors.contains_key("run"));
+
+    fs::create_dir(&staged).unwrap();
+    writer
+        .event(
+            "run_interrupted",
+            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        )
+        .unwrap();
+    fs::remove_dir(staged).unwrap();
+    // No later writer: discovery of the terminal alone evicts the cursor.
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.cursors.is_empty());
+    assert_eq!(counts(&metrics), (2, 12));
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn failed_marker_survives_ack_of_older_pending_range() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let writer = store.writer("run");
+    writer.event("llm_call", route(2)).unwrap();
+    let staged = store.index().join("run.staged");
+    fs::create_dir(&staged).unwrap();
+    writer.event("llm_route_failed", route(0)).unwrap();
+    // Simulate an old reader acknowledging only its previously observed seq.
+    let marker = engine::metrics_index::Marker::new(&store.runs(), "run").unwrap();
+    assert_eq!(marker.read().unwrap(), Some(1..=1));
+    marker.acknowledge().unwrap();
+    fs::remove_dir(staged).unwrap();
+    writer.event("llm_call", route(2)).unwrap();
+    for _ in 0..2 {
+        metrics.read_store(&service, &lease).await.unwrap();
+        assert_eq!(counts(&metrics), (2, 12));
+    }
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn bounded_index_and_event_batches_resume_without_early_ack() {
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
@@ -659,6 +718,19 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
     metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (2, 2));
     assert!(!store.marker(id).exists());
+
+    // Even if staging was repaired before discovery, hold the POST until
+    // the full recovery range has been read, not just the first page.
+    store.journal("recover", &events);
+    fs::write(
+        store.index().join("recover.failed"),
+        format!("{seq} {}\n", u64::MAX),
+    )
+    .unwrap();
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(metrics.unresolved.contains("recover"));
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (3, 3));
 }
 
 #[tokio::test]

@@ -24,6 +24,8 @@ pub struct EventBatch {
     pub events: Vec<Value>,
     pub cursor: EventCursor,
     pub exhausted: bool,
+    /// The metrics marker covers an open-ended recovery, not a normal page.
+    pub recovering_metrics: bool,
 }
 
 /// Only the indexed metrics reader may disregard malformed route timing.
@@ -259,6 +261,7 @@ impl EventCursor {
             events,
             cursor,
             exhausted: heads.iter().all(Option::is_none),
+            recovering_metrics: through_locked == Some(u64::MAX),
         })
     }
 }
@@ -419,7 +422,6 @@ fn read_pending(
         )
     };
     let read_marker = || {
-        let range = marker.read().map_err(|e| pending("read_marker", e))?;
         marker.clear_staged().map_err(|e| {
             At(
                 "clear_staged",
@@ -427,7 +429,14 @@ fn read_pending(
                 e.into(),
             )
         })?;
-        Ok::<_, MetricsFailure>(range)
+        marker.recover().map_err(|e| {
+            At(
+                "recover_marker",
+                format!("{}/{id}.failed", index::DIRECTORY),
+                e.into(),
+            )
+        })?;
+        marker.read().map_err(|e| pending("read_marker", e))
     };
     let acknowledge = || marker.acknowledge().map_err(|e| pending("acknowledge", e));
     if !run_exists(&directory).map_err(|e| At("check_run", id.into(), e))? {
