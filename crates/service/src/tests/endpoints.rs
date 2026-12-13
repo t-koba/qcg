@@ -462,6 +462,47 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
             .is_some_and(|detail| detail.contains(MARKER)),
         "{diagnostics:?}"
     );
+    // A journal produced by the settlement helper itself surfaces the same
+    // derived flag: the diagnostic leads the batch and the failed terminal
+    // outcome closes it.
+    {
+        let settled_id = "settled";
+        let meta = runs.join(settled_id).join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let journal =
+            engine::JournalWriter::create(&meta.join("journal.jsonl"), settled_id, false, None)
+                .unwrap();
+        journal
+            .event(
+                "run_started",
+                json!({
+                    "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                    "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+                }),
+            )
+            .unwrap();
+        journal
+            .event(
+                "effect_intent",
+                json!({"effect": "orphan-instance", "backend": {"unknown": true}}),
+            )
+            .unwrap();
+        drop(journal);
+        crate::run_dirs::settle_unresolved_effect(&runs.join(settled_id)).unwrap();
+        let settled = service
+            .snapshot(settled_id.into())
+            .await
+            .expect("settled snapshot should load");
+        assert!(settled.unresolved_effect, "{settled:?}");
+        assert_eq!(settled.state, RunStatus::Failed);
+        let settled_events = crate::summaries::read_journal_events(&runs.join(settled_id)).unwrap();
+        assert_eq!(
+            settled_events[settled_events.len() - 2]["t"],
+            "effect_unresolved"
+        );
+        assert_eq!(settled_events.last().unwrap()["t"], "run_finished");
+    }
     let _ = std::fs::remove_dir_all(&runs);
 }
 

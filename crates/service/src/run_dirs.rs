@@ -200,9 +200,9 @@ pub(crate) fn try_interrupt_admission(
 const UNRESOLVED_EFFECT_DETAIL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
 
 /// Record a permanent fail-closed refusal for an unresolved container effect.
-/// The caller holds the execution lease. A nonterminal run is settled with a
-/// failed `run_finished` plus the state-free `effect_unresolved` diagnostic in
-/// the same locked batch; a run that already has a terminal outcome keeps that
+/// The caller holds the execution lease. A nonterminal run is settled with the
+/// state-free `effect_unresolved` diagnostic first, then a failed `run_finished`,
+/// in the same locked batch; a run that already has a terminal outcome keeps that
 /// result byte-for-byte and gets only the `effect_unresolved` diagnostic.
 /// The batch is selected under the journal lock so a terminal event is never
 /// overwritten or duplicated. Only a static detail is written to the journal.
@@ -213,28 +213,35 @@ pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), Service
     let journal = run_meta_dir(run_dir).join("journal.jsonl");
     JournalWriter::append_events_with(&journal, run_id, JournalLimits::default(), None, |state| {
         Ok(if state.terminal.is_none() {
-            // The first settlement must already expose the derived
-            // `unresolved_effect` flag (`has_unresolved_effect_diagnostic() &&
-            // !effects.is_empty()`), so the diagnostic rides in the same
-            // locked batch as the terminal event instead of waiting for a
-            // later rescan.
-            vec![
-                (
-                    "run_finished",
-                    json!({
-                        "status": "failed",
-                        "metrics": {},
-                        "reason": model::FailureDetail::new(
-                            model::FailureCode::ExecutionFailed,
-                            UNRESOLVED_EFFECT_DETAIL,
-                        ),
-                    }),
-                ),
-                (
-                    "effect_unresolved",
-                    json!({ "detail": UNRESOLVED_EFFECT_DETAIL }),
-                ),
-            ]
+            // The diagnostic leads the batch so every durable prefix already
+            // exposes the derived `unresolved_effect` flag
+            // (`has_unresolved_effect_diagnostic() && !effects.is_empty()`):
+            // a torn batch that stops after the first line still folds as
+            // unresolved instead of as a clean terminal outcome. A prefix that
+            // already carries the diagnostic (interrupted prior attempt) only
+            // needs the terminal event; the diagnostic is never duplicated.
+            let finished = (
+                "run_finished",
+                json!({
+                    "status": "failed",
+                    "metrics": {},
+                    "reason": model::FailureDetail::new(
+                        model::FailureCode::ExecutionFailed,
+                        UNRESOLVED_EFFECT_DETAIL,
+                    ),
+                }),
+            );
+            if state.has_unresolved_effect_diagnostic() {
+                vec![finished]
+            } else {
+                vec![
+                    (
+                        "effect_unresolved",
+                        json!({ "detail": UNRESOLVED_EFFECT_DETAIL }),
+                    ),
+                    finished,
+                ]
+            }
         } else if state.has_unresolved_effect_diagnostic() {
             // An unresolved name-keyed effect is never closed, so every rescan
             // rediscovers this run. One durable diagnostic is enough; an empty
@@ -4621,19 +4628,20 @@ mod tests {
         let journal = run_meta_dir(&run_dir).join("journal.jsonl");
         settle_unresolved_effect(&run_dir).unwrap();
         let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
-        // The first settlement carries both the terminal outcome and the
-        // state-free diagnostic in one locked batch, so the derived
-        // `unresolved_effect` flag is already visible without a rescan.
+        // The first settlement carries the state-free diagnostic first, then
+        // the terminal outcome, in one locked batch, so every durable prefix
+        // already exposes the derived `unresolved_effect` flag without a
+        // rescan.
         assert_eq!(events.len(), 4);
-        let terminal = &events[2];
+        let diagnostic = &events[2];
+        assert_eq!(diagnostic["t"], "effect_unresolved");
+        assert_eq!(diagnostic["detail"], UNRESOLVED_EFFECT_DETAIL);
+        let terminal = &events[3];
         assert_eq!(terminal["t"], "run_finished");
         assert_eq!(terminal["status"], "failed");
         assert_eq!(terminal["metrics"]["budget_charged"], 0);
         assert_eq!(terminal["reason"]["code"], "execution_failed");
         assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
-        let diagnostic = &events[3];
-        assert_eq!(diagnostic["t"], "effect_unresolved");
-        assert_eq!(diagnostic["detail"], UNRESOLVED_EFFECT_DETAIL);
         let folded = RunState::fold_journal(&journal).unwrap();
         assert!(
             folded.has_unresolved_effect_diagnostic(),
@@ -4669,6 +4677,82 @@ mod tests {
                 .count(),
             1,
             "no second diagnostic"
+        );
+    }
+
+    #[test]
+    fn unresolved_effect_interrupted_prefix_appends_only_terminal() {
+        // Simulate a torn batch that persisted only the leading diagnostic:
+        // write the diagnostic alone after the open intent, as if the batch
+        // stopped between complete lines (or at the event limit).
+        let root = temp_root("unresolved-effect-interrupted-prefix");
+        let _guard = TempGuard(root.clone());
+        let run_dir = effect_run_journal(&root, false);
+        let journal = run_meta_dir(&run_dir).join("journal.jsonl");
+        engine::JournalWriter::append_single_event(
+            &journal,
+            "run-1",
+            "effect_unresolved",
+            json!({ "detail": UNRESOLVED_EFFECT_DETAIL }),
+            engine::JournalLimits::default(),
+            None,
+        )
+        .unwrap();
+        let prefix = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
+        assert_eq!(prefix.len(), 3);
+        assert_eq!(prefix[2]["t"], "effect_unresolved");
+        assert_eq!(prefix[2]["detail"], UNRESOLVED_EFFECT_DETAIL);
+        // (a) the prefix already derives the unresolved flag while staying
+        // nonterminal: the diagnostic is durable but no terminal outcome
+        // exists yet.
+        let folded = RunState::fold_journal(&journal).unwrap();
+        assert!(folded.terminal.is_none(), "prefix must stay nonterminal");
+        assert!(
+            folded.has_unresolved_effect_diagnostic(),
+            "prefix must fold the diagnostic"
+        );
+        assert!(
+            folded.has_unresolved_effect_diagnostic() && !folded.effects.is_empty(),
+            "prefix must already derive unresolved_effect"
+        );
+        // (b) resuming the settlement appends exactly the terminal event with
+        // no second diagnostic.
+        settle_unresolved_effect(&run_dir).unwrap();
+        let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(&events[..3], prefix);
+        assert_eq!(events[2]["t"], "effect_unresolved");
+        let terminal = &events[3];
+        assert_eq!(terminal["t"], "run_finished");
+        assert_eq!(terminal["status"], "failed");
+        assert_eq!(terminal["metrics"]["budget_charged"], 0);
+        assert_eq!(terminal["reason"]["code"], "execution_failed");
+        assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["t"] == "run_finished")
+                .count(),
+            1,
+            "exactly one terminal event"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["t"] == "effect_unresolved")
+                .count(),
+            1,
+            "no second diagnostic on prefix recovery"
+        );
+        // (c) a repeat settlement is a true no-op.
+        let before_bytes = std::fs::read(&journal).unwrap();
+        settle_unresolved_effect(&run_dir).unwrap();
+        let after = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
+        assert_eq!(after, events, "no terminal rewrite or second diagnostic");
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            before_bytes,
+            "journal length unchanged on repeat settle"
         );
     }
 

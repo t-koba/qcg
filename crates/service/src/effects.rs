@@ -663,9 +663,13 @@ mod tests {
             1,
             "exactly one diagnostic in the first settlement"
         );
-        assert_eq!(settled.last().unwrap()["t"], "effect_unresolved");
-        assert_eq!(settled.last().unwrap()["detail"], GENERIC_REFUSAL);
-        let serialized_diagnostic = serde_json::to_string(settled.last().unwrap()).unwrap();
+        // The diagnostic leads the settlement batch so a torn prefix still
+        // folds as unresolved; the terminal outcome closes the batch.
+        assert_eq!(settled[settled.len() - 2]["t"], "effect_unresolved");
+        assert_eq!(settled[settled.len() - 2]["detail"], GENERIC_REFUSAL);
+        assert_eq!(settled.last().unwrap()["t"], "run_finished");
+        assert_eq!(settled.last().unwrap()["status"], "failed");
+        let serialized_diagnostic = serde_json::to_string(&settled[settled.len() - 2]).unwrap();
         assert!(!serialized_diagnostic.contains(EFFECT_ID_SENTINEL));
         assert!(!serialized_diagnostic.contains(BACKEND_KEY_SENTINEL));
         assert!(
