@@ -3654,6 +3654,7 @@ async fn skill_context_fixture_renders_spec_metadata_instructions_and_references
                 && event.get("resource").and_then(Value::as_str) == Some("local_skill")
                 && event.get("skill").and_then(Value::as_str) == Some("demo-skill")
                 && event.get("selector").and_then(Value::as_str) == Some(selector)
+                && event.get("truncated").and_then(Value::as_bool) == Some(false)
         });
     }
     assert_journal_has(&run, |event| {
@@ -3661,6 +3662,7 @@ async fn skill_context_fixture_renders_spec_metadata_instructions_and_references
             && event.get("skill").and_then(Value::as_str) == Some("demo-skill")
             && event.get("selector").and_then(Value::as_str) == Some("file")
             && event.get("file").and_then(Value::as_str) == Some("references/guide.md")
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
 }
 
@@ -3691,6 +3693,7 @@ async fn skill_library_fixture_scans_child_skills() {
                 && event.get("resource").and_then(Value::as_str) == Some("skills")
                 && event.get("skill").and_then(Value::as_str) == Some("alpha")
                 && event.get("selector").and_then(Value::as_str) == Some(selector)
+                && event.get("truncated").and_then(Value::as_bool) == Some(false)
         });
     }
     assert_journal_has(&run, |event| {
@@ -3698,6 +3701,7 @@ async fn skill_library_fixture_scans_child_skills() {
             && event.get("skill").and_then(Value::as_str) == Some("alpha")
             && event.get("selector").and_then(Value::as_str) == Some("file")
             && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
     assert_journal_has_none(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("skill_read")
@@ -3761,12 +3765,14 @@ async fn agent_skill_tool_activates_a_skill_and_reads_references() {
             && event.get("selector").and_then(Value::as_str) == Some("instructions")
             && event.get("already_active").and_then(Value::as_bool) == Some(false)
             && event.get("file").is_none()
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
     assert_journal_has(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("skill_read")
             && event.get("skill").and_then(Value::as_str) == Some("alpha")
             && event.get("selector").and_then(Value::as_str) == Some("instructions")
             && event.get("already_active").and_then(Value::as_bool) == Some(true)
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
     assert_journal_has(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("skill_read")
@@ -3775,6 +3781,7 @@ async fn agent_skill_tool_activates_a_skill_and_reads_references() {
             && event.get("selector").and_then(Value::as_str) == Some("file")
             && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
             && event.get("already_active").and_then(Value::as_bool) == Some(false)
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
     assert_journal_has(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("skill_read")
@@ -3782,6 +3789,7 @@ async fn agent_skill_tool_activates_a_skill_and_reads_references() {
             && event.get("selector").and_then(Value::as_str) == Some("file")
             && event.get("file").and_then(Value::as_str) == Some("references/notes.md")
             && event.get("already_active").and_then(Value::as_bool) == Some(true)
+            && event.get("truncated").and_then(Value::as_bool) == Some(false)
     });
     assert_journal_has_none(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("skill_read")

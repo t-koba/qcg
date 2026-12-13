@@ -19,20 +19,34 @@ use crate::request_policy::{EffectiveRequestPolicy, effective_request_policy, ll
 use policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES;
 
 pub(crate) fn render_prompt(ctx: &StepContext<'_>, node: &NodeDef) -> Result<String, StepError> {
+    let (rendered, pending) = render_prompt_inner(ctx, node)?;
+    emit_pending_skill_reads(ctx, node, &rendered, pending)?;
+    Ok(rendered)
+}
+
+/// Renders the prompt and collects the skill context reads it contains
+/// without journaling them yet: a later `manage_context_limits` compaction
+/// may cut a segment out of the prompt, and the `skill_read` event must
+/// describe the prompt the model actually receives.
+fn render_prompt_inner(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+) -> Result<(String, Vec<PendingSkillRead>), StepError> {
     let params = llm_params(node)?;
     let Some(prompt) = params.prompt.as_deref() else {
         return Err(StepError::failed(&node.id, "validated prompt is missing"));
     };
     let source = load_prompt_source(&ctx.run.contract, node, prompt)?;
     let mut rendered = ctx.render_inline(node, &source)?;
+    let mut pending = Vec::new();
     if !params.context.is_empty() {
         rendered.push_str("\n\n<DECLARED_CONTEXT>\n");
         manage_context_limits(ctx, node, &mut rendered)?;
-        append_declared_context(ctx, node, &params.context, &mut rendered)?;
+        pending = append_declared_context(ctx, node, &params.context, &mut rendered)?;
         rendered.push_str("</DECLARED_CONTEXT>\n");
     }
     manage_context_limits(ctx, node, &mut rendered)?;
-    Ok(rendered)
+    Ok((rendered, pending))
 }
 
 pub(crate) fn manage_context_limits(
@@ -151,7 +165,7 @@ pub(crate) fn render_repair_prompt_with(
     node: &NodeDef,
     snapshot: Option<&RepairSourceSnapshot>,
 ) -> Result<String, StepError> {
-    let mut prompt = render_prompt(ctx, node)?;
+    let (mut prompt, pending) = render_prompt_inner(ctx, node)?;
     if let Some(snapshot) = snapshot {
         prompt.push_str("\n\n<REPAIR_SOURCE path=\"");
         prompt.push_str(&snapshot.path);
@@ -160,6 +174,7 @@ pub(crate) fn render_repair_prompt_with(
         prompt.push_str("\n</REPAIR_SOURCE>\n");
         manage_context_limits(ctx, node, &mut prompt)?;
     }
+    emit_pending_skill_reads(ctx, node, &prompt, pending)?;
     Ok(prompt)
 }
 
@@ -172,7 +187,7 @@ pub(crate) fn render_repair_patch_prompt(
     node: &NodeDef,
     snapshot: &RepairSourceSnapshot,
 ) -> Result<String, StepError> {
-    let mut prompt = render_prompt(ctx, node)?;
+    let (mut prompt, pending) = render_prompt_inner(ctx, node)?;
     prompt.push_str("\n\n<REPAIR_ANCHORED_SOURCE path=\"");
     prompt.push_str(&snapshot.path);
     prompt.push_str("\" base_sha256=\"");
@@ -189,6 +204,7 @@ pub(crate) fn render_repair_patch_prompt(
         "Respond with a single JSON object {\"edits\": [{\"op\": \"replace\"|\"append\"|\"prepend\", \"anchor\": \"LINE:HASH\", \"lines\": [\"...\"]}]} and nothing else.\n",
     );
     manage_context_limits(ctx, node, &mut prompt)?;
+    emit_pending_skill_reads(ctx, node, &prompt, pending)?;
     Ok(prompt)
 }
 
@@ -396,7 +412,8 @@ pub(crate) fn append_declared_context(
     node: &NodeDef,
     context: &[ContextRef],
     rendered: &mut String,
-) -> Result<(), StepError> {
+) -> Result<Vec<PendingSkillRead>, StepError> {
+    let mut pending = Vec::new();
     for item in context {
         let part = if let ContextRef::Short(item) = item {
             if item == "inputs.*" {
@@ -414,7 +431,10 @@ pub(crate) fn append_declared_context(
                 format_context_value(item, value)?
             } else if let Some(resource_ref) = item.strip_prefix("resources.") {
                 let (resource_name, selector) = short_resource_selector(node, resource_ref)?;
-                format_resource_context(ctx, node, resource_name, selector.as_ref())?
+                let (part, read) =
+                    format_resource_context(ctx, node, resource_name, selector.as_ref())?;
+                pending.extend(read);
+                part
             } else {
                 return Err(StepError::failed(
                     &node.id,
@@ -424,7 +444,10 @@ pub(crate) fn append_declared_context(
         } else {
             if let ContextRef::Resource(reference) = item {
                 let selector = structured_resource_selector(node, reference)?;
-                format_resource_context(ctx, node, &reference.resource, selector.as_ref())?
+                let (part, read) =
+                    format_resource_context(ctx, node, &reference.resource, selector.as_ref())?;
+                pending.extend(read);
+                part
             } else {
                 continue;
             }
@@ -432,7 +455,7 @@ pub(crate) fn append_declared_context(
         rendered.push_str(&part);
         manage_context_limits(ctx, node, rendered)?;
     }
-    Ok(())
+    Ok(pending)
 }
 
 pub(crate) fn format_context_value<T>(label: &str, value: &T) -> Result<String, StepError>
@@ -451,7 +474,7 @@ pub(crate) fn format_resource_context(
     node: &NodeDef,
     resource_name: &str,
     selector: Option<&ResourceSelector>,
-) -> Result<String, StepError> {
+) -> Result<(String, Option<PendingSkillRead>), StepError> {
     let resource = ctx
         .run
         .contract
@@ -471,53 +494,105 @@ pub(crate) fn format_resource_context(
         ));
     }
     let text = select_resource(ctx.run, resource_name, resource, selector).step_err(&node.id)?;
-    emit_skill_context_read(ctx, node, resource_name, resource, selector)?;
     let trust = match &resource.trust {
         contract::Trust::Trusted => "trusted",
         contract::Trust::Untrusted => "untrusted",
     };
-    Ok(format!(
+    let segment = format!(
         "<context ref=\"resources.{resource_name}\" type=\"resource\" trust=\"{trust}\">\n{}\n</context>\n",
         text
-    ))
+    );
+    // The read is journaled only after the final prompt compaction, so the
+    // event can report whether this exact segment survived into the prompt
+    // the model receives.
+    let pending =
+        pending_skill_identity(ctx, node, resource_name, resource, selector).map(|identity| {
+            PendingSkillRead {
+                resource: identity.resource,
+                skill: identity.skill,
+                selector: identity.selector,
+                file: identity.file,
+                segment: segment.clone(),
+            }
+        });
+    Ok((segment, pending))
 }
 
-/// Journals one `skill_read` trace event for a successful static-context
-/// skill select. Non-skill resources never emit. Library catalog and
-/// whole-tree listings name no single skill and emit nothing; every other
-/// successful select maps to exactly one skill. Identity only, never content
-/// bytes. A trace-naming failure never fails the read itself.
-fn emit_skill_context_read(
+/// A successful static-context skill select awaiting its trace event. The
+/// event is emitted after the final prompt compaction with `truncated` set
+/// from whether `segment` survives intact in the prompt the model receives.
+pub(crate) struct PendingSkillRead {
+    resource: String,
+    skill: String,
+    selector: SkillReadSelector,
+    file: Option<String>,
+    segment: String,
+}
+
+struct PendingSkillIdentity {
+    resource: String,
+    skill: String,
+    selector: SkillReadSelector,
+    file: Option<String>,
+}
+
+/// Journals the collected `skill_read` trace events against the final
+/// prompt. Context compaction truncates the prompt head or tail as a whole,
+/// so a read is intact exactly when its formatted segment still appears
+/// verbatim in the prompt the model receives; otherwise the model got
+/// partial or none of it. Static context selects never activate a skill, so
+/// `already_active` stays false. Identity only, never content bytes.
+fn emit_pending_skill_reads(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    prompt: &str,
+    pending: Vec<PendingSkillRead>,
+) -> Result<(), StepError> {
+    for read in pending {
+        let truncated = !prompt.contains(&read.segment);
+        ctx.journal
+            .event(
+                "skill_read",
+                crate::skill_tool::skill_read_event(
+                    &node.id,
+                    &read.resource,
+                    &read.skill,
+                    read.selector,
+                    read.file.as_deref(),
+                    false,
+                    truncated,
+                )
+                .step_err(&node.id)?,
+            )
+            .step_err(&node.id)?;
+    }
+    Ok(())
+}
+
+/// Maps a successful static-context skill select to the skill it read.
+/// Returns `None` for non-skill resources and for listings that name no
+/// single skill (library catalog and whole-tree reads). A trace-naming miss
+/// never fails the read itself.
+fn pending_skill_identity(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     resource_name: &str,
     resource: &contract::ResourceDef,
     selector: Option<&ResourceSelector>,
-) -> Result<(), StepError> {
+) -> Option<PendingSkillIdentity> {
     let is_library = match resource.kind {
         ResourceKind::Skill => false,
         ResourceKind::SkillLibrary => true,
-        _ => return Ok(()),
+        _ => return None,
     };
-    let Some((skill, selector_kind, file)) =
-        context_skill_identity(ctx, node, resource_name, resource, is_library, selector)
-    else {
-        return Ok(());
-    };
-    ctx.journal
-        .event(
-            "skill_read",
-            crate::skill_tool::skill_read_event(
-                &node.id,
-                resource_name,
-                &skill,
-                selector_kind,
-                file.as_deref(),
-                false,
-            )
-            .step_err(&node.id)?,
-        )
-        .step_err(&node.id)
+    let (skill, selector_kind, file) =
+        context_skill_identity(ctx, node, resource_name, resource, is_library, selector)?;
+    Some(PendingSkillIdentity {
+        resource: resource_name.to_string(),
+        skill,
+        selector: selector_kind,
+        file,
+    })
 }
 
 /// Maps a successful static-context select to the skill it read. Returns

@@ -3737,3 +3737,5 @@ mod choose_exhaustion;
 mod fill_exhaustion;
 
 mod continuation_reuse;
+
+mod skill_read_truncation;

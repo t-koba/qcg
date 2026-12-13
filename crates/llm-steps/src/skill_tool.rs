@@ -129,7 +129,10 @@ pub(crate) fn skill_tool_spec(
 
 /// Builds the node-scoped `skill_read` trace event for one skill content
 /// selection. The record carries identity only (resource, skill, selector
-/// kind, already_active), never instruction bytes.
+/// kind, already_active), never instruction bytes. `truncated` reports what
+/// the model receives: true only when the returned payload was cut short of
+/// the full read (currently the capped tree listing, or a context segment
+/// compacted out of the final prompt), never for journal-side bounding.
 pub(crate) fn skill_read_event(
     node: &str,
     resource: &str,
@@ -137,6 +140,7 @@ pub(crate) fn skill_read_event(
     selector: SkillReadSelector,
     file: Option<&str>,
     already_active: bool,
+    truncated: bool,
 ) -> Result<Value, serde_json::Error> {
     let mut event = serde_json::to_value(SkillReadEventData {
         resource: resource.to_string(),
@@ -144,7 +148,7 @@ pub(crate) fn skill_read_event(
         selector,
         file: file.map(str::to_string),
         already_active,
-        truncated: false,
+        truncated,
     })?;
     event["node"] = Value::String(node.to_string());
     Ok(event)
@@ -208,6 +212,9 @@ pub(crate) fn execute_skill_tool(
                     SkillReadSelector::Instructions,
                     None,
                     true,
+                    // A repeated activation returns a short marker instead of
+                    // content; no read payload exists to truncate.
+                    false,
                 )
                 .step_err(&node.id)?,
             )
@@ -246,6 +253,11 @@ pub(crate) fn execute_skill_tool(
                     SkillReadSelector::Instructions,
                     None,
                     already_active,
+                    // The instructions payload is returned in full:
+                    // resource selects fail closed past their byte bound and
+                    // journal `tool_call` bounding never touches the live
+                    // tool result the model receives.
+                    false,
                 )
                 .step_err(&node.id)?,
             )
@@ -261,6 +273,10 @@ pub(crate) fn execute_skill_tool(
         };
         let tree = select_resource(ctx.run, &binding.resource, resource, Some(&tree_selector))
             .step_err(&node.id)?;
+        // The model receives only the first MAX_LISTED_SKILL_RESOURCES
+        // entries, so the flag must be decided from the pre-cap total before
+        // the event is emitted.
+        let (resources, tree_truncated) = skill_tree_listing(&tree);
         ctx.journal
             .event(
                 "skill_read",
@@ -271,11 +287,11 @@ pub(crate) fn execute_skill_tool(
                     SkillReadSelector::Tree,
                     None,
                     already_active,
+                    tree_truncated,
                 )
                 .step_err(&node.id)?,
             )
             .step_err(&node.id)?;
-        let resources = skill_resource_paths(&tree);
         if let Some(object) = result.as_object_mut() {
             object.insert("resources".into(), json!(resources));
         }
@@ -301,6 +317,10 @@ pub(crate) fn execute_skill_tool(
                     SkillReadSelector::File,
                     Some(file),
                     already_active,
+                    // As with instructions: the file payload is returned in
+                    // full (selects fail closed; journal bounding is
+                    // journal-side only), so false is truthful.
+                    false,
                 )
                 .step_err(&node.id)?,
             )
@@ -344,12 +364,15 @@ fn binding_description(ctx: &StepContext<'_>, binding: &SkillBinding) -> Result<
         .to_string())
 }
 
-fn skill_resource_paths(tree: &str) -> Vec<String> {
+/// Lists the skill files the model receives: sorted, without SKILL.md,
+/// capped at MAX_LISTED_SKILL_RESOURCES. The flag reports whether the cap
+/// removed entries, so callers can trace listing truncation truthfully.
+fn skill_tree_listing(tree: &str) -> (Vec<String>, bool) {
     let Ok(value) = serde_json::from_str::<Value>(tree) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(files) = value.get("files").and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut paths: Vec<String> = files
         .iter()
@@ -358,8 +381,9 @@ fn skill_resource_paths(tree: &str) -> Vec<String> {
         .map(str::to_string)
         .collect();
     paths.sort();
+    let truncated = paths.len() > MAX_LISTED_SKILL_RESOURCES;
     paths.truncate(MAX_LISTED_SKILL_RESOURCES);
-    paths
+    (paths, truncated)
 }
 
 fn collect_bindings(
@@ -611,6 +635,64 @@ llm_visible = true
             .expect_err("empty and non-skill entries must count toward max_entries");
         assert!(error.to_string().contains("max_entries"), "{error}");
         std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn tree_listing_reports_cap_truncation_truthfully() {
+        let files: Vec<Value> = (0..=MAX_LISTED_SKILL_RESOURCES)
+            .map(|index| json!({ "path": format!("ref-{index:04}.md") }))
+            .collect();
+        // Exactly at the cap: the model receives every entry.
+        let tree =
+            json!({ "sha256": "abc", "files": files[..MAX_LISTED_SKILL_RESOURCES].to_vec() })
+                .to_string();
+        let (paths, truncated) = skill_tree_listing(&tree);
+        assert_eq!(paths.len(), MAX_LISTED_SKILL_RESOURCES);
+        assert!(!truncated, "a listing that fits the cap is not truncated");
+        // One entry past the cap: the model loses entries.
+        let tree = json!({ "sha256": "abc", "files": files }).to_string();
+        let (paths, truncated) = skill_tree_listing(&tree);
+        assert_eq!(paths.len(), MAX_LISTED_SKILL_RESOURCES);
+        assert!(truncated, "a listing past the cap must report truncation");
+        // SKILL.md never counts toward the cap.
+        let mut capped = files[..MAX_LISTED_SKILL_RESOURCES].to_vec();
+        capped.push(json!({ "path": "SKILL.md" }));
+        let tree = json!({ "sha256": "abc", "files": capped }).to_string();
+        let (paths, truncated) = skill_tree_listing(&tree);
+        assert_eq!(paths.len(), MAX_LISTED_SKILL_RESOURCES);
+        assert!(!truncated, "SKILL.md is filtered before the cap applies");
+        // An unreadable listing carries nothing, so nothing is truncated.
+        let (paths, truncated) = skill_tree_listing("not json");
+        assert!(paths.is_empty());
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn skill_read_event_carries_the_decided_truncation_flag() {
+        let event = skill_read_event(
+            "agent",
+            "skills",
+            "alpha",
+            SkillReadSelector::Tree,
+            None,
+            false,
+            true,
+        )
+        .expect("skill_read event should serialize");
+        assert_eq!(event["node"], "agent");
+        assert_eq!(event["selector"], "tree");
+        assert_eq!(event["truncated"], true);
+        let event = skill_read_event(
+            "agent",
+            "skills",
+            "alpha",
+            SkillReadSelector::Instructions,
+            None,
+            false,
+            false,
+        )
+        .expect("skill_read event should serialize");
+        assert_eq!(event["truncated"], false);
     }
 
     #[test]
