@@ -36,14 +36,13 @@ pub(crate) fn windows_file_info(file: &File) -> io::Result<(Option<FileIdentity>
 pub(crate) fn windows_file_revision(
     file: &File,
 ) -> io::Result<(Option<FileIdentity>, u64, std::time::SystemTime)> {
-    let (identity, len, modified, _) = windows_file_data(file)?;
+    let (identity, len, ticks, _) = windows_file_data(file)?;
+    let modified = filetime_to_systemtime((ticks & 0xffff_ffff) as u32, (ticks >> 32) as u32)?;
     Ok((identity, len, modified))
 }
 
 #[cfg(windows)]
-fn windows_file_data(
-    file: &File,
-) -> io::Result<(Option<FileIdentity>, u64, std::time::SystemTime, u32)> {
+fn windows_file_data(file: &File) -> io::Result<(Option<FileIdentity>, u64, u64, u32)> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -58,16 +57,15 @@ fn windows_file_data(
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let identity = (index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index));
     let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-    let modified = filetime_to_systemtime(
-        info.ftLastWriteTime.dwLowDateTime,
-        info.ftLastWriteTime.dwHighDateTime,
-    )?;
-    Ok((identity, len, modified, info.nNumberOfLinks))
+    let ticks = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+        | u64::from(info.ftLastWriteTime.dwLowDateTime);
+    Ok((identity, len, ticks, info.nNumberOfLinks))
 }
 
 /// Convert a Windows FILETIME (100ns ticks since 1601-01-01) to `SystemTime`.
-/// Ticks before the Unix epoch and unrepresentable results are `InvalidData`;
-/// checked arithmetic never wraps.
+/// Times on either side of the Unix epoch are supported; only genuinely
+/// unrepresentable results are `InvalidData`. Checked arithmetic never
+/// wraps or panics.
 #[cfg(windows)]
 fn filetime_to_systemtime(low: u32, high: u32) -> io::Result<std::time::SystemTime> {
     const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -75,15 +73,29 @@ fn filetime_to_systemtime(low: u32, high: u32) -> io::Result<std::time::SystemTi
     fn invalid() -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, "file time out of range")
     }
+    fn subsecond_nanos(magnitude_ticks: u64) -> io::Result<u32> {
+        (magnitude_ticks % TICKS_PER_SECOND)
+            .checked_mul(100)
+            .and_then(|nanos| u32::try_from(nanos).ok())
+            .ok_or_else(invalid)
+    }
     let ticks = (u64::from(high) << 32) | u64::from(low);
-    let unix_ticks = ticks.checked_sub(EPOCH_DELTA_TICKS).ok_or_else(invalid)?;
-    let subsecond_ticks = unix_ticks % TICKS_PER_SECOND;
-    let nanos = subsecond_ticks
-        .checked_mul(100)
-        .and_then(|nanos| u32::try_from(nanos).ok())
-        .ok_or_else(invalid)?;
-    let secs = unix_ticks / TICKS_PER_SECOND;
-    std::time::UNIX_EPOCH
-        .checked_add(std::time::Duration::new(secs, nanos))
-        .ok_or_else(invalid)
+    if ticks >= EPOCH_DELTA_TICKS {
+        // At or after 1970-01-01: plain subtraction is guarded by the check above.
+        let unix_ticks = ticks - EPOCH_DELTA_TICKS;
+        let nanos = subsecond_nanos(unix_ticks)?;
+        let secs = unix_ticks / TICKS_PER_SECOND;
+        std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::new(secs, nanos))
+            .ok_or_else(invalid)
+    } else {
+        // Before 1970-01-01 (FILETIME starts 1601): plain subtraction is
+        // guarded by the branch; `SystemTime` itself supports pre-epoch times.
+        let pre_ticks = EPOCH_DELTA_TICKS - ticks;
+        let nanos = subsecond_nanos(pre_ticks)?;
+        let secs = pre_ticks / TICKS_PER_SECOND;
+        std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::new(secs, nanos))
+            .ok_or_else(invalid)
+    }
 }
