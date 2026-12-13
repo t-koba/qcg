@@ -10,6 +10,7 @@ use std::{
 pub const DIRECTORY: &str = ".otlp-metrics-pending";
 const PENDING: &str = ".pending";
 const FAILED: &str = ".failed";
+const TERMINAL: &str = ".otlp-metrics-terminal";
 const STAGED: &str = ".staged";
 
 const LOCK: &str = ".otlp-metrics.lock";
@@ -202,12 +203,19 @@ impl Marker {
     /// Consolidate before reading, even if the run has ended. Never delete
     /// either range until one atomic pending marker covers both: a partial
     /// two-file acknowledgement could otherwise lose unobserved events.
-    pub fn recover(&self) -> io::Result<()> {
-        if let Some(range) = self.failure_range()? {
-            self.update(range).map_err(|error| match error {
-                JournalError::Io(io) => io,
-                other => io::Error::other(other),
-            })?;
+    pub fn recover(&self, meta: &Utf8Path) -> io::Result<()> {
+        let failure = match self.failure_range() {
+            // create_new may have succeeded without even the first digit
+            // reaching disk. Never infer a lower bound from a torn prefix.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let first = Self::read_path(&meta.join(TERMINAL))?
+                    .map_or(1, |last| last.end().saturating_add(1));
+                Some(first..=u64::MAX)
+            }
+            result => result?,
+        };
+        if let Some(range) = failure {
+            self.update(range).map_err(Self::io_error)?;
             files::remove_reporting(&self.path(FAILED))?;
         }
         Ok(())
@@ -220,6 +228,25 @@ impl Marker {
             first = first.min(*old.start());
             through = through.max(*old.end());
         }
+        self.replace(&pending, first, through)
+    }
+
+    // Active cursors already deduplicate by sequence. Before eviction save
+    // the terminal boundary with the run (so deletion reclaims it), outside
+    // the pending index. If ack fails, pending's earlier start still wins.
+    pub fn remember_terminal(&self, meta: &Utf8Path, seq: u64) -> io::Result<()> {
+        self.replace(&meta.join(TERMINAL), seq, seq)
+            .map_err(Self::io_error)
+    }
+
+    fn io_error(error: JournalError) -> io::Error {
+        match error {
+            JournalError::Io(io) => io,
+            other => io::Error::other(other),
+        }
+    }
+
+    fn replace(&self, pending: &Utf8Path, first: u64, through: u64) -> Result<(), JournalError> {
         // Fixed per-run staging slot: a killed process cannot tear the old
         // marker or strand unbounded scratch files. The reader can reclaim
         // an abandoned slot once it owns the journal lock.
@@ -234,7 +261,7 @@ impl Marker {
                 .at("create_metrics_marker", &staged)?;
             writeln!(file, "{first} {through}").at("write_metrics_marker", &staged)?;
             drop(file);
-            fs::rename(&staged, &pending).at("rename_metrics_marker", &pending)
+            fs::rename(&staged, pending).at("rename_metrics_marker", pending)
         })();
         if result.is_err() {
             clear()?;

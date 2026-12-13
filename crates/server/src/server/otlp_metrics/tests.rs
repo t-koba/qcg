@@ -646,6 +646,54 @@ async fn failed_first_marker_holds_publish_and_recovers_through_terminal() {
 }
 
 #[tokio::test]
+async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let writer = store.writer("run");
+    let staged = store.index().join("run.staged");
+    let failed = store.index().join("run.failed");
+    for (torn, expected) in [("", (1, 1)), ("3 18446", (2, 2))] {
+        fs::create_dir(&staged).unwrap();
+        writer.event("llm_call", route(2)).unwrap();
+        fs::write(&failed, torn).unwrap();
+        writer
+            .event(
+                "run_interrupted",
+                json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+            )
+            .unwrap();
+        assert!(!store.marker("run").exists());
+        assert!(metrics.read_store(&service, &lease).await.is_err());
+        fs::remove_dir(&staged).unwrap();
+        for _ in 0..2 {
+            metrics.read_store(&service, &lease).await.unwrap();
+            assert_eq!(counts(&metrics), expected);
+            assert!(metrics.cursors.is_empty());
+        }
+        assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+    }
+
+    // Only the terminal is missing from the active cursor. The reader must
+    // evict it without observing the already exported route a second time.
+    writer.event("llm_call", route(2)).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.cursors.contains_key("run"));
+    writer
+        .event(
+            "run_interrupted",
+            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        )
+        .unwrap();
+    fs::remove_file(store.marker("run")).unwrap();
+    fs::write(failed, "").unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.cursors.is_empty());
+    assert_eq!(counts(&metrics), (3, 3));
+}
+
+#[tokio::test]
 async fn failed_marker_survives_ack_of_older_pending_range() {
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
@@ -721,16 +769,20 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
 
     // Even if staging was repaired before discovery, hold the POST until
     // the full recovery range has been read, not just the first page.
-    store.journal("recover", &events);
-    fs::write(
-        store.index().join("recover.failed"),
-        format!("{seq} {}\n", u64::MAX),
-    )
-    .unwrap();
-    assert!(metrics.read_store(&service, &lease).await.is_err());
-    assert!(metrics.unresolved.contains("recover"));
-    metrics.read_store(&service, &lease).await.unwrap();
-    assert_eq!(counts(&metrics), (3, 3));
+    for (id, slot, total) in [
+        ("recover", format!("{seq} {}\n", u64::MAX), 3),
+        ("partial", "25".into(), 4),
+    ] {
+        store.journal(id, &events);
+        let failed = store.index().join(format!("{id}.failed"));
+        fs::write(&failed, slot).unwrap();
+        assert!(metrics.read_store(&service, &lease).await.is_err());
+        assert!(metrics.unresolved.contains(id));
+        assert!(!failed.exists());
+        assert!(store.marker(id).exists());
+        metrics.read_store(&service, &lease).await.unwrap();
+        assert_eq!(counts(&metrics), (total, total as i64));
+    }
 }
 
 #[tokio::test]

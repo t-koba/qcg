@@ -421,6 +421,7 @@ fn read_pending(
             error.into(),
         )
     };
+    let meta = run_meta_dir(&directory);
     let read_marker = || {
         marker.clear_staged().map_err(|e| {
             At(
@@ -429,7 +430,7 @@ fn read_pending(
                 e.into(),
             )
         })?;
-        marker.recover().map_err(|e| {
+        marker.recover(&meta).map_err(|e| {
             At(
                 "recover_marker",
                 format!("{}/{id}.failed", index::DIRECTORY),
@@ -445,7 +446,6 @@ fn read_pending(
         acknowledge()?;
         return Ok(None);
     }
-    let meta = run_meta_dir(&directory);
     let journal = meta.join("journal.jsonl");
     let lock = engine::journal_lock_path(&journal);
     let at = |step, path: &Utf8Path, error| {
@@ -502,6 +502,15 @@ fn read_pending(
     });
     let observed_at =
         index::Lease::now().map_err(|e| At("observation_time", id.into(), e.into()))?;
+    // A terminal may end the relevant stream before the last page of
+    // unrelated records. Save its sequence while pending still covers it.
+    if let Some(event) = batch.events.last()
+        && api::is_terminal_event_kind(event["t"].as_str().unwrap())
+    {
+        marker
+            .remember_terminal(&meta, event["seq"].as_u64().unwrap())
+            .map_err(|e| at("remember_terminal", &meta, e.into()))?;
+    }
     if batch.exhausted {
         // Either reached the high water, or proved the remaining
         // append never committed by reading both streams to their
