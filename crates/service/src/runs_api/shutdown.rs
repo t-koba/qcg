@@ -2,6 +2,12 @@
 use super::*;
 
 fn log_shutdown_settlement_failure(run_id: &str, failure: &RunFailure) {
+    // Denial reconciliation already logs once at its owner
+    // (`denial_reconcile_failed`); repeating it here would double-log the
+    // same failure.
+    if failure.operation == "reconcile_denial" {
+        return;
+    }
     crate::lifecycle::lifecycle_failure!(
         error,
         "shutdown_settlement_failed",
@@ -110,15 +116,19 @@ impl LocalService {
                 Ok(Some(_)) => accepted_targets.push((id, run_dir)),
                 Ok(None) => {} // Earlier denial settled Failed, not Interrupted.
                 Err(error) => {
-                    lifecycle_failure!(
-                        error,
-                        "shutdown_cancel_signal_failed",
-                        error.operation,
-                        run_id = id,
-                        error.fields,
-                        "failed to record shutdown cancel signal",
-                        object = error.object
-                    );
+                    // Owner-logged denial failures surface here through
+                    // `publish_cancel_control`; log only the other branches.
+                    if error.operation != "reconcile_denial" {
+                        lifecycle_failure!(
+                            error,
+                            "shutdown_cancel_signal_failed",
+                            error.operation,
+                            run_id = id,
+                            error.fields,
+                            "failed to record shutdown cancel signal",
+                            object = error.object
+                        );
+                    }
                     publication_error = Some(error.api);
                 }
             }

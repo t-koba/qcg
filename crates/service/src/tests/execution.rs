@@ -4051,6 +4051,71 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
         .expect("the same denial retry must complete its original settlement");
 }
 
+#[tokio::test]
+async fn denial_reconciliation_failure_is_logged_once_at_owner() {
+    // The parked-package fault forces the tracked `verify_run_package` phase
+    // to fail: the owner must emit exactly one typed `denial_reconcile_failed`
+    // diagnostic and return the unchanged internal error.
+    let service = test_service(
+        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
+        temp_run_dir("denial-reconcile-logged"),
+    );
+    let id = service
+        .start_run(StartRun {
+            generator_id: "side-effect-confirm".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
+    let confirm = snapshot.confirm.expect("run should request confirmation");
+    let run_dir = service.run_dir_for(&id).await.unwrap();
+    let package = crate::run_package::package_dir(&run_dir);
+    let parked = run_dir.join("parked-package");
+    std::fs::rename(&package, &parked).unwrap();
+
+    let logs = super::cancel_observation::ObservationDiagnostics::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
+    let denial = service
+        .confirm(
+            id.clone(),
+            confirm.id.clone(),
+            ConfirmDecision {
+                decision: ConfirmationDecision::Deny,
+            },
+        )
+        .await;
+    drop(subscriber);
+    std::fs::rename(&parked, &package).unwrap();
+
+    assert!(
+        matches!(denial, Err(api::ApiError::Internal { .. })),
+        "a package fault must surface as the unchanged internal error"
+    );
+    let events = logs.0.lock().unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("denial_reconcile_failed"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the owner must log the failure exactly once: {events:?}"
+    );
+    let failure = failures[0];
+    for field in [
+        id.as_str(),
+        r#"operation="verify_run_package""#,
+        r#"cause="io""#,
+        "failure_kind=Some",
+        "os_code=Some",
+        "journal.jsonl",
+    ] {
+        assert!(failure.contains(field), "typed field missing: {failure}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
