@@ -276,9 +276,11 @@ impl LocalService {
             self.inner.runs.write().await.remove(id);
             let dir_for_delete = run_dir.clone();
             self.blocking_work(move || {
-                // Exclusive stores have no membership coordination to fence;
-                // still wait off the executor for the directory removal.
-                std::fs::remove_dir_all(&dir_for_delete).map_err(crate::types::ServiceError::Io)
+                // Exclusive stores have no membership lock file, so the
+                // membership lease inside is a no-op; removal still reclaims
+                // the run's metrics markers through the shared owner. Wait
+                // off the executor for the filesystem mutation either way.
+                crate::run_dirs::remove_run_directory(&dir_for_delete)
             })
             .await
             .map_err(api_internal)?;

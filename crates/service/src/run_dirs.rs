@@ -933,8 +933,43 @@ pub(crate) fn change_run_membership(
 
 pub(crate) fn remove_run_directory(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     let _membership = change_run_membership(run_dir)?;
+    reclaim_otlp_metrics_markers(run_dir);
     std::fs::remove_dir_all(run_dir)?;
     Ok(())
+}
+
+/// Reclaim this run's OTLP metrics marker slots from the store index under
+/// the caller's membership lease, so a concurrent writer cannot resurrect
+/// them between the marker removal and the directory removal.
+///
+/// Best-effort, like the journal writer's marker updates (the journal stays
+/// authoritative): a sidecar failure warns with typed operator fields and
+/// never blocks the directory removal. Absence — a never-created index
+/// directory or missing slots — is success. Reader acknowledgement stays
+/// safe: removing a missing file is a no-op.
+fn reclaim_otlp_metrics_markers(run_dir: &Utf8Path) {
+    let Some(run_id) = run_dir.file_name() else {
+        return;
+    };
+    let runs_dir = run_dir
+        .parent()
+        .filter(|parent| !parent.as_str().is_empty())
+        .unwrap_or(Utf8Path::new("."));
+    if let Err(error) = engine::metrics_index::Marker::reclaim(runs_dir, run_id) {
+        let object = runs_dir.join(engine::metrics_index::DIRECTORY);
+        let error = ServiceError::Io(error);
+        let (cause, failure_kind, os_code) = error.diagnostic_fields();
+        tracing::warn!(
+            diagnostic_code = "otlp_metrics_marker_reclaim_failed",
+            operation = "remove_metrics_markers",
+            object = %policy::sanitize_diagnostic_value(object.as_str()),
+            run_id = %policy::sanitize_diagnostic_value(run_id),
+            cause,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
+            "failed to reclaim OTLP metrics markers; run directory removal continues"
+        );
+    }
 }
 
 // An empty directory still counts towards the capped membership census.
@@ -4204,6 +4239,81 @@ mod tests {
         let pending = list_pending_cancel_controls(&run_dir).expect("mailbox should still scan");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0, "op-1");
+    }
+
+    #[test]
+    fn remove_run_directory_reclaims_only_the_deleted_runs_metrics_markers() {
+        // Retention/explicit deletion must not strand OTLP pending markers
+        // for a deleted run when an exporter stops with a backlog and is
+        // never re-enabled: the deleted run's pending+staged slots go away
+        // under the membership lease while other runs' markers are
+        // untouched. No exporter is active here (no metrics lock is held).
+        use engine::metrics_index::{DIRECTORY, Marker};
+
+        let root = temp_root("metrics-reclaim");
+        let _temp_guard = TempGuard(root.clone());
+        init_membership_generation(&root).expect("membership should initialize");
+        for id in ["run-a", "run-b"] {
+            std::fs::create_dir_all(root.join(id).join("meta").as_std_path())
+                .expect("run dir should be created");
+        }
+        let index = root.join(DIRECTORY);
+        std::fs::create_dir_all(index.as_std_path()).expect("index dir should be created");
+        std::fs::write(index.join("run-a.pending").as_std_path(), "1 3\n")
+            .expect("pending marker should be written");
+        std::fs::write(index.join("run-a.staged").as_std_path(), "1 2\n")
+            .expect("staged marker should be written");
+        std::fs::write(index.join("run-b.pending").as_std_path(), "1 1\n")
+            .expect("other marker should be written");
+        assert_eq!(
+            Marker::new(&root, "run-a")
+                .expect("marker should open")
+                .read()
+                .expect("marker should parse"),
+            Some(1..=3),
+            "fixture must be a real unconsumed marker for the deleted run"
+        );
+
+        remove_run_directory(&root.join("run-a")).expect("deletion should succeed");
+
+        assert!(!root.join("run-a").exists(), "run dir must be gone");
+        assert!(
+            !index.join("run-a.pending").exists(),
+            "deleted run's pending marker must be reclaimed"
+        );
+        assert!(
+            !index.join("run-a.staged").exists(),
+            "deleted run's staged marker must be reclaimed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(index.join("run-b.pending").as_std_path())
+                .expect("other marker should survive"),
+            "1 1\n",
+            "other runs' markers must be untouched"
+        );
+    }
+
+    #[test]
+    fn remove_run_directory_without_markers_still_succeeds() {
+        // Deleting a run that was never indexed (or whose slots are already
+        // gone) is success: a missing index directory and missing slots are
+        // not failures.
+        let root = temp_root("metrics-reclaim-absent");
+        let _temp_guard = TempGuard(root.clone());
+        let run_dir = root.join("run-c");
+        std::fs::create_dir_all(run_dir.join("meta").as_std_path())
+            .expect("run dir should be created");
+        remove_run_directory(&run_dir).expect("deletion without an index should succeed");
+        assert!(!run_dir.exists(), "run dir must be gone");
+
+        let run_dir = root.join("run-d");
+        std::fs::create_dir_all(run_dir.join("meta").as_std_path())
+            .expect("run dir should be created");
+        let index = root.join(engine::metrics_index::DIRECTORY);
+        std::fs::create_dir_all(index.as_std_path()).expect("index dir should be created");
+        remove_run_directory(&run_dir).expect("deletion without slots should succeed");
+        assert!(!run_dir.exists(), "run dir must be gone");
+        assert!(index.exists(), "the shared index dir must survive");
     }
 
     #[test]

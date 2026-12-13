@@ -206,6 +206,24 @@ impl Marker {
     pub fn acknowledge(&self) -> io::Result<()> {
         files::remove_reporting(&self.path(PENDING))
     }
+
+    /// Remove both marker slots for a deleted run. A missing index
+    /// directory or missing slots are success (nothing was ever indexed);
+    /// every other failure (a non-plain directory, a symlinked slot, an
+    /// I/O error) is reported so the deleter can log it. Removing a
+    /// missing file is a no-op, so a later reader acknowledgement stays
+    /// safe.
+    pub fn reclaim(root: &Utf8Path, id: &str) -> io::Result<()> {
+        match require_directory(&root.join(DIRECTORY)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+        let marker = Self::new(root, id)?;
+        marker.clear_staged()?;
+        marker.acknowledge()?;
+        Ok(())
+    }
 }
 
 pub(super) enum WriteGuard {
