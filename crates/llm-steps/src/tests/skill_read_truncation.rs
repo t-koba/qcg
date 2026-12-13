@@ -1434,3 +1434,172 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A provider that completes one fresh hosted-search segment and then
+/// fails the continuation: the first `complete` returns a paused
+/// Anthropic turn, the second returns a provider error whose response
+/// never arrives. The gateway must report the confirmed first segment
+/// while never claiming anything about the failed attempt.
+struct PauseThenFailProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for PauseThenFailProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities {
+            web_search: true,
+            ..Default::default()
+        }
+    }
+    fn hosted_search_dispatch_guard(&self, provider: &str) -> bool {
+        provider == "fake"
+    }
+    async fn complete(
+        &self,
+        request: llm::ChatRequest,
+    ) -> Result<llm::ChatResponse, llm::LlmError> {
+        use std::sync::atomic::Ordering;
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call > 0 {
+            return Err(llm::LlmError::new("continuation failed"));
+        }
+        Ok(llm::ChatResponse {
+            content: vec![llm::ChatContent::Text("partial".into())],
+            usage: llm::TokenUsage {
+                input: 10,
+                output: 5,
+                ..Default::default()
+            },
+            stop: llm::StopReason::PauseTurn,
+            provider_state: Some(json!([{
+                "type": "qcg.anthropic_messages",
+                "provider": request.provider,
+                "model": request.model,
+                "paused": true,
+                "turn_open": true,
+                "blocks": [
+                    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "query"}}
+                ]
+            }])),
+            web_search: None,
+        })
+    }
+}
+
+/// A hosted-search turn whose first segment completes and whose
+/// continuation then fails still journals the confirmed exposure: the
+/// provider definitely received the prompt for the first segment, so
+/// one `complete` skill_read is journaled even though the completion
+/// itself errors. The failed continuation attempt contributes no
+/// exposure claim — only its missing response is absent.
+#[tokio::test]
+async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("pause-fail");
+    let run_id = format!(
+        "skill-read-gateway-pause-fail-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let provider = std::sync::Arc::new(PauseThenFailProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending read"
+        );
+        // The production request carries the provider's own hosted search;
+        // the paused first segment then resumes on a pinned continuation.
+        let request = llm::ChatRequest {
+            provider: "fake".into(),
+            model: "fake".into(),
+            system: None,
+            messages: vec![llm::ChatMessage::text("user", rendered.text.clone())],
+            tools: Vec::new(),
+            response_schema: None,
+            structured_output: model::StructuredOutputMode::Auto,
+            temperature: None,
+            top_p: None,
+            max_tokens: 2048,
+            stop_sequences: Vec::new(),
+            seed: None,
+            reasoning_effort: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
+            verbosity: None,
+            stream: false,
+            prompt_cache: llm::PromptCache::Off,
+            cache_write: llm::CacheWritePolicy::Allow,
+            cache_retention: None,
+            provider_web_search: Some(model::ProviderWebSearch::default()),
+        };
+        let pending = crate::completion::PendingPromptReads {
+            reads: rendered.pending,
+            prompt: &rendered.text,
+        };
+        let result =
+            crate::completion::complete_llm(&ctx, &node, request, pending, |_| json!(null)).await;
+        let error = match result {
+            Ok(_) => panic!("the failed continuation must fail the completion"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("continuation failed"),
+            "the failure must come from the continuation attempt: {error:?}"
+        );
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        2,
+        "both the paused segment and its continuation must dispatch"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "the confirmed first segment must journal its exposure: {events:?}"
+    );
+    assert_eq!(events[0]["exposure"], "complete");
+    assert_eq!(events[0]["resource"], "demo");
+    assert_eq!(events[0]["skill"], "demo-skill");
+    let _ = std::fs::remove_dir_all(&root);
+}

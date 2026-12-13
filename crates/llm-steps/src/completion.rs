@@ -25,14 +25,15 @@ pub(crate) struct PendingPromptReads<'a> {
 }
 
 /// Single-shot prompt completion that journals pending `skill_read` events
-/// only after a fresh provider completion succeeds. A locally refused
+/// once a fresh provider segment response is received. A locally refused
 /// request — failed request build, request-level overflow before dispatch,
-/// gateway admission/scan refusal, or any provider-attempt failure — returns
-/// before emission, and a memo-reused completion replays an already-recorded
-/// exposure, so neither journals a new `skill_read` for content the model
-/// did not freshly receive. Provider-attempt failures journal nothing
-/// either; the gateway taxonomy does not reliably distinguish them from
-/// pre-attempt refusals, so no claim is made about remote receipt.
+/// or gateway admission/scan refusal before any provider attempt — returns
+/// before emission, and a memo-reused completion replays an
+/// already-recorded exposure, so neither journals a new `skill_read`.
+/// A failure after at least one fresh provider segment (for example a
+/// hosted-search continuation that fails) still journals the exposure the
+/// confirmed segment received; only undelivered attempts make no claim
+/// about remote receipt.
 pub(crate) async fn complete_text_with_prompt(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
@@ -109,7 +110,7 @@ pub(crate) fn checked_usage_total(
 }
 
 /// Dispatches one LLM request, journaling pending prompt `skill_read`
-/// events only after a fresh provider completion succeeds.
+/// events once a fresh provider segment response is received.
 ///
 /// `pending` carries the render-time skill reads with their prompt text into
 /// the final request-level context check: `pending.prompt` is the
@@ -117,13 +118,15 @@ pub(crate) fn checked_usage_total(
 /// request-level rejection returns before emission (like a `build_request`
 /// refusal), request-level compaction first remaps the reads against the
 /// final message contents, and emission additionally waits for the gateway
-/// outcome: only `Ok` with `reused == false` journals. A memo hit replays an
-/// already-recorded exposure, so it journals nothing new; every gateway
-/// error — admission/scan refusal before any provider attempt or
-/// provider-attempt failure after dispatch — journals nothing, because the
-/// `StepError` taxonomy does not reliably distinguish the two and no claim
-/// is made about remote receipt. The journaled `exposure` therefore always
-/// describes what the model freshly received.
+/// outcome: `Ok` with `reused == false` journals, as does `Err` when the
+/// gateway confirms at least one fresh provider segment response arrived
+/// before the failure (a hosted-search continuation that fails after its
+/// first segment completed). A memo hit replays an already-recorded
+/// exposure, so it journals nothing new, and pre-attempt refusals or
+/// undelivered provider attempts journal nothing, because no received
+/// segment confirms remote receipt. The journaled `exposure` therefore
+/// always describes what the model freshly received, remapped against the
+/// final enforced request.
 pub(crate) async fn complete_llm<F>(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -173,14 +176,26 @@ where
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "LLM gateway is not configured"))?;
     // Emission waits for the gateway outcome: a fresh provider success
-    // journals the remapped reads, while a memo hit (no new exposure) and
-    // every gateway error (admission/scan refusal or provider-attempt
-    // failure, indistinguishable in `StepError`) journal nothing.
-    let outcome = gateway
-        .complete_with_reuse(node, request, &routes, event_extra)
-        .await?;
-    if !outcome.reused {
-        crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
+    // journals the remapped reads, as does a failure that already received
+    // at least one fresh provider segment response (the provider definitely
+    // received the prompt for that segment). A memo hit (no new exposure),
+    // a pre-attempt refusal, or an undelivered provider attempt journals
+    // nothing.
+    match gateway
+        .complete_with_reuse_and_exposure(node, request, &routes, event_extra)
+        .await
+    {
+        Ok(outcome) => {
+            if !outcome.reused {
+                crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
+            }
+            Ok(outcome.response)
+        }
+        Err(failure) => {
+            if failure.fresh_segment_received {
+                crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
+            }
+            Err(failure.error)
+        }
     }
-    Ok(outcome.response)
 }

@@ -6,7 +6,7 @@ mod reuse;
 mod scan;
 mod types;
 
-pub use complete::CompletionOutcome;
+pub use complete::{CompletionFailure, CompletionOutcome};
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
@@ -856,6 +856,129 @@ mod tests {
         assert_eq!(journal.state().budget.tokens_output, 5);
         assert!(persisted_text(&dir).contains("llm_call"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider that answers once with a paused Anthropic turn and then
+    /// fails every later call: the first segment response is received,
+    /// the continuation response never is.
+    struct PauseThenFailProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for PauseThenFailProvider {
+        fn id(&self) -> &str {
+            "pause-then-fail"
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                web_search: true,
+                ..Default::default()
+            }
+        }
+
+        fn hosted_search_dispatch_guard(&self, provider: &str) -> bool {
+            provider == "leak"
+        }
+
+        async fn complete(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call > 0 {
+                return Err(LlmError::new("continuation failed"));
+            }
+            Ok(ChatResponse {
+                content: vec![llm::ChatContent::Text("partial".into())],
+                usage: TokenUsage {
+                    input: 10,
+                    output: 5,
+                    ..Default::default()
+                },
+                stop: StopReason::PauseTurn,
+                provider_state: Some(json!([{
+                    "type": "qcg.anthropic_messages",
+                    "provider": request.provider,
+                    "model": request.model,
+                    "paused": true,
+                    "turn_open": true,
+                    "blocks": [
+                        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "query"}}
+                    ]
+                }])),
+                web_search: None,
+            })
+        }
+    }
+
+    fn paused_search_request() -> ChatRequest {
+        let mut request = test_request();
+        request.provider_web_search = Some(model::ProviderWebSearch::default());
+        request
+    }
+
+    #[tokio::test]
+    async fn undelivered_attempt_reports_no_confirmed_exposure() {
+        let dir = test_dir("undelivered-attempt");
+        let journal = test_journal(&dir, "undelivered-attempt-test");
+        let secrets = SecretStore::default();
+        let provider = Arc::new(PauseThenFailProvider {
+            calls: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let gateway = test_gateway(provider.clone(), &secrets, &journal);
+        let failure = gateway
+            .complete_with_reuse_and_exposure(
+                &test_node(),
+                paused_search_request(),
+                &test_routes(&[("leak", "test")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("the first attempt must fail");
+        assert!(
+            !failure.fresh_segment_received,
+            "a provider attempt whose response never arrived confirms no exposure"
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one undelivered attempt happened"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_continuation_reports_confirmed_segment_exposure() {
+        let dir = test_dir("failed-continuation");
+        let journal = test_journal(&dir, "failed-continuation-test");
+        let secrets = SecretStore::default();
+        let provider = Arc::new(PauseThenFailProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let gateway = test_gateway(provider.clone(), &secrets, &journal);
+        let failure = gateway
+            .complete_with_reuse_and_exposure(
+                &test_node(),
+                paused_search_request(),
+                &test_routes(&[("leak", "test")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("the continuation must fail the completion");
+        assert!(
+            failure.error.to_string().contains("continuation failed"),
+            "the failure must come from the continuation attempt: {}",
+            failure.error
+        );
+        assert!(
+            failure.fresh_segment_received,
+            "the received first segment confirms exposure despite the failed continuation"
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the paused segment and its continuation each dispatch once"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_routes(routes: &[(&str, &str)]) -> Vec<ModelRef> {

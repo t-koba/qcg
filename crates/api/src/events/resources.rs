@@ -72,16 +72,17 @@ pub enum ResourceEventCacheStatus {
 /// removed before dispatch (prompt compaction cut the whole range). Tool
 /// reads fail closed past their byte bounds, so an instruction or file read
 /// that returns is `complete`; a capped tree listing is `partial`.
-/// Prompt-path events are journaled only after a fresh provider completion
-/// succeeds. Local refusal — request build, validation, media preparation,
-/// request-level context refusal, or gateway admission/scan refusal — leaves
-/// no new prompt-path trace, a memo-reused completion replays an
-/// already-recorded exposure and journals nothing new, and a
-/// provider-attempt failure journals nothing either (the gateway taxonomy
-/// does not reliably distinguish it from pre-attempt refusal, so no claim is
-/// made about remote receipt). A journaled prompt-path `skill_read` therefore
-/// always describes fresh provider exposure, never a refused or replayed
-/// request.
+/// Prompt-path events are journaled once a fresh provider segment response
+/// is received. Local refusal — request build, validation, media
+/// preparation, request-level context refusal, or gateway admission/scan
+/// refusal before any provider attempt — leaves no new prompt-path trace,
+/// and a memo-reused completion replays an already-recorded exposure and
+/// journals nothing new. A failure after at least one fresh provider
+/// segment (for example a hosted-search continuation that fails) still
+/// journals the confirmed exposure; only undelivered attempts make no
+/// claim about remote receipt. A journaled prompt-path `skill_read`
+/// therefore always describes confirmed fresh provider exposure, never a
+/// refused or replayed request.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkillReadEventData {

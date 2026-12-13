@@ -194,17 +194,60 @@ fn checked_budget_add(resource: &str, left: u64, right: u64) -> Result<u64, Step
 /// reuse-digest failure, estimated token/cost admission) and
 /// provider-attempt failures (transport/provider errors after dispatch,
 /// post-usage budget enforcement, response scan rejection) all surface
-/// as `Err(StepError)`, whose variants do not reliably distinguish the
-/// two — `BudgetExceeded` and `Failed` both arise on either side of
-/// dispatch, and the per-attempt dispatch evidence (`RetryTrace`) never
-/// leaves the gateway. Callers that must act only on fresh provider
-/// exposure therefore gate on `Ok` with `reused == false` and treat
-/// every `Err` identically, without claiming whether the provider was
-/// reached.
+/// as `Err(StepError)` from [`LlmGateway::complete_with_reuse`], whose
+/// variants do not reliably distinguish the two — `BudgetExceeded` and
+/// `Failed` both arise on either side of dispatch, and the per-attempt
+/// dispatch evidence (`RetryTrace`) never leaves the gateway. Callers
+/// that must act only on fresh provider exposure therefore gate on `Ok`
+/// with `reused == false` and treat every `Err` identically, without
+/// claiming whether the provider was reached. Callers that must also
+/// account for exposure from a failed multi-segment turn use
+/// [`LlmGateway::complete_with_reuse_and_exposure`], which reports the
+/// same outcome on success and a [`CompletionFailure`] on error.
 #[derive(Debug)]
 pub struct CompletionOutcome {
     pub response: ChatResponse,
     pub reused: bool,
+}
+
+/// A failed gateway completion plus whether fresh provider exposure
+/// already happened.
+///
+/// `fresh_segment_received` is true once at least one fresh (non-memo)
+/// provider segment response has been received for this completion,
+/// even when a later continuation segment fails. It stays false for
+/// pre-attempt refusals (request scan, reuse-digest failure, estimated
+/// token/cost admission), for memo reuse (no provider call happened),
+/// and for a provider attempt whose response never arrived: only a
+/// confirmed received segment response counts, never a dispatched-but-
+/// unanswered attempt, so no claim is made about remote receipt beyond
+/// the received segment.
+#[derive(Debug)]
+pub struct CompletionFailure {
+    /// The failure that stopped the completion; retry semantics are
+    /// unchanged from the `Err(StepError)` of `complete_with_reuse`.
+    pub error: StepError,
+    /// Whether at least one fresh provider segment response was
+    /// received before the failure.
+    pub fresh_segment_received: bool,
+}
+
+impl std::fmt::Display for CompletionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for CompletionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<CompletionFailure> for StepError {
+    fn from(failure: CompletionFailure) -> Self {
+        failure.error
+    }
 }
 
 impl<'a> LlmGateway<'a> {
@@ -371,10 +414,40 @@ impl<'a> LlmGateway<'a> {
     where
         F: FnOnce(&TokenUsage) -> Value,
     {
+        self.complete_with_reuse_and_exposure(node, request, routes, event_extra)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::complete_with_reuse`], but a failed multi-segment turn
+    /// additionally reports whether at least one fresh provider segment
+    /// response was received before the failure. A hosted-search turn
+    /// whose first segment completed and whose continuation then fails
+    /// (provider error, post-usage budget enforcement, response scan
+    /// rejection) returns `fresh_segment_received: true`; pre-attempt
+    /// refusals, memo hits, and undelivered attempts report false. Only
+    /// received segment responses count, never dispatched-but-unanswered
+    /// attempts. Retry semantics are unchanged: `error` is the same
+    /// `StepError` the plain variant would return.
+    pub async fn complete_with_reuse_and_exposure<F>(
+        &self,
+        node: &NodeDef,
+        request: ChatRequest,
+        routes: &[ModelRef],
+        event_extra: F,
+    ) -> Result<CompletionOutcome, CompletionFailure>
+    where
+        F: FnOnce(&TokenUsage) -> Value,
+    {
         // Settle and memoize each Messages segment before dispatching the next.
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
         let mut reused_all = true;
+        // Set once a fresh (non-memo) segment response arrives; never set
+        // for undelivered attempts, so a later continuation failure still
+        // reports the confirmed exposure without claiming anything about
+        // the failed attempt itself.
+        let mut fresh_segment_received = false;
         let mut request = request;
         let mut pinned_route = None;
         let mut continuation = request.provider_web_search.is_some()
@@ -386,6 +459,10 @@ impl<'a> LlmGateway<'a> {
                 .last()
                 .is_some_and(|message| message.role == "tool" || message.has_open_anthropic_turn());
         let mut event_extra = Some(event_extra);
+        // Every fallible exit below carries the exposure observed so far:
+        // a failure can also surface while pinning the continuation route
+        // or merging a received segment, after the provider definitely
+        // received the prompt.
         loop {
             let (next, reused) = self
                 .complete_segment(
@@ -410,16 +487,29 @@ impl<'a> LlmGateway<'a> {
                         event_extra.take().map_or(Value::Null, |f| f(usage))
                     },
                 )
-                .await?;
+                .await
+                .map_err(|error| CompletionFailure {
+                    error,
+                    fresh_segment_received,
+                })?;
+            // A memo hit replays an already-recorded exposure without
+            // dispatching, so only a fresh segment marks exposure.
+            fresh_segment_received |= !reused;
             reused_all &= reused;
             let paused = next.stop == llm::StopReason::PauseTurn;
             if paused {
-                let (provider, model, items) = next.paused_anthropic_route().ok_or_else(|| {
-                    StepError::failed(
-                        &node.id,
-                        "paused Anthropic turn did not include server state",
-                    )
-                })?;
+                let (provider, model, items) = next
+                    .paused_anthropic_route()
+                    .ok_or_else(|| {
+                        StepError::failed(
+                            &node.id,
+                            "paused Anthropic turn did not include server state",
+                        )
+                    })
+                    .map_err(|error| CompletionFailure {
+                        error,
+                        fresh_segment_received,
+                    })?;
                 let route = routes
                     .iter()
                     .find(|route| route.provider == provider && route.model == model)
@@ -428,6 +518,10 @@ impl<'a> LlmGateway<'a> {
                             &node.id,
                             "paused Anthropic turn's original route is unavailable",
                         )
+                    })
+                    .map_err(|error| CompletionFailure {
+                        error,
+                        fresh_segment_received,
                     })?;
                 request.provider.clone_from(&route.provider);
                 request.model.clone_from(&route.model);
@@ -438,7 +532,13 @@ impl<'a> LlmGateway<'a> {
                 continuation = true;
             }
             if let Some(response) = &mut accumulated {
-                response.append_anthropic_segment(next).step_err(&node.id)?;
+                response
+                    .append_anthropic_segment(next)
+                    .step_err(&node.id)
+                    .map_err(|error| CompletionFailure {
+                        error,
+                        fresh_segment_received,
+                    })?;
             } else if paused {
                 accumulated = Some(next);
             } else {

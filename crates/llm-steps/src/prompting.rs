@@ -655,9 +655,10 @@ pub(crate) struct PendingSkillIdentity {
 /// selects never activate a skill, so `already_active` stays false.
 /// A locally refused request emits nothing here: the caller only invokes
 /// this after the request-level context check succeeds and the gateway
-/// reports a fresh (non-reused) success, so refusal or memo reuse is
-/// recorded by the operation's own outcome instead. Identity only, never
-/// content bytes.
+/// confirms fresh provider exposure — a non-reused success, or a failure
+/// that already received at least one fresh provider segment response —
+/// so refusal, memo reuse, or an undelivered attempt is recorded by the
+/// operation's own outcome instead. Identity only, never content bytes.
 /// Remaps pending skill-read ranges through the request-level context
 /// compaction (`enforce_llm_request_context_limit`) that ran inside
 /// `complete_llm`.
