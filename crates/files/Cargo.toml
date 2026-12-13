@@ -10,9 +10,10 @@ publish.workspace = true
 
 [dependencies]
 camino.workspace = true
-libc.workspace = true
 hex.workspace = true
+libc.workspace = true
+policy = { path = "../policy" }
 sha2.workspace = true
 thiserror.workspace = true
-uuid.workspace = true
 tracing.workspace = true
+uuid.workspace = true

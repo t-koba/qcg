@@ -382,7 +382,9 @@ pub fn sanitized_metadata_mode(metadata: &std::fs::Metadata) -> u32 {
 /// replaces the caller's primary result. `file_name` names the publish target
 /// so the `object` field identifies both the staging entry and its target
 /// without inventing a parent path (the pinned-fd callers hold no parent
-/// path to pass cheaply).
+/// path to pass cheaply). The stage name embeds the destination leaf, which
+/// can arrive from an archive entry, so the emitted `object` is sanitized
+/// with the policy redactor and the message stays static.
 #[cfg(unix)]
 fn discard_staging(parent_fd: std::os::unix::io::RawFd, staging: &std::ffi::CStr, file_name: &str) {
     // SAFETY: `parent_fd` is an open directory fd and `staging` is valid for
@@ -394,13 +396,17 @@ fn discard_staging(parent_fd: std::os::unix::io::RawFd, staging: &std::ffi::CStr
             return;
         }
         let staging_name = staging.to_string_lossy();
+        // The stage name embeds the destination leaf, which can arrive from
+        // an archive entry: sanitize before logging so credential-like
+        // components never reach the log, while safe targets stay readable.
+        let object = policy::sanitize_diagnostic_value(&format!("{staging_name} for {file_name}"));
         tracing::warn!(
             diagnostic_code = "stage_cleanup_failed",
             operation = "stage_file_cleanup",
-            object = format!("{staging_name} for {file_name}"),
+            object = object,
             failure_kind = format!("{:?}", cleanup_error.kind()),
             os_code = cleanup_error.raw_os_error().unwrap_or(-1),
-            "failed to remove staging file `{staging_name}` for `{file_name}`: {cleanup_error}"
+            "failed to remove staging file"
         );
     }
 }
@@ -1155,6 +1161,10 @@ mod tests {
         // (`EISDIR`/`EPERM`) for every user including root, which bypasses
         // permission checks. The primary error must survive and the cleanup
         // failure must be reported as a `stage_cleanup_failed` warning.
+        //
+        // The stage name embeds the destination leaf, which can arrive from
+        // an archive entry: the credential-marker leaf below must be
+        // sanitized out of the warning while the safe leaf stays readable.
         use std::ffi::CString;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::os::unix::ffi::OsStrExt as _;
@@ -1194,50 +1204,70 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
-        let dir = test_dir("stage-cleanup-warn");
-        let name = CString::new(dir.as_std_path().as_os_str().as_bytes())
-            .expect("test dir name should be NUL-free");
-        // SAFETY: `name` is a valid NUL-terminated path to an existing dir.
-        let raw = unsafe {
-            libc::open(
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        assert!(raw >= 0, "parent dir should pin");
-        // SAFETY: `open` returned a valid fd, exclusively owned here.
-        let parent = unsafe { OwnedFd::from_raw_fd(raw) };
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let capture = Capture {
-            events: events.clone(),
-        };
-        let outcome = tracing::subscriber::with_default(capture, || {
-            super::stage_file_at(parent.as_raw_fd(), "output.bin", 0o644, 3, |file| {
+        // Distinctive credential value: must never reach the log.
+        const MARKER: &str = "SENTINEL_CRED_7f2a9c4e1b5d";
+        let credential_leaf = format!("api_token={MARKER}.bin");
+        let safe_leaf = "output.bin";
+
+        // Runs one failing stage in its own pinned dir. The write closure
+        // swaps the fresh staging file for a same-named directory so the
+        // reclaim `unlinkat` fails (`EISDIR`/`EPERM`) deterministically for
+        // every user, including root which bypasses permission checks.
+        let run_once = |tag: &str, leaf: &str| {
+            let dir = test_dir(tag);
+            let name = CString::new(dir.as_std_path().as_os_str().as_bytes())
+                .expect("test dir name should be NUL-free");
+            // SAFETY: `name` is a valid NUL-terminated path to an existing dir.
+            let raw = unsafe {
+                libc::open(
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(raw >= 0, "parent dir should pin");
+            // SAFETY: `open` returned a valid fd, exclusively owned here.
+            let parent = unsafe { OwnedFd::from_raw_fd(raw) };
+            let outcome = super::stage_file_at(parent.as_raw_fd(), leaf, 0o644, 3, |file| {
                 use std::io::Write as _;
                 file.write_all(b"staged")?;
                 file.flush()?;
-                // Swap the staging file for a directory with the same name so
-                // the reclaim `unlinkat` fails (`EISDIR`/`EPERM`) for every
-                // user, including root which bypasses permission checks.
+                // Swap the fresh staging file (not a leftover entry from
+                // an earlier case) for a directory with the same name so
+                // the reclaim `unlinkat` fails (`EISDIR`/`EPERM`).
                 let staging = staging_files(&dir)
                     .into_iter()
-                    .next()
+                    .find(|entry| entry.is_file())
                     .expect("staging file should exist while the write runs");
                 std::fs::remove_file(&staging).expect("staging file should be removable");
                 std::fs::create_dir(&staging)
                     .expect("staging path should be replaceable with a directory");
                 Err(std::io::Error::other("synthetic stage failure"))
-            })
-        });
-        let error = outcome.expect_err("failing write must fail");
-        assert!(
-            error.to_string().contains("synthetic stage failure"),
-            "primary error must be preserved, got: {error}"
-        );
-        assert!(
-            !error.to_string().contains("stage_cleanup_failed"),
-            "cleanup failure must never replace the primary error, got: {error}"
-        );
+            });
+            drop(parent);
+            (outcome, dir)
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            events: events.clone(),
+        };
+        let ((credential_outcome, credential_dir), (safe_outcome, safe_dir)) =
+            tracing::subscriber::with_default(capture, || {
+                (
+                    run_once("stage-cleanup-warn-cred", &credential_leaf),
+                    run_once("stage-cleanup-warn-safe", safe_leaf),
+                )
+            });
+        for outcome in [&credential_outcome, &safe_outcome] {
+            let error = outcome.as_ref().expect_err("failing write must fail");
+            assert!(
+                error.to_string().contains("synthetic stage failure"),
+                "primary error must be preserved, got: {error}"
+            );
+            assert!(
+                !error.to_string().contains("stage_cleanup_failed"),
+                "cleanup failure must never replace the primary error, got: {error}"
+            );
+        }
         let logged = events
             .lock()
             .expect("capture buffer should lock")
@@ -1247,25 +1277,56 @@ mod tests {
             "cleanup failure must warn with diagnostic_code, got: {logged}"
         );
         assert!(
-            logged.contains("output.bin"),
-            "warning must name the target file, got: {logged}"
+            !logged.contains(MARKER),
+            "credential marker must be sanitized out of the warning, got: {logged}"
         );
-        // The failed reclaim leaves the staging directory behind; removing
-        // it restores the temporary directory.
-        let leftover = staging_files(&dir);
         assert!(
-            !leftover.is_empty(),
-            "a failed reclaim must leave the staging entry behind"
+            !logged.contains(&credential_leaf),
+            "raw credential leaf must not reach the warning, got: {logged}"
         );
-        for staging in &leftover {
-            std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
+        let sanitized_credential = policy::sanitize_diagnostic_value(&credential_leaf);
+        assert!(
+            logged.contains(&sanitized_credential),
+            "warning must carry the sanitized credential target, got: {logged}"
+        );
+        let sanitized_safe = policy::sanitize_diagnostic_value(safe_leaf);
+        assert_eq!(
+            sanitized_safe, safe_leaf,
+            "safe targets must survive redaction unchanged"
+        );
+        assert!(
+            logged.contains(&sanitized_safe),
+            "warning must name the safe target file, got: {logged}"
+        );
+        assert!(
+            logged.contains("failure_kind") && logged.contains("os_code"),
+            "warning must keep structured failure fields, got: {logged}"
+        );
+        assert!(
+            logged.contains("IsADirectory") || logged.contains("PermissionDenied"),
+            "cleanup failure must report EISDIR/EPERM, got: {logged}"
+        );
+        assert!(
+            logged.contains("failed to remove staging file"),
+            "cleanup failure must warn with the static message, got: {logged}"
+        );
+        // The failed reclaims leave the staging directories behind; removing
+        // them restores the temporary directories.
+        for dir in [&credential_dir, &safe_dir] {
+            let leftover = staging_files(dir);
+            assert!(
+                !leftover.is_empty(),
+                "a failed reclaim must leave the staging entry behind"
+            );
+            for staging in &leftover {
+                std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
+            }
+            assert!(
+                staging_files(dir).is_empty(),
+                "no staging files should remain after restore"
+            );
+            let _ = std::fs::remove_dir_all(dir);
         }
-        assert!(
-            staging_files(&dir).is_empty(),
-            "no staging files should remain after restore"
-        );
-        drop(parent);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_dir(name: &str) -> Utf8PathBuf {
