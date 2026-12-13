@@ -833,25 +833,97 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
 }
 
 #[tokio::test]
-async fn a_bad_pending_marker_does_not_starve_other_changed_runs() {
+async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
     let lease = MetricsLease::acquire(&store.runs()).unwrap();
     let mut metrics = Metrics::new(0, 32);
 
-    store.journal("a-broken", &[]);
-    fs::write(store.marker("a-broken"), "invalid\n").unwrap();
+    // A torn journal keeps a valid marker pending: the read fails while the
+    // unrelated run still ingests, but no export is authorized.
     let mut event = route(2);
     event["seq"] = json!(1);
+    store.journal("a-broken", std::slice::from_ref(&event));
+    fs::write(
+        store.runs().join("a-broken/meta/journal.jsonl"),
+        "malformed event\n",
+    )
+    .unwrap();
+    fs::write(store.marker("a-broken"), "1 1\n").unwrap();
     store.journal("z-good", std::slice::from_ref(&event));
     fs::write(store.marker("z-good"), "1 1\n").unwrap();
 
     assert!(metrics.read_store(&service, &lease).await.is_err());
     assert_eq!(counts(&metrics), (1, 1));
+    assert!(metrics.unresolved.contains("a-broken"));
     assert!(store.marker("a-broken").exists());
     assert!(!store.marker("z-good").exists());
 
-    fs::remove_file(store.marker("a-broken")).unwrap();
+    // Only the run's deletion resolves an observation that can never
+    // succeed; the orphan marker then drains without observations.
+    fs::remove_dir_all(store.runs().join("a-broken")).unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
+    assert!(metrics.unresolved.is_empty());
     assert_eq!(counts(&metrics), (1, 1));
+    assert!(!store.marker("a-broken").exists());
+}
+
+#[tokio::test]
+async fn unresolved_run_failures_hold_export_across_pages_until_recovery() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+
+    // Run A is unreadable (torn journal under a valid marker); run B is
+    // clean. Both fit in one index page, so the first tick observes the
+    // failure and ingests B without authorizing an export.
+    let mut event = route(2);
+    event["seq"] = json!(1);
+    store.journal("run-a", std::slice::from_ref(&event));
+    fs::write(
+        store.runs().join("run-a/meta/journal.jsonl"),
+        "malformed event\n",
+    )
+    .unwrap();
+    fs::write(store.marker("run-a"), "1 1\n").unwrap();
+    store.journal("run-b", std::slice::from_ref(&event));
+    fs::write(store.marker("run-b"), "1 1\n").unwrap();
+
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert_eq!(counts(&metrics), (1, 1), "clean runs ingest while held");
+    assert!(metrics.unresolved.contains("run-a"));
+    assert!(store.marker("run-a").exists());
+    assert!(!store.marker("run-b").exists());
+
+    // Succeeding pages ingest while the established failure is unresolved:
+    // the next tick still holds the publish even for runs it reads cleanly.
+    for i in 0..33 {
+        store.journal(&format!("fill-{i:02}"), std::slice::from_ref(&event));
+        fs::write(store.marker(&format!("fill-{i:02}")), "1 1\n").unwrap();
+    }
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(
+        metrics.unresolved.contains("run-a"),
+        "a clean page never clears an established failure"
+    );
+    assert!(
+        counts(&metrics).0 > 1,
+        "later pages still ingest while the publish is held"
+    );
+
+    // Repairing the journal lets the re-presented run ingest exactly once;
+    // every other run was already acknowledged, so nothing recounts.
+    store.journal("run-a", std::slice::from_ref(&event));
+    let mut recovered = false;
+    for _ in 0..4 {
+        if metrics.read_store(&service, &lease).await.is_ok() {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "export resumes once the failure is resolved");
+    assert!(metrics.unresolved.is_empty());
+    assert_eq!(counts(&metrics), (35, 35));
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
 }

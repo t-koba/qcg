@@ -1,6 +1,6 @@
 //! Cumulative GenAI metrics over durable route observations in a run store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -136,6 +136,15 @@ struct Metrics {
     // Retain only active route cursors and temporary progress through a
     // multi-batch marker. Commit on observation, never on a POST.
     cursors: BTreeMap<String, RunCursor>,
+    // Runs whose marker/journal observation has failed and neither succeeded
+    // since nor been reported deleted. While non-empty no fresh export is
+    // authorized; other runs still ingest above, only the publish is held.
+    // One entry per failed run, so the set holds at most a page of new IDs
+    // per tick (the 32-entry index page) and drains as runs resolve. A failed
+    // marker is never acknowledged, so the next index cycle re-presents the
+    // run for retry; reporting unresolved IDs as known also surfaces their
+    // deletion through the pending-runs `deleted` list.
+    unresolved: BTreeSet<String>,
     pending_runs: MetricsPendingRuns,
     pending: Option<Bytes>,
     #[cfg(test)]
@@ -151,6 +160,7 @@ impl Metrics {
             durations: BTreeMap::new(),
             usage: BTreeMap::new(),
             cursors: BTreeMap::new(),
+            unresolved: BTreeSet::new(),
             pending_runs: MetricsPendingRuns::default(),
             pending: None,
             #[cfg(test)]
@@ -162,16 +172,20 @@ impl Metrics {
         let (runs, deleted) = service
             .pending_metrics_runs(
                 &mut self.pending_runs,
-                self.cursors.keys().cloned().collect(),
+                self.cursors
+                    .keys()
+                    .cloned()
+                    .chain(self.unresolved.iter().cloned())
+                    .collect(),
             )
             .await
             .map_err(|_| ())?;
         for run in deleted {
             self.cursors.remove(&run);
+            self.unresolved.remove(&run);
         }
         let (mut over_limit, mut out_of_range, mut invalid_timestamps, mut future_timestamps) =
             (0u64, 0u64, 0u64, 0u64);
-        let mut failed = false;
         for run in runs {
             #[cfg(test)]
             {
@@ -184,12 +198,21 @@ impl Metrics {
                 .await
             {
                 Ok(Some(batch)) => batch,
-                Ok(None) => continue,
+                Ok(None) => {
+                    // No pending observation for this run: a prior failure
+                    // for it is resolved without new events.
+                    self.unresolved.remove(&run);
+                    continue;
+                }
                 Err(_) => {
-                    failed = true;
+                    // The marker persists, so the next index cycle
+                    // re-presents this run for retry; other runs in this
+                    // page still ingest below, only the publish is held.
+                    self.unresolved.insert(run);
                     continue;
                 }
             };
+            self.unresolved.remove(&run);
             for event in batch.events {
                 let kind = event["t"].as_str().unwrap();
                 if api::is_terminal_event_kind(kind) {
@@ -231,7 +254,19 @@ impl Metrics {
                 "OTLP metrics rejected route observations; cumulative totals are incomplete"
             );
         }
-        if failed { Err(()) } else { Ok(()) }
+        if self.unresolved.is_empty() {
+            Ok(())
+        } else {
+            tracing::warn!(
+                diagnostic_code = "otlp_metrics_export_held",
+                operation = "aggregate_metrics",
+                object = "route_observations",
+                cause = "unresolved_run_read_failure",
+                unresolved_runs = self.unresolved.len(),
+                "OTLP metrics export held until failed run observations succeed or the runs are deleted"
+            );
+            Err(())
+        }
     }
 
     fn observe(&mut self, event: &Value, observed_at: u64) -> Result<(), Rejection> {
