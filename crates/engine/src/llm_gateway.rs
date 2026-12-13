@@ -6,6 +6,7 @@ mod reuse;
 mod scan;
 mod types;
 
+pub use complete::CompletionOutcome;
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 

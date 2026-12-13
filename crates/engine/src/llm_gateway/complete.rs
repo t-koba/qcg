@@ -184,6 +184,29 @@ fn checked_budget_add(resource: &str, left: u64, right: u64) -> Result<u64, Step
     })
 }
 
+/// One gateway completion plus its reuse provenance.
+///
+/// `reused` is true only when every Messages segment was served from
+/// the reuse memo without dispatching the provider. Any provider
+/// dispatch that succeeds reports `reused: false`, including a resumed
+/// turn that replays one memo segment and freshly dispatches the next.
+/// Errors never produce an outcome: pre-attempt refusals (request scan,
+/// reuse-digest failure, estimated token/cost admission) and
+/// provider-attempt failures (transport/provider errors after dispatch,
+/// post-usage budget enforcement, response scan rejection) all surface
+/// as `Err(StepError)`, whose variants do not reliably distinguish the
+/// two — `BudgetExceeded` and `Failed` both arise on either side of
+/// dispatch, and the per-attempt dispatch evidence (`RetryTrace`) never
+/// leaves the gateway. Callers that must act only on fresh provider
+/// exposure therefore gate on `Ok` with `reused == false` and treat
+/// every `Err` identically, without claiming whether the provider was
+/// reached.
+#[derive(Debug)]
+pub struct CompletionOutcome {
+    pub response: ChatResponse,
+    pub reused: bool,
+}
+
 impl<'a> LlmGateway<'a> {
     pub fn new(
         provider: Arc<dyn LlmProvider>,
@@ -328,9 +351,30 @@ impl<'a> LlmGateway<'a> {
     where
         F: FnOnce(&TokenUsage) -> Value,
     {
+        self.complete_with_reuse(node, request, routes, event_extra)
+            .await
+            .map(|outcome| outcome.response)
+    }
+
+    /// Like [`Self::complete`], but also reports whether the response was
+    /// served from the reuse memo. Memo hits return before estimated
+    /// token/cost admission and before any provider dispatch, so `reused`
+    /// is exactly the "no new provider exposure" signal: true means no
+    /// provider call happened for any segment of this completion.
+    pub async fn complete_with_reuse<F>(
+        &self,
+        node: &NodeDef,
+        request: ChatRequest,
+        routes: &[ModelRef],
+        event_extra: F,
+    ) -> Result<CompletionOutcome, StepError>
+    where
+        F: FnOnce(&TokenUsage) -> Value,
+    {
         // Settle and memoize each Messages segment before dispatching the next.
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
+        let mut reused_all = true;
         let mut request = request;
         let mut pinned_route = None;
         let mut continuation = request.provider_web_search.is_some()
@@ -343,7 +387,7 @@ impl<'a> LlmGateway<'a> {
                 .is_some_and(|message| message.role == "tool" || message.has_open_anthropic_turn());
         let mut event_extra = Some(event_extra);
         loop {
-            let next = self
+            let (next, reused) = self
                 .complete_segment(
                     node,
                     &request,
@@ -367,6 +411,7 @@ impl<'a> LlmGateway<'a> {
                     },
                 )
                 .await?;
+            reused_all &= reused;
             let paused = next.stop == llm::StopReason::PauseTurn;
             if paused {
                 let (provider, model, items) = next.paused_anthropic_route().ok_or_else(|| {
@@ -397,10 +442,16 @@ impl<'a> LlmGateway<'a> {
             } else if paused {
                 accumulated = Some(next);
             } else {
-                return Ok(next);
+                return Ok(CompletionOutcome {
+                    response: next,
+                    reused: reused_all,
+                });
             }
             if !paused {
-                return Ok(accumulated.expect("turn has a completed segment"));
+                return Ok(CompletionOutcome {
+                    response: accumulated.expect("turn has a completed segment"),
+                    reused: reused_all,
+                });
             }
         }
     }
@@ -412,7 +463,7 @@ impl<'a> LlmGateway<'a> {
         routes: &[ModelRef],
         continuation: bool,
         event_extra: F,
-    ) -> Result<ChatResponse, StepError>
+    ) -> Result<(ChatResponse, bool), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
     {
@@ -421,7 +472,7 @@ impl<'a> LlmGateway<'a> {
         if let Some(digest) = &digest
             && let Some(response) = self.reuse_response(node, digest)?
         {
-            return Ok(response);
+            return Ok((response, true));
         }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
@@ -464,7 +515,7 @@ impl<'a> LlmGateway<'a> {
                 );
             }
         }
-        complete_result
+        complete_result.map(|response| (response, false))
     }
 
     /// Estimated admission for one call: prompt bytes/4 input tokens plus
