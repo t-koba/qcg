@@ -160,12 +160,27 @@ impl ApiHttpError {
 
     #[track_caller]
     pub(super) fn internal(operation: &'static str, error: impl HttpCause) -> Self {
-        Self::report(operation, "internal_error", &error.safe_cause(), None)
+        Self::report(operation, "internal_error", &error.safe_cause(), None, None)
+    }
+
+    #[track_caller]
+    pub(super) fn internal_in(
+        operation: &'static str,
+        object: &'static str,
+        error: impl HttpCause,
+    ) -> Self {
+        Self::report(
+            operation,
+            "internal_error",
+            &error.safe_cause(),
+            None,
+            Some(object),
+        )
     }
 
     #[track_caller]
     pub(super) fn artifact_mismatch(operation: &'static str, cause: &'static str) -> Self {
-        Self::report(operation, "artifact_integrity_mismatch", cause, None)
+        Self::report(operation, "artifact_integrity_mismatch", cause, None, None)
     }
 
     #[track_caller]
@@ -174,16 +189,27 @@ impl ApiHttpError {
         diagnostic_code: &'static str,
         cause: &str,
         generator_path: Option<&str>,
+        object: Option<&str>,
     ) -> Self {
         let read = READ.try_with(Arc::clone).ok();
-        tracing::error!(
-            diagnostic_code, operation, generator_path,
-            run_id = read.as_ref().map(|r| r.run_id.as_str()),
-            artifact_path = read.as_ref().and_then(|r| r.artifact_path.as_deref()),
-            route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
-            site = %std::panic::Location::caller(), cause,
-            "internal HTTP error"
-        );
+        match object {
+            Some(object) => tracing::error!(
+                diagnostic_code, operation, generator_path, object,
+                run_id = read.as_ref().map(|r| r.run_id.as_str()),
+                artifact_path = read.as_ref().and_then(|r| r.artifact_path.as_deref()),
+                route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
+                site = %std::panic::Location::caller(), cause,
+                "internal HTTP error"
+            ),
+            None => tracing::error!(
+                diagnostic_code, operation, generator_path,
+                run_id = read.as_ref().map(|r| r.run_id.as_str()),
+                artifact_path = read.as_ref().and_then(|r| r.artifact_path.as_deref()),
+                route = ROUTE.try_with(|path| path.as_str().to_owned()).ok(),
+                site = %std::panic::Location::caller(), cause,
+                "internal HTTP error"
+            ),
+        }
         Self::internal_response()
     }
 
@@ -358,7 +384,7 @@ impl ApiHttpError {
                         format!("grew beyond {len} bytes"),
                     ),
                 };
-                Self::report(operation, code, &cause, Some(&sanitized(&path)))
+                Self::report(operation, code, &cause, Some(&sanitized(&path)), None)
             }
         }
     }
