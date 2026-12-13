@@ -4185,11 +4185,10 @@ async fn denial_reconciliation_settle_failure_names_journal_object() {
     );
     let failure = failures[0];
     let expected_object = policy::sanitize_diagnostic_value(journal.as_str());
-    for field in [
-        id.as_str(),
-        r#"operation="settle_confirmed_denial""#,
-        expected_object.as_str(),
-    ] {
+    // The capture helper records values in debug form, so the escaped path is
+    // only matched by the exact `object={expected_object:?}` assertion below;
+    // the bare display path is not a substring of that on Windows.
+    for field in [id.as_str(), r#"operation="settle_confirmed_denial""#] {
         assert!(failure.contains(field), "typed field missing: {failure}");
     }
     assert!(
