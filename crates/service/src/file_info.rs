@@ -24,6 +24,8 @@ pub(crate) fn file_identity(file: &File, metadata: &Metadata) -> io::Result<Opti
     }
 }
 
+/// Identity-only path: deliberately never calls [`filetime_to_systemtime`];
+/// only [`windows_file_revision`] converts timestamps.
 #[cfg(windows)]
 pub(crate) fn windows_file_info(file: &File) -> io::Result<(Option<FileIdentity>, u32)> {
     let (identity, _, _, links) = windows_file_data(file)?;
@@ -97,5 +99,69 @@ fn filetime_to_systemtime(low: u32, high: u32) -> io::Result<std::time::SystemTi
         std::time::UNIX_EPOCH
             .checked_sub(std::time::Duration::new(secs, nanos))
             .ok_or_else(invalid)
+    }
+}
+
+#[cfg(all(windows, test))]
+mod filetime_tests {
+    use super::filetime_to_systemtime;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const EPOCH_DELTA_TICKS: u64 = 116_444_736_000_000_000;
+
+    fn split(ticks: u64) -> (u32, u32) {
+        ((ticks & 0xffff_ffff) as u32, (ticks >> 32) as u32)
+    }
+
+    fn convert(ticks: u64) -> std::time::SystemTime {
+        let (low, high) = split(ticks);
+        filetime_to_systemtime(low, high).expect("in-range FILETIME must convert")
+    }
+
+    #[test]
+    fn unix_epoch_exact() {
+        assert_eq!(convert(EPOCH_DELTA_TICKS), UNIX_EPOCH);
+    }
+
+    #[test]
+    fn one_tick_before_epoch() {
+        let got = convert(EPOCH_DELTA_TICKS - 1);
+        let expected = UNIX_EPOCH
+            .checked_sub(Duration::from_nanos(100))
+            .expect("100ns before epoch is representable");
+        assert_eq!(got, expected);
+        assert!(got.duration_since(UNIX_EPOCH).is_err());
+    }
+
+    #[test]
+    fn pre_epoch_1960() {
+        let ticks = EPOCH_DELTA_TICKS - 315_619_200 * TICKS_PER_SECOND;
+        let expected = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(315_619_200))
+            .expect("1960-01-01 is representable");
+        assert_eq!(convert(ticks), expected);
+    }
+
+    #[test]
+    fn filetime_zero_converts() {
+        // 1601-01-01, the FILETIME origin.
+        let expected = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(11_644_473_600))
+            .expect("1601-01-01 is representable");
+        assert_eq!(convert(0), expected);
+    }
+
+    #[test]
+    fn post_epoch_round_trips() {
+        let ticks = EPOCH_DELTA_TICKS + 1_577_836_800 * TICKS_PER_SECOND;
+        let expected = UNIX_EPOCH + Duration::from_secs(1_577_836_800);
+        assert_eq!(convert(ticks), expected);
+    }
+
+    #[test]
+    fn post_epoch_single_tick() {
+        let expected = UNIX_EPOCH + Duration::from_nanos(100);
+        assert_eq!(convert(EPOCH_DELTA_TICKS + 1), expected);
     }
 }
