@@ -1396,8 +1396,19 @@ writers on every peer. The index contains no event payloads. The exporter
 reads bounded batches of changed journals, independent of the run directory
 scan limit; on idle intervals it only checks for pending markers and prunes
 cursors for deleted active runs. A busy backlog can span multiple intervals.
-An index or journal read error skips that interval's export and is retried.
-Do not alter the pending directory or its entries while the exporter is active.
+
+The index is optional for writers: a marker write failure never blocks the
+durable journal append (the writer logs `otlp_metrics_marker_update_failed`
+with the operation, path and cause) and leaves a `.failed` recovery record
+instead. Before reading, the exporter consolidates any recovery record into
+the pending marker; a torn recovery record repairs conservatively rather than
+wedging. While an established index or journal read failure remains
+unresolved — across backlog pages too — no fresh export is published; other
+runs keep ingesting and the held publish resumes once the failure drains or
+the run is deleted, with each observation still counted exactly once.
+Deleting a run reclaims its marker slots, so a stopped exporter does not
+strand them. Do not alter the pending directory or its entries while the
+exporter is active.
 
 ## Priority scheduling and preemption
 
