@@ -4104,16 +4104,102 @@ async fn denial_reconciliation_failure_is_logged_once_at_owner() {
         "the owner must log the failure exactly once: {events:?}"
     );
     let failure = failures[0];
+    let expected_object = policy::sanitize_diagnostic_value(package.as_str());
     for field in [
         id.as_str(),
         r#"operation="verify_run_package""#,
         r#"cause="io""#,
         "failure_kind=Some",
         "os_code=Some",
-        "journal.jsonl",
+        "generator-package",
     ] {
         assert!(failure.contains(field), "typed field missing: {failure}");
     }
+    assert!(
+        failure.contains(&format!("object={expected_object:?}")),
+        "the failed object must name the package path: {failure}"
+    );
+    assert!(
+        !failure.contains("journal.jsonl"),
+        "a package-phase failure must not name the journal as the object: {failure}"
+    );
+}
+
+#[tokio::test]
+async fn denial_reconciliation_settle_failure_names_journal_object() {
+    // Corrupting the journal after acceptance forces the tracked
+    // `settle_confirmed_denial` phase to fail: the owner must log the
+    // journal path as the object, exactly once, with the unchanged error.
+    let service = test_service(
+        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
+        temp_run_dir("denial-reconcile-journal"),
+    );
+    let id = service
+        .start_run(StartRun {
+            generator_id: "side-effect-confirm".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
+    let confirm = snapshot.confirm.expect("run should request confirmation");
+    let run_dir = service.run_dir_for(&id).await.unwrap();
+    let journal = crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl");
+
+    let logs = super::cancel_observation::ObservationDiagnostics::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
+    let corrupt: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
+        let journal = journal.clone();
+        move || {
+            std::fs::write(&journal, "not json\n").expect("corrupt journal for settle fault");
+        }
+    });
+    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
+        .scope(
+            Some(corrupt),
+            service.confirm(
+                id.clone(),
+                confirm.id.clone(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Deny,
+                },
+            ),
+        )
+        .await;
+    drop(subscriber);
+
+    assert!(
+        matches!(denial, Err(api::ApiError::Internal { .. })),
+        "a journal fault must surface as the unchanged internal error"
+    );
+    let events = logs.0.lock().unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("denial_reconcile_failed"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the owner must log the failure exactly once: {events:?}"
+    );
+    let failure = failures[0];
+    let expected_object = policy::sanitize_diagnostic_value(journal.as_str());
+    for field in [
+        id.as_str(),
+        r#"operation="settle_confirmed_denial""#,
+        expected_object.as_str(),
+    ] {
+        assert!(failure.contains(field), "typed field missing: {failure}");
+    }
+    assert!(
+        failure.contains(&format!("object={expected_object:?}")),
+        "the failed object must name the journal path: {failure}"
+    );
+    assert!(
+        !failure.contains("generator-package"),
+        "a journal-phase failure must not name the package as the object: {failure}"
+    );
 }
 
 #[cfg(unix)]

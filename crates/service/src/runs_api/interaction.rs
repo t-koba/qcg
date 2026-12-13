@@ -365,16 +365,22 @@ impl LocalService {
                 .join("journal.jsonl")
                 .as_str(),
         );
+        let package_object =
+            policy::sanitize_diagnostic_value(crate::run_package::package_dir(run_dir).as_str());
         // The blocking closure reports which phase failed so the single owner
-        // log below carries a precise operation while behavior is unchanged.
-        let failing_operation: std::sync::Arc<std::sync::Mutex<&'static str>> =
-            std::sync::Arc::new(std::sync::Mutex::new("reconcile_denial"));
+        // log below carries a precise operation and the affected object while
+        // behavior is unchanged.
+        let failing_phase: std::sync::Arc<std::sync::Mutex<(&'static str, String)>> =
+            std::sync::Arc::new(std::sync::Mutex::new((
+                "reconcile_denial",
+                journal_object.clone(),
+            )));
         let mark_phase = {
-            let phase = failing_operation.clone();
-            move |operation: &'static str| {
+            let phase = failing_phase.clone();
+            move |operation: &'static str, object: String| {
                 *phase
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = operation;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = (operation, object);
             }
         };
         #[cfg(any(test, feature = "test-hooks"))]
@@ -400,7 +406,7 @@ impl LocalService {
             let limits = match limits {
                 Some(limits) => {
                     if let Some(expected) = package_sha256 {
-                        mark_phase("verify_run_package");
+                        mark_phase("verify_run_package", package_object.clone());
                         crate::run_package::verify(
                             &crate::run_package::package_dir(&directory),
                             &expected,
@@ -409,14 +415,14 @@ impl LocalService {
                     limits
                 }
                 None => {
-                    mark_phase("fold_run_journal");
+                    mark_phase("fold_run_journal", journal_object.clone());
                     let state = crate::summaries::fold_run_state(&directory)?;
-                    mark_phase("load_run_package");
+                    mark_phase("load_run_package", package_object.clone());
                     let contract = crate::run_package::load(&directory, &state)?;
                     engine::JournalLimits::from(&contract.manifest.runtime)
                 }
             };
-            mark_phase("settle_confirmed_denial");
+            mark_phase("settle_confirmed_denial", journal_object.clone());
             crate::run_dirs::settle_confirmed_denial(&directory, &confirmation, limits, sender)
         })
         .await
@@ -424,16 +430,17 @@ impl LocalService {
             // The owner logs once with the failing phase before converting:
             // RunFailure-wrapping callers skip their generic log for the
             // `reconcile_denial` operation so the failure is never duplicated.
+            let phase = failing_phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::lifecycle::lifecycle_failure!(
                 error,
                 "denial_reconcile_failed",
-                *failing_operation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                phase.0,
                 run_id = id,
                 error.diagnostic_fields(),
                 "denial reconciliation failed",
-                object = journal_object
+                object = phase.1
             );
             api_internal(error)
         })?;
