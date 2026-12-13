@@ -64,6 +64,17 @@ pub enum ResourceEventCacheStatus {
 
 /// Durable trace of one skill content read: which skill supplied prompt or
 /// tool content. The record carries identity only, never instruction bytes.
+///
+/// `exposure` reports what the model actually receives for this occurrence:
+/// `complete` when the full read reaches the model, `partial` when only
+/// part of the occurrence survives (capped tool listing or a prompt segment
+/// partly cut by compaction), and `dropped` when the occurrence is fully
+/// removed before dispatch (prompt compaction cut the whole range). Tool
+/// reads fail closed past their byte bounds, so an instruction or file read
+/// that returns is `complete`; a capped tree listing is `partial`.
+/// Prompt-path events are emitted only after the request passes local
+/// validation and media preparation, so a locally refused request leaves
+/// no `skill_read` trace and cannot be confused with dispatched exposure.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkillReadEventData {
@@ -73,7 +84,16 @@ pub struct SkillReadEventData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     pub already_active: bool,
-    pub truncated: bool,
+    pub exposure: SkillReadExposure,
+}
+
+/// How much of one `skill_read` occurrence the model receives.
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillReadExposure {
+    Complete,
+    Partial,
+    Dropped,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, JsonSchema, PartialEq, Eq)]

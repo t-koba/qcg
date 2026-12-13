@@ -1,4 +1,4 @@
-use api::SkillReadSelector;
+use api::{SkillReadExposure, SkillReadSelector};
 use contract::{
     ContextOverflowPolicy, ContextRef, Contract, NodeDef, ResourceContextRef, ResourceKind,
     validate_json_number_tokens,
@@ -18,10 +18,31 @@ use crate::context::effective_context_byte_limit;
 use crate::request_policy::{EffectiveRequestPolicy, effective_request_policy, llm_params};
 use policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES;
 
-pub(crate) fn render_prompt(ctx: &StepContext<'_>, node: &NodeDef) -> Result<String, StepError> {
+/// A rendered prompt plus the skill reads it contains, awaiting dispatch.
+///
+/// The `pending` reads travel with `text` to the request-building site and
+/// are journaled only after `build_request` (or `build_request_with_messages`
+/// for the agent path) succeeds. A locally refused request — failed local
+/// validation or media preparation before dispatch — therefore leaves no
+/// `skill_read` trace, so a journaled `skill_read` always describes prompt
+/// content that passed local checks and reached request construction.
+/// Callers must move `pending` through any retry/repair suffix they append
+/// (the ranges already account for compaction) and emit exactly once after
+/// the first successful request build.
+pub(crate) struct RenderedPrompt {
+    pub(crate) text: String,
+    pub(crate) pending: Vec<PendingSkillRead>,
+}
+
+pub(crate) fn render_prompt(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+) -> Result<RenderedPrompt, StepError> {
     let (rendered, pending) = render_prompt_inner(ctx, node)?;
-    emit_pending_skill_reads(ctx, node, pending)?;
-    Ok(rendered)
+    Ok(RenderedPrompt {
+        text: rendered,
+        pending,
+    })
 }
 
 /// Renders the prompt and collects the skill context reads it contains
@@ -139,22 +160,42 @@ pub(crate) fn manage_context_limits(
 }
 
 /// Remaps pending skill-read ranges through one compaction window
-/// `[lo, hi)` over the pre-compaction prompt. A read whose range is not
-/// fully inside the kept window was cut and latches `truncated`; a
-/// head-truncation survivor shifts past the inserted marker so later
-/// windows stay in current-prompt coordinates. Tail survivors keep their
-/// offsets. Already-truncated reads stay latched.
+/// `[lo, hi)` over the pre-compaction prompt and recomputes each
+/// occurrence disposition from the overlap of its tracked range with the
+/// kept window. Fully inside stays `complete` (remapped past the marker
+/// for head truncation so later windows stay in current-prompt
+/// coordinates); zero overlap becomes `dropped`; any other overlap becomes
+/// `partial` with the surviving slice remapped to current coordinates.
+/// `partial` is sticky: a later window that fully contains the surviving
+/// slice keeps `partial` because part was already cut. `dropped` is
+/// terminal. Occurrence ranges keep identical segments distinct and ignore
+/// pre-existing copies elsewhere in the prompt.
 fn apply_kept_window(pending: &mut [PendingSkillRead], kept: (usize, usize)) {
     let (lo, hi) = kept;
     for read in pending.iter_mut() {
-        if read.truncated {
+        if read.exposure == SkillReadExposure::Dropped {
             continue;
         }
-        if read.start < lo || read.end > hi {
-            read.truncated = true;
-        } else if lo > 0 {
-            read.start = read.start - lo + CONTEXT_TRUNCATED_MARKER.len();
-            read.end = read.end - lo + CONTEXT_TRUNCATED_MARKER.len();
+        if read.start >= lo && read.end <= hi {
+            if lo > 0 {
+                read.start = read.start - lo + CONTEXT_TRUNCATED_MARKER.len();
+                read.end = read.end - lo + CONTEXT_TRUNCATED_MARKER.len();
+            }
+            continue;
+        }
+        let overlap_lo = read.start.max(lo);
+        let overlap_hi = read.end.min(hi);
+        if overlap_lo >= overlap_hi {
+            read.exposure = SkillReadExposure::Dropped;
+            continue;
+        }
+        read.exposure = SkillReadExposure::Partial;
+        if lo > 0 {
+            read.start = overlap_lo - lo + CONTEXT_TRUNCATED_MARKER.len();
+            read.end = overlap_hi - lo + CONTEXT_TRUNCATED_MARKER.len();
+        } else {
+            read.start = overlap_lo;
+            read.end = overlap_hi;
         }
     }
 }
@@ -199,7 +240,7 @@ pub(crate) fn render_repair_prompt_with(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     snapshot: Option<&RepairSourceSnapshot>,
-) -> Result<String, StepError> {
+) -> Result<RenderedPrompt, StepError> {
     let (mut prompt, mut pending) = render_prompt_inner(ctx, node)?;
     if let Some(snapshot) = snapshot {
         prompt.push_str("\n\n<REPAIR_SOURCE path=\"");
@@ -210,8 +251,10 @@ pub(crate) fn render_repair_prompt_with(
         let kept = manage_context_limits(ctx, node, &mut prompt)?;
         apply_kept_window(&mut pending, kept);
     }
-    emit_pending_skill_reads(ctx, node, pending)?;
-    Ok(prompt)
+    Ok(RenderedPrompt {
+        text: prompt,
+        pending,
+    })
 }
 
 /// Builds the `patch`-mode repair prompt around an already-read source
@@ -222,7 +265,7 @@ pub(crate) fn render_repair_patch_prompt(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     snapshot: &RepairSourceSnapshot,
-) -> Result<String, StepError> {
+) -> Result<RenderedPrompt, StepError> {
     let (mut prompt, mut pending) = render_prompt_inner(ctx, node)?;
     prompt.push_str("\n\n<REPAIR_ANCHORED_SOURCE path=\"");
     prompt.push_str(&snapshot.path);
@@ -241,8 +284,10 @@ pub(crate) fn render_repair_patch_prompt(
     );
     let kept = manage_context_limits(ctx, node, &mut prompt)?;
     apply_kept_window(&mut pending, kept);
-    emit_pending_skill_reads(ctx, node, pending)?;
-    Ok(prompt)
+    Ok(RenderedPrompt {
+        text: prompt,
+        pending,
+    })
 }
 
 /// Workspace source snapshot shown to the repair model.
@@ -549,19 +594,21 @@ pub(crate) fn format_resource_context(
 }
 
 /// A successful static-context skill select awaiting its trace event. The
-/// event is emitted after the final prompt compaction with `truncated` set
-/// from whether the recorded byte range `[start, end)` survived compaction:
-/// the range is taken at the append site in the pre-truncation prompt and
-/// remapped through every later kept window, so identical segments stay
-/// distinct occurrences.
+/// event is journaled only after the request passes local validation and
+/// media preparation, with `exposure` recomputed from whether the recorded
+/// byte range `[start, end)` survived compaction: the range is taken at the
+/// append site in the pre-truncation prompt and remapped through every later
+/// kept window, so identical segments stay distinct occurrences. Fully
+/// inside the final kept content is `complete`, zero overlap is `dropped`,
+/// and any partial overlap is `partial`.
 pub(crate) struct PendingSkillRead {
-    resource: String,
-    skill: String,
-    selector: SkillReadSelector,
-    file: Option<String>,
-    start: usize,
-    end: usize,
-    truncated: bool,
+    pub(crate) resource: String,
+    pub(crate) skill: String,
+    pub(crate) selector: SkillReadSelector,
+    pub(crate) file: Option<String>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) exposure: SkillReadExposure,
 }
 
 /// Builds the pending trace entry for one appended resource segment.
@@ -582,7 +629,7 @@ fn pending_skill_read_for(
         file: identity.file,
         start: base_len,
         end: base_len + segment_len,
-        truncated: false,
+        exposure: SkillReadExposure::Complete,
     })
 }
 
@@ -593,20 +640,24 @@ pub(crate) struct PendingSkillIdentity {
     file: Option<String>,
 }
 
-/// Journals the collected `skill_read` trace events. Each read carries the
+/// Journals the collected `skill_read` trace events after the request has
+/// passed local validation and media preparation. Each read carries the
 /// byte range its segment occupied at its append site, remapped through
-/// every compaction kept window; a read is truncated exactly when its range
-/// was not fully inside some kept window. Occurrence ranges keep identical
-/// segments distinct and ignore pre-existing copies elsewhere in the prompt.
-/// Static context selects never activate a skill, so `already_active` stays
-/// false. Identity only, never content bytes.
-fn emit_pending_skill_reads(
+/// every compaction kept window; the journaled `exposure` is the
+/// recomputed disposition (`complete` fully inside, `dropped` zero overlap,
+/// `partial` otherwise). Occurrence ranges keep identical segments distinct
+/// and ignore pre-existing copies elsewhere in the prompt. Static context
+/// selects never activate a skill, so `already_active` stays false.
+/// A locally refused request emits nothing here: the caller only invokes
+/// this after `build_request` succeeds, so refusal is recorded by the
+/// operation's own failure events. Identity only, never content bytes.
+pub(crate) fn emit_pending_skill_reads(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     pending: Vec<PendingSkillRead>,
 ) -> Result<(), StepError> {
     for read in pending {
-        let truncated = read.truncated;
+        let exposure = read.exposure;
         ctx.journal
             .event(
                 "skill_read",
@@ -617,7 +668,7 @@ fn emit_pending_skill_reads(
                     read.selector,
                     read.file.as_deref(),
                     false,
-                    truncated,
+                    exposure,
                 )
                 .step_err(&node.id)?,
             )

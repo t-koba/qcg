@@ -116,20 +116,28 @@ impl StepExecutor for LlmFillStep {
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
         let schema = load_schema(ctx, node)?;
-        let base_prompt = render_prompt(ctx, node)?;
+        let rendered = render_prompt(ctx, node)?;
+        let base_text = rendered.text;
+        let mut pending_opt = Some(rendered.pending);
         let params = llm_params(node)?;
         let max_attempts = params.max_iterations.expect("validated max_iterations");
         let max_tokens_total = params.max_tokens_total.expect("validated max_tokens_total");
         let mut tokens_total = 0_u64;
         let mut last_error = None;
         for attempt in 0..max_attempts {
-            let prompt = retry_prompt(ctx, node, &base_prompt, attempt, last_error.as_deref())?;
+            let prompt = retry_prompt(ctx, node, &base_text, attempt, last_error.as_deref())?;
+            // The first attempt carries the pending reads; later retries
+            // carry an empty vec so the occurrence is journaled exactly
+            // once. A locally refused first request aborts via `?` before
+            // emission, so no `skill_read` is journaled.
+            let pending = pending_opt.take().unwrap_or_default();
             let completion = complete_text_with_prompt(
                 ctx,
                 node,
                 &self.runtime,
                 schema.clone(),
                 prompt,
+                pending,
                 attempt,
             )
             .await?;

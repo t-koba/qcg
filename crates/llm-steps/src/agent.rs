@@ -25,8 +25,8 @@ use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
 use crate::output::write_output_file;
 use crate::prompting::{
-    append_agent_validation_retry, load_schema, parse_agent_final, render_prompt,
-    validate_agent_stop,
+    append_agent_validation_retry, emit_pending_skill_reads, load_schema, parse_agent_final,
+    render_prompt, validate_agent_stop,
 };
 use crate::request::{
     AgentToolSpecs, MessageRequestOptions, build_request_with_messages, build_user_message,
@@ -503,7 +503,9 @@ impl StepExecutor for LlmAgentStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        let prompt = render_prompt(ctx, node)?;
+        let rendered = render_prompt(ctx, node)?;
+        let prompt_text = rendered.text;
+        let mut pending_opt = Some(rendered.pending);
         let mut params = llm_params(node)?;
         let response_schema = load_schema(ctx, node)?;
         apply_guardrails(
@@ -512,7 +514,7 @@ impl StepExecutor for LlmAgentStep {
             &params.guardrails,
             GuardrailStage::Input,
             None,
-            &json!({ "prompt": &prompt }),
+            &json!({ "prompt": &prompt_text }),
         )
         .await?;
         let max_turns = params
@@ -587,13 +589,26 @@ impl StepExecutor for LlmAgentStep {
             .as_ref()
             .map(|checkpoint| checkpoint.next_turn)
             .unwrap_or_default();
-        let mut messages = checkpoint
+        let resumed_messages = checkpoint
             .as_ref()
-            .map(|checkpoint| checkpoint.messages.clone())
-            .map(Ok)
-            .unwrap_or_else(|| {
-                build_user_message(ctx, node, prompt).map(|message| vec![message])
-            })?;
+            .map(|checkpoint| checkpoint.messages.clone());
+        let mut messages = match resumed_messages {
+            Some(messages) => {
+                // A resumed transcript already described its prompt reads on
+                // the original attempt; re-rendered pending reads must not
+                // be re-emitted.
+                pending_opt.take();
+                messages
+            }
+            None => {
+                let message = build_user_message(ctx, node, prompt_text)?;
+                // Building the initial user message validates media. A
+                // media failure returns here before any `skill_read` is
+                // journaled; the pending reads stay dropped with the
+                // refused request.
+                vec![message]
+            }
+        };
         restore_anthropic_transcript(ctx, &mut messages)?;
         let mut mcp_tools = McpAgentTools::prepare(ctx, node, &self.runtime, &params.tools).await?;
         // Keep discovery sessions owned outside the body: every exit,
@@ -908,6 +923,9 @@ impl StepExecutor for LlmAgentStep {
                         policy: None,
                     },
                 )?;
+                if let Some(pending) = pending_opt.take() {
+                    emit_pending_skill_reads(ctx, node, pending)?;
+                }
                 let response = complete_llm(ctx, node, request, |usage| {
                     let next_total = tokens_total
                         .saturating_add(usage.input)

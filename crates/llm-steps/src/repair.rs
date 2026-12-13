@@ -125,8 +125,9 @@ impl LlmRepairStep {
         node: &NodeDef,
         snapshot: Option<&crate::prompting::RepairSourceSnapshot>,
     ) -> Result<StepOutcome, StepError> {
-        let prompt = render_repair_prompt_with(ctx, node, snapshot)?;
-        let request = build_request(ctx, node, &self.runtime, prompt, None)?;
+        let rendered = render_repair_prompt_with(ctx, node, snapshot)?;
+        let request = build_request(ctx, node, &self.runtime, rendered.text, None)?;
+        crate::prompting::emit_pending_skill_reads(ctx, node, rendered.pending)?;
         let response = complete_llm(ctx, node, request, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
 
@@ -185,8 +186,9 @@ impl LlmRepairStep {
         node: &NodeDef,
         snapshot: &crate::prompting::RepairSourceSnapshot,
     ) -> Result<StepOutcome, StepError> {
-        let prompt = render_repair_patch_prompt(ctx, node, snapshot)?;
-        let request = build_request(ctx, node, &self.runtime, prompt, None)?;
+        let rendered = render_repair_patch_prompt(ctx, node, snapshot)?;
+        let request = build_request(ctx, node, &self.runtime, rendered.text, None)?;
+        crate::prompting::emit_pending_skill_reads(ctx, node, rendered.pending)?;
         let response = complete_llm(ctx, node, request, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
         let value = parse_llm_json(&text).map_err(|error| {

@@ -12,7 +12,7 @@ use crate::completion::{
 };
 use crate::context::{record_llm_validation_failure, retry_prompt};
 use crate::output::write_output_file;
-use crate::prompting::{render_prompt, response_text};
+use crate::prompting::{emit_pending_skill_reads, render_prompt, response_text};
 use crate::request::build_request;
 use crate::request_policy::{llm_params, require_prompt};
 use crate::schemas::llm_common_properties;
@@ -51,10 +51,12 @@ impl StepExecutor for LlmChooseStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        let mut base_prompt = render_prompt(ctx, node)?;
-        base_prompt.push_str("\nOPTIONS: ");
+        let rendered = render_prompt(ctx, node)?;
+        let mut base_text = rendered.text;
+        let mut pending_opt = Some(rendered.pending);
+        base_text.push_str("\nOPTIONS: ");
         let params = llm_params(node)?;
-        base_prompt.push_str(&serde_json::to_string(&params.options)?);
+        base_text.push_str(&serde_json::to_string(&params.options)?);
         let Some(max_attempts) = params.max_iterations else {
             return Err(StepError::failed(
                 &node.id,
@@ -71,11 +73,14 @@ impl StepExecutor for LlmChooseStep {
         let mut last_error = None;
         for attempt in 0..max_attempts {
             let prompt = if attempt == 0 {
-                base_prompt.clone()
+                base_text.clone()
             } else {
-                retry_prompt(ctx, node, &base_prompt, attempt, last_error.as_deref())?
+                retry_prompt(ctx, node, &base_text, attempt, last_error.as_deref())?
             };
             let request = build_request(ctx, node, &self.runtime, prompt, None)?;
+            if let Some(pending) = pending_opt.take() {
+                emit_pending_skill_reads(ctx, node, pending)?;
+            }
             let response =
                 complete_llm(ctx, node, request, |_| json!({ "attempt": attempt })).await?;
             tokens_total = checked_usage_total(node, tokens_total, &response.usage)?;
@@ -114,8 +119,16 @@ pub(crate) async fn complete_text(
     runtime: &LlmRuntime,
     response_schema: Option<Value>,
 ) -> Result<String, StepError> {
-    let prompt = render_prompt(ctx, node)?;
-    complete_text_with_prompt(ctx, node, runtime, response_schema, prompt, 0)
-        .await
-        .map(|completion| completion.text)
+    let rendered = render_prompt(ctx, node)?;
+    complete_text_with_prompt(
+        ctx,
+        node,
+        runtime,
+        response_schema,
+        rendered.text,
+        rendered.pending,
+        0,
+    )
+    .await
+    .map(|completion| completion.text)
 }

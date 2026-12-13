@@ -14,15 +14,21 @@ pub(crate) struct TextCompletion {
     pub(crate) usage: llm::TokenUsage,
 }
 
+/// Single-shot prompt completion that journals pending `skill_read` events
+/// only after `build_request` succeeds. A locally refused request returns
+/// before emission, so no `skill_read` is journaled for content that never
+/// reached request construction.
 pub(crate) async fn complete_text_with_prompt(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
     runtime: &LlmRuntime,
     response_schema: Option<Value>,
     prompt: String,
+    pending: Vec<crate::prompting::PendingSkillRead>,
     attempt: usize,
 ) -> Result<TextCompletion, StepError> {
     let request = build_request(ctx, node, runtime, prompt, response_schema)?;
+    crate::prompting::emit_pending_skill_reads(ctx, node, pending)?;
     let response = complete_llm(ctx, node, request, |_| json!({ "attempt": attempt })).await?;
     let text = response_text(response.content)?;
     Ok(TextCompletion {

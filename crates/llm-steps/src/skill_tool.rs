@@ -1,4 +1,4 @@
-use api::{SkillReadEventData, SkillReadSelector};
+use api::{SkillReadEventData, SkillReadExposure, SkillReadSelector};
 use contract::{Contract, NodeDef, ResourceKind, ToolDecl};
 use engine::{
     ResourceSelector, ResultExt, StepContext, StepError, discover_skill_docs, select_resource,
@@ -129,10 +129,14 @@ pub(crate) fn skill_tool_spec(
 
 /// Builds the node-scoped `skill_read` trace event for one skill content
 /// selection. The record carries identity only (resource, skill, selector
-/// kind, already_active), never instruction bytes. `truncated` reports what
-/// the model receives: true only when the returned payload was cut short of
-/// the full read (currently the capped tree listing, or a context segment
-/// compacted out of the final prompt), never for journal-side bounding.
+/// kind, already_active, exposure), never instruction bytes. `exposure`
+/// reports what the model receives: `complete` when the full read reaches
+/// the model, `partial` when only part does (currently the capped tree
+/// listing), and `dropped` only when genuinely zero content reaches the
+/// model. Tool instruction and file reads fail closed past their byte
+/// bounds, so a returned payload is `complete`; an `already_active`
+/// short-circuit is `complete` because the content was exposed earlier in
+/// this run. Journal-side bounding never affects the disposition.
 pub(crate) fn skill_read_event(
     node: &str,
     resource: &str,
@@ -140,7 +144,7 @@ pub(crate) fn skill_read_event(
     selector: SkillReadSelector,
     file: Option<&str>,
     already_active: bool,
-    truncated: bool,
+    exposure: SkillReadExposure,
 ) -> Result<Value, serde_json::Error> {
     let mut event = serde_json::to_value(SkillReadEventData {
         resource: resource.to_string(),
@@ -148,7 +152,7 @@ pub(crate) fn skill_read_event(
         selector,
         file: file.map(str::to_string),
         already_active,
-        truncated,
+        exposure,
     })?;
     event["node"] = Value::String(node.to_string());
     Ok(event)
@@ -213,8 +217,8 @@ pub(crate) fn execute_skill_tool(
                     None,
                     true,
                     // A repeated activation returns a short marker instead of
-                    // content; no read payload exists to truncate.
-                    false,
+                    // content; the content was exposed earlier in this run.
+                    SkillReadExposure::Complete,
                 )
                 .step_err(&node.id)?,
             )
@@ -257,7 +261,7 @@ pub(crate) fn execute_skill_tool(
                     // resource selects fail closed past their byte bound and
                     // journal `tool_call` bounding never touches the live
                     // tool result the model receives.
-                    false,
+                    SkillReadExposure::Complete,
                 )
                 .step_err(&node.id)?,
             )
@@ -274,9 +278,14 @@ pub(crate) fn execute_skill_tool(
         let tree = select_resource(ctx.run, &binding.resource, resource, Some(&tree_selector))
             .step_err(&node.id)?;
         // The model receives only the first MAX_LISTED_SKILL_RESOURCES
-        // entries, so the flag must be decided from the pre-cap total before
-        // the event is emitted.
+        // entries, so the disposition must be decided from the pre-cap
+        // total before the event is emitted.
         let (resources, tree_truncated) = skill_tree_listing(&tree);
+        let tree_exposure = if tree_truncated {
+            SkillReadExposure::Partial
+        } else {
+            SkillReadExposure::Complete
+        };
         ctx.journal
             .event(
                 "skill_read",
@@ -287,7 +296,7 @@ pub(crate) fn execute_skill_tool(
                     SkillReadSelector::Tree,
                     None,
                     already_active,
-                    tree_truncated,
+                    tree_exposure,
                 )
                 .step_err(&node.id)?,
             )
@@ -319,8 +328,8 @@ pub(crate) fn execute_skill_tool(
                     already_active,
                     // As with instructions: the file payload is returned in
                     // full (selects fail closed; journal bounding is
-                    // journal-side only), so false is truthful.
-                    false,
+                    // journal-side only), so complete is truthful.
+                    SkillReadExposure::Complete,
                 )
                 .step_err(&node.id)?,
             )
@@ -668,7 +677,7 @@ llm_visible = true
     }
 
     #[test]
-    fn skill_read_event_carries_the_decided_truncation_flag() {
+    fn skill_read_event_carries_the_decided_exposure() {
         let event = skill_read_event(
             "agent",
             "skills",
@@ -676,12 +685,12 @@ llm_visible = true
             SkillReadSelector::Tree,
             None,
             false,
-            true,
+            SkillReadExposure::Partial,
         )
         .expect("skill_read event should serialize");
         assert_eq!(event["node"], "agent");
         assert_eq!(event["selector"], "tree");
-        assert_eq!(event["truncated"], true);
+        assert_eq!(event["exposure"], "partial");
         let event = skill_read_event(
             "agent",
             "skills",
@@ -689,10 +698,21 @@ llm_visible = true
             SkillReadSelector::Instructions,
             None,
             false,
-            false,
+            SkillReadExposure::Complete,
         )
         .expect("skill_read event should serialize");
-        assert_eq!(event["truncated"], false);
+        assert_eq!(event["exposure"], "complete");
+        let event = skill_read_event(
+            "agent",
+            "skills",
+            "alpha",
+            SkillReadSelector::Instructions,
+            None,
+            false,
+            SkillReadExposure::Dropped,
+        )
+        .expect("skill_read event should serialize");
+        assert_eq!(event["exposure"], "dropped");
     }
 
     #[test]
