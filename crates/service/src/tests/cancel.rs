@@ -1597,6 +1597,81 @@ command = ["sh", "-c", "sleep 30"]"#,
     );
 }
 
+#[tokio::test]
+async fn shutdown_settlement_failure_is_logged_before_conversion() {
+    // seq805: a disk-only run whose execution lock cannot be opened must emit
+    // `shutdown_settlement_failed` with typed fields before the ApiError
+    // propagates, without leaking credential-like path components.
+    let root = temp_run_dir("shutdown-settlement-failed");
+    let _guard = TempGuard(root.clone());
+    let runs = root.join("credential-PRIVATE-runs");
+    let service = test_service(vec![], runs.clone());
+    let run_id = format!("orphan-{}", uuid::Uuid::now_v7());
+    let run_dir = runs.join(&run_id);
+    prepare_api_run_directory(&run_dir).unwrap();
+    let journal_path = run_meta_dir(&run_dir).join("journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({
+                "generator": "test@1",
+                "generator_path": "test",
+                "contract_sha256": "test",
+                "inputs": {},
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "active_execution",
+            }),
+        )
+        .unwrap();
+    journal
+        .event(
+            "elapsed_accounted",
+            json!({
+                "active_nanoseconds": 0,
+                "active_started_at": (chrono::Utc::now() - chrono::Duration::seconds(2))
+                    .to_rfc3339(),
+            }),
+        )
+        .unwrap();
+    drop(journal);
+    // Opening a directory as the execution lock fails, so the disk-orphan
+    // `try_lock_run_execution` branch must log before converting.
+    let lock_path = run_meta_dir(&run_dir).join("execution.lock");
+    let _ = std::fs::remove_file(&lock_path);
+    std::fs::create_dir_all(&lock_path).unwrap();
+
+    let logs = super::cancel_observation::ObservationDiagnostics::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
+    let error = service.shutdown_active_runs().await.unwrap_err();
+    drop(subscriber);
+
+    assert!(
+        matches!(error, ApiError::Internal { .. }),
+        "the lock failure must propagate as an internal error: {error}"
+    );
+    let events = logs.0.lock().unwrap();
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("shutdown_settlement_failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let failure = failures[0];
+    for field in [
+        &run_id,
+        r#"operation="try_lock_run_execution""#,
+        r#"cause="io""#,
+        "failure_kind=Some",
+        "os_code=Some",
+        "[REDACTED]",
+        "execution.lock",
+    ] {
+        assert!(failure.contains(field), "{failure}");
+    }
+    assert!(!failure.contains("PRIVATE"), "{failure}");
+    assert!(!failure.contains("SENTINEL"), "{failure}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn missing_workspace_blocks_resume_without_repeating_side_effects() {

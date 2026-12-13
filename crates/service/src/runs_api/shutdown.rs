@@ -1,6 +1,18 @@
 //! Shutdown operations.
 use super::*;
 
+fn log_shutdown_settlement_failure(run_id: &str, failure: &RunFailure) {
+    crate::lifecycle::lifecycle_failure!(
+        error,
+        "shutdown_settlement_failed",
+        failure.operation,
+        run_id = run_id,
+        failure.fields,
+        "shutdown settlement failed",
+        object = policy::sanitize_diagnostic_value(&failure.object)
+    );
+}
+
 impl LocalService {
     /// Settle task-less or aborted local runs under the execution lease.
     /// Accepted denials win; observation failures preserve nonterminal evidence.
@@ -138,9 +150,13 @@ impl LocalService {
             async move {
                 let handle_opt = record.take_task_slot();
                 let Some(handle) = handle_opt else {
-                    service
+                    if let Err(failure) = service
                         .settle_shutdown_without_task(&id, &record, "service shutdown")
-                        .await?;
+                        .await
+                    {
+                        log_shutdown_settlement_failure(&id, &failure);
+                        return Err(failure.api);
+                    }
                     return Ok::<(), ApiError>(());
                 };
                 let mut handle = handle;
@@ -176,9 +192,15 @@ impl LocalService {
                         // Join the aborted writer before taking its execution lease.
                         handle.abort();
                         let _ = handle.await;
-                        service.settle_shutdown_without_task(
-                            &id, &record, "shutdown deadline exceeded; task was aborted",
-                        ).await?;
+                        if let Err(failure) = service
+                            .settle_shutdown_without_task(
+                                &id, &record, "shutdown deadline exceeded; task was aborted",
+                            )
+                            .await
+                        {
+                            log_shutdown_settlement_failure(&id, &failure);
+                            return Err(failure.api);
+                        }
                         Ok::<(), ApiError>(())
                     }
                 }
@@ -203,8 +225,13 @@ impl LocalService {
                 .collect()
         };
         for (id, record) in &late {
-            self.settle_shutdown_without_task(id, record, "service shutdown")
-                .await?;
+            if let Err(failure) = self
+                .settle_shutdown_without_task(id, record, "service shutdown")
+                .await
+            {
+                log_shutdown_settlement_failure(id, &failure);
+                return Err(failure.api);
+            }
         }
         let disk_orphans = tokio::task::spawn_blocking({
             let runs_dir = self.inner.runs_dir.clone();
@@ -271,36 +298,124 @@ impl LocalService {
                 tracing::info!(run_id = %id, "shutdown leaves never-tracked queued orphan for next-boot resume");
                 continue;
             }
-            let lease = crate::run_dirs::try_lock_run_execution(&run_dir).map_err(api_internal)?;
+            let lease = match crate::run_dirs::try_lock_run_execution(&run_dir) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    crate::lifecycle::lifecycle_failure!(
+                        error,
+                        "shutdown_settlement_failed",
+                        "try_lock_run_execution",
+                        run_id = id,
+                        error.diagnostic_fields(),
+                        "shutdown settlement failed",
+                        object = policy::sanitize_diagnostic_value(
+                            crate::summaries::run_meta_dir(&run_dir)
+                                .join("execution.lock")
+                                .as_str(),
+                        )
+                    );
+                    return Err(api_internal(error));
+                }
+            };
             if lease.is_none() {
                 continue;
             }
-            self.drain_cancel_controls(&id, &run_dir)
-                .await
-                .map_err(api_internal)?;
-            if self.authoritative_state(&run_dir).await?.terminal.is_some() {
+            if let Err(error) = self.drain_cancel_controls(&id, &run_dir).await {
+                crate::lifecycle::lifecycle_failure!(
+                    error,
+                    "shutdown_settlement_failed",
+                    "drain_cancel_controls",
+                    run_id = id,
+                    error.diagnostic_fields(),
+                    "shutdown settlement failed",
+                    object = policy::sanitize_diagnostic_value(
+                        crate::run_dirs::control_dir(&run_dir).as_str(),
+                    )
+                );
+                return Err(api_internal(error));
+            }
+            let terminal = match self.authoritative_state(&run_dir).await {
+                Ok(state) => state.terminal.is_some(),
+                Err(error) => {
+                    crate::lifecycle::lifecycle_failure!(
+                        error,
+                        "shutdown_settlement_failed",
+                        "fold_run_journal",
+                        run_id = id,
+                        error.diagnostic_fields(),
+                        "shutdown settlement failed",
+                        object = policy::sanitize_diagnostic_value(
+                            crate::summaries::run_meta_dir(&run_dir)
+                                .join("journal.jsonl")
+                                .as_str(),
+                        )
+                    );
+                    return Err(error.into());
+                }
+            };
+            if terminal {
                 continue;
             }
             let journal_path = crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl");
             // Disk-only legacy settlement retains its scan limits. Ledger
             // recovery must succeed before appending an interruption.
-            let journal = engine::JournalWriter::create_with_limits(
+            let journal = match engine::JournalWriter::create_with_limits(
                 &journal_path,
                 &id,
                 false,
                 None,
                 engine::JournalLimits::default(),
-            )
-            .map_err(api_internal)?;
-            engine::settle_active_elapsed(&journal, chrono::Utc::now()).map_err(api_internal)?;
-            journal
-                .event(
-                    "run_interrupted",
-                    serde_json::json!({
-                        "reason": {"code": "interrupted", "message": "service shutdown"},
-                    }),
-                )
-                .map_err(api_internal)?;
+            ) {
+                Ok(journal) => journal,
+                Err(error) => {
+                    crate::lifecycle::lifecycle_failure!(
+                        error,
+                        "shutdown_settlement_failed",
+                        "create_orphan_journal",
+                        run_id = id,
+                        crate::lifecycle::journal_fields(&error),
+                        "shutdown settlement failed",
+                        object = policy::sanitize_diagnostic_value(journal_path.as_str(),)
+                    );
+                    return Err(api_internal(error));
+                }
+            };
+            if let Err(error) = engine::settle_active_elapsed(&journal, chrono::Utc::now()) {
+                let fields: crate::lifecycle::FailureFields = match &error {
+                    engine::EngineError::Journal(journal) => {
+                        crate::lifecycle::journal_fields(journal)
+                    }
+                    engine::EngineError::Io(io) => crate::lifecycle::io_fields(io),
+                    _ => ("engine", None, None),
+                };
+                crate::lifecycle::lifecycle_failure!(
+                    error,
+                    "shutdown_settlement_failed",
+                    "settle_active_elapsed",
+                    run_id = id,
+                    fields,
+                    "shutdown settlement failed",
+                    object = policy::sanitize_diagnostic_value(journal_path.as_str(),)
+                );
+                return Err(api_internal(error));
+            }
+            if let Err(error) = journal.event(
+                "run_interrupted",
+                serde_json::json!({
+                    "reason": {"code": "interrupted", "message": "service shutdown"},
+                }),
+            ) {
+                crate::lifecycle::lifecycle_failure!(
+                    error,
+                    "shutdown_settlement_failed",
+                    "write_run_interrupted",
+                    run_id = id,
+                    crate::lifecycle::journal_fields(&error),
+                    "shutdown settlement failed",
+                    object = policy::sanitize_diagnostic_value(journal_path.as_str(),)
+                );
+                return Err(api_internal(error));
+            }
         }
         // Dropped guards may still own container cleanups; await their results.
         let cleanup =
