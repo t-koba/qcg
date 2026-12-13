@@ -981,6 +981,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn single_segment_settlement_failure_reports_confirmed_exposure() {
+        // A single-segment fresh response that is received and then rejected
+        // at post-usage settlement must still report exposure: receipt
+        // happens before the budget check, so the failure does not erase it.
+        let dir = test_dir("settlement-exposure");
+        let journal = test_journal(&dir, "settlement-exposure-test");
+        let secrets = SecretStore::default();
+        let mut request = test_request();
+        request.provider = "dense".into();
+        let prompt_bytes = serde_json::to_vec(&request)
+            .expect("request should serialize")
+            .len() as u64;
+        let estimate = prompt_bytes
+            .div_ceil(4)
+            .saturating_add(u64::from(request.max_tokens));
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gateway = LlmGateway::new(
+            Arc::new(TokenDenseProvider {
+                called: std::sync::Arc::clone(&called),
+                input_usage: estimate.saturating_add(10),
+            }),
+            &secrets,
+            &journal,
+            CancellationToken::new(),
+            LlmCostBudget {
+                max_tokens: Some(estimate),
+                max_cost_microusd: None,
+                require_pricing: false,
+            },
+            Vec::new(),
+        );
+        let failure = gateway
+            .complete_with_reuse_and_exposure(
+                &test_node(),
+                request,
+                &test_routes(&[("dense", "test")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("token-dense usage above the estimate must fail post-hoc");
+        assert!(
+            matches!(
+                failure.error,
+                StepError::BudgetExceeded {
+                    resource: "tokens",
+                    ..
+                }
+            ),
+            "the failure must come from post-usage budget enforcement: {}",
+            failure.error
+        );
+        assert!(
+            failure.fresh_segment_received,
+            "a received-but-settlement-failed segment confirms exposure"
+        );
+        assert!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            "admission must dispatch before post-hoc enforcement"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn test_routes(routes: &[(&str, &str)]) -> Vec<ModelRef> {
         routes
             .iter()

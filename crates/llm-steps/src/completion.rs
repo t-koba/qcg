@@ -25,15 +25,17 @@ pub(crate) struct PendingPromptReads<'a> {
 }
 
 /// Single-shot prompt completion that journals pending `skill_read` events
-/// once a fresh provider segment response is received. A locally refused
-/// request — failed request build, request-level overflow before dispatch,
-/// or gateway admission/scan refusal before any provider attempt — returns
-/// before emission, and a memo-reused completion replays an
-/// already-recorded exposure, so neither journals a new `skill_read`.
-/// A failure after at least one fresh provider segment (for example a
-/// hosted-search continuation that fails) still journals the exposure the
-/// confirmed segment received; only undelivered attempts make no claim
-/// about remote receipt.
+/// once a fresh provider segment response is received, recorded at receipt
+/// before local settlement of that response. A locally refused request —
+/// failed request build, request-level overflow before dispatch, or gateway
+/// admission/scan refusal before any provider attempt — returns before
+/// emission, and a memo-reused completion replays an already-recorded
+/// exposure, so neither journals a new `skill_read`. A failure after at
+/// least one fresh provider segment — a single-segment response received
+/// and then rejected at settlement, or a hosted-search continuation that
+/// fails — still journals the exposure the confirmed segment received;
+/// settlement failure does not erase it. Only undelivered attempts make no
+/// claim about remote receipt.
 pub(crate) async fn complete_text_with_prompt(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
@@ -110,7 +112,8 @@ pub(crate) fn checked_usage_total(
 }
 
 /// Dispatches one LLM request, journaling pending prompt `skill_read`
-/// events once a fresh provider segment response is received.
+/// events once a fresh provider segment response is received, recorded at
+/// receipt before local settlement of that response.
 ///
 /// `pending` carries the render-time skill reads with their prompt text into
 /// the final request-level context check: `pending.prompt` is the
@@ -120,13 +123,15 @@ pub(crate) fn checked_usage_total(
 /// final message contents, and emission additionally waits for the gateway
 /// outcome: `Ok` with `reused == false` journals, as does `Err` when the
 /// gateway confirms at least one fresh provider segment response arrived
-/// before the failure (a hosted-search continuation that fails after its
-/// first segment completed). A memo hit replays an already-recorded
-/// exposure, so it journals nothing new, and pre-attempt refusals or
-/// undelivered provider attempts journal nothing, because no received
-/// segment confirms remote receipt. The journaled `exposure` therefore
-/// always describes what the model freshly received, remapped against the
-/// final enforced request.
+/// before the failure — a single-segment response received and then
+/// rejected at settlement (response scan, post-usage budget, pricing
+/// enforcement), or a hosted-search continuation that fails after its first
+/// segment completed. Settlement failure does not erase the exposure. A
+/// memo hit replays an already-recorded exposure, so it journals nothing
+/// new, and pre-attempt refusals or undelivered provider attempts journal
+/// nothing, because no received segment confirms remote receipt. The
+/// journaled `exposure` therefore always describes what the model freshly
+/// received, remapped against the final enforced request.
 pub(crate) async fn complete_llm<F>(
     ctx: &StepContext<'_>,
     node: &NodeDef,

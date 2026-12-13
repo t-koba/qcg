@@ -215,13 +215,16 @@ pub struct CompletionOutcome {
 ///
 /// `fresh_segment_received` is true once at least one fresh (non-memo)
 /// provider segment response has been received for this completion,
-/// even when a later continuation segment fails. It stays false for
-/// pre-attempt refusals (request scan, reuse-digest failure, estimated
-/// token/cost admission), for memo reuse (no provider call happened),
-/// and for a provider attempt whose response never arrived: only a
-/// confirmed received segment response counts, never a dispatched-but-
-/// unanswered attempt, so no claim is made about remote receipt beyond
-/// the received segment.
+/// recorded at receipt before local settlement of that response, so a
+/// received-but-settlement-failed first segment (response scan
+/// rejection, post-usage budget enforcement, pricing enforcement) still
+/// reports true, as does a received first segment whose later
+/// continuation fails. It stays false for pre-attempt refusals (request
+/// scan, reuse-digest failure, estimated token/cost admission), for memo
+/// reuse (no provider call happened), and for a provider attempt whose
+/// response never arrived: only a confirmed received segment response
+/// counts, never a dispatched-but-unanswered attempt, so no claim is
+/// made about remote receipt beyond the received segment.
 #[derive(Debug)]
 pub struct CompletionFailure {
     /// The failure that stopped the completion; retry semantics are
@@ -419,16 +422,21 @@ impl<'a> LlmGateway<'a> {
             .map_err(|failure| failure.error)
     }
 
-    /// Like [`Self::complete_with_reuse`], but a failed multi-segment turn
-    /// additionally reports whether at least one fresh provider segment
-    /// response was received before the failure. A hosted-search turn
+    /// Like [`Self::complete_with_reuse`], but a failed turn additionally
+    /// reports whether at least one fresh provider segment response was
+    /// received before the failure. The signal is receipt-based: it is
+    /// recorded when a fresh provider segment response arrives, before
+    /// local settlement of that response, so settlement failure (response
+    /// scan rejection, post-usage budget enforcement, pricing
+    /// enforcement) does not erase it. A single-segment response that is
+    /// received and then rejected at settlement, and a hosted-search turn
     /// whose first segment completed and whose continuation then fails
     /// (provider error, post-usage budget enforcement, response scan
-    /// rejection) returns `fresh_segment_received: true`; pre-attempt
-    /// refusals, memo hits, and undelivered attempts report false. Only
-    /// received segment responses count, never dispatched-but-unanswered
-    /// attempts. Retry semantics are unchanged: `error` is the same
-    /// `StepError` the plain variant would return.
+    /// rejection), both return `fresh_segment_received: true`;
+    /// pre-attempt refusals, memo hits, and undelivered attempts report
+    /// false. Only received segment responses count, never
+    /// dispatched-but-unanswered attempts. Retry semantics are unchanged:
+    /// `error` is the same `StepError` the plain variant would return.
     pub async fn complete_with_reuse_and_exposure<F>(
         &self,
         node: &NodeDef,
@@ -443,10 +451,12 @@ impl<'a> LlmGateway<'a> {
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
         let mut reused_all = true;
-        // Set once a fresh (non-memo) segment response arrives; never set
-        // for undelivered attempts, so a later continuation failure still
-        // reports the confirmed exposure without claiming anything about
-        // the failed attempt itself.
+        // Receipt-based exposure: set once a fresh (non-memo) segment
+        // response is received, before local settlement of that response.
+        // Never set for undelivered attempts, so a later continuation
+        // failure still reports the confirmed exposure without claiming
+        // anything about the failed attempt itself, and a
+        // received-but-settlement-failed first segment still reports it.
         let mut fresh_segment_received = false;
         let mut request = request;
         let mut pinned_route = None;
@@ -464,7 +474,8 @@ impl<'a> LlmGateway<'a> {
         // or merging a received segment, after the provider definitely
         // received the prompt.
         loop {
-            let (next, reused) = self
+            let mut received = false;
+            let segment_result = self
                 .complete_segment(
                     node,
                     &request,
@@ -486,14 +497,20 @@ impl<'a> LlmGateway<'a> {
                         };
                         event_extra.take().map_or(Value::Null, |f| f(usage))
                     },
+                    &mut received,
                 )
-                .await
-                .map_err(|error| CompletionFailure {
-                    error,
-                    fresh_segment_received,
-                })?;
+                .await;
+            // Receipt-based: a fresh response received before settlement
+            // counts even when this segment then fails settlement.
+            fresh_segment_received |= received;
+            let (next, reused) = segment_result.map_err(|error| CompletionFailure {
+                error,
+                fresh_segment_received,
+            })?;
             // A memo hit replays an already-recorded exposure without
-            // dispatching, so only a fresh segment marks exposure.
+            // dispatching, so only a fresh segment marks exposure. `received`
+            // above already covers the fresh-segment case, including
+            // received-but-settlement-failed segments that never reach here.
             fresh_segment_received |= !reused;
             reused_all &= reused;
             let paused = next.stop == llm::StopReason::PauseTurn;
@@ -563,10 +580,14 @@ impl<'a> LlmGateway<'a> {
         routes: &[ModelRef],
         continuation: bool,
         event_extra: F,
+        received: &mut bool,
     ) -> Result<(ChatResponse, bool), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
     {
+        // `received` stays false for memo hits and for refusals before any
+        // provider dispatch; `complete_inner` sets it at receipt, before
+        // local settlement of that response.
         self.scan_request(node, request)?;
         let digest = self.reuse_digest(node, request)?;
         if let Some(digest) = &digest
@@ -582,7 +603,7 @@ impl<'a> LlmGateway<'a> {
         let reservation = self.estimate_reservation(node, request, routes)?;
         self.try_reserve(reservation.clone())?;
         let complete_result = self
-            .complete_inner(node, request, routes, event_extra)
+            .complete_inner(node, request, routes, event_extra, received)
             .await;
         self.release_reservation(reservation);
         if let (Some(digest), Ok(response)) = (&digest, &complete_result) {
@@ -796,6 +817,7 @@ impl<'a> LlmGateway<'a> {
         request: &ChatRequest,
         routes: &[ModelRef],
         event_extra: F,
+        received: &mut bool,
     ) -> Result<ChatResponse, StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
@@ -885,6 +907,10 @@ impl<'a> LlmGateway<'a> {
         }
         let (provider_id, model_id, response, trace, inference, rejection, canceled) =
             response.ok_or_else(|| StepError::failed(&node.id, "no LLM route was available"))?;
+        // Receipt boundary: a fresh provider segment response has arrived.
+        // Everything below is local settlement (journaling, scan, pricing
+        // and post-usage budget enforcement) and must not erase exposure.
+        *received = true;
         let usage = response.usage.clone();
         // A requested search remains visible even if the provider omitted usage.
         let web_search = response.web_search.clone().or_else(|| {

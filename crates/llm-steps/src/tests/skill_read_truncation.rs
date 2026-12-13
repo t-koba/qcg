@@ -1603,3 +1603,238 @@ async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
     assert_eq!(events[0]["skill"], "demo-skill");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A provider that reports billable usage far above the run token budget:
+/// the fresh response is received, then post-usage enforcement rejects it.
+struct OverBudgetProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for OverBudgetProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities::default()
+    }
+    async fn complete(
+        &self,
+        _request: llm::ChatRequest,
+    ) -> Result<llm::ChatResponse, llm::LlmError> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(llm::ChatResponse {
+            content: vec![llm::ChatContent::Text("done".into())],
+            usage: llm::TokenUsage {
+                input: 1_000_000,
+                output: 0,
+                ..Default::default()
+            },
+            stop: llm::StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
+/// A single-segment fresh response that fails post-usage budget enforcement
+/// still journals the confirmed exposure: the provider received the
+/// skill-bearing prompt before settlement rejected the usage, so one
+/// `complete` skill_read is journaled even though the completion errors.
+#[tokio::test]
+async fn gateway_single_segment_settlement_failure_still_emits_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("settle-fail");
+    let run_id = format!(
+        "skill-read-gateway-settle-fail-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(OverBudgetProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    // Admission estimate (~serialized request/4 + 2048) stays well below
+    // 10_000, while the reported 1M input fails post-usage enforcement.
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: Some(10_000),
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending read"
+        );
+        let result = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("post-usage enforcement must fail the completion"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, engine::StepError::BudgetExceeded { .. }),
+            "the failure must come from post-usage budget enforcement: {error:?}"
+        );
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the admitted request must reach the provider exactly once"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "the received-but-settlement-failed segment must journal its exposure: {events:?}"
+    );
+    assert_eq!(events[0]["exposure"], "complete");
+    assert_eq!(events[0]["resource"], "demo");
+    assert_eq!(events[0]["skill"], "demo-skill");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A provider whose attempt never delivers a response: the transport fails
+/// before any segment is received, so no exposure is confirmed and no
+/// `skill_read` is journaled.
+struct TransportFailProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for TransportFailProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities::default()
+    }
+    async fn complete(
+        &self,
+        _request: llm::ChatRequest,
+    ) -> Result<llm::ChatResponse, llm::LlmError> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(llm::LlmError::new("transport failed"))
+    }
+}
+
+/// An undelivered first attempt journals no `skill_read`: without a
+/// received segment response there is no confirmed exposure.
+#[tokio::test]
+async fn gateway_undelivered_attempt_emits_no_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("undelivered");
+    let run_id = format!(
+        "skill-read-gateway-undelivered-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(TransportFailProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending read"
+        );
+        let result = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the undelivered attempt must fail the completion"
+        );
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the attempt must reach the provider exactly once"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert!(
+        events.is_empty(),
+        "an undelivered attempt must journal no skill_read: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
