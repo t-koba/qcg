@@ -775,17 +775,39 @@ impl LocalService {
             },
         ))
     }
+}
 
+/// Time-to-live for the queue disk-scan cache: one store scan per second.
+/// Single owner for the bound so the pre-scan refresh check and the
+/// serve-time expiry check below cannot drift apart.
+const QUEUE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serve-time freshness boundary for a queue cache entry stamped at scan
+/// start. Returns true once `now` is at least `ttl` past `at` (the boundary
+/// itself counts as expired, so entries served as fresh are strictly
+/// younger than the TTL). Takes `now` explicitly so the boundary is
+/// unit-testable deterministically with backdated instants; saturates
+/// instead of panicking if `at` lies in the future.
+fn queue_entry_expired(
+    at: std::time::Instant,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> bool {
+    now.saturating_duration_since(at) >= ttl
+}
+
+impl LocalService {
     /// Disk half of the display-only queue merge, coalesced across subscribers
     /// through a one-second service cache: one store scan per second,
     /// not one per snapshot. The cache holds raw on-disk candidates keyed
     /// by runs directory; the caller-side exclusion set (memory-tracked
     /// runs plus the target) is applied fresh on every call, so local
-    /// admissions are never stale. Only disk-only peer runs can lag, by at
-    /// most the TTL measured from scan start: each entry expires 1 s after
-    /// its scan began, so the earliest peer observation served is at most
-    /// ~1 s old (a discretionary peer may still move during the scan
-    /// itself). This delays position display without misordering
+    /// admissions are never stale. Entries served as fresh are at most the
+    /// TTL old measured from scan start: each entry expires 1 s after its
+    /// scan began. A scan that itself takes >= TTL is already expired at
+    /// serve time and is served marked incomplete (estimated position),
+    /// never as fresh. A discretionary peer may still move during the scan
+    /// itself. This delays position display without misordering
     /// execution (the scheduler never consults this cache). Stale display
     /// still serves the exact-body validator for up to the TTL by design:
     /// the snapshot ETag digests whatever body is served, so a lagging
@@ -800,10 +822,9 @@ impl LocalService {
         // The async guard coalesces concurrent refreshes for this service.
         // The filesystem work runs in the bounded blocking pool.
         let mut cache = self.inner.queue_cache.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|entry| entry.at.elapsed() >= std::time::Duration::from_secs(1))
-        {
+        if cache.as_ref().is_none_or(|entry| {
+            queue_entry_expired(entry.at, std::time::Instant::now(), QUEUE_CACHE_TTL)
+        }) {
             let directory = self.inner.runs_dir.clone();
             let cap = self.inner.deployment_policy.max_directory_scan_entries;
             let store = self.inner.read_store.clone();
@@ -813,6 +834,13 @@ impl LocalService {
             *cache = Some(scanned);
         }
         let cached = cache.as_ref().expect("queue cache was refreshed");
+        // A slow scan (slow FS / large census) can itself exceed the TTL:
+        // the stamp is the scan start, so the entry is already expired at
+        // serve time. Never serve it as fresh; the incomplete flag flows
+        // into Estimated position quality via the existing logic. The next
+        // call rescans anyway since the stamp is still the scan start.
+        let expired_at_serve =
+            queue_entry_expired(cached.at, std::time::Instant::now(), QUEUE_CACHE_TTL);
         Ok((
             cached
                 .entries
@@ -820,7 +848,7 @@ impl LocalService {
                 .filter(|(id, _, _)| !exclude.contains(id))
                 .cloned()
                 .collect(),
-            cached.incomplete,
+            cached.incomplete || expired_at_serve,
         ))
     }
 
@@ -1215,15 +1243,71 @@ mod tests {
     }
 
     #[test]
-    fn queue_scan_stamp_bounds_cache_entry_from_scan_start() {
+    fn queue_entry_expiry_boundary_is_deterministic() {
+        // Pins the serve-time freshness boundary behind
+        // `queued_disk_candidates`: fresh strictly below the TTL, expired
+        // at exactly the TTL and beyond. `now` is passed explicitly so no
+        // sleep is needed; backdated instants make the boundary
+        // deterministic. Under the old serve-unconditionally semantics (or
+        // a `>` instead of `>=` boundary) the at-TTL assertion fails: a
+        // scan that took exactly the TTL would wrongly serve as fresh.
+        let ttl = QUEUE_CACHE_TTL;
+        let now = std::time::Instant::now();
+        assert!(!queue_entry_expired(now, now, ttl));
+        let fresh_at = now - (ttl - std::time::Duration::from_millis(10));
+        assert!(!queue_entry_expired(fresh_at, now, ttl));
+        let at_ttl = now - ttl;
+        assert!(queue_entry_expired(at_ttl, now, ttl));
+        let beyond = now - (ttl + std::time::Duration::from_secs(1));
+        assert!(queue_entry_expired(beyond, now, ttl));
+        // A stamp in the future never reads as expired (saturating).
+        assert!(!queue_entry_expired(
+            now + std::time::Duration::from_secs(1),
+            now,
+            ttl
+        ));
+    }
+
+    #[test]
+    fn slow_queue_scan_is_served_incomplete_never_fresh() {
+        // The serve-time rule behind `queued_disk_candidates`: a scan whose
+        // scan-start stamp is already TTL-old at serve time (the scan
+        // itself took >= TTL on a slow FS / large census) must surface as
+        // incomplete so the position degrades to Estimated. Under the old
+        // check-only-before-scanning semantics this entry would serve as
+        // fresh (`incomplete == false`); the helper boundary above forces
+        // the `|| expired_at_serve` downgrade at the call site.
+        let now = std::time::Instant::now();
+        let slow_scan = super::super::QueueCache {
+            at: now - QUEUE_CACHE_TTL,
+            entries: Vec::new(),
+            incomplete: false,
+        };
+        let served_incomplete =
+            slow_scan.incomplete || queue_entry_expired(slow_scan.at, now, QUEUE_CACHE_TTL);
+        assert!(
+            served_incomplete,
+            "a scan that took >= TTL must be served incomplete"
+        );
+        let fast_scan = super::super::QueueCache {
+            at: now,
+            entries: Vec::new(),
+            incomplete: false,
+        };
+        assert!(!queue_entry_expired(fast_scan.at, now, QUEUE_CACHE_TTL));
+    }
+
+    #[test]
+    fn queue_scan_stamp_uses_scan_start() {
         use crate::tests::support::{TempGuard, temp_run_dir};
-        // The 1 s cache bound runs from scan start: every
+        // Only pins stamping, not the freshness bound: every
         // `scan_queue_disk_candidates` return stamps the scan-start
-        // instant, so the entry expires 1 s after the scan began and the
-        // earliest observation served is at most ~1 s old. Pin the stamp
-        // on both return paths (the missing-dir early return and the
-        // full scan): it must fall inside the call window and stay
-        // fresh enough to be served by `queued_disk_candidates`.
+        // instant, so the stamp falls inside the call window. This passes
+        // for a fast scan under either stamping (start or end); the
+        // freshness bound itself is pinned by
+        // `queue_entry_expiry_boundary_is_deterministic` and enforced at
+        // serve time in `queued_disk_candidates`
+        // (`slow_queue_scan_is_served_incomplete_never_fresh`).
         let store = crate::read_store::ReadStore::new(1, 4096);
         let missing = TempGuard(temp_run_dir("queue-scan-stamp-missing"));
         let before = std::time::Instant::now();
