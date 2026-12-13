@@ -20,15 +20,16 @@ use policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES;
 
 /// A rendered prompt plus the skill reads it contains, awaiting dispatch.
 ///
-/// The `pending` reads travel with `text` to the request-building site and
-/// are journaled only after `build_request` (or `build_request_with_messages`
-/// for the agent path) succeeds. A locally refused request — failed local
-/// validation or media preparation before dispatch — therefore leaves no
-/// `skill_read` trace, so a journaled `skill_read` always describes prompt
-/// content that passed local checks and reached request construction.
-/// Callers must move `pending` through any retry/repair suffix they append
-/// (the ranges already account for compaction) and emit exactly once after
-/// the first successful request build.
+/// The `pending` reads travel with `text` into `complete_llm` (or its
+/// `complete_llm_with_policy` core) and are journaled only after the final
+/// request-level context check (`enforce_llm_request_context_limit`)
+/// succeeds. A locally refused request — failed local validation, media
+/// preparation, or request-level overflow before dispatch — therefore leaves
+/// no `skill_read` trace, so a journaled `skill_read` always describes
+/// prompt content the model actually receives. Callers must move `pending`
+/// through any retry/repair suffix they append (the ranges already account
+/// for render-time compaction) and hand both the reads and the pre-dispatch
+/// prompt text to `complete_llm` exactly once for the first dispatch.
 pub(crate) struct RenderedPrompt {
     pub(crate) text: String,
     pub(crate) pending: Vec<PendingSkillRead>,
@@ -641,16 +642,78 @@ pub(crate) struct PendingSkillIdentity {
 }
 
 /// Journals the collected `skill_read` trace events after the request has
-/// passed local validation and media preparation. Each read carries the
-/// byte range its segment occupied at its append site, remapped through
-/// every compaction kept window; the journaled `exposure` is the
+/// passed all local dispatch checks (request build plus the request-level
+/// context check inside `complete_llm`). Each read carries the byte range
+/// its segment occupied at its append site, remapped through every render
+/// and request compaction kept window; the journaled `exposure` is the
 /// recomputed disposition (`complete` fully inside, `dropped` zero overlap,
 /// `partial` otherwise). Occurrence ranges keep identical segments distinct
 /// and ignore pre-existing copies elsewhere in the prompt. Static context
 /// selects never activate a skill, so `already_active` stays false.
 /// A locally refused request emits nothing here: the caller only invokes
-/// this after `build_request` succeeds, so refusal is recorded by the
-/// operation's own failure events. Identity only, never content bytes.
+/// this after the request-level context check succeeds, so refusal is
+/// recorded by the operation's own failure events. Identity only, never
+/// content bytes.
+/// Remaps pending skill-read ranges through the request-level context
+/// compaction (`enforce_llm_request_context_limit`) that ran inside
+/// `complete_llm`.
+///
+/// `original_prompt` is the pre-dispatch prompt text the caller handed to
+/// `complete_llm` alongside `pending` (the ranges are valid offsets into
+/// it); `final_messages` are the request messages after the request-level
+/// check succeeded. Prompt skill reads always live in the initial user
+/// message, and request-level compaction only ever truncates message
+/// `content` in place with a head/tail kept window plus the truncation
+/// marker (or replaces an unrelated tool-result payload, which never holds
+/// a prompt read). The mapping is therefore message-granular and honest:
+/// an intact containing message keeps the render-time disposition
+/// (`partial` stays sticky); a truncated message re-applies the kept
+/// window derived from the actual before/after contents, so a segment fully
+/// inside stays `complete`, zero overlap becomes `dropped`, and any other
+/// overlap becomes `partial`; a message replaced by the bare marker drops
+/// every read it held. Media prompts live in message `parts`, which request
+/// compaction never touches, so their dispositions stand. Anything
+/// unrecognized leaves dispositions untouched rather than inventing a
+/// mapping.
+pub(crate) fn remap_pending_through_request_compaction(
+    pending: &mut [PendingSkillRead],
+    original_prompt: &str,
+    final_messages: &[ChatMessage],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let Some(first) = final_messages.first() else {
+        for read in pending.iter_mut() {
+            read.exposure = SkillReadExposure::Dropped;
+        }
+        return;
+    };
+    if !first.parts.is_empty() {
+        return;
+    }
+    let final_content = first.content.as_str();
+    if final_content == original_prompt {
+        return;
+    }
+    if final_content == CONTEXT_TRUNCATED_MARKER {
+        apply_kept_window(pending, (0, 0));
+        return;
+    }
+    if let Some(prefix) = final_content.strip_suffix(CONTEXT_TRUNCATED_MARKER)
+        && original_prompt.get(..prefix.len()) == Some(prefix)
+    {
+        apply_kept_window(pending, (0, prefix.len()));
+        return;
+    }
+    if let Some(tail) = final_content.strip_prefix(CONTEXT_TRUNCATED_MARKER)
+        && original_prompt.ends_with(tail)
+    {
+        let lo = original_prompt.len() - tail.len();
+        apply_kept_window(pending, (lo, original_prompt.len()));
+    }
+}
+
 pub(crate) fn emit_pending_skill_reads(
     ctx: &StepContext<'_>,
     node: &NodeDef,

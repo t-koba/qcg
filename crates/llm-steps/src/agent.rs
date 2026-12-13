@@ -25,8 +25,8 @@ use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
 use crate::output::write_output_file;
 use crate::prompting::{
-    append_agent_validation_retry, emit_pending_skill_reads, load_schema, parse_agent_final,
-    render_prompt, validate_agent_stop,
+    append_agent_validation_retry, load_schema, parse_agent_final, render_prompt,
+    validate_agent_stop,
 };
 use crate::request::{
     AgentToolSpecs, MessageRequestOptions, build_request_with_messages, build_user_message,
@@ -601,7 +601,7 @@ impl StepExecutor for LlmAgentStep {
                 messages
             }
             None => {
-                let message = build_user_message(ctx, node, prompt_text)?;
+                let message = build_user_message(ctx, node, prompt_text.clone())?;
                 // Building the initial user message validates media. A
                 // media failure returns here before any `skill_read` is
                 // journaled; the pending reads stay dropped with the
@@ -923,15 +923,26 @@ impl StepExecutor for LlmAgentStep {
                         policy: None,
                     },
                 )?;
-                if let Some(pending) = pending_opt.take() {
-                    emit_pending_skill_reads(ctx, node, pending)?;
-                }
-                let response = complete_llm(ctx, node, request, |usage| {
-                    let next_total = tokens_total
-                        .saturating_add(usage.input)
-                        .saturating_add(usage.output);
-                    json!({ "turn": turn, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
-                })
+                // The first turn carries the pending reads into `complete_llm`
+                // so they are journaled only after the request-level context
+                // check succeeds; a resumed transcript already described its
+                // reads on the original attempt and carries none.
+                let pending = crate::completion::PendingPromptReads {
+                    reads: pending_opt.take().unwrap_or_default(),
+                    prompt: &prompt_text,
+                };
+                let response = complete_llm(
+                    ctx,
+                    node,
+                    request,
+                    pending,
+                    |usage| {
+                        let next_total = tokens_total
+                            .saturating_add(usage.input)
+                            .saturating_add(usage.output);
+                        json!({ "turn": turn, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
+                    },
+                )
                 .await?;
                 let usage = response.usage.clone();
                 tokens_total = tokens_total

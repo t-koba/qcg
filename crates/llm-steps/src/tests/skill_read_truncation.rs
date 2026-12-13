@@ -96,8 +96,9 @@ llm_visible = true
         llm: None,
     };
     let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-    // Production emits only after `build_request` succeeds; the disposition
-    // tests simulate that success here.
+    // Production emits only after the request-level context check inside
+    // `complete_llm` succeeds; the disposition tests simulate that success
+    // here by emitting directly after a successful render.
     crate::prompting::emit_pending_skill_reads(&ctx, &node, rendered.pending)
         .expect("skill_read emission should succeed");
     let prompt = rendered.text;
@@ -372,7 +373,7 @@ llm_visible = true
     std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
     std::fs::write(
         skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for refusal tracing.\n---\n\nFollow the demo skill instructions.\n",
+        "---\nname: demo-skill\ndescription: Demo skill for refusal tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
     )
     .expect("skill should be written");
     let contract = Contract::load(root.clone()).expect("contract should load");
@@ -513,6 +514,537 @@ llm_visible = true
     assert!(
         !journal_text.contains("Follow the demo skill instructions"),
         "the journal must carry identity only, never instruction bytes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Capturing provider for the request-level emission tests: it records the
+/// exact request `complete_llm` dispatches (post request-level compaction)
+/// and counts dispatches, so the tests can prove no request was sent or
+/// compare the journal against the final message content.
+struct CaptureProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    captured: std::sync::Mutex<Option<llm::ChatRequest>>,
+}
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for CaptureProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities::default()
+    }
+    async fn complete(
+        &self,
+        request: llm::ChatRequest,
+    ) -> Result<llm::ChatResponse, llm::LlmError> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.captured.lock().unwrap() = Some(request);
+        Ok(llm::ChatResponse {
+            content: vec![llm::ChatContent::Text("done".into())],
+            usage: llm::TokenUsage::default(),
+            stop: llm::StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
+/// Builds the skill fixture under the given context policy, renders the
+/// prompt, and measures the prompt bytes, the single pending occurrence
+/// range, and the serialized request bytes — without dispatching. The
+/// request-level tests use these sizes to pick a byte limit that the
+/// render-time check passes but the serialized request exceeds.
+fn probe_skill_sizes(limit_toml: &str) -> (usize, usize, usize, usize) {
+    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+        "llm-skill-read-probe-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    )))
+    .expect("fixture path should be UTF-8");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
+    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "skill-read-probe"
+name = "Skill Read Probe"
+version = "0.1.0"
+
+[llm]
+model = {{ provider = "fake", model = "fake" }}
+max_tokens = 2048
+{limit_toml}
+
+[[flow]]
+id = "gen"
+type = "llm.generate"
+
+[flow.params]
+prompt = "prompt.j2"
+
+[resources.demo]
+type = "skill"
+path = "demo"
+llm_visible = true
+"#
+        ),
+    )
+    .expect("manifest should be written");
+    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
+        .expect("prompt should be written");
+    let skill_dir = root.join("demo");
+    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill for truncation tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
+    )
+    .expect("skill should be written");
+    let contract = Contract::load(root.clone()).expect("contract should load");
+    let node: NodeDef = serde_json::from_value(json!({
+        "id": "gen",
+        "type": "llm.generate",
+        "params": {
+            "prompt": "prompt.j2",
+            "context": [{ "resource": "demo", "select": "instructions" }]
+        }
+    }))
+    .expect("node should deserialize");
+    let run_id = format!("skill-read-probe-{}-{}", std::process::id(), uuid_suffix());
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let sizes = {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: None,
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending skill read"
+        );
+        let occurrence = (rendered.pending[0].start, rendered.pending[0].end);
+        let prompt_len = rendered.text.len();
+        let request = crate::request::build_request(&ctx, &node, &runtime, rendered.text, None)
+            .expect("probe request should build");
+        let request_len = serde_json::to_vec(&request)
+            .expect("request should serialize")
+            .len();
+        (prompt_len, occurrence.0, occurrence.1, request_len)
+    };
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&root);
+    sizes
+}
+
+fn read_skill_read_events(journal_path: &camino::Utf8PathBuf) -> Vec<Value> {
+    std::fs::read_to_string(journal_path)
+        .expect("journal should be readable")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
+        .collect()
+}
+
+/// A prompt that fits the render-time text limit can still exceed the
+/// request-level limit once envelope, framing, and option bytes are added.
+/// With the overflow policy at `error` that request must be rejected before
+/// dispatch — and the rejection must journal no `skill_read`, exactly like
+/// a `build_request` refusal.
+#[tokio::test]
+async fn request_overflow_rejection_emits_no_skill_read() {
+    let (prompt_len, _, _, request_len) = probe_skill_sizes("");
+    assert!(
+        request_len > prompt_len + 100,
+        "the envelope must push the serialized request past the prompt size: prompt={prompt_len} request={request_len}"
+    );
+    let limit = prompt_len + (request_len - prompt_len) / 2;
+    assert!(
+        prompt_len <= limit && limit < request_len,
+        "the limit must pass render but fail the request check: prompt={prompt_len} limit={limit} request={request_len}"
+    );
+
+    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+        "llm-skill-read-request-refused-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    )))
+    .expect("fixture path should be UTF-8");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
+    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "skill-read-request-refused"
+name = "Skill Read Request Refused"
+version = "0.1.0"
+
+[llm]
+model = {{ provider = "fake", model = "fake" }}
+max_tokens = 2048
+max_context_bytes = {limit}
+context_overflow = "error"
+
+[[flow]]
+id = "gen"
+type = "llm.generate"
+
+[flow.params]
+prompt = "prompt.j2"
+
+[resources.demo]
+type = "skill"
+path = "demo"
+llm_visible = true
+"#
+        ),
+    )
+    .expect("manifest should be written");
+    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
+        .expect("prompt should be written");
+    let skill_dir = root.join("demo");
+    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill for refusal tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
+    )
+    .expect("skill should be written");
+    let contract = Contract::load(root.clone()).expect("contract should load");
+    let node: NodeDef = serde_json::from_value(json!({
+        "id": "gen",
+        "type": "llm.generate",
+        "params": {
+            "prompt": "prompt.j2",
+            "context": [{ "resource": "demo", "select": "instructions" }]
+        }
+    }))
+    .expect("node should deserialize");
+    let run_id = format!(
+        "skill-read-request-refused-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(CaptureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        captured: std::sync::Mutex::new(None),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert!(
+            !rendered.pending.is_empty(),
+            "the fixture must produce a pending skill read"
+        );
+        // The render-time text check passes at this limit; only the
+        // request-level check (envelope bytes included) overflows.
+        assert!(
+            rendered.text.len() <= limit,
+            "the render-time check must pass: {} > {limit}",
+            rendered.text.len()
+        );
+        let result = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("request-level overflow must reject the dispatch"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("request context byte limit exceeded"),
+            "the rejection must come from the request-level check: {error}"
+        );
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the rejected request must never reach the provider"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert!(
+        events.is_empty(),
+        "a request rejected at the request limit must journal no skill_read: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Derives the expected `skill_read` exposure for a tail-truncated final
+/// message from the captured bytes alone: the kept head length decides
+/// whether the occurrence `[start, end)` survived intact, was cut, or is
+/// gone. This mirrors the production mapping without sharing its code, so
+/// the test proves the journal matches the dispatched content.
+fn expected_tail_exposure(
+    prompt: &str,
+    start: usize,
+    end: usize,
+    final_content: &str,
+) -> &'static str {
+    const MARKER: &str = "\n[CONTEXT_TRUNCATED]\n";
+    if final_content == prompt {
+        return "complete";
+    }
+    if final_content == MARKER {
+        return "dropped";
+    }
+    let Some(prefix) = final_content.strip_suffix(MARKER) else {
+        panic!("the tail-compacted message must end with the marker: {final_content:?}");
+    };
+    assert_eq!(
+        prompt.get(..prefix.len()),
+        Some(prefix),
+        "the kept head must be a prefix of the prompt"
+    );
+    if end <= prefix.len() {
+        "complete"
+    } else if start >= prefix.len() {
+        "dropped"
+    } else {
+        "partial"
+    }
+}
+
+/// When the request-level check compacts (rather than rejects) the prompt
+/// message, the journaled `skill_read` disposition must match the final
+/// dispatched message content — not the render-time prompt.
+#[tokio::test]
+async fn request_compaction_remaps_exposure_against_final_message() {
+    const MARKER_LEN: usize = "\n[CONTEXT_TRUNCATED]\n".len();
+    let (prompt_len, start, end, request_len) = probe_skill_sizes("");
+    assert!(
+        end - start > 300,
+        "the occurrence must be long enough to cut into: [{start}, {end})"
+    );
+    // Aim the request-level tail truncation just inside the occurrence end
+    // so the surviving head keeps most of the segment but not all of it.
+    let target = end - 50;
+    let limit = request_len - (prompt_len - target) - MARKER_LEN;
+    assert!(
+        limit > prompt_len,
+        "the render-time check must pass so only the request level compacts: prompt={prompt_len} limit={limit} request={request_len}"
+    );
+
+    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+        "llm-skill-read-request-compacted-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    )))
+    .expect("fixture path should be UTF-8");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
+    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "skill-read-request-compacted"
+name = "Skill Read Request Compacted"
+version = "0.1.0"
+
+[llm]
+model = {{ provider = "fake", model = "fake" }}
+max_tokens = 2048
+max_context_bytes = {limit}
+context_overflow = "truncate_tail"
+
+[[flow]]
+id = "gen"
+type = "llm.generate"
+
+[flow.params]
+prompt = "prompt.j2"
+
+[resources.demo]
+type = "skill"
+path = "demo"
+llm_visible = true
+"#
+        ),
+    )
+    .expect("manifest should be written");
+    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
+        .expect("prompt should be written");
+    let skill_dir = root.join("demo");
+    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill for truncation tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
+    )
+    .expect("skill should be written");
+    let contract = Contract::load(root.clone()).expect("contract should load");
+    let node: NodeDef = serde_json::from_value(json!({
+        "id": "gen",
+        "type": "llm.generate",
+        "params": {
+            "prompt": "prompt.j2",
+            "context": [{ "resource": "demo", "select": "instructions" }]
+        }
+    }))
+    .expect("node should deserialize");
+    let run_id = format!(
+        "skill-read-request-compacted-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(CaptureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        captured: std::sync::Mutex::new(None),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    let prompt_text = {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.text.len(),
+            prompt_len,
+            "the render-time check must pass uncompacted"
+        );
+        assert_eq!(rendered.pending.len(), 1);
+        assert_eq!(
+            (rendered.pending[0].start, rendered.pending[0].end),
+            (start, end)
+        );
+        let prompt_text = rendered.text.clone();
+        let text = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await
+        .expect("the compacted request should dispatch");
+        assert_eq!(text.text, "done");
+        prompt_text
+    };
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the compacted request must dispatch exactly once"
+    );
+    let captured = provider
+        .captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("request should be captured");
+    assert_eq!(captured.messages.len(), 1);
+    let final_content = captured.messages[0].content.as_str();
+    assert_ne!(
+        final_content, prompt_text,
+        "the request-level check must actually compact the message"
+    );
+    let expected = expected_tail_exposure(&prompt_text, start, end, final_content);
+    assert!(
+        matches!(expected, "partial" | "dropped"),
+        "the targeted cut must land inside the occurrence: kept={} occurrence=[{start}, {end})",
+        final_content.len() - MARKER_LEN
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "one skill read should be traced: {events:?}"
+    );
+    assert_eq!(
+        events[0]["exposure"], expected,
+        "the journaled disposition must match the captured final content"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

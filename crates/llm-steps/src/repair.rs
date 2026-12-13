@@ -126,9 +126,13 @@ impl LlmRepairStep {
         snapshot: Option<&crate::prompting::RepairSourceSnapshot>,
     ) -> Result<StepOutcome, StepError> {
         let rendered = render_repair_prompt_with(ctx, node, snapshot)?;
-        let request = build_request(ctx, node, &self.runtime, rendered.text, None)?;
-        crate::prompting::emit_pending_skill_reads(ctx, node, rendered.pending)?;
-        let response = complete_llm(ctx, node, request, |_| json!({ "repair": true })).await?;
+        let request = build_request(ctx, node, &self.runtime, rendered.text.clone(), None)?;
+        let pending = crate::completion::PendingPromptReads {
+            reads: rendered.pending,
+            prompt: &rendered.text,
+        };
+        let response =
+            complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
 
         let mut files = Vec::new();
@@ -187,9 +191,13 @@ impl LlmRepairStep {
         snapshot: &crate::prompting::RepairSourceSnapshot,
     ) -> Result<StepOutcome, StepError> {
         let rendered = render_repair_patch_prompt(ctx, node, snapshot)?;
-        let request = build_request(ctx, node, &self.runtime, rendered.text, None)?;
-        crate::prompting::emit_pending_skill_reads(ctx, node, rendered.pending)?;
-        let response = complete_llm(ctx, node, request, |_| json!({ "repair": true })).await?;
+        let request = build_request(ctx, node, &self.runtime, rendered.text.clone(), None)?;
+        let pending = crate::completion::PendingPromptReads {
+            reads: rendered.pending,
+            prompt: &rendered.text,
+        };
+        let response =
+            complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
         let value = parse_llm_json(&text).map_err(|error| {
             StepError::failed(

@@ -12,7 +12,7 @@ use crate::completion::{
 };
 use crate::context::{record_llm_validation_failure, retry_prompt};
 use crate::output::write_output_file;
-use crate::prompting::{emit_pending_skill_reads, render_prompt, response_text};
+use crate::prompting::{render_prompt, response_text};
 use crate::request::build_request;
 use crate::request_policy::{llm_params, require_prompt};
 use crate::schemas::llm_common_properties;
@@ -77,12 +77,23 @@ impl StepExecutor for LlmChooseStep {
             } else {
                 retry_prompt(ctx, node, &base_text, attempt, last_error.as_deref())?
             };
-            let request = build_request(ctx, node, &self.runtime, prompt, None)?;
-            if let Some(pending) = pending_opt.take() {
-                emit_pending_skill_reads(ctx, node, pending)?;
-            }
-            let response =
-                complete_llm(ctx, node, request, |_| json!({ "attempt": attempt })).await?;
+            let request = build_request(ctx, node, &self.runtime, prompt.clone(), None)?;
+            // The first attempt carries the pending reads into `complete_llm`;
+            // later retries carry an empty vec so the occurrence is journaled
+            // exactly once. A locally refused first request — failed build or
+            // request-level overflow — aborts before emission.
+            let pending = crate::completion::PendingPromptReads {
+                reads: pending_opt.take().unwrap_or_default(),
+                prompt: &prompt,
+            };
+            let response = complete_llm(
+                ctx,
+                node,
+                request,
+                pending,
+                |_| json!({ "attempt": attempt }),
+            )
+            .await?;
             tokens_total = checked_usage_total(node, tokens_total, &response.usage)?;
             if tokens_total > max_tokens_total {
                 return Err(local_exhaustion(

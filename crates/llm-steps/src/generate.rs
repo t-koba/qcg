@@ -126,10 +126,11 @@ impl StepExecutor for LlmFillStep {
         let mut last_error = None;
         for attempt in 0..max_attempts {
             let prompt = retry_prompt(ctx, node, &base_text, attempt, last_error.as_deref())?;
-            // The first attempt carries the pending reads; later retries
-            // carry an empty vec so the occurrence is journaled exactly
-            // once. A locally refused first request aborts via `?` before
-            // emission, so no `skill_read` is journaled.
+            // The first attempt carries the pending reads into
+            // `complete_text_with_prompt`; later retries carry an empty vec
+            // so the occurrence is journaled exactly once. A locally refused
+            // first request — failed build or request-level overflow —
+            // aborts before emission, so no `skill_read` is journaled.
             let pending = pending_opt.take().unwrap_or_default();
             let completion = complete_text_with_prompt(
                 ctx,

@@ -150,6 +150,10 @@ pub(crate) async fn execute_specialist_agent(
             request,
             Some(&invocation_policy),
             Some(&routes),
+            crate::completion::PendingPromptReads {
+                reads: Vec::new(),
+                prompt: "",
+            },
             |usage| {
                 json!({
                     "agent": agent_name,
