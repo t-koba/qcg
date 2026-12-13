@@ -3435,6 +3435,7 @@
               "run_yielded",
               "shutdown",
               "side_effect",
+              "skill_read",
               "state_patched",
               "step_finished",
               "step_interrupted",
@@ -3516,6 +3517,9 @@
           },
           {
             "$ref": "#/components/schemas/ResourceEventData"
+          },
+          {
+            "$ref": "#/components/schemas/SkillReadEventData"
           },
           {
             "$ref": "#/components/schemas/StepStartedEventData"
@@ -4423,6 +4427,50 @@
           "confirm",
           "dry_run_first",
           "allowed"
+        ],
+        "type": "string"
+      },
+      "SkillReadEventData": {
+        "additionalProperties": false,
+        "description": "Durable trace of one skill content read: which skill supplied prompt or\ntool content. The record carries identity only, never instruction bytes.",
+        "properties": {
+          "already_active": {
+            "type": "boolean"
+          },
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource": {
+            "type": "string"
+          },
+          "selector": {
+            "$ref": "#/components/schemas/SkillReadSelector"
+          },
+          "skill": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "resource",
+          "skill",
+          "selector",
+          "already_active",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "SkillReadSelector": {
+        "enum": [
+          "instructions",
+          "meta",
+          "tree",
+          "file"
         ],
         "type": "string"
       },
