@@ -1090,6 +1090,129 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn write_file_atomic_reports_failed_stage_cleanup() {
+        // The `StagingGuard` in `unix_atomic_write` routes `Drop` reclaim
+        // through `discard_staging`, which must warn with
+        // `stage_cleanup_failed` when the reclaim `unlinkat` fails instead
+        // of silently dropping the staging entry: reverting the guard to a
+        // silent `unlinkat` leaves every other atomic-writer test green, so
+        // this test pins the warning and the preserved primary error. The
+        // write closure swaps the fresh staging file for a same-named
+        // directory, so the reclaim fails (`EISDIR`/`EPERM`)
+        // deterministically for every user, including root which bypasses
+        // permission checks — the same root-safe directory-swap technique
+        // as `stage_file_at_reports_failed_cleanup`. No production hook is
+        // needed: the closure already runs after stage creation with the
+        // staging entry discoverable through the parent directory.
+        use std::sync::{Arc, Mutex};
+
+        struct Capture {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        struct Collector<'a> {
+            events: &'a Mutex<Vec<String>>,
+        }
+        impl tracing::field::Visit for Collector<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.events
+                    .lock()
+                    .expect("capture buffer should lock")
+                    .push(format!("{}={value:?}", field.name()));
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut collector = Collector {
+                    events: &self.events,
+                };
+                event.record(&mut collector);
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let dir = test_dir("atomic-cleanup-warn");
+        let path = dir.join("outputs.json");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture {
+            events: events.clone(),
+        };
+        let outcome = tracing::subscriber::with_default(capture, || {
+            write_file_atomic(&path, |file| {
+                use std::io::Write as _;
+                file.write_all(b"staged")?;
+                file.flush()?;
+                // Swap the fresh staging file (the only `.part-` entry in
+                // this isolated directory) for a directory with the same
+                // name so the guard's reclaim `unlinkat` fails
+                // (`EISDIR`/`EPERM`).
+                let staging = staging_files(&dir)
+                    .into_iter()
+                    .find(|entry| entry.is_file())
+                    .expect("staging file should exist while the write runs");
+                std::fs::remove_file(&staging).expect("staging file should be removable");
+                std::fs::create_dir(&staging)
+                    .expect("staging path should be replaceable with a directory");
+                Err(std::io::Error::other("synthetic atomic failure"))
+            })
+        });
+        let error = outcome.expect_err("failing write must fail");
+        assert!(
+            error.to_string().contains("synthetic atomic failure"),
+            "primary error must be preserved, got: {error}"
+        );
+        assert!(
+            !error.to_string().contains("stage_cleanup_failed"),
+            "cleanup failure must never replace the primary error, got: {error}"
+        );
+        let logged = events
+            .lock()
+            .expect("capture buffer should lock")
+            .join("\n");
+        assert!(
+            logged.contains("stage_cleanup_failed"),
+            "cleanup failure must warn with diagnostic_code, got: {logged}"
+        );
+        assert!(
+            logged.contains("failure_kind") && logged.contains("os_code"),
+            "warning must keep structured failure fields, got: {logged}"
+        );
+        assert!(
+            logged.contains("IsADirectory") || logged.contains("PermissionDenied"),
+            "cleanup failure must report EISDIR/EPERM, got: {logged}"
+        );
+        assert!(
+            logged.contains("failed to remove staging file"),
+            "cleanup failure must warn with the static message, got: {logged}"
+        );
+        // The failed reclaim leaves the staging directory behind; removing
+        // it restores the temporary directory.
+        let leftover = staging_files(&dir);
+        assert!(
+            !leftover.is_empty(),
+            "a failed reclaim must leave the staging entry behind"
+        );
+        for staging in &leftover {
+            std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
+        }
+        assert!(
+            staging_files(&dir).is_empty(),
+            "no staging files should remain after restore"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn write_file_atomic_rejects_a_swapped_parent() {
         // A parent directory replaced by a symlink after the target path
         // was formed must not redirect the atomic write outside the
