@@ -21,14 +21,17 @@ use policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES;
 /// A rendered prompt plus the skill reads it contains, awaiting dispatch.
 ///
 /// The `pending` reads travel with `text` into `complete_llm` (or its
-/// `complete_llm_with_policy` core) and are journaled only after the final
-/// request-level context check (`enforce_llm_request_context_limit`)
-/// succeeds. A locally refused request — failed local validation, media
-/// preparation, or request-level overflow before dispatch — therefore leaves
-/// no `skill_read` trace, so a journaled `skill_read` always describes
-/// prompt content the model actually receives. Callers must move `pending`
-/// through any retry/repair suffix they append (the ranges already account
-/// for render-time compaction) and hand both the reads and the pre-dispatch
+/// `complete_llm_with_policy` core) and are journaled only after a fresh
+/// provider completion succeeds: first the final request-level context check
+/// (`enforce_llm_request_context_limit`) must pass, then the gateway must
+/// report `Ok` with `reused == false`. A locally refused request — failed
+/// local validation, media preparation, request-level overflow, gateway
+/// admission/scan refusal, or any provider-attempt failure — journals
+/// nothing, and a memo-reused completion replays an already-recorded
+/// exposure, so a journaled `skill_read` always describes prompt content the
+/// model freshly receives. Callers must move `pending` through any
+/// retry/repair suffix they append (the ranges already account for
+/// render-time compaction) and hand both the reads and the pre-dispatch
 /// prompt text to `complete_llm` exactly once for the first dispatch.
 pub(crate) struct RenderedPrompt {
     pub(crate) text: String,
@@ -651,8 +654,9 @@ pub(crate) struct PendingSkillIdentity {
 /// and ignore pre-existing copies elsewhere in the prompt. Static context
 /// selects never activate a skill, so `already_active` stays false.
 /// A locally refused request emits nothing here: the caller only invokes
-/// this after the request-level context check succeeds, so refusal is
-/// recorded by the operation's own failure events. Identity only, never
+/// this after the request-level context check succeeds and the gateway
+/// reports a fresh (non-reused) success, so refusal or memo reuse is
+/// recorded by the operation's own outcome instead. Identity only, never
 /// content bytes.
 /// Remaps pending skill-read ranges through the request-level context
 /// compaction (`enforce_llm_request_context_limit`) that ran inside

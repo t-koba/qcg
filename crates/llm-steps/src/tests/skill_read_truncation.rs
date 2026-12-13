@@ -1048,3 +1048,389 @@ llm_visible = true
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Builds the identical skill fixture the three gateway-boundary tests
+/// share: prompt `Use the demo skill.` plus one skill-instructions select,
+/// with no context bound so only the gateway outcome differs between them.
+fn skill_boundary_fixture(tag: &str) -> (camino::Utf8PathBuf, Contract, NodeDef) {
+    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+        "llm-skill-read-gateway-{tag}-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    )))
+    .expect("fixture path should be UTF-8");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
+    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "skill-read-gateway"
+name = "Skill Read Gateway"
+version = "0.1.0"
+
+[llm]
+model = { provider = "fake", model = "fake" }
+max_tokens = 2048
+
+[[flow]]
+id = "gen"
+type = "llm.generate"
+
+[flow.params]
+prompt = "prompt.j2"
+
+[resources.demo]
+type = "skill"
+path = "demo"
+llm_visible = true
+"#,
+    )
+    .expect("manifest should be written");
+    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
+        .expect("prompt should be written");
+    let skill_dir = root.join("demo");
+    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo skill for gateway tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment is stable across the three boundary runs. ".repeat(8),
+    )
+    .expect("skill should be written");
+    let contract = Contract::load(root.clone()).expect("contract should load");
+    let node: NodeDef = serde_json::from_value(json!({
+        "id": "gen",
+        "type": "llm.generate",
+        "params": {
+            "prompt": "prompt.j2",
+            "context": [{ "resource": "demo", "select": "instructions" }]
+        }
+    }))
+    .expect("node should deserialize");
+    (root, contract, node)
+}
+
+/// A fresh provider success journals exactly one `complete` skill_read:
+/// the identical prompt all three boundary tests share, admitted normally.
+#[tokio::test]
+async fn gateway_fresh_success_emits_one_complete_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("fresh");
+    let run_id = format!(
+        "skill-read-gateway-fresh-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(CaptureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        captured: std::sync::Mutex::new(None),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending read"
+        );
+        let text = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await
+        .expect("the admitted request should dispatch");
+        assert_eq!(text.text, "done");
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the admitted request must reach the provider exactly once"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "one skill read should be traced: {events:?}"
+    );
+    assert_eq!(events[0]["exposure"], "complete");
+    assert_eq!(events[0]["resource"], "demo");
+    assert_eq!(events[0]["skill"], "demo-skill");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A gateway admission refusal happens after the request-level context
+/// check but before any provider attempt (token budget `max_tokens: 1`
+/// cannot cover the estimated reservation), so it journals no skill_read
+/// and never reaches the provider.
+#[tokio::test]
+async fn gateway_admission_refusal_emits_no_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("refused");
+    let run_id = format!(
+        "skill-read-gateway-refused-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(CaptureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        captured: std::sync::Mutex::new(None),
+    });
+    let gateway = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: Some(1),
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending read"
+        );
+        let result = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("the admission refusal must fail the completion"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, engine::StepError::BudgetExceeded { .. }),
+            "the refusal must come from gateway admission, not the request check: {error:?}"
+        );
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        0,
+        "the refused request must never reach the provider"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert!(
+        events.is_empty(),
+        "a gateway admission refusal must journal no skill_read: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A memo hit replays an already-recorded exposure without dispatching the
+/// provider, so the second identical completion journals no new skill_read
+/// while the provider call count stays at one.
+#[tokio::test]
+async fn gateway_memo_reuse_emits_no_second_skill_read() {
+    use std::sync::atomic::Ordering;
+    let (root, contract, node) = skill_boundary_fixture("memo");
+    let run_id = format!(
+        "skill-read-gateway-memo-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = std::sync::Arc::new(CaptureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        captured: std::sync::Mutex::new(None),
+    });
+    // First completion records the memo; the replay gateway below serves
+    // the identical request from it.
+    let recording = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    )
+    .with_reuse(true, None, &root.join("meta"));
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(recording),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await
+        .expect("the first completion should dispatch");
+    }
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the first completion must reach the provider exactly once"
+    );
+    assert_eq!(
+        read_skill_read_events(&journal_path).len(),
+        1,
+        "the first completion journals its fresh exposure"
+    );
+    // Index the recorded memo as a reuse source: the memo event plus a
+    // synthetic success marker for this node, mirroring a finished source
+    // run whose response may be replayed.
+    let mut source_events: Vec<Value> = std::fs::read_to_string(&journal_path)
+        .expect("journal should be readable")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    assert!(
+        source_events
+            .iter()
+            .any(|event| event.get("t").and_then(Value::as_str) == Some("llm_memo")),
+        "the first completion must record a memo: {source_events:?}"
+    );
+    source_events.push(json!({"t": "step_finished", "node": "gen", "status": "success"}));
+    let source = std::sync::Arc::new(engine::ReuseSource::from_events(
+        &run_id,
+        &root.join("meta"),
+        &source_events,
+    ));
+    let replay = engine::LlmGateway::new(
+        provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    )
+    .with_reuse(true, Some(source), &root.join("meta"));
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(replay),
+        };
+        let rendered =
+            crate::prompting::render_prompt(&ctx, &node).expect("replay prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the replay must carry the same pending read"
+        );
+        let text = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await
+        .expect("the memo hit should succeed without dispatching");
+        assert_eq!(text.text, "done");
+    }
+    drop(journal);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "the memo hit must not dispatch the provider again"
+    );
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "the memo hit must journal no second skill_read: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

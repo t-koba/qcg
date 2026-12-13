@@ -17,17 +17,22 @@ pub(crate) struct TextCompletion {
 /// Pending prompt `skill_read` occurrences carried into `complete_llm`.
 /// The `reads` ranges are byte offsets into `prompt`; the two travel
 /// together so the request-level context check can remap the ranges against
-/// the final message contents and journal them only after it succeeds.
+/// the final message contents and journal them only after a fresh provider
+/// completion succeeds.
 pub(crate) struct PendingPromptReads<'a> {
     pub(crate) reads: Vec<crate::prompting::PendingSkillRead>,
     pub(crate) prompt: &'a str,
 }
 
 /// Single-shot prompt completion that journals pending `skill_read` events
-/// only after the final request-level context check inside `complete_llm`
-/// succeeds. A locally refused request — failed request build or
-/// request-level overflow before dispatch — returns before emission, so no
-/// `skill_read` is journaled for content the model never receives.
+/// only after a fresh provider completion succeeds. A locally refused
+/// request — failed request build, request-level overflow before dispatch,
+/// gateway admission/scan refusal, or any provider-attempt failure — returns
+/// before emission, and a memo-reused completion replays an already-recorded
+/// exposure, so neither journals a new `skill_read` for content the model
+/// did not freshly receive. Provider-attempt failures journal nothing
+/// either; the gateway taxonomy does not reliably distinguish them from
+/// pre-attempt refusals, so no claim is made about remote receipt.
 pub(crate) async fn complete_text_with_prompt(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
@@ -104,14 +109,21 @@ pub(crate) fn checked_usage_total(
 }
 
 /// Dispatches one LLM request, journaling pending prompt `skill_read`
-/// events only after the final request-level context check succeeds.
+/// events only after a fresh provider completion succeeds.
 ///
 /// `pending` carries the render-time skill reads with their prompt text into
-/// this final check: `pending.prompt` is the pre-dispatch prompt text the
-/// ranges are valid offsets into. A request-level rejection returns before
-/// emission (like a `build_request` refusal), and request-level compaction
-/// first remaps the reads against the final message contents, so the
-/// journaled `exposure` always describes what the model actually receives.
+/// the final request-level context check: `pending.prompt` is the
+/// pre-dispatch prompt text the ranges are valid offsets into. A
+/// request-level rejection returns before emission (like a `build_request`
+/// refusal), request-level compaction first remaps the reads against the
+/// final message contents, and emission additionally waits for the gateway
+/// outcome: only `Ok` with `reused == false` journals. A memo hit replays an
+/// already-recorded exposure, so it journals nothing new; every gateway
+/// error — admission/scan refusal before any provider attempt or
+/// provider-attempt failure after dispatch — journals nothing, because the
+/// `StepError` taxonomy does not reliably distinguish the two and no claim
+/// is made about remote receipt. The journaled `exposure` therefore always
+/// describes what the model freshly received.
 pub(crate) async fn complete_llm<F>(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -160,6 +172,15 @@ where
         .llm
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "LLM gateway is not configured"))?;
-    crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
-    gateway.complete(node, request, &routes, event_extra).await
+    // Emission waits for the gateway outcome: a fresh provider success
+    // journals the remapped reads, while a memo hit (no new exposure) and
+    // every gateway error (admission/scan refusal or provider-attempt
+    // failure, indistinguishable in `StepError`) journal nothing.
+    let outcome = gateway
+        .complete_with_reuse(node, request, &routes, event_extra)
+        .await?;
+    if !outcome.reused {
+        crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
+    }
+    Ok(outcome.response)
 }

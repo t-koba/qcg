@@ -65,16 +65,23 @@ pub enum ResourceEventCacheStatus {
 /// Durable trace of one skill content read: which skill supplied prompt or
 /// tool content. The record carries identity only, never instruction bytes.
 ///
-/// `exposure` reports what the model actually receives for this occurrence:
+/// `exposure` reports what the model freshly receives for this occurrence:
 /// `complete` when the full read reaches the model, `partial` when only
 /// part of the occurrence survives (capped tool listing or a prompt segment
 /// partly cut by compaction), and `dropped` when the occurrence is fully
 /// removed before dispatch (prompt compaction cut the whole range). Tool
 /// reads fail closed past their byte bounds, so an instruction or file read
 /// that returns is `complete`; a capped tree listing is `partial`.
-/// Prompt-path events are emitted only after the request passes local
-/// validation and media preparation, so a locally refused request leaves
-/// no `skill_read` trace and cannot be confused with dispatched exposure.
+/// Prompt-path events are journaled only after a fresh provider completion
+/// succeeds. Local refusal — request build, validation, media preparation,
+/// request-level context refusal, or gateway admission/scan refusal — leaves
+/// no new prompt-path trace, a memo-reused completion replays an
+/// already-recorded exposure and journals nothing new, and a
+/// provider-attempt failure journals nothing either (the gateway taxonomy
+/// does not reliably distinguish it from pre-attempt refusal, so no claim is
+/// made about remote receipt). A journaled prompt-path `skill_read` therefore
+/// always describes fresh provider exposure, never a refused or replayed
+/// request.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SkillReadEventData {
