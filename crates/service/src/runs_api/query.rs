@@ -796,6 +796,15 @@ fn queue_entry_expired(
     now.saturating_duration_since(at) >= ttl
 }
 
+/// Serve-time completeness for a cached queue scan: a scan that itself took
+/// `>= TTL` (stamp already expired at serve time on a slow FS / large census)
+/// is served marked incomplete so the position degrades to Estimated, never
+/// as fresh. Single owner for the `incomplete || expired` decision so the
+/// serve path in `queued_disk_candidates` and its test cannot drift apart.
+fn queue_served_incomplete(cached: &QueueCache, now: std::time::Instant) -> bool {
+    cached.incomplete || queue_entry_expired(cached.at, now, QUEUE_CACHE_TTL)
+}
+
 impl LocalService {
     /// Disk half of the display-only queue merge, coalesced across subscribers
     /// through a one-second service cache: one store scan per second,
@@ -839,8 +848,7 @@ impl LocalService {
         // serve time. Never serve it as fresh; the incomplete flag flows
         // into Estimated position quality via the existing logic. The next
         // call rescans anyway since the stamp is still the scan start.
-        let expired_at_serve =
-            queue_entry_expired(cached.at, std::time::Instant::now(), QUEUE_CACHE_TTL);
+        let served_incomplete = queue_served_incomplete(cached, std::time::Instant::now());
         Ok((
             cached
                 .entries
@@ -848,7 +856,7 @@ impl LocalService {
                 .filter(|(id, _, _)| !exclude.contains(id))
                 .cloned()
                 .collect(),
-            cached.incomplete || expired_at_serve,
+            served_incomplete,
         ))
     }
 
@@ -1270,23 +1278,20 @@ mod tests {
 
     #[test]
     fn slow_queue_scan_is_served_incomplete_never_fresh() {
-        // The serve-time rule behind `queued_disk_candidates`: a scan whose
-        // scan-start stamp is already TTL-old at serve time (the scan
-        // itself took >= TTL on a slow FS / large census) must surface as
-        // incomplete so the position degrades to Estimated. Under the old
-        // check-only-before-scanning semantics this entry would serve as
-        // fresh (`incomplete == false`); the helper boundary above forces
-        // the `|| expired_at_serve` downgrade at the call site.
+        // Exercises the production serve decision in `queued_disk_candidates`
+        // via `queue_served_incomplete`: a scan whose scan-start stamp is
+        // already TTL-old at serve time (the scan itself took >= TTL on a
+        // slow FS / large census) must surface as incomplete so the position
+        // degrades to Estimated. Removing the expiry downgrade from
+        // `queue_served_incomplete` must fail this test.
         let now = std::time::Instant::now();
         let slow_scan = super::super::QueueCache {
             at: now - QUEUE_CACHE_TTL,
             entries: Vec::new(),
             incomplete: false,
         };
-        let served_incomplete =
-            slow_scan.incomplete || queue_entry_expired(slow_scan.at, now, QUEUE_CACHE_TTL);
         assert!(
-            served_incomplete,
+            queue_served_incomplete(&slow_scan, now),
             "a scan that took >= TTL must be served incomplete"
         );
         let fast_scan = super::super::QueueCache {
@@ -1294,7 +1299,10 @@ mod tests {
             entries: Vec::new(),
             incomplete: false,
         };
-        assert!(!queue_entry_expired(fast_scan.at, now, QUEUE_CACHE_TTL));
+        assert!(
+            !queue_served_incomplete(&fast_scan, now),
+            "a fresh scan must be served fresh"
+        );
     }
 
     #[test]
