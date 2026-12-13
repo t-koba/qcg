@@ -781,8 +781,11 @@ impl LocalService {
     /// not one per snapshot. The cache holds raw on-disk candidates keyed
     /// by runs directory; the caller-side exclusion set (memory-tracked
     /// runs plus the target) is applied fresh on every call, so local
-    /// admissions are never stale. Only disk-only peer runs can lag by at
-    /// most the TTL, which delays position display without misordering
+    /// admissions are never stale. Only disk-only peer runs can lag, by at
+    /// most the TTL measured from scan start: each entry expires 1 s after
+    /// its scan began, so the earliest peer observation served is at most
+    /// ~1 s old (a discretionary peer may still move during the scan
+    /// itself). This delays position display without misordering
     /// execution (the scheduler never consults this cache). Stale display
     /// still serves the exact-body validator for up to the TTL by design:
     /// the snapshot ETag digests whatever body is served, so a lagging
@@ -830,13 +833,15 @@ impl LocalService {
     /// reads; this read path only displays order.
     /// The started-vs-queued comparison reads both markers from the same
     /// per-peer journal snapshot, so no intra-peer TOCTOU exists; a peer
-    /// appending mid-scan only shifts this advisory position within the
-    /// 1 s cache bound (E16).
+    /// may still move during the scan itself. The 1 s cache bound runs
+    /// from scan start: every return below is stamped with the scan-start
+    /// instant, so the entry expires 1 s after the scan began (E16).
     pub(super) fn scan_queue_disk_candidates(
         runs_dir: &Utf8Path,
         max_entries: usize,
         store: &crate::read_store::ReadStore,
     ) -> Result<QueueCache, ServiceError> {
+        let started_at = std::time::Instant::now();
         let mut entries = Vec::new();
         let mut scanned = 0_usize;
         let mut incomplete = None;
@@ -844,7 +849,7 @@ impl LocalService {
             Ok(read_dir) => read_dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(QueueCache {
-                    at: std::time::Instant::now(),
+                    at: started_at,
                     entries,
                     incomplete: false,
                 });
@@ -943,7 +948,7 @@ impl LocalService {
             );
         }
         Ok(QueueCache {
-            at: std::time::Instant::now(),
+            at: started_at,
             entries,
             incomplete: incomplete.is_some(),
         })
@@ -1207,6 +1212,35 @@ mod tests {
                 "{events:?}"
             );
         }
+    }
+
+    #[test]
+    fn queue_scan_stamp_bounds_cache_entry_from_scan_start() {
+        use crate::tests::support::{TempGuard, temp_run_dir};
+        // The 1 s cache bound runs from scan start: every
+        // `scan_queue_disk_candidates` return stamps the scan-start
+        // instant, so the entry expires 1 s after the scan began and the
+        // earliest observation served is at most ~1 s old. Pin the stamp
+        // on both return paths (the missing-dir early return and the
+        // full scan): it must fall inside the call window and stay
+        // fresh enough to be served by `queued_disk_candidates`.
+        let store = crate::read_store::ReadStore::new(1, 4096);
+        let missing = TempGuard(temp_run_dir("queue-scan-stamp-missing"));
+        let before = std::time::Instant::now();
+        let scan = LocalService::scan_queue_disk_candidates(&missing.0, 64, &store).unwrap();
+        let after = std::time::Instant::now();
+        assert!(!scan.incomplete && scan.entries.is_empty());
+        assert!(scan.at >= before && scan.at <= after);
+        assert!(scan.at.elapsed() < std::time::Duration::from_secs(1));
+
+        let root = TempGuard(temp_run_dir("queue-scan-stamp"));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let before = std::time::Instant::now();
+        let scan = LocalService::scan_queue_disk_candidates(&root.0, 64, &store).unwrap();
+        let after = std::time::Instant::now();
+        assert!(!scan.incomplete && scan.entries.is_empty());
+        assert!(scan.at >= before && scan.at <= after);
+        assert!(scan.at.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
