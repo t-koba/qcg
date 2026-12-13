@@ -718,16 +718,18 @@ fn unix_atomic_write(
             struct StagingGuard {
                 dir: libc::c_int,
                 staging: std::ffi::CString,
+                file_name: String,
                 armed: bool,
             }
             impl Drop for StagingGuard {
                 fn drop(&mut self) {
                     if self.armed {
-                        // SAFETY: `dir` is an open directory fd and
-                        // `staging` is valid for the guard's lifetime.
-                        unsafe {
-                            libc::unlinkat(self.dir, self.staging.as_ptr(), 0);
-                        }
+                        // Best-effort reclaim only: `discard_staging`
+                        // reports failures with `tracing::warn!` and never
+                        // panics, so this stays safe in `Drop` (including
+                        // during an unwind), keeps `ENOENT` silent, and
+                        // keeps the primary `write_file_atomic` result.
+                        discard_staging(self.dir, self.staging.as_c_str(), self.file_name.as_str());
                     }
                 }
             }
@@ -752,6 +754,7 @@ fn unix_atomic_write(
             let mut guard = StagingGuard {
                 dir,
                 staging: staging.clone(),
+                file_name: file_name.to_owned(),
                 armed: true,
             };
             let outcome = write(&mut file).and_then(|()| file.sync_all());
