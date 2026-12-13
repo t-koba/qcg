@@ -276,6 +276,30 @@ pub(crate) fn cancel_scan_as_journal(error: ServiceError) -> JournalError {
     }
 }
 
+/// Attach the true scan operation/path to a mailbox I/O failure without
+/// stringification: the `JournalIo` context survives
+/// `cancel_scan_as_journal`/`map_settle_denial_error` so the settlement
+/// owner can log the actual fault object instead of the journal path.
+/// Display text, cause, kind and OS code are unchanged, so the public
+/// `ApiError` mapping is unchanged.
+fn cancel_scan_io(operation: &'static str, path: &Utf8Path, error: std::io::Error) -> ServiceError {
+    let kind = error.kind();
+    ServiceError::Io(std::io::Error::new(
+        kind,
+        engine::JournalIo {
+            operation,
+            path: path.to_owned(),
+            source: error,
+        },
+    ))
+}
+
+/// Native control path for a scan I/O context: the probed file when it is
+/// representable, otherwise the mailbox directory it was probed under.
+fn cancel_scan_path(path: &std::path::Path, dir: &Utf8Path) -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(path.to_path_buf()).unwrap_or_else(|_| dir.to_owned())
+}
+
 /// Preserve a denial-settlement journal failure without stringification: the
 /// ambiguous-settlement race stays `PreconditionFailed`, an invalid answer
 /// stays `InvalidAnswer`, and I/O/JSON keep their typed sources through
@@ -308,7 +332,10 @@ pub(crate) fn settle_confirmed_denial(
                 "accepted denial identity or settlement is ambiguous".into(),
             )
         };
-        if !list_pending_cancel_controls(run_dir)
+        // Quiet scan: a mailbox fault is the settlement owner's single
+        // diagnostic (with the typed scan target below), never a second
+        // scan warn misattributed to the journal.
+        if !list_pending_cancel_controls_quiet(run_dir)
             .map_err(cancel_scan_as_journal)?
             .is_empty()
             || state.confirmations.get(confirmation_id) != Some(&false)
@@ -3035,18 +3062,37 @@ fn reap_foreign_control_entry(
 pub(crate) fn list_pending_cancel_controls(
     run_dir: &Utf8Path,
 ) -> Result<Vec<(String, Value)>, ServiceError> {
+    scan_pending_cancel_controls(run_dir, true)
+}
+
+/// Quiet mailbox scan for journal-locked denial settlement: the settlement
+/// owner emits the single failure diagnostic with the typed scan target, so
+/// this path never warns on failure itself. Reap warnings for foreign damage
+/// are unchanged; only failure returns go quiet.
+pub(crate) fn list_pending_cancel_controls_quiet(
+    run_dir: &Utf8Path,
+) -> Result<Vec<(String, Value)>, ServiceError> {
+    scan_pending_cancel_controls(run_dir, false)
+}
+
+fn scan_pending_cancel_controls(
+    run_dir: &Utf8Path,
+    report_scan_failure: bool,
+) -> Result<Vec<(String, Value)>, ServiceError> {
     let dir = control_dir(run_dir);
     // One scan reaps abandoned staging temps and lists controls. Refuse a
     // symlinked directory, matching no-follow publication/consumption.
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            tracing::warn!(
-                diagnostic_code = "cancel_control_directory_symlink",
-                operation = "cancel_scan_directory",
-                object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                cause = "symlink",
-                "cancel control directory is a symlink; failing scan"
-            );
+            if report_scan_failure {
+                tracing::warn!(
+                    diagnostic_code = "cancel_control_directory_symlink",
+                    operation = "cancel_scan_directory",
+                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    cause = "symlink",
+                    "cancel control directory is a symlink; failing scan"
+                );
+            }
             return Err(ServiceError::Invalid(format!(
                 "cancel control directory `{dir}` is a symlink; refusing scan"
             )));
@@ -3054,31 +3100,35 @@ pub(crate) fn list_pending_cancel_controls(
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            let failure_kind = error.kind();
-            let os_code = error.raw_os_error();
-            tracing::warn!(
-                diagnostic_code = "cancel_control_scan_failed",
-                operation = "cancel_scan_directory",
-                object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                failure_kind = ?failure_kind,
-                os_code = ?os_code,
-                "cancel control scan failed"
-            );
-            return Err(ServiceError::Io(error));
+            if report_scan_failure {
+                let failure_kind = error.kind();
+                let os_code = error.raw_os_error();
+                tracing::warn!(
+                    diagnostic_code = "cancel_control_scan_failed",
+                    operation = "cancel_scan_directory",
+                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
+                    "cancel control scan failed"
+                );
+            }
+            return Err(cancel_scan_io("cancel_scan_directory", &dir, error));
         }
     }
     let unreadable = |path: &std::path::Path, error: std::io::Error| {
-        let failure_kind = error.kind();
-        let os_code = error.raw_os_error();
-        tracing::warn!(
-            diagnostic_code = "cancel_control_unreadable",
-            operation = "cancel_scan_control",
-            object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
-            failure_kind = ?failure_kind,
-            os_code = ?os_code,
-            "cancel control unreadable; failing scan"
-        );
-        ServiceError::Io(error)
+        if report_scan_failure {
+            let failure_kind = error.kind();
+            let os_code = error.raw_os_error();
+            tracing::warn!(
+                diagnostic_code = "cancel_control_unreadable",
+                operation = "cancel_scan_control",
+                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                failure_kind = ?failure_kind,
+                os_code = ?os_code,
+                "cancel control unreadable; failing scan"
+            );
+        }
+        cancel_scan_io("cancel_scan_control", &cancel_scan_path(path, &dir), error)
     };
     let mut pending = Vec::new();
     // Bind controls to the containing run directory, never an empty fallback.
@@ -3092,17 +3142,19 @@ pub(crate) fn list_pending_cancel_controls(
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pending),
         Err(error) => {
-            let failure_kind = error.kind();
-            let os_code = error.raw_os_error();
-            tracing::warn!(
-                diagnostic_code = "cancel_control_scan_failed",
-                operation = "cancel_scan_directory",
-                object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                failure_kind = ?failure_kind,
-                os_code = ?os_code,
-                "cancel control scan failed"
-            );
-            return Err(ServiceError::Io(error));
+            if report_scan_failure {
+                let failure_kind = error.kind();
+                let os_code = error.raw_os_error();
+                tracing::warn!(
+                    diagnostic_code = "cancel_control_scan_failed",
+                    operation = "cancel_scan_directory",
+                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    failure_kind = ?failure_kind,
+                    os_code = ?os_code,
+                    "cancel control scan failed"
+                );
+            }
+            return Err(cancel_scan_io("cancel_scan_directory", &dir, error));
         }
     };
     for entry in entries {
@@ -3111,17 +3163,19 @@ pub(crate) fn list_pending_cancel_controls(
             Err(error) => {
                 // A directory iteration error hides entries; fail the scan
                 // so the caller retries instead of draining a partial view.
-                let failure_kind = error.kind();
-                let os_code = error.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_control_scan_failed",
-                    operation = "cancel_scan_entries",
-                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "cancel control scan failed"
-                );
-                return Err(ServiceError::Io(error));
+                if report_scan_failure {
+                    let failure_kind = error.kind();
+                    let os_code = error.raw_os_error();
+                    tracing::warn!(
+                        diagnostic_code = "cancel_control_scan_failed",
+                        operation = "cancel_scan_entries",
+                        object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                        failure_kind = ?failure_kind,
+                        os_code = ?os_code,
+                        "cancel control scan failed"
+                    );
+                }
+                return Err(cancel_scan_io("cancel_scan_entries", &dir, error));
             }
         };
         let path = entry.path();
@@ -3196,13 +3250,15 @@ pub(crate) fn list_pending_cancel_controls(
                 {
                     match std::fs::symlink_metadata(&path) {
                         Ok(meta) if meta.file_type().is_symlink() => {
-                            tracing::warn!(
-                                diagnostic_code = "cancel_control_open_symlink",
-                                operation = "cancel_open_control",
-                                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
-                                cause = "symlink",
-                                "cancel control became a symlink during open; failing scan"
-                            );
+                            if report_scan_failure {
+                                tracing::warn!(
+                                    diagnostic_code = "cancel_control_open_symlink",
+                                    operation = "cancel_open_control",
+                                    object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                                    cause = "symlink",
+                                    "cancel control became a symlink during open; failing scan"
+                                );
+                            }
                             return Err(ServiceError::Invalid(format!(
                                 "cancel control `{}` changed to a symlink during scan",
                                 path.display()
@@ -3214,17 +3270,23 @@ pub(crate) fn list_pending_cancel_controls(
                             continue;
                         }
                         Err(error) => {
-                            let failure_kind = error.kind();
-                            let os_code = error.raw_os_error();
-                            tracing::warn!(
-                                diagnostic_code = "cancel_control_unreadable",
-                                operation = "cancel_open_control",
-                                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
-                                failure_kind = ?failure_kind,
-                                os_code = ?os_code,
-                                "cancel control unreadable; failing scan"
-                            );
-                            return Err(ServiceError::Io(error));
+                            if report_scan_failure {
+                                let failure_kind = error.kind();
+                                let os_code = error.raw_os_error();
+                                tracing::warn!(
+                                    diagnostic_code = "cancel_control_unreadable",
+                                    operation = "cancel_open_control",
+                                    object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                                    failure_kind = ?failure_kind,
+                                    os_code = ?os_code,
+                                    "cancel control unreadable; failing scan"
+                                );
+                            }
+                            return Err(cancel_scan_io(
+                                "cancel_open_control",
+                                &cancel_scan_path(&path, &dir),
+                                error,
+                            ));
                         }
                         _ => {}
                     }
@@ -3376,7 +3438,7 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
             match &error {
                 ServiceError::Io(io) => {
                     let failure_kind = io.kind();
-                    let os_code = io.raw_os_error();
+                    let os_code = engine::JournalIo::os_code(io);
                     tracing::warn!(
                         diagnostic_code = "cancel_control_consumption_failed",
                         operation = "cancel_consume_control",

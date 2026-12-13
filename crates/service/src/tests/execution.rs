@@ -4201,6 +4201,104 @@ async fn denial_reconciliation_settle_failure_names_journal_object() {
     );
 }
 
+#[tokio::test]
+async fn denial_reconciliation_cancel_scan_failure_names_control_object() {
+    // A controls-mailbox fault inside `settle_confirmed_denial` (the controls
+    // directory replaced by an ordinary file, so `read_dir` fails) must stay
+    // attributed to the mailbox: the settlement scan stays quiet and the
+    // owner logs exactly one typed `denial_reconcile_failed` naming the
+    // controls path, never the journal, with the unchanged sanitized error.
+    let service = test_service(
+        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
+        temp_run_dir("denial-reconcile-cancel-scan"),
+    );
+    let id = service
+        .start_run(StartRun {
+            generator_id: "side-effect-confirm".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
+    let confirm = snapshot.confirm.expect("run should request confirmation");
+    let run_dir = service.run_dir_for(&id).await.unwrap();
+    let control = crate::run_dirs::control_dir(&run_dir);
+
+    let logs = super::cancel_observation::ObservationDiagnostics::default();
+    let subscriber = tracing::subscriber::set_default(logs.clone());
+    let plant: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
+        let control = control.clone();
+        move || {
+            let _ = std::fs::remove_dir_all(control.as_std_path());
+            std::fs::write(control.as_std_path(), b"not-a-directory")
+                .expect("plant file at controls path for scan fault");
+        }
+    });
+    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
+        .scope(
+            Some(plant),
+            service.confirm(
+                id.clone(),
+                confirm.id.clone(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Deny,
+                },
+            ),
+        )
+        .await;
+    drop(subscriber);
+
+    assert!(
+        matches!(denial, Err(api::ApiError::Internal { .. })),
+        "a controls fault must surface as the unchanged internal error"
+    );
+    let events = logs.0.lock().unwrap();
+    let scan_failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("cancel_control_scan_failed"))
+        .collect();
+    assert!(
+        scan_failures.is_empty(),
+        "the quiet settlement scan must not log itself: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event.contains("journal.jsonl")),
+        "no log line for this fault may name the journal: {events:?}"
+    );
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("denial_reconcile_failed"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the owner must log the failure exactly once: {events:?}"
+    );
+    let failure = failures[0];
+    let expected_object = policy::sanitize_diagnostic_value(control.as_str());
+    // The capture helper records values in debug form, so the escaped path is
+    // only matched by the exact `object={expected_object:?}` assertion below;
+    // the bare display path is not a substring of that on Windows.
+    for field in [
+        id.as_str(),
+        r#"operation="cancel_scan_directory""#,
+        r#"cause="io""#,
+        "failure_kind=Some",
+        "os_code=Some",
+    ] {
+        assert!(failure.contains(field), "typed field missing: {failure}");
+    }
+    assert!(
+        failure.contains(&format!("object={expected_object:?}")),
+        "the failed object must name the controls path: {failure}"
+    );
+    assert!(
+        !failure.contains("journal.jsonl"),
+        "a controls-phase failure must not name the journal as the object: {failure}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {

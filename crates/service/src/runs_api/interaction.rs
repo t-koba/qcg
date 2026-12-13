@@ -430,17 +430,28 @@ impl LocalService {
             // The owner logs once with the failing phase before converting:
             // RunFailure-wrapping callers skip their generic log for the
             // `reconcile_denial` operation so the failure is never duplicated.
+            // A cancel-scan fault inside settlement carries its true
+            // operation/path typed in the I/O context (captured at the scan
+            // source); prefer it over the settle-phase journal object so the
+            // single log names the actual fault without string-inferring the
+            // error text. Genuine journal failures keep the phase object.
             let phase = failing_phase
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (operation, object): (&'static str, String) = match &error {
+                crate::types::ServiceError::Io(io) => crate::lifecycle::writer_target(io)
+                    .map(|(operation, object)| (operation, object.into()))
+                    .unwrap_or_else(|| (phase.0, phase.1.clone())),
+                _ => (phase.0, phase.1.clone()),
+            };
             crate::lifecycle::lifecycle_failure!(
                 error,
                 "denial_reconcile_failed",
-                phase.0,
+                operation,
                 run_id = id,
                 error.diagnostic_fields(),
                 "denial reconciliation failed",
-                object = phase.1
+                object = object
             );
             api_internal(error)
         })?;
