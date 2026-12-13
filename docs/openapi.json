@@ -4432,10 +4432,13 @@
       },
       "SkillReadEventData": {
         "additionalProperties": false,
-        "description": "Durable trace of one skill content read: which skill supplied prompt or\ntool content. The record carries identity only, never instruction bytes.",
+        "description": "Durable trace of one skill content read: which skill supplied prompt or\ntool content. The record carries identity only, never instruction bytes.\n\n`exposure` reports what the model actually receives for this occurrence:\n`complete` when the full read reaches the model, `partial` when only\npart of the occurrence survives (capped tool listing or a prompt segment\npartly cut by compaction), and `dropped` when the occurrence is fully\nremoved before dispatch (prompt compaction cut the whole range). Tool\nreads fail closed past their byte bounds, so an instruction or file read\nthat returns is `complete`; a capped tree listing is `partial`.\nPrompt-path events are emitted only after the request passes local\nvalidation and media preparation, so a locally refused request leaves\nno `skill_read` trace and cannot be confused with dispatched exposure.",
         "properties": {
           "already_active": {
             "type": "boolean"
+          },
+          "exposure": {
+            "$ref": "#/components/schemas/SkillReadExposure"
           },
           "file": {
             "type": [
@@ -4451,9 +4454,6 @@
           },
           "skill": {
             "type": "string"
-          },
-          "truncated": {
-            "type": "boolean"
           }
         },
         "required": [
@@ -4461,9 +4461,18 @@
           "skill",
           "selector",
           "already_active",
-          "truncated"
+          "exposure"
         ],
         "type": "object"
+      },
+      "SkillReadExposure": {
+        "description": "How much of one `skill_read` occurrence the model receives.",
+        "enum": [
+          "complete",
+          "partial",
+          "dropped"
+        ],
+        "type": "string"
       },
       "SkillReadSelector": {
         "enum": [
