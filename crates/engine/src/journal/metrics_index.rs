@@ -1,5 +1,5 @@
 //! Run-store index shared by journal writers and the resident metrics reader.
-use super::types::{JournalError, WriterResult};
+use super::types::{JournalError, JournalIo, WriterResult};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
@@ -240,11 +240,43 @@ impl WriteGuard {
         }
     }
 
-    pub(super) fn before_append(guard: Option<&Self>, seq: u64) -> Result<(), JournalError> {
-        if let Some(Self::Indexed(marker)) = guard {
-            marker.update(seq)?;
+    /// Best-effort marker cover for one durable seq. The journal is
+    /// authoritative: a marker failure is logged with typed operator fields
+    /// and never fails the append. The marker stays truthful (the old range
+    /// or an unreadable file the reader fail-closes on), so a later success
+    /// unions over the gap instead of silently skipping it.
+    pub(super) fn before_append(guard: Option<&Self>, seq: u64) {
+        if let Some(Self::Indexed(marker)) = guard
+            && let Err(error) = marker.update(seq)
+        {
+            marker.report_update_failure(&error);
         }
-        Ok(())
+    }
+}
+
+impl Marker {
+    fn report_update_failure(&self, error: &JournalError) {
+        if let JournalError::Io(io) = error
+            && let Some(context) = JournalIo::context(io)
+        {
+            tracing::warn!(
+                diagnostic_code = "otlp_metrics_marker_update_failed",
+                operation = context.operation,
+                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+                failure_kind = ?io.kind(),
+                os_code = ?context.source.raw_os_error(),
+                "OTLP metrics marker update failed; journal append continues without index cover"
+            );
+        } else {
+            tracing::warn!(
+                diagnostic_code = "otlp_metrics_marker_update_failed",
+                operation = "update_metrics_marker",
+                object = %policy::sanitize_diagnostic_value(self.0.as_str()),
+                failure_kind = error.failure_kind(),
+                os_code = ?error.os_code(),
+                "OTLP metrics marker update failed; journal append continues without index cover"
+            );
+        }
     }
 }
 

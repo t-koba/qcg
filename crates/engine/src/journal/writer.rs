@@ -836,7 +836,7 @@ impl JournalWriter {
                     .audit_stats
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                WriteGuard::before_append(metrics.as_ref(), seq)?;
+                WriteGuard::before_append(metrics.as_ref(), seq);
                 let mut stats = audit_stats.take().unwrap_or_default();
                 let limits = audit_append_limits(self.audit_limits);
                 let file = audit_file.as_mut().ok_or(JournalError::InvalidPayload)?;
@@ -1107,7 +1107,7 @@ impl JournalWriter {
             if let Some((id, entry)) = private_url {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
-            WriteGuard::before_append(metrics.as_ref(), seq)?;
+            WriteGuard::before_append(metrics.as_ref(), seq);
             append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)
                 .at("append_journal", &self.journal_path)?;
             drop(metrics);
@@ -1393,7 +1393,9 @@ impl JournalWriter {
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
             if relevant {
-                WriteGuard::before_append(metrics.as_ref(), seq)?;
+                // Best-effort: a marker failure is logged inside
+                // `before_append` and never fails this batch.
+                WriteGuard::before_append(metrics.as_ref(), seq);
             }
             if let Some(entries) = private_answer {
                 mcp_url_pending::write(metadata, &entries)?;
@@ -2302,16 +2304,44 @@ mod tests {
     }
 
     #[test]
-    fn terminal_append_reports_metrics_targets_before_writing_journal() {
-        use super::metrics_index::{DIRECTORY, Lease};
+    fn broken_metrics_index_does_not_block_terminal_append() {
+        // New contract (replaces fail-closed
+        // `terminal_append_reports_metrics_targets_before_writing_journal`):
+        // the journal is authoritative, so a broken optional OTLP metrics
+        // marker must not prevent the durable append, including terminal
+        // events. `WriteGuard::before_append` logs the failure
+        // (`otlp_metrics_marker_update_failed`) and leaves the marker
+        // truthful, so the exporter keeps fail-closing on an unreadable
+        // marker instead of publishing totals that omit the event; a later
+        // success unions over the gap. Lease acquisition itself still
+        // fail-closes: a broken store lock is a misconfiguration that must
+        // surface.
+        use super::metrics_index::{DIRECTORY, Lease, Marker};
         use std::fs;
 
-        let (dir, standalone) = marker_fail_dir("metrics-targets");
-        let root = standalone.parent().unwrap();
-        let path = root.join("run/meta/journal.jsonl");
-        start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
-        let original = fs::read(&path).unwrap();
-        let check = |operation: &str, target: &camino::Utf8Path| {
+        fn fold_is_readable(path: &camino::Utf8Path, terminal: &str) {
+            let text = fs::read_to_string(path).expect("journal should read");
+            let values: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("journal line should parse"))
+                .collect();
+            assert!(
+                values.last().is_some_and(|last| last["t"] == terminal),
+                "terminal event should be durable"
+            );
+            crate::RunState::fold_values(&values).expect("journal should fold");
+        }
+
+        // A broken store lock still fail-closes, and the terminal append
+        // succeeds once the lock is repaired.
+        {
+            let (dir, standalone) = marker_fail_dir("metrics-lock");
+            let root = standalone.parent().unwrap();
+            let path = root.join("run/meta/journal.jsonl");
+            start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
+            let original = fs::read(&path).unwrap();
+            let lock = root.join(".otlp-metrics.lock");
+            fs::create_dir(&lock).unwrap();
             let error = JournalWriter::append_single_event(
                 &path,
                 "run",
@@ -2320,33 +2350,121 @@ mod tests {
                 JournalLimits::default(),
                 None,
             )
-            .unwrap_err();
+            .expect_err("a broken metrics lock must still fail the append");
             let crate::JournalError::Io(io) = &error else {
                 panic!("{error}")
             };
             let context = super::JournalIo::context(io).unwrap();
-            assert_eq!(context.operation, operation);
-            assert_eq!(context.path, target);
-            assert_eq!(io.kind(), context.source.kind());
-            assert_eq!(error.os_code(), context.source.raw_os_error());
+            assert_eq!(context.operation, "open_metrics_lock");
+            assert_eq!(context.path, lock);
             assert_eq!(fs::read(&path).unwrap(), original);
-            error.os_code()
-        };
-        let lock = root.join(".otlp-metrics.lock");
-        fs::create_dir(&lock).unwrap();
-        assert!(check("open_metrics_lock", &lock).is_some());
-        fs::remove_dir(lock).unwrap();
+            fs::remove_dir(lock).unwrap();
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_finished",
+                json!({"status":"success", "metrics":{}}),
+                JournalLimits::default(),
+                None,
+            )
+            .expect("the terminal append should succeed after the repair");
+            fold_is_readable(&path, "run_finished");
+            fs::remove_dir_all(dir).unwrap();
+        }
 
-        let lease = Lease::acquire(root).unwrap();
-        let pending = root.join(DIRECTORY).join("run.pending");
-        fs::write(&pending, "invalid").unwrap();
-        assert_eq!(check("read_metrics_marker", &pending), None);
-        fs::remove_file(pending).unwrap();
-        let staged = root.join(DIRECTORY).join("run.staged");
-        fs::create_dir(&staged).unwrap();
-        assert!(check("remove_staged_metrics_marker", &staged).is_some());
-        drop(lease);
-        fs::remove_dir_all(dir).unwrap();
+        // Unreadable marker content no longer blocks the terminal append.
+        // The marker stays invalid (it never claims the failed seq), so the
+        // metrics reader keeps fail-closing on it instead of silently
+        // omitting the event from cumulative totals.
+        {
+            let (dir, standalone) = marker_fail_dir("metrics-invalid");
+            let root = standalone.parent().unwrap();
+            let path = root.join("run/meta/journal.jsonl");
+            start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
+            let lease = Lease::acquire(root).unwrap();
+            let pending = root.join(DIRECTORY).join("run.pending");
+            fs::write(&pending, "invalid").unwrap();
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_finished",
+                json!({"status":"success", "metrics":{}}),
+                JournalLimits::default(),
+                None,
+            )
+            .expect("an unreadable marker must not block the terminal append");
+            fold_is_readable(&path, "run_finished");
+            assert_eq!(
+                fs::read_to_string(&pending).unwrap(),
+                "invalid",
+                "the failed update must not claim the missed seq"
+            );
+            assert!(
+                Marker::new(root, "run").unwrap().read().is_err(),
+                "the reader must keep fail-closing on the broken marker"
+            );
+            fs::remove_file(&pending).unwrap();
+            drop(lease);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // A broken staging slot leaves the old range truthful, and a later
+        // success unions over the missed seq: no lost seq in the range.
+        {
+            let (dir, standalone) = marker_fail_dir("metrics-staged");
+            let root = standalone.parent().unwrap();
+            let path = root.join("run/meta/journal.jsonl");
+            start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
+            let lease = Lease::acquire(root).unwrap();
+            let interrupted =
+                || json!({"reason":{"code":"interrupted","message":"test interruption"}});
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_interrupted",
+                interrupted(),
+                JournalLimits::default(),
+                None,
+            )
+            .expect("healthy marker update should append");
+            let marker = Marker::new(root, "run").unwrap();
+            assert_eq!(marker.read().unwrap(), Some(2..=2));
+            let staged = root.join(DIRECTORY).join("run.staged");
+            fs::create_dir(&staged).unwrap();
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_interrupted",
+                interrupted(),
+                JournalLimits::default(),
+                None,
+            )
+            .expect("a broken staging slot must not block the append");
+            fold_is_readable(&path, "run_interrupted");
+            assert_eq!(
+                marker.read().unwrap(),
+                Some(2..=2),
+                "the failed update must not claim the missed seq"
+            );
+            fs::remove_dir(&staged).unwrap();
+            JournalWriter::append_single_event(
+                &path,
+                "run",
+                "run_finished",
+                json!({"status":"success", "metrics":{}}),
+                JournalLimits::default(),
+                None,
+            )
+            .expect("the append should succeed after the repair");
+            fold_is_readable(&path, "run_finished");
+            assert_eq!(
+                marker.read().unwrap(),
+                Some(2..=4),
+                "the repaired update must re-cover the missed seq"
+            );
+            drop(lease);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
