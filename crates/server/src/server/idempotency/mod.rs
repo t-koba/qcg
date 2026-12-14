@@ -771,7 +771,7 @@ where
                     tracing::warn!(
                         diagnostic_code = "idempotency_orphan_release_failed",
                         operation = "release_orphan_pending",
-                        key = %policy::sanitize_diagnostic_value(&idempotency_key),
+                        key_digest = %hex::encode(&Sha256::digest(idempotency_key.as_bytes())[..8]),
                         run_id = %policy::sanitize_diagnostic_value(&run_id),
                         generation = claim_generation,
                         error_operation = error.operation,
@@ -1906,6 +1906,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn orphan_settlement_release_failure_warns_and_preserves_storage_error() {
+        for (key, digest) in [
+            ("run-abc123", "7dfbd8a7dbf135ff"),
+            ("orphan-release-warn-token", "1859c87beed5e0fe"),
+        ] {
+            assert_orphan_release_warning(key, digest).await;
+        }
+    }
+
+    async fn assert_orphan_release_warning(key: &'static str, key_digest: &str) {
         // The orphan-settlement path settles a surplus run, then releases the
         // damaged Pending claim without letting the release outcome replace
         // the original storage error. A structurally obstructed Pending
@@ -1939,9 +1948,6 @@ mod tests {
             ..Default::default()
         };
         let body = serde_json::to_vec(&request).expect("request should serialize");
-        // Token-shaped: the sanitizer must redact this client-supplied
-        // value instead of echoing it into the diagnostic.
-        let key = "orphan-release-warn-token";
         let mut headers = HeaderMap::new();
         headers.insert(policy::IDEMPOTENCY_HEADER, HeaderValue::from_static(key));
         // Digest as `with_idempotency` computes it for scope start_run.
@@ -2034,9 +2040,6 @@ mod tests {
             axum::http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
             "stale storage refusal must surface as 500, got: {error:?}"
         );
-        // The orphan-settlement release failure must warn with this file's
-        // diagnostic style: dedicated code, the release operation, and the
-        // sanitized client-supplied key.
         assert!(
             logs.contains("idempotency_orphan_release_failed"),
             "orphan release failure must warn, got: {logs}"
@@ -2046,12 +2049,12 @@ mod tests {
             "warn must name the release operation, got: {logs}"
         );
         assert!(
-            logs.contains("[REDACTED]"),
-            "warn must carry the sanitized idempotency key, got: {logs}"
-        );
-        assert!(
             !logs.contains(key),
             "warn must never echo the raw client-supplied key, got: {logs}"
+        );
+        assert!(
+            logs.contains(&format!("key_digest={key_digest}")),
+            "warn must identify the key by digest, got: {logs}"
         );
         assert!(
             logs.contains("hello-template-"),
