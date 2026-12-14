@@ -931,20 +931,83 @@ pub(crate) fn change_run_membership(
     Ok(Some(lease))
 }
 
+/// Test-only fault injection for `remove_run_directory`: an armed run
+/// directory fails its directory removal while the directory (and its
+/// journal) stays in place, like a real removal failure. Root ignores
+/// permission bits, so no chmod can fail a removal in this test suite;
+/// this seam models that failure structurally instead. Keyed by run
+/// directory so parallel tests cannot interfere; the guard disarms an
+/// unconsumed injection when its test ends.
+#[cfg(test)]
+static INJECTED_REMOVAL_FAILURES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+struct InjectedRemovalFailureGuard {
+    run_dir: String,
+}
+
+#[cfg(test)]
+impl Drop for InjectedRemovalFailureGuard {
+    fn drop(&mut self) {
+        INJECTED_REMOVAL_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.run_dir);
+    }
+}
+
+#[cfg(test)]
+#[must_use = "keep the guard alive until the injected removal runs"]
+fn inject_remove_dir_failure_for_test(run_dir: &Utf8Path) -> impl Drop {
+    INJECTED_REMOVAL_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(run_dir.as_str().to_owned());
+    InjectedRemovalFailureGuard {
+        run_dir: run_dir.as_str().to_owned(),
+    }
+}
+
+#[cfg(test)]
+fn take_remove_dir_failure_for_test(run_dir: &Utf8Path) -> bool {
+    INJECTED_REMOVAL_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_dir.as_str())
+}
+
+fn remove_run_dir_all(run_dir: &Utf8Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if take_remove_dir_failure_for_test(run_dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected run directory removal failure",
+        ));
+    }
+    std::fs::remove_dir_all(run_dir)
+}
+
 pub(crate) fn remove_run_directory(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     let _membership = change_run_membership(run_dir)?;
+    // Establish the removal first while the membership lease is held: the
+    // journal stays authoritative until the directory is gone, so a failed
+    // removal keeps the run — and its unconsumed metrics observations —
+    // intact for retry or export.
+    remove_run_dir_all(run_dir)?;
     reclaim_otlp_metrics_markers(run_dir);
-    std::fs::remove_dir_all(run_dir)?;
     Ok(())
 }
 
 /// Reclaim this run's OTLP metrics marker slots from the store index under
-/// the caller's membership lease, so a concurrent writer cannot resurrect
-/// them between the marker removal and the directory removal.
+/// the caller's membership lease, after the directory removal is
+/// established. The lease still excludes concurrent index writers across
+/// the whole mutation; reclaiming last keeps a failed removal from
+/// discarding observations for a run that still exists.
 ///
 /// Best-effort, like the journal writer's marker updates (the journal stays
 /// authoritative): a sidecar failure warns with typed operator fields and
-/// never blocks the directory removal. Absence — a never-created index
+/// never fails the deletion. Absence — a never-created index
 /// directory or missing slots — is success. Reader acknowledgement stays
 /// safe: removing a missing file is a no-op.
 fn reclaim_otlp_metrics_markers(run_dir: &Utf8Path) {
@@ -967,7 +1030,7 @@ fn reclaim_otlp_metrics_markers(run_dir: &Utf8Path) {
             cause,
             failure_kind = ?failure_kind,
             os_code = ?os_code,
-            "failed to reclaim OTLP metrics markers; run directory removal continues"
+            "failed to reclaim OTLP metrics markers after run directory removal"
         );
     }
 }
@@ -4314,6 +4377,72 @@ mod tests {
         remove_run_directory(&run_dir).expect("deletion without slots should succeed");
         assert!(!run_dir.exists(), "run dir must be gone");
         assert!(index.exists(), "the shared index dir must survive");
+    }
+
+    #[test]
+    fn remove_run_directory_failure_preserves_markers_for_retry() {
+        // A removal that fails with the run still in place must not strand
+        // its unconsumed metrics observations: markers are reclaimed only
+        // after the directory removal is established, so the surviving run's
+        // journal stays readable, its pending marker stays consumable, and a
+        // retry once the fault clears reclaims them.
+        use engine::metrics_index::{DIRECTORY, Marker};
+
+        let root = temp_root("metrics-reclaim-failure");
+        let _temp_guard = TempGuard(root.clone());
+        init_membership_generation(&root).expect("membership should initialize");
+        let run_dir = root.join("run-a");
+        std::fs::create_dir_all(run_dir.join("meta").as_std_path())
+            .expect("run dir should be created");
+        let journal = run_dir.join("meta").join("journal.jsonl");
+        std::fs::write(journal.as_std_path(), "{\"t\":\"run_started\",\"seq\":1}\n")
+            .expect("journal should be written");
+        let index = root.join(DIRECTORY);
+        std::fs::create_dir_all(index.as_std_path()).expect("index dir should be created");
+        std::fs::write(index.join("run-a.pending").as_std_path(), "1 3\n")
+            .expect("pending marker should be written");
+        assert_eq!(
+            Marker::new(&root, "run-a")
+                .expect("marker should open")
+                .read()
+                .expect("marker should parse"),
+            Some(1..=3),
+            "fixture must be a real unconsumed marker for the surviving run"
+        );
+
+        let fault = inject_remove_dir_failure_for_test(&run_dir);
+        let error =
+            remove_run_directory(&run_dir).expect_err("injected removal failure must surface");
+        assert!(
+            matches!(error, ServiceError::Io(_)),
+            "deletion error surface is unchanged: {error:?}"
+        );
+        assert!(
+            std::fs::read_to_string(journal.as_std_path())
+                .expect("journal should stay readable")
+                .contains("run_started"),
+            "the surviving run's journal must stay readable"
+        );
+        assert!(
+            index.join("run-a.pending").exists(),
+            "the surviving run's pending marker file must stay in place"
+        );
+        assert_eq!(
+            Marker::new(&root, "run-a")
+                .expect("marker should open")
+                .read()
+                .expect("marker should parse"),
+            Some(1..=3),
+            "the surviving run's observation must stay consumable"
+        );
+
+        drop(fault);
+        remove_run_directory(&run_dir).expect("retry after the fault clears should succeed");
+        assert!(!run_dir.exists(), "run dir must be gone");
+        assert!(
+            !index.join("run-a.pending").exists(),
+            "the deleted run's pending marker must be reclaimed"
+        );
     }
 
     #[test]
