@@ -403,8 +403,10 @@ one, the recorded retention window; there is no byte or disk-usage ceiling in
 mechanism. Size the `runs-dir` volume externally and export a run bundle
 (`qcg runs export`) before GC when audit evidence must survive deletion:
 deletion removes journals, FileValue content, and artifacts together.
-Queue depth beyond 10,000 entries refuses snapshots instead of degrading
-silently; treat sustained growth as capacity policy owned by the orchestrator.
+Queue-position snapshots degrade rather than refuse: the disk half of the
+queue scan stops at the same 100,000-entry store cap above and the position
+is reported as `Estimated`, never as exact. Treat sustained growth as
+capacity policy owned by the orchestrator.
 No aging, quota, or starvation avoidance exists: low-priority runs wait in
 priority order with FIFO ties by design.
 
