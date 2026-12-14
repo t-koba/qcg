@@ -4905,9 +4905,10 @@ Internal JSON Schema references and composition keywords are supported;
 external references are rejected instead of being resolved over the network
 or from the filesystem.
 MCP result text remains untrusted data and is scanned for declared secret
-values before it is returned to the model. Discovery is limited to 100 pages,
-each input and output schema is limited to 256 KiB, and `max_response_bytes`
-limits MCP protocol and OAuth HTTP response bodies, including metadata,
+values before it is returned to the model. Discovery follows the profile's
+`tools_list_page_limit` (default 100 pages, bounded 1..=1000); each input and
+output schema is limited to 256 KiB, and `max_response_bytes` limits MCP
+protocol and OAuth HTTP response bodies, including metadata,
 client-registration, and token replies. The same profile limit covers the
 cumulative UTF-8 size of cursor history retained for cycle detection during
 tool discovery and the compact JSON byte size of outbound `tools/call`
