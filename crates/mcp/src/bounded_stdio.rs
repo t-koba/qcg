@@ -432,6 +432,7 @@ impl Drop for BoundedChildTransport {
                 diagnostic_code = "mcp_stdio_drop_terminate_failed",
                 operation = "drop_transport",
                 pid = self.child.id(),
+                cause = %error,
                 error_kind = ?error.kind(),
                 os_error = error.raw_os_error(),
                 "owned MCP stdio transport drop could not signal its process group"
@@ -1570,6 +1571,12 @@ mod tests {
             "cause must carry the error kind, got: {failure:?}"
         );
         assert!(
+            failure.field("cause").is_some_and(
+                |cause| cause.contains("injected MCP stdio process-group signal failure")
+            ),
+            "drop warning must carry the readable signal cause, got: {failure:?}"
+        );
+        assert!(
             failure
                 .field("pid")
                 .is_some_and(|pid| pid.parse::<u32>().is_ok()),
@@ -1594,6 +1601,13 @@ mod tests {
             failures[0].field("os_error"),
             Some(libc::EINVAL.to_string()).as_deref(),
             "cause must carry the OS error code, got: {:?}",
+            failures[0]
+        );
+        assert!(
+            failures[0]
+                .field("cause")
+                .is_some_and(|cause| cause.contains("Invalid argument")),
+            "drop warning must carry the readable OS cause, got: {:?}",
             failures[0]
         );
 

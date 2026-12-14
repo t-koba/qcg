@@ -404,6 +404,7 @@ fn discard_staging(parent_fd: std::os::unix::io::RawFd, staging: &std::ffi::CStr
             diagnostic_code = "stage_cleanup_failed",
             operation = "stage_file_cleanup",
             object = object,
+            cause = %cleanup_error,
             failure_kind = format!("{:?}", cleanup_error.kind()),
             os_code = cleanup_error.raw_os_error().unwrap_or(-1),
             "failed to remove staging file"
@@ -1191,6 +1192,12 @@ mod tests {
             "cleanup failure must report EISDIR/EPERM, got: {logged}"
         );
         assert!(
+            logged.contains("cause=")
+                && (logged.contains("Is a directory")
+                    || logged.contains("Operation not permitted")),
+            "warning must carry the readable OS cause, got: {logged}"
+        );
+        assert!(
             logged.contains("failed to remove staging file"),
             "cleanup failure must warn with the static message, got: {logged}"
         );
@@ -1431,6 +1438,12 @@ mod tests {
         assert!(
             logged.contains("IsADirectory") || logged.contains("PermissionDenied"),
             "cleanup failure must report EISDIR/EPERM, got: {logged}"
+        );
+        assert!(
+            logged.contains("cause=")
+                && (logged.contains("Is a directory")
+                    || logged.contains("Operation not permitted")),
+            "warning must carry the readable OS cause, got: {logged}"
         );
         assert!(
             logged.contains("failed to remove staging file"),
