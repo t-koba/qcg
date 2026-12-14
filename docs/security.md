@@ -95,11 +95,12 @@ the gateway so canary redaction covers the request and its final URL.
 Journaled HTTP bodies and `fs.write` contents are hash placeholders
 (`[REDACTED:sha256:<hex>]`), never plaintext: execution uses the raw bytes
 held in memory, while a redacted resume returns cached success or fails
-closed instead of sending the placeholder (E09). Response headers pass
-through to step outputs unscrubbed by design: flows legitimately extract
-tokens from login responses, so scrubbing them would break the feature
-the redaction protects on the request side; request-side credential
-hygiene (declared secrets, canary checks) is where leaks are stopped. The content digests are
+closed instead of sending the placeholder (E09). Authorization-like response
+headers (plus `set-cookie`) are redacted in step outputs while all other
+response headers pass through: flows that legitimately extract tokens from
+login responses must read them before this redaction or carry them via
+declared secrets; request-side credential hygiene (declared secrets, canary
+checks) is where leaks are stopped. The content digests are
 domain-separated `SHA256` bindings salted with the per-operation id, so identical secrets in
 different operations yield different journaled digests and reuse cannot be correlated across
 runs. The salt is journaled in plaintext alongside, so this is unlinkability, not secrecy
@@ -719,7 +720,8 @@ runtime. JSON responses receive `default-src 'none'`. All responses use
 
 CORS is off by default. When one or more exact `--cors-origin` values are
 supplied, allowed request headers are `authorization`, `content-type`,
-`idempotency-key`, and `x-qcg-package-sha256` (`apply_cors_layer` in
+`idempotency-key`, `x-qcg-package-sha256`, `last-event-id`, `if-none-match`,
+`if-range`, and `range` (`apply_cors_layer` in
 `crates/server/src/server/serve.rs`); cookies and credentialed CORS are
 not supported. Availability is feature-gated: builds without the
 `server-cors` cargo feature refuse configured origins at boot/router build
@@ -733,7 +735,9 @@ closed pending operations clear these records; unresolved failures remain
 only for the current browser session. The token never enters a URL, a cookie, or
 `localStorage` (see `docs/http-server-guide.md`). Static
 generator assets stay readable without a token so the UI shell can load;
-every JSON API route requires the credential when one is configured. On a
+every other JSON API route requires the credential when one is configured
+(`/healthz`, `/api/openapi.json`, and the MCP OAuth callback stay
+unauthenticated by design). On a
 loopback listener the server additionally rejects any request whose `Host`
 is not a loopback host for the bound port (`require_loopback_host` in
 `crates/server/src/server/middleware.rs`, derived from the frozen
