@@ -800,6 +800,40 @@ mod tests {
     }
 
     #[test]
+    fn metrics_upgrade_probes_once_then_stays_idle() {
+        for legacy in [false, true] {
+            let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+                .unwrap()
+                .join(format!("qcg-init-{}", uuid::Uuid::now_v7()));
+            let meta = run_meta_dir(&root.join("run"));
+            fs::create_dir_all(&meta).unwrap();
+            let _lease = index::Lease::acquire(&root).unwrap();
+            let fallback = meta.join(index::FALLBACK);
+            if legacy {
+                fs::write(&fallback, format!("1 {}\n", u64::MAX)).unwrap();
+            }
+            let signal = root.join(index::RECOVERY);
+            fs::create_dir(&signal).unwrap();
+            let page = || scan_index(&root, MetricsPendingRuns::default(), vec![]);
+            assert!(matches!(page(), Err(At("check_metrics_recovery", _, _))));
+            fs::remove_dir(&signal).unwrap();
+            if legacy {
+                assert_eq!(page().ok().unwrap().1, ["run"]);
+                fs::remove_file(fallback).unwrap();
+                assert_eq!(LAST_PROBE.take().as_deref(), Some("run"));
+            }
+            assert!(page().ok().unwrap().1.is_empty());
+            assert_eq!(LAST_PROBE.take().as_deref(), Some("run"));
+            assert_eq!(fs::metadata(signal).unwrap().len(), 0);
+            for _ in 0..3 {
+                assert!(page().is_ok());
+                assert_eq!(LAST_PROBE.take(), None);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn metrics_fallback_sweep_is_idle_until_signalled_and_rechecks_concurrent_writes() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
@@ -809,14 +843,10 @@ mod tests {
         }
         let _lease = index::Lease::acquire(&root).unwrap();
         let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
-        let (state, _, _) = page(MetricsPendingRuns::default());
-        assert_eq!(LAST_PROBE.take(), None);
-
-        // Start an empty sweep, then degrade the index for an append to a
-        // run already passed. The old sweep must not clear this wakeup.
+        // Degrade the index for a run already passed during initialization.
+        // The upgrade sweep must not clear this wakeup.
         let signal = root.join(index::RECOVERY);
-        fs::write(&signal, [1]).unwrap();
-        let (mut state, _, _) = page(state);
+        let (mut state, _, _) = page(MetricsPendingRuns::default());
         assert!(state.recovery_incomplete());
         let id = LAST_PROBE.take().unwrap();
         let meta = run_meta_dir(&root.join(&id));

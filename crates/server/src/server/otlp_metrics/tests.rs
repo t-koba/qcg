@@ -540,6 +540,11 @@ async fn journal_reads_scale_with_pending_runs_not_retained_runs() {
     let writer = store.writer("changed");
     writer.event("llm_call", route(2)).unwrap();
     let mut metrics = Metrics::new(lease.start, 32);
+    // The initial discovery pass holds publication, not index ingestion.
+    for _ in 0..4 {
+        assert!(metrics.read_store(&service, &lease).await.is_err());
+        assert!(metrics.pending_runs.recovery_incomplete());
+    }
     metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (1, 1));
     assert_eq!(metrics.journal_reads, 1);
@@ -694,6 +699,31 @@ async fn double_marker_failure_recovers_terminal_without_another_append() {
         assert!(metrics.cursors.is_empty());
         assert!(!store.marker("run").exists());
     }
+}
+
+#[tokio::test]
+async fn legacy_fallback_without_signal_is_ingested_once() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(lease.start, 32);
+    let writer = store.writer("run");
+    writer.event("llm_call", route(2)).unwrap();
+    fs::remove_file(store.marker("run")).unwrap();
+    let fallback = store
+        .runs()
+        .join("run/meta")
+        .join(engine::metrics_index::FALLBACK);
+    fs::write(&fallback, format!("1 {}\n", u64::MAX)).unwrap();
+    let signal = store.runs().join(engine::metrics_index::RECOVERY);
+    assert!(!signal.exists());
+    for _ in 0..4 {
+        metrics.read_store(&service, &lease).await.unwrap();
+        assert_eq!(counts(&metrics), (1, 1));
+        assert_eq!(metrics.journal_reads, 1);
+    }
+    assert!(!fallback.exists());
+    assert_eq!(fs::metadata(signal).unwrap().len(), 0);
 }
 
 #[tokio::test]

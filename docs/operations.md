@@ -1396,7 +1396,10 @@ writers on every peer. The index contains no event payloads. The exporter
 reads bounded batches of changed journals, independent of the run directory
 scan limit. Each interval checks up to 32 index entries, prunes cursors for
 deleted active runs and checks one store-wide `.otlp-metrics-recovery` signal.
-Idle discovery does not probe retained runs.
+A missing signal is initialized via a hard link in the store and triggers
+one initial discovery sweep for records left by older writers. After that,
+idle discovery does not probe retained runs; every peer must raise the
+signal for new run-local failures.
 
 Index failures never veto a journal append. After a marker update fails
 (`otlp_metrics_marker_update_failed`), the writer tries a `.failed` record.

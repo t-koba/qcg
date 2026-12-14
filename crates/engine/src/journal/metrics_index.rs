@@ -29,15 +29,35 @@ fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
 // Stable inode: never unlink or replace it. Empty means idle, one byte
 // requests discovery, and a sweep token is itself a durable request on
 // cancellation or restart. Never take a journal lock while holding this lock.
+// Absence means an older store may have unsignalled records. Publish the
+// inode already raised: even a failed first lock or interrupted initialization
+// must not leave an empty (idle) signal. Never replace a concurrent creator.
+fn initialize_recovery(root: &Utf8Path, path: &Utf8Path) -> io::Result<()> {
+    let staged = root.join(format!("{RECOVERY}.{}", uuid::Uuid::now_v7()));
+    let file = File::create_new(&staged)?;
+    let result = file
+        .set_len(1)
+        .and_then(|()| match fs::hard_link(&staged, path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        });
+    fs::remove_file(staged)?;
+    result
+}
+
 fn recovery_lock(root: &Utf8Path) -> io::Result<File> {
     let path = root.join(RECOVERY);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => (),
-        Ok(_) => return Err(io::Error::other("invalid metrics recovery signal")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            initialize_recovery(root, &path)?;
+            fs::symlink_metadata(&path)?
+        }
+        other => other?,
+    };
+    if !meta.is_file() {
+        return Err(io::Error::other("invalid metrics recovery signal"));
     }
-    let file = open_lease_file(&path)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
     file.lock()?;
     Ok(file)
 }
@@ -46,12 +66,10 @@ pub struct RecoverySweep(uuid::Uuid);
 
 impl RecoverySweep {
     pub fn begin(root: &Utf8Path) -> io::Result<Option<Self>> {
-        match fs::symlink_metadata(root.join(RECOVERY)) {
-            Ok(meta) if meta.is_file() && meta.len() == 0 => return Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            _ => (),
-        }
         let mut file = recovery_lock(root)?;
+        if file.metadata()?.len() == 0 {
+            return Ok(None);
+        }
         let token = uuid::Uuid::now_v7();
         file.set_len(1)?;
         file.write_all(token.as_bytes())?;
