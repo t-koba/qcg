@@ -328,6 +328,177 @@ fn both_omitted_price_residual_at_dearest_candidate() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn unconfigured_creation_rate_settles_at_ordinary_and_stays_estimated() {
+    // Optional pricing with the creation rate unconfigured: the residual
+    // settles at the ordinary rate (100 at 1.0), but the true provider
+    // charge could sit above it, so the settlement stays estimated even
+    // though the substituted rates agree after the ordinary fallback.
+    let dir = test_dir("omitted-missing-creation");
+    let journal = test_journal(&dir, "omitted-missing-creation");
+    let secrets = SecretStore::default();
+    let gateway = priced_gateway(
+        Arc::new(OmittedUsageProvider {
+            id: "omitted",
+            usage: TokenUsage::default(),
+        }),
+        &secrets,
+        &journal,
+    );
+    let node = test_node();
+    let routes = vec![omitted_pricing(Some(1.0), None)];
+
+    let omitted = TokenUsage {
+        input: 100,
+        cache_creation_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted, None, None)
+        .expect("missing creation rate must price under optional pricing");
+    assert_eq!(settled.microusd, 100);
+    assert!(
+        settled.estimated,
+        "unconfigured creation candidate must stay estimated even at the ordinary rate"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unconfigured_read_rate_settles_at_ordinary_and_stays_estimated() {
+    // Read-side mirror: a missing read rate falls back to the ordinary
+    // rate for the amount but stays estimated.
+    let dir = test_dir("omitted-missing-read");
+    let journal = test_journal(&dir, "omitted-missing-read");
+    let secrets = SecretStore::default();
+    let gateway = priced_gateway(
+        Arc::new(OmittedUsageProvider {
+            id: "omitted",
+            usage: TokenUsage::default(),
+        }),
+        &secrets,
+        &journal,
+    );
+    let node = test_node();
+    let routes = vec![omitted_pricing(None, Some(1.0))];
+
+    let omitted = TokenUsage {
+        input: 100,
+        cached_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted, None, None)
+        .expect("missing read rate must price under optional pricing");
+    assert_eq!(settled.microusd, 100);
+    assert!(
+        settled.estimated,
+        "unconfigured read candidate must stay estimated even at the ordinary rate"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn doubly_unconfigured_share_settles_at_zero_and_stays_estimated() {
+    // Both candidates missing: the residual settles at zero, which cannot
+    // be exact because neither candidate price is known.
+    let dir = test_dir("omitted-both-missing");
+    let journal = test_journal(&dir, "omitted-both-missing");
+    let secrets = SecretStore::default();
+    let gateway = priced_gateway(
+        Arc::new(OmittedUsageProvider {
+            id: "omitted",
+            usage: TokenUsage::default(),
+        }),
+        &secrets,
+        &journal,
+    );
+    let node = test_node();
+    let routes = vec![ModelRef {
+        provider: "omitted".into(),
+        model: "test".into(),
+        input_cost_per_million_usd: None,
+        output_cost_per_million_usd: Some(1.0),
+        cache_read_input_cost_per_million_usd: None,
+        cache_creation_input_cost_per_million_usd: None,
+        web_search_call_cost_usd: None,
+        cost_tiers: Vec::new(),
+    }];
+
+    let omitted = TokenUsage {
+        input: 100,
+        cache_creation_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted, None, None)
+        .expect("doubly missing rates must price under optional pricing");
+    assert_eq!(settled.microusd, 0);
+    assert!(
+        settled.estimated,
+        "doubly unconfigured candidates must stay estimated"
+    );
+
+    let omitted_read = TokenUsage {
+        input: 100,
+        cached_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted_read, None, None)
+        .expect("doubly missing read rates must price under optional pricing");
+    assert_eq!(settled.microusd, 0);
+    assert!(
+        settled.estimated,
+        "doubly unconfigured read candidates must stay estimated"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn explicit_zero_rates_stay_exact() {
+    // Configured zeros agree at the ordinary rate, so the omission is
+    // exact. This distinguishes a configured zero from a missing rate,
+    // which settles at the same zero amount but stays estimated.
+    let dir = test_dir("omitted-explicit-zero");
+    let journal = test_journal(&dir, "omitted-explicit-zero");
+    let secrets = SecretStore::default();
+    let gateway = priced_gateway(
+        Arc::new(OmittedUsageProvider {
+            id: "omitted",
+            usage: TokenUsage::default(),
+        }),
+        &secrets,
+        &journal,
+    );
+    let node = test_node();
+    let routes = vec![ModelRef {
+        provider: "omitted".into(),
+        model: "test".into(),
+        input_cost_per_million_usd: Some(0.0),
+        output_cost_per_million_usd: Some(1.0),
+        cache_read_input_cost_per_million_usd: Some(0.0),
+        cache_creation_input_cost_per_million_usd: Some(0.0),
+        web_search_call_cost_usd: None,
+        cost_tiers: Vec::new(),
+    }];
+
+    let omitted = TokenUsage {
+        input: 100,
+        cache_creation_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted, None, None)
+        .expect("explicit zero rates must price");
+    assert_eq!(settled.microusd, 0);
+    assert!(
+        !settled.estimated,
+        "explicitly configured zero candidates stay exact"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn omitted_split_journals_conservative_estimate_and_folds_it() {
     let dir = test_dir("omitted-e2e");

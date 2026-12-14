@@ -8,8 +8,10 @@ use super::types::LlmGateway;
 /// provider omitted a cache split, the unattributed residual inside
 /// `usage.input` could be billed at any candidate rate (the ordinary
 /// input rate or the omitted split's own rate), so the residual settles
-/// at the dearest candidate: never below the possible charge, exact when
-/// the candidates agree.
+/// at the dearest configured candidate: never below the possible charge
+/// with respect to configured prices, exact when the configured
+/// candidates agree. An unconfigured candidate stays estimated and may
+/// settle below the provider's actual charge.
 #[derive(Debug)]
 pub(super) struct SettledCost {
     pub microusd: u64,
@@ -163,9 +165,11 @@ impl<'a> LlmGateway<'a> {
         // `usage.input`; all three categories therefore total this exact value.
         let prompt_input = usage.input;
         let tier = policy::select_cost_tier(&route.cost_tiers, prompt_input);
-        let mut rates = route.rates().resolve(tier);
+        let base = route.rates();
+        let mut rates = base.resolve(tier);
         // Extended TTL uses the tier's input rate, never the cache-write rate.
-        if let Some(factor) = self.cache_write_multiplier(provider, model, retention) {
+        let ttl_factor = self.cache_write_multiplier(provider, model, retention);
+        if let Some(factor) = ttl_factor {
             rates.cache_creation = rates.input.map(|rate| rate * factor);
         }
         // An omitted split still needs its rate under required pricing: the
@@ -198,14 +202,19 @@ impl<'a> LlmGateway<'a> {
         // splits left no counter, so the whole unattributed residual (input
         // minus the reported splits, which includes the true ordinary share
         // plus whatever the omitted splits really were) settles at the
-        // dearest candidate rate. The settlement stays conservative in both
+        // dearest configured candidate rate. The settlement stays
+        // conservative with respect to configured prices in both
         // directions: omitted tokens priced above ordinary, and omitted
         // tokens masked as ordinary when the split rate sits below it (the
         // residual then settles at the ordinary rate, which is the maximum
-        // possible charge but still only one point of the true range). Each
-        // omitted share is estimated whenever any of its candidate rates
-        // differs from the ordinary rate; equal candidates price the share
-        // at the ordinary rate, which is exact.
+        // configured charge but still only one point of the true range).
+        // Each omitted share is estimated whenever any of its candidate
+        // rates differs from the ordinary rate or any candidate rate for
+        // that share is unconfigured (missing under optional pricing, with
+        // an inherited ordinary fallback counting as unconfigured); equal
+        // configured candidates price the share at the ordinary rate, which
+        // is exact. Amounts use the configured-candidate maximum with a
+        // missing rate substituted as zero, as today.
         let cached_billed = if usage.cached_input_omitted {
             0
         } else {
@@ -228,12 +237,35 @@ impl<'a> LlmGateway<'a> {
         // Per-share estimate marker: a residual containing an omitted
         // share is estimated when that share's candidate set disagrees
         // ({ordinary, read} for an omitted read split, {ordinary, creation}
-        // for an omitted creation split), in either price direction. A
+        // for an omitted creation split), in either price direction, or
+        // when any candidate rate for that share is unconfigured. A
         // cheaper split still collapses to the ordinary rate via `candidate`
-        // above, which is the conservative maximum but not the true charge.
+        // above, which is the conservative configured maximum but not the
+        // true charge; an unconfigured candidate may settle below the
+        // provider's actual charge. Missingness is read from the configured
+        // rates (`None` under optional pricing), not the substituted zeros
+        // above: an inherited ordinary fallback for a missing split rate
+        // counts as unconfigured, while an explicitly configured zero is
+        // exact when the candidates agree. Under extended TTL the write
+        // rate derives from the ordinary rate, so its configuredness
+        // follows the ordinary rate.
+        let input_unconfigured = rates.input.is_none();
+        let read_configured = tier
+            .and_then(|tier| tier.cache_read_input_cost_per_million_usd)
+            .or(base.cache_read)
+            .is_some();
+        let creation_configured = if ttl_factor.is_some() {
+            !input_unconfigured
+        } else {
+            tier.and_then(|tier| tier.cache_creation_input_cost_per_million_usd)
+                .or(base.cache_creation)
+                .is_some()
+        };
         let estimated = residual > 0
-            && ((usage.cached_input_omitted && read != input)
-                || (usage.cache_creation_input_omitted && creation != input));
+            && ((usage.cached_input_omitted
+                && (read != input || input_unconfigured || !read_configured))
+                || (usage.cache_creation_input_omitted
+                    && (creation != input || input_unconfigured || !creation_configured)));
         let mut microusd = cached_billed as f64 * read
             + creation_billed as f64 * creation
             + residual as f64 * candidate
