@@ -903,19 +903,30 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     fs::remove_dir(store.index()).unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
     let missing = fs::symlink_metadata(store.index()).unwrap_err();
-    let writer = store.writer("blocked");
-    assert!(writer.event("llm_call", route(2)).is_err());
+    let writer = store.writer("degraded");
+    writer.event("llm_call", route(2)).unwrap();
+    let event = fs::read(store.runs().join("degraded/meta/journal.jsonl")).unwrap();
     assert_eq!(
-        fs::metadata(store.runs().join("blocked/meta/journal.jsonl"))
-            .unwrap()
-            .len(),
-        0
+        serde_json::from_slice::<Value>(&event).unwrap()["t"],
+        "llm_call"
     );
     fs::write(store.index(), "not a directory").unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
     assert_eq!(counts(&metrics), (1, 1));
 
     let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let mut acquisition = logs
+        .lines()
+        .filter(|line| line.contains("otlp_metrics_acquire_failed"));
+    let warning = acquisition.next().unwrap();
+    assert!(
+        warning.contains("check_metrics_directory")
+            && warning.contains(engine::metrics_index::DIRECTORY)
+            && warning.contains("failure_kind=NotFound")
+            && warning.contains(&format!("os_code={:?}", missing.raw_os_error())),
+        "{warning}"
+    );
+    assert!(acquisition.next().is_none());
     let mut run_failures = logs.lines().filter(|line| {
         line.contains("otlp_metrics_run_read_error") && line.contains("parse_event")
     });

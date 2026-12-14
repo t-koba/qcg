@@ -298,6 +298,7 @@ impl Marker {
 }
 
 pub(super) enum WriteGuard {
+    Unindexed,
     Shared(File),
     Indexed(Marker),
 }
@@ -305,27 +306,40 @@ pub(super) enum WriteGuard {
 impl WriteGuard {
     /// Acquire before stamping a relevant event, inside its journal lock.
     /// Standalone journals outside the run-store layout have no exporter.
-    pub(super) fn acquire(path: &Utf8Path, id: &str) -> Result<Option<Self>, JournalError> {
+    pub(super) fn acquire(path: &Utf8Path, id: &str) -> Self {
         let Some(meta) = path.parent().filter(|p| p.file_name() == Some("meta")) else {
-            return Ok(None);
+            return Self::Unindexed;
         };
         let Some(run) = meta.parent().filter(|p| p.file_name() == Some(id)) else {
-            return Ok(None);
+            return Self::Unindexed;
         };
         let Some(root) = run
             .parent()
             .filter(|_| valid_id(id) && path.file_name() == Some("journal.jsonl"))
         else {
-            return Ok(None);
+            return Self::Unindexed;
         };
-        let lock = root.join(LOCK);
-        let file = open_lease_file(&lock).at("open_metrics_lock", &lock)?;
+        Self::try_acquire(root, id).unwrap_or_else(|error| {
+            report_failure(
+                "otlp_metrics_acquire_failed",
+                "acquire_metrics_guard",
+                Utf8Path::new(LOCK),
+                &error,
+            );
+            Self::Unindexed
+        })
+    }
+
+    fn try_acquire(root: &Utf8Path, id: &str) -> Result<Self, JournalError> {
+        // Diagnostic objects are store-relative; never log the store root.
+        let lock = Utf8Path::new(LOCK);
+        let file = open_lease_file(&root.join(lock)).at("open_metrics_lock", lock)?;
         match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self::Shared(file))),
-            Err(TryLockError::WouldBlock) => Ok(Some(Self::Indexed(
-                Marker::new(root, id).at("check_metrics_directory", &root.join(DIRECTORY))?,
-            ))),
-            Err(TryLockError::Error(error)) => Err(error).at("lock_metrics_store", &lock),
+            Ok(()) => Ok(Self::Shared(file)),
+            Err(TryLockError::WouldBlock) => Ok(Self::Indexed(
+                Marker::new(root, id).at("check_metrics_directory", Utf8Path::new(DIRECTORY))?,
+            )),
+            Err(TryLockError::Error(error)) => Err(error).at("lock_metrics_store", lock),
         }
     }
 
@@ -333,41 +347,54 @@ impl WriteGuard {
     /// authoritative: a marker failure is logged with typed operator fields
     /// and never fails the append. If neither slot can be written, only
     /// the diagnostics remain; the reader cannot discover an unindexed run.
-    pub(super) fn before_append(guard: Option<&Self>, seq: u64) {
-        if let Some(Self::Indexed(marker)) = guard
+    pub(super) fn before_append(&self, seq: u64) {
+        if let Self::Indexed(marker) = self
             && let Err(error) = marker.update(seq..=seq)
         {
-            marker.report_update_failure("otlp_metrics_marker_update_failed", &error);
+            report_failure(
+                "otlp_metrics_marker_update_failed",
+                "update_metrics_marker",
+                &marker.0,
+                &error,
+            );
             if let Err(error) = marker.record_failure(seq) {
-                marker.report_update_failure("otlp_metrics_failure_record_failed", &error);
+                report_failure(
+                    "otlp_metrics_failure_record_failed",
+                    "record_metrics_failure",
+                    &marker.0,
+                    &error,
+                );
             }
         }
     }
 }
 
-impl Marker {
-    fn report_update_failure(&self, diagnostic_code: &'static str, error: &JournalError) {
-        if let JournalError::Io(io) = error
-            && let Some(context) = JournalIo::context(io)
-        {
-            tracing::warn!(
-                diagnostic_code,
-                operation = context.operation,
-                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
-                failure_kind = ?io.kind(),
-                os_code = ?context.source.raw_os_error(),
-                "OTLP metrics marker update failed; journal append continues"
-            );
-        } else {
-            tracing::warn!(
-                diagnostic_code,
-                operation = "update_metrics_marker",
-                object = %policy::sanitize_diagnostic_value(self.0.as_str()),
-                failure_kind = error.failure_kind(),
-                os_code = ?error.os_code(),
-                "OTLP metrics marker update failed; journal append continues"
-            );
-        }
+fn report_failure(
+    diagnostic_code: &'static str,
+    operation: &'static str,
+    path: &Utf8Path,
+    error: &JournalError,
+) {
+    if let JournalError::Io(io) = error
+        && let Some(context) = JournalIo::context(io)
+    {
+        tracing::warn!(
+            diagnostic_code,
+            operation = context.operation,
+            object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+            failure_kind = ?io.kind(),
+            os_code = ?context.source.raw_os_error(),
+            "OTLP metrics indexing failed; journal append continues"
+        );
+    } else {
+        tracing::warn!(
+            diagnostic_code,
+            operation,
+            object = %policy::sanitize_diagnostic_value(path.as_str()),
+            failure_kind = error.failure_kind(),
+            os_code = ?error.os_code(),
+            "OTLP metrics indexing failed; journal append continues"
+        );
     }
 }
 

@@ -769,9 +769,9 @@ impl JournalWriter {
         }
         let journal_guard = acquire_journal_lock(&self.journal_path)?;
         let metrics = if metrics_index::relevant(kind) {
-            WriteGuard::acquire(&self.journal_path, &self.run_id)?
+            WriteGuard::acquire(&self.journal_path, &self.run_id)
         } else {
-            None
+            WriteGuard::Unindexed
         };
         repair_truncated_tail_locked(&self.audit_path, self.limits)?;
         let mut outcome = Ok(());
@@ -780,7 +780,7 @@ impl JournalWriter {
             // A route marker must refer to a unique sequence even when a
             // control append or another route writer advanced either stream.
             let mut tail = state.last_seq.max(state.audit_seq);
-            if matches!(metrics.as_ref(), Some(WriteGuard::Indexed(_))) {
+            if matches!(metrics, WriteGuard::Indexed(_)) {
                 tail = tail
                     .max(read_last_seq_from_file_tail(
                         &self.journal_path,
@@ -836,7 +836,7 @@ impl JournalWriter {
                     .audit_stats
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                WriteGuard::before_append(metrics.as_ref(), seq);
+                metrics.before_append(seq);
                 let mut stats = audit_stats.take().unwrap_or_default();
                 let limits = audit_append_limits(self.audit_limits);
                 let file = audit_file.as_mut().ok_or(JournalError::InvalidPayload)?;
@@ -976,9 +976,9 @@ impl JournalWriter {
         // resynchronizing seq, appending, and persisting state.json.
         let _journal_guard = acquire_journal_lock(&self.journal_path)?;
         let metrics = if metrics_index::relevant(kind) {
-            WriteGuard::acquire(&self.journal_path, &self.run_id)?
+            WriteGuard::acquire(&self.journal_path, &self.run_id)
         } else {
-            None
+            WriteGuard::Unindexed
         };
         // Repair a torn tail under the same lock before assigning seq so a
         // crash fragment can never fuse with the next append into an
@@ -1107,7 +1107,7 @@ impl JournalWriter {
             if let Some((id, entry)) = private_url {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
-            WriteGuard::before_append(metrics.as_ref(), seq);
+            metrics.before_append(seq);
             append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)
                 .at("append_journal", &self.journal_path)?;
             drop(metrics);
@@ -1357,10 +1357,8 @@ impl JournalWriter {
         // One shared lease probe for the whole relevant portion of the batch.
         let mut metrics = None;
         for (kind, mut value) in normalized {
-            let relevant = metrics_index::relevant(kind);
-            if relevant && metrics.is_none() {
-                metrics = WriteGuard::acquire(journal_path, run_id)?;
-            }
+            let guard = metrics_index::relevant(kind)
+                .then(|| metrics.get_or_insert_with(|| WriteGuard::acquire(journal_path, run_id)));
             // Reject duplicate or out-of-order service writes instead of
             // silently keeping last-writer-wins state. The observation
             // stream shares this seq space, so the next seq clears both
@@ -1392,10 +1390,8 @@ impl JournalWriter {
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
-            if relevant {
-                // Best-effort: a marker failure is logged inside
-                // `before_append` and never fails this batch.
-                WriteGuard::before_append(metrics.as_ref(), seq);
+            if let Some(guard) = guard {
+                guard.before_append(seq);
             }
             if let Some(entries) = private_answer {
                 mcp_url_pending::write(metadata, &entries)?;
@@ -2305,17 +2301,6 @@ mod tests {
 
     #[test]
     fn broken_metrics_index_does_not_block_terminal_append() {
-        // New contract (replaces fail-closed
-        // `terminal_append_reports_metrics_targets_before_writing_journal`):
-        // the journal is authoritative, so a broken optional OTLP metrics
-        // marker must not prevent the durable append, including terminal
-        // events. `WriteGuard::before_append` logs the failure
-        // (`otlp_metrics_marker_update_failed`) and leaves the marker
-        // truthful, so the exporter keeps fail-closing on an unreadable
-        // marker instead of publishing totals that omit the event; a later
-        // success unions over the gap. Lease acquisition itself still
-        // fail-closes: a broken store lock is a misconfiguration that must
-        // surface.
         use super::metrics_index::{DIRECTORY, Lease, Marker};
         use std::fs;
 
@@ -2332,33 +2317,24 @@ mod tests {
             crate::RunState::fold_values(&values).expect("journal should fold");
         }
 
-        // A broken store lock still fail-closes, and the terminal append
-        // succeeds once the lock is repaired.
-        {
-            let (dir, standalone) = marker_fail_dir("metrics-lock");
+        // Writers tolerate a broken lock both without an exporter and
+        // after an exporter has locked the original file. Only the latter
+        // normally needs a valid pending directory.
+        for case in ["metrics-lock", "metrics-replaced-lock", "metrics-directory"] {
+            let (dir, standalone) = marker_fail_dir(case);
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
             start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
-            let original = fs::read(&path).unwrap();
-            let lock = root.join(".otlp-metrics.lock");
-            fs::create_dir(&lock).unwrap();
-            let error = JournalWriter::append_single_event(
-                &path,
-                "run",
-                "run_finished",
-                json!({"status":"success", "metrics":{}}),
-                JournalLimits::default(),
-                None,
-            )
-            .expect_err("a broken metrics lock must still fail the append");
-            let crate::JournalError::Io(io) = &error else {
-                panic!("{error}")
-            };
-            let context = super::JournalIo::context(io).unwrap();
-            assert_eq!(context.operation, "open_metrics_lock");
-            assert_eq!(context.path, lock);
-            assert_eq!(fs::read(&path).unwrap(), original);
-            fs::remove_dir(lock).unwrap();
+            let lease = (case != "metrics-lock").then(|| Lease::acquire(root).unwrap());
+            if case == "metrics-directory" {
+                fs::remove_dir(root.join(DIRECTORY)).unwrap();
+            } else {
+                let lock = root.join(".otlp-metrics.lock");
+                if lease.is_some() {
+                    fs::rename(&lock, root.join("original.lock")).unwrap();
+                }
+                fs::create_dir(lock).unwrap();
+            }
             JournalWriter::append_single_event(
                 &path,
                 "run",
@@ -2367,8 +2343,14 @@ mod tests {
                 JournalLimits::default(),
                 None,
             )
-            .expect("the terminal append should succeed after the repair");
+            .expect("metrics acquisition must not veto a terminal append");
             fold_is_readable(&path, "run_finished");
+            drop(lease);
+            if case == "metrics-lock" {
+                assert!(
+                    matches!(Lease::acquire(root), Err(message) if message.starts_with("cannot open OTLP metrics store lock"))
+                );
+            }
             fs::remove_dir_all(dir).unwrap();
         }
 
