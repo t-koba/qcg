@@ -97,10 +97,19 @@ Journaled HTTP bodies and `fs.write` contents are hash placeholders
 held in memory, while a redacted resume returns cached success or fails
 closed instead of sending the placeholder (E09). Authorization-like response
 headers (plus `set-cookie`) are redacted in step outputs while all other
-response headers pass through: flows that legitimately extract tokens from
-login responses must read them before this redaction or carry them via
-declared secrets; request-side credential hygiene (declared secrets, canary
-checks) is where leaks are stopped. The content digests are
+response headers pass through, and the redaction happens before the output
+is returned, so later steps cannot read those header values or carry them
+forward in-flow; declared secrets do not capture issued tokens either (they
+are pre-provisioned from the operator's environment or secret files at run
+start, never populated from a step output). A login token is therefore only
+reusable in-flow when the login returns it in a response body field the flow
+can map: response bodies pass through into the step output (and the journaled
+`step_finished` output) up to the configured byte limits, unlike request
+bodies, which are journaled as hash placeholders. A header-issued token that
+arrives only in `set-cookie` or an authorization-like header otherwise stays
+unavailable to later steps unless the operator provisions it as a declared
+secret outside the flow; request-side credential hygiene (declared secrets,
+canary checks) is where leaks are stopped. The content digests are
 domain-separated `SHA256` bindings salted with the per-operation id, so identical secrets in
 different operations yield different journaled digests and reuse cannot be correlated across
 runs. The salt is journaled in plaintext alongside, so this is unlinkability, not secrecy
