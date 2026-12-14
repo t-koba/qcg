@@ -513,6 +513,128 @@ async fn shared_new_generator_first_finds_replaced_journal() {
 }
 
 #[tokio::test]
+async fn populated_bucket_replacement_found_without_state_filter() {
+    let root = temp_run_dir("run-page-populated-bucket");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "old", Some("success"));
+    write_run(
+        &root,
+        "b",
+        "2026-01-02T00:00:00Z",
+        "target",
+        Some("success"),
+    );
+    let reader = service(&root);
+    let target = |limit| RunPage {
+        generator_id: Some("target".into()),
+        descending: true,
+        ..page(limit)
+    };
+    // Warm the complete shared index: both generator buckets exist.
+    assert_eq!(ids(&reader, target(10)).await, ["b"]);
+    // Replace `a` in place with a newer `target` journal; membership is
+    // untouched, so the cached facts still point at `old`.
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    write_run(
+        &root,
+        "a",
+        "2026-01-03T00:00:00Z",
+        "target",
+        Some("success"),
+    );
+    // The populated `target` bucket alone would serve only `b`; the stamp
+    // sweep must fall back to the census and find both runs.
+    let response = reader.list_run_page(target(10)).await.unwrap();
+    let got: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| item.run_id.as_str())
+        .collect();
+    assert_eq!(got, ["a", "b"]);
+    assert_eq!(response.next_cursor, None);
+    let first = reader.list_run_page(target(1)).await.unwrap();
+    assert_eq!(first.items[0].run_id, "a");
+    let cursor = first.next_cursor.clone().expect("lookahead sets a cursor");
+    assert_eq!(cursor, format!("{}|a", first.items[0].started_at));
+    let (at, id) = cursor.split_once('|').unwrap();
+    let second = reader
+        .list_run_page(RunPage {
+            cursor: Some((at.into(), id.into())),
+            ..target(1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+    assert_eq!(second.next_cursor, None);
+}
+
+#[tokio::test]
+async fn populated_bucket_replacement_found_with_state_filter() {
+    let root = temp_run_dir("run-page-populated-bucket-state");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "old", Some("success"));
+    write_run(
+        &root,
+        "b",
+        "2026-01-02T00:00:00Z",
+        "target",
+        Some("success"),
+    );
+    let reader = service(&root);
+    let target = || RunPage {
+        generator_id: Some("target".into()),
+        ..page(10)
+    };
+    // Warm the complete shared index: both generator buckets exist, and
+    // `b` still matches the stale generator+cursor probe below.
+    assert_eq!(ids(&reader, target()).await, ["b"]);
+    // Replace `a` in place with a newer failed `target` journal; membership
+    // is untouched, so the cached facts still point at `old`/succeeded.
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    write_run(&root, "a", "2026-01-03T00:00:00Z", "target", Some("failed"));
+    // Only a stamp-checked refresh finds the replaced failed run; the stale
+    // probe would conclude empty because `b` still matches.
+    let failed = reader
+        .list_run_page(RunPage {
+            state: Some(RunStatus::Failed),
+            ..target()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        failed
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a"]
+    );
+    assert_eq!(failed.next_cursor, None);
+    let succeeded = reader
+        .list_run_page(RunPage {
+            state: Some(RunStatus::Succeeded),
+            ..target()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        succeeded
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+}
+
+#[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
     let root = temp_run_dir("run-page-absent-generator");
     let _guard = TempGuard(root.clone());

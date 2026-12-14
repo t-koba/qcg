@@ -1735,7 +1735,8 @@ Server `GET /api/runs` paging depends on store mode. In shared-filesystem
 mode, filtered pages (state, generator, or since) reuse a current complete
 ordered index when one exists and fall back to the capped directory census
 when it cannot supply a valid page (stale or unreadable membership
-generation, a missing or replaced candidate, a budget-dropped secondary
+generation, a missing or replaced candidate, a changed journal stamp on a run
+the page did not examine, a budget-dropped secondary
 order, or an empty first filtered page). In exclusive mode, filtered pages
 use the capped census directly. Enumeration and freshness are separate
 costs: a census enumerates directory entries under

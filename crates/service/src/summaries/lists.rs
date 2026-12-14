@@ -198,6 +198,36 @@ fn indexed_filtered_page(
     const BATCH_SIZE: usize = 64;
     let mut count = page.limit.saturating_add(1).min(BATCH_SIZE);
     let revision = store.index_revision();
+    // A replaced journal keeps its run ID, so serving candidates from the
+    // generator bucket alone can miss a run whose stale fact names another
+    // generator. Stamp-sweep the complete facts for this scope before
+    // planning: any moved stamp (or never-known stamp) outside the queried
+    // generator falls back to the census. Facts inside the queried generator
+    // are freshly validated row by row below, which already discovers their
+    // replacements (and state-only appends) without a census. Metadata stats
+    // only; unchanged runs cost no journal reads. The snapshot is taken
+    // under the cache lock and the stats run after it is released; an
+    // incomplete index skips the sweep and keeps the existing flow.
+    if let Some((_, snapshot)) = store.complete_facts(scope) {
+        let stale = snapshot
+            .iter()
+            .filter(|(_, (_, generator, _))| {
+                page.generator_id
+                    .as_deref()
+                    .is_none_or(|want| generator != want)
+            })
+            .any(|(name, (_, _, stamp))| match stamp {
+                None => true,
+                Some(old) => {
+                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"))
+                        .as_ref()
+                        != Some(old)
+                }
+            });
+        if stale {
+            return Ok(None);
+        }
+    }
     let mut cursor = page.cursor.clone();
     let mut items = Vec::new();
     'batches: loop {
@@ -377,10 +407,32 @@ fn census_page(
             }
         }
     } else if let Some(want) = page.generator_id.as_deref() {
-        // Complete-index fast path: an empty filtered result may hide a
-        // same-ID replacement that moved the run into (or out of) this
-        // generator. Enumerate and stamp-check once before concluding empty;
-        // a non-empty filtered set keeps today's fast path untouched.
+        // Complete-index fast path: a same-ID replacement may have moved a
+        // run into (or out of) this generator while its stale fact still
+        // matches (or hides it), so the cached facts cannot prove the
+        // filtered set. Refresh from metadata before trusting them:
+        // stamp-sweep, enumerate, prune, and refill missing facts exactly
+        // like the directory path above. Unchanged runs cost only stats,
+        // never journal reads.
+        let live = run_dir_names(runs_dir, cap, store)?;
+        store.prune(runs_dir, &live.iter().map(String::as_str).collect());
+        facts.retain(|name, _| live.contains(name));
+        let before = facts.len();
+        drop_stale_facts(runs_dir, &mut facts);
+        let mut changed = facts.len() != before;
+        for name in &live {
+            if !facts.contains_key(name)
+                && let Some(item) = read_run(runs_dir, name, store)?
+            {
+                let stamp =
+                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
+                facts.insert(item.run_id, (item.started_at, item.generator_id, stamp));
+                changed = true;
+            }
+        }
+        if changed {
+            rebuild_shared = true;
+        }
         let any_match = facts.iter().any(|(name, (started, generator, _))| {
             generator == want
                 && page.cursor.as_ref().is_none_or(|(at, id)| {
@@ -394,25 +446,8 @@ fn census_page(
                 })
         });
         if !any_match {
-            let live = run_dir_names(runs_dir, cap, store)?;
-            store.prune(runs_dir, &live.iter().map(String::as_str).collect());
-            facts.retain(|name, _| live.contains(name));
-            let before = facts.len();
-            drop_stale_facts(runs_dir, &mut facts);
-            let mut changed = facts.len() != before;
-            for name in &live {
-                if !facts.contains_key(name)
-                    && let Some(item) = read_run(runs_dir, name, store)?
-                {
-                    let stamp =
-                        journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
-                    facts.insert(item.run_id, (item.started_at, item.generator_id, stamp));
-                    changed = true;
-                }
-            }
-            if changed {
-                rebuild_shared = true;
-            }
+            // Still no match after the refresh: the ordered scan below
+            // concludes empty, as today.
         }
     }
     'order: loop {

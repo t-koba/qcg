@@ -150,23 +150,25 @@ choke point. Skipping rows whose census-time state is absorbing-terminal
 run ID. Replacement discovery therefore has two layers. Every ordering fact
 carries the journal's revision stamp (file identity, length, plus modification time — the read cache's existing `Revision`, so a same-length/same-mtime atomic replacement is still detected); the census
 stamp-checks journals on every directory enumeration and, on the complete
-shared fast path, re-enumerates plus stamp-checks once before concluding an
-empty generator-filtered result
+shared fast path, re-enumerates plus stamp-checks before concluding a
+generator-filtered result
 (`shared_new_generator_first_finds_replaced_journal`). Facts whose revision stamp moved
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
-(`shared_absent_generator_returns_empty_without_journal_reads`). Fresh
-per-row validation is unchanged: it is what discovers replacements on rows
-the page actually examines. The empty-result probe has one stated limit: a
-replacement into a generator that already has a bucket, on a non-empty page
-whose examined rows do not include it, is found only when a later query
-examines it (old-bucket or unfiltered), when a census enumerates the store,
-or at the shared rescan — the probe fires on empty results, not on pages
-that already returned rows
-(`a_replaced_journal_reorders_the_page_it_is_listed_on`) and reorders through
-the census repair path. No warm query in either sample enumerated directory
-entries except the deliberately empty generator probe described above, which
-is outside both samples.
+(`shared_absent_generator_returns_empty_without_journal_reads`). Filtered
+pages additionally stamp-sweep the complete cached facts before serving from
+the index, so a replacement into a generator that already has a bucket is
+found by the next query instead of hiding behind the populated bucket
+(`populated_bucket_replacement_found_without_state_filter`), as is a
+replacement that changes state while another run still matches the stale
+probe (`populated_bucket_replacement_found_with_state_filter`). The sparse
+gain is preserved: the sweep and the census probe are stats-only for
+unchanged runs, with no journal reads or parses. Fresh per-row validation is
+unchanged: it is what discovers replacements on rows the page actually
+examines (`a_replaced_journal_reorders_the_page_it_is_listed_on`) and
+reorders through the census repair path. No warm query in either sample
+enumerated directory entries except the deliberately empty generator probe
+described above, which is outside both samples.
 
 The secondary generator order is included in the shared index's
 conservative byte accounting alongside the base global charge. Invalidation
