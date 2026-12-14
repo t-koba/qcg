@@ -187,10 +187,14 @@ Fields:
   guarantee does not depend on that wording: tool results and MCP output stay
   untrusted data in tool-role messages, and qcg never takes instruction text
   from model output.
-- `retry_prompt`: minijinja text used after schema validation failures, in
-  place of qcg's shipped default. Available variables are `error` and
-  `attempt`. Node and specialist `request.retry_prompt` values override it for
-  that invocation.
+- `retry_prompt`: minijinja text rendered per retry after `llm.fill` and
+  `llm.choose` schema validation failures, in place of qcg's shipped default.
+  Available variables are `error` (the validation-failure message text) and
+  `attempt` (the zero-based attempt index, `0` for the first attempt). A
+  node's `request.retry_prompt` value overrides it for that invocation; these
+  steps have no specialist layer, and `llm.agent` final-response retries use
+  a fixed message instead of this template. Transport, stream, and provider
+  failures never render it.
 - `seed`: optional best-effort deterministic seed passed only to providers
   that advertise it. It cannot be combined with `reasoning_effort`.
 - `reasoning_effort`: optional `none`, `minimal`, `low`, `medium`, `high`,
