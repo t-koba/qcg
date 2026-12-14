@@ -2406,6 +2406,61 @@ fn remove_cancel_temp_at(dir_fd: &File, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Best-effort staging-temp reclaim for the Linux `publish_cancel_control`:
+/// unlinks `tmp_name` relative to the pinned directory. An `ENOENT` (already
+/// reclaimed, e.g. by the concurrent reaper) is silent success, matching
+/// `discard_staging` in crates/files: the goal state is "temp gone", and only
+/// a surviving temp needs attention. Any other failure warns with the typed
+/// `cancel_control_staging_cleanup_failed` diagnostic and never replaces the
+/// caller's primary result. `cause` names the publish site that gave up the
+/// temp so each path stays distinguishable.
+#[cfg(target_os = "linux")]
+fn cleanup_cancel_staging_at(
+    dir_fd: &File,
+    temporary: &Utf8Path,
+    tmp_name: &str,
+    cause: &'static str,
+) {
+    if let Err(cleanup) = remove_cancel_temp_at(dir_fd, tmp_name)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        let failure_kind = cleanup.kind();
+        let os_code = cleanup.raw_os_error();
+        tracing::warn!(
+            diagnostic_code = "cancel_control_staging_cleanup_failed",
+            operation = "cancel_publish_staging_cleanup",
+            object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+            cause = cause,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
+            "failed to clean cancel staging temp"
+        );
+    }
+}
+
+/// Portable counterpart of `cleanup_cancel_staging_at` for the non-Linux
+/// `publish_cancel_control`: removes the staging path directly. Same silent
+/// `ENOENT` rule, same typed diagnostic, same never-replaces-primary-result
+/// contract; only the removal primitive differs.
+#[cfg(not(target_os = "linux"))]
+fn cleanup_cancel_staging(temporary: &Utf8Path, cause: &'static str) {
+    if let Err(cleanup) = std::fs::remove_file(temporary)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        let failure_kind = cleanup.kind();
+        let os_code = cleanup.raw_os_error();
+        tracing::warn!(
+            diagnostic_code = "cancel_control_staging_cleanup_failed",
+            operation = "cancel_publish_staging_cleanup",
+            object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+            cause = cause,
+            failure_kind = ?failure_kind,
+            os_code = ?os_code,
+            "failed to clean cancel staging temp"
+        );
+    }
+}
+
 // Acceptance appends and mailbox publication share a lock, not an object.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CancelFailure {
@@ -2778,7 +2833,7 @@ fn publish_cancel_control(
     {
         // Only leaf names may be resolved relative to the pinned fd.
         let Some(tmp_name) = temporary.file_name() else {
-            let _ = remove_cancel_temp_at(dir_fd, "");
+            cleanup_cancel_staging_at(dir_fd, temporary, "", "no_temp_name");
             return Err(ServiceError::Invalid(
                 "cancel staging has no file name".into(),
             ));
@@ -2786,7 +2841,7 @@ fn publish_cancel_control(
         let tmp = std::ffi::CString::new(tmp_name.as_bytes())
             .map_err(|_| ServiceError::Invalid("cancel control path contains a NUL byte".into()))?;
         let Some(dst_name) = path.file_name() else {
-            let _ = remove_cancel_temp_at(dir_fd, tmp_name);
+            cleanup_cancel_staging_at(dir_fd, temporary, tmp_name, "no_dest_name");
             return Err(ServiceError::Invalid(
                 "cancel control has no file name".into(),
             ));
@@ -2805,7 +2860,14 @@ fn publish_cancel_control(
         };
         if rc != 0 {
             let error = std::io::Error::last_os_error();
-            let _ = remove_cancel_temp_at(dir_fd, tmp_name);
+            let cause = if error.kind() == std::io::ErrorKind::AlreadyExists
+                || error.raw_os_error() == Some(libc::EEXIST)
+            {
+                "overwrite_refused"
+            } else {
+                "rename_failed"
+            };
+            cleanup_cancel_staging_at(dir_fd, temporary, tmp_name, cause);
             if error.kind() == std::io::ErrorKind::AlreadyExists
                 || error.raw_os_error() == Some(libc::EEXIST)
             {
@@ -2827,14 +2889,14 @@ fn publish_cancel_control(
         // Portable no-overwrite publication: link then unlink the staging name.
         match std::fs::symlink_metadata(temporary) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                let _ = std::fs::remove_file(temporary);
+                cleanup_cancel_staging(temporary, "symlink_refused");
                 return Err(ServiceError::Invalid(format!(
                     "cancel staging `{temporary}` is a symlink; refusing publish"
                 )));
             }
             Ok(_) => {}
             Err(error) => {
-                let _ = std::fs::remove_file(temporary);
+                cleanup_cancel_staging(temporary, "stage_probe_failed");
                 return Err(ServiceError::Io(error));
             }
         }
@@ -4662,6 +4724,63 @@ mod tests {
         assert!(
             !temporary.exists(),
             "the staging temp must be reclaimed on refusal"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_publish_cleanup_failure_warns_without_replacing_collision() {
+        // E01: when the staging temp cannot be reclaimed after a refused
+        // publish, the typed collision stays the primary error and the
+        // cleanup failure warns exactly once with the staging identity.
+        // Both the temp and the destination are directories: renameat2 of a
+        // directory onto an existing directory fails with EEXIST (so the
+        // primary error is the typed collision), while unlinkat of a
+        // directory fails with EISDIR even for root (so the injection is
+        // privilege-independent and the reclaim genuinely fails).
+        let root = temp_root("cancel-cleanup-warn");
+        let _temp_guard = TempGuard(root.clone());
+        let run_dir = root.join("run-1");
+        let dir = control_dir(&run_dir);
+        std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
+        let temporary = dir.join(".cancel-cleanup.tmp");
+        std::fs::create_dir(temporary.as_std_path()).expect("staging dir should stage");
+        let planted = dir.join("cancel-cleanup.json");
+        std::fs::create_dir(planted.as_std_path()).expect("plant should write");
+        // The stage lock is borrowed across publication; the test holds an
+        // ordinary open handle for the same role.
+        let stage = std::fs::OpenOptions::new()
+            .read(true)
+            .open(temporary.as_std_path())
+            .expect("staging temp should open");
+        let dir_fd = open_control_dir_pinned(&dir).expect("control dir should pin");
+        let logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let error = publish_cancel_control(&dir_fd, &temporary, &planted, &stage)
+            .expect_err("publish over an existing control must fail");
+        drop(_subscriber);
+        assert!(
+            matches!(error, ServiceError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "cleanup failure must not replace the typed collision: {error}"
+        );
+        assert!(
+            temporary.as_std_path().is_dir(),
+            "the unreclaimable staging dir must survive the failed cleanup"
+        );
+        let events = logs.0.lock().unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains("cancel_control_staging_cleanup_failed"))
+            .collect();
+        assert_eq!(
+            failures.len(),
+            1,
+            "exactly one typed staging-cleanup diagnostic is expected: {events:?}"
+        );
+        let expected_object = policy::sanitize_diagnostic_value(temporary.as_str());
+        assert!(
+            failures[0].contains(&expected_object),
+            "the diagnostic must name the sanitized staging path: {failures:?}"
         );
     }
 
