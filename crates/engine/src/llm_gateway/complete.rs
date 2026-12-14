@@ -492,6 +492,11 @@ impl<'a> LlmGateway<'a> {
         // received the prompt.
         loop {
             let mut received = false;
+            // A replayed memo without `failed_usage` leaves the local
+            // ceiling unknown: the next segment may only proceed as a
+            // dispatch-free memo hit. Pass the poisoned state into the
+            // segment so a fresh dispatch aborts before spending.
+            let failed_usage_unknown = failed_usage.is_none();
             let segment_result = self
                 .complete_segment(
                     node,
@@ -515,6 +520,7 @@ impl<'a> LlmGateway<'a> {
                         event_extra.take().map_or(Value::Null, |f| f(usage))
                     },
                     &mut received,
+                    failed_usage_unknown,
                 )
                 .await;
             // Preserve partial stream output and pre-settlement receipt on error.
@@ -603,6 +609,7 @@ impl<'a> LlmGateway<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_segment<F>(
         &self,
         node: &NodeDef,
@@ -611,6 +618,7 @@ impl<'a> LlmGateway<'a> {
         continuation: bool,
         event_extra: F,
         received: &mut bool,
+        failed_usage_unknown: bool,
     ) -> Result<(ChatResponse, bool, Option<TokenUsage>), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
@@ -624,6 +632,18 @@ impl<'a> LlmGateway<'a> {
             && let Some((response, failed_usage)) = self.reuse_response(node, digest)?
         {
             return Ok((response, true, failed_usage));
+        }
+        // Fail closed before any fresh spend: a replayed memo without
+        // `failed_usage` leaves the local ceiling unknown, so a further
+        // fresh segment must not dispatch, reserve, or settle anything.
+        // Memo hits (above) stay dispatch-free and still proceed; only a
+        // miss — or reuse disabled — aborts here, before admission and
+        // before any journal write for the continuation.
+        if failed_usage_unknown {
+            return Err(StepError::failed(
+                &node.id,
+                "replayed memo has unknown failed-attempt usage; refusing fresh continuation dispatch without a known local ceiling",
+            ));
         }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
