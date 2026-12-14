@@ -452,6 +452,59 @@ fn omitted_split_settlement_is_flagged_not_exact() {
 }
 
 #[test]
+fn cheaper_estimated_settlement_is_still_flagged() {
+    // Cheaper direction: the settlement (100 at the ordinary rate) is
+    // numerically identical to the exact twin, so only the estimate marker
+    // distinguishes it. `runs costs` must still flag it via the flag.
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "runs-costs-cheap-estimated-{}",
+            uuid::Uuid::now_v7()
+        ));
+    let runs = root.join("runs");
+    let meta = runs.join("cheap-run").join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), "cheap-run", false, None)
+            .unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 0, "cached_input": 0,
+                    "cache_creation_input": 0,
+                    "cache_creation_input_omitted": true},
+                "cost_microusd": 100_u64, "cost_estimated": true}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    drop(journal);
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 100);
+    assert_eq!(value["runs"][0]["cost_microusd"], 100);
+    assert_eq!(value["runs"][0]["unpriced"], true);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models[0]["cost_microusd"], 100);
+    assert_eq!(models[0]["unpriced_calls"], 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn explicit_zero_split_settlement_stays_exact() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()

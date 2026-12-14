@@ -198,10 +198,14 @@ impl<'a> LlmGateway<'a> {
         // splits left no counter, so the whole unattributed residual (input
         // minus the reported splits, which includes the true ordinary share
         // plus whatever the omitted splits really were) settles at the
-        // dearest candidate rate. That covers both directions: omitted
-        // creation tokens priced above ordinary, and omitted creation tokens
-        // masked as ordinary when the creation rate sits below it. Equal
-        // candidates price the residual at the ordinary rate, which is exact.
+        // dearest candidate rate. The settlement stays conservative in both
+        // directions: omitted tokens priced above ordinary, and omitted
+        // tokens masked as ordinary when the split rate sits below it (the
+        // residual then settles at the ordinary rate, which is the maximum
+        // possible charge but still only one point of the true range). Each
+        // omitted share is estimated whenever any of its candidate rates
+        // differs from the ordinary rate; equal candidates price the share
+        // at the ordinary rate, which is exact.
         let cached_billed = if usage.cached_input_omitted {
             0
         } else {
@@ -221,9 +225,15 @@ impl<'a> LlmGateway<'a> {
         if usage.cache_creation_input_omitted {
             candidate = candidate.max(creation);
         }
-        let estimated = (usage.cached_input_omitted || usage.cache_creation_input_omitted)
-            && residual > 0
-            && candidate != input;
+        // Per-share estimate marker: a residual containing an omitted
+        // share is estimated when that share's candidate set disagrees
+        // ({ordinary, read} for an omitted read split, {ordinary, creation}
+        // for an omitted creation split), in either price direction. A
+        // cheaper split still collapses to the ordinary rate via `candidate`
+        // above, which is the conservative maximum but not the true charge.
+        let estimated = residual > 0
+            && ((usage.cached_input_omitted && read != input)
+                || (usage.cache_creation_input_omitted && creation != input));
         let mut microusd = cached_billed as f64 * read
             + creation_billed as f64 * creation
             + residual as f64 * candidate

@@ -224,9 +224,11 @@ fn omitted_read_prices_residual_at_dearest_rate() {
 
 #[test]
 fn cheaper_creation_still_covers_masked_ordinary() {
-    // Creation below ordinary: omitted creation could be ordinary tokens in
-    // disguise, so the residual settles at the ordinary rate — the maximum
-    // possible charge, identical to exact pricing.
+    // Creation below ordinary: the unattributed residual could be ordinary
+    // tokens, creation tokens, or any mix, so the true charge ranges below
+    // the settlement. The residual settles at the ordinary rate — the
+    // conservative maximum — but that single point of the range is still an
+    // estimate, never an exact metering.
     let dir = test_dir("omitted-cheap");
     let journal = test_journal(&dir, "omitted-cheap");
     let secrets = SecretStore::default();
@@ -251,10 +253,47 @@ fn cheaper_creation_still_covers_masked_ordinary() {
         .expect("cheaper omitted creation must price");
     assert_eq!(settled.microusd, 100);
     assert!(
-        !settled.estimated,
-        "max-rate settlement equals exact pricing"
+        settled.estimated,
+        "cheaper omitted share still spans a cost range below the max-rate settlement"
     );
     // True possible with 40 masked creation tokens is 60*1 + 40*0.5 = 80.
+    assert!(settled.microusd >= 80);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cheaper_read_still_covers_masked_ordinary() {
+    // Read-side mirror of the cheaper-creation shape: the read rate sits
+    // below ordinary, so the residual settles at the ordinary rate (the
+    // maximum possible charge) while the true charge ranges below it.
+    let dir = test_dir("omitted-cheap-read");
+    let journal = test_journal(&dir, "omitted-cheap-read");
+    let secrets = SecretStore::default();
+    let gateway = priced_gateway(
+        Arc::new(OmittedUsageProvider {
+            id: "omitted",
+            usage: TokenUsage::default(),
+        }),
+        &secrets,
+        &journal,
+    );
+    let node = test_node();
+    let routes = vec![omitted_pricing(Some(0.5), Some(1.0))];
+
+    let omitted = TokenUsage {
+        input: 100,
+        cached_input_omitted: true,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(&node, &routes, "omitted", "test", &omitted, None, None)
+        .expect("cheaper omitted read must price");
+    assert_eq!(settled.microusd, 100);
+    assert!(
+        settled.estimated,
+        "cheaper omitted read share still spans a cost range below the max-rate settlement"
+    );
+    // True possible with 40 masked read tokens is 60*1 + 40*0.5 = 80.
     assert!(settled.microusd >= 80);
     let _ = std::fs::remove_dir_all(dir);
 }
