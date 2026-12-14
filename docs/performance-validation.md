@@ -148,11 +148,11 @@ afterwards, because state is mutable and journal appends have no service-side
 choke point. Skipping rows whose census-time state is absorbing-terminal
 (`succeeded`/`failed`/`canceled`) would hide a journal replaced at the same
 run ID. Replacement discovery therefore has two layers. Every ordering fact
-carries the journal's stamp (file length plus modification time); the census
+carries the journal's revision stamp (file identity, length, plus modification time — the read cache's existing `Revision`, so a same-length/same-mtime atomic replacement is still detected); the census
 stamp-checks journals on every directory enumeration and, on the complete
 shared fast path, re-enumerates plus stamp-checks once before concluding an
 empty generator-filtered result
-(`shared_new_generator_first_finds_replaced_journal`). Facts whose stamp moved
+(`shared_new_generator_first_finds_replaced_journal`). Facts whose revision stamp moved
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
 (`shared_absent_generator_returns_empty_without_journal_reads`). Fresh

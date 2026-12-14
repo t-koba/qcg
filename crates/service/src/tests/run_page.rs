@@ -593,6 +593,43 @@ async fn budget_dropped_new_generator_first_finds_replaced_journal() {
     assert_eq!(ids(&reader, newgen).await, ["r0"]);
 }
 
+#[tokio::test]
+async fn same_length_and_mtime_replacement_found_by_new_generator_first() {
+    let root = temp_run_dir("run-page-same-stamp-replacement");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "test", Some("success"));
+    let reader = service(&root);
+    let test_page = || RunPage {
+        generator_id: Some("test".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, test_page()).await, ["a"]);
+    // Atomically replace the journal with same-length bytes naming another
+    // generator and the original mtime: length+mtime alone cannot tell this
+    // apart, file identity can (same construction as
+    // `replacement_with_same_length_and_mtime_refreshes_cached_list`).
+    let path = root.join("a").join("meta").join("journal.jsonl");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let replacement_bytes = original.replace("\"test@1.0.0\"", "\"demo@1.0.0\"");
+    assert_eq!(replacement_bytes.len(), original.len());
+    assert_ne!(replacement_bytes, original);
+    let replacement = path.with_extension("replacement");
+    std::fs::write(&replacement, replacement_bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
+        .unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let demo_page = RunPage {
+        generator_id: Some("demo".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, demo_page).await, ["a"]);
+}
+
 /// The previous implementation: filter, order and cut a full census.
 fn reference(mut items: Vec<RunListItem>, page: &RunPage) -> api::RunListResponse {
     items.retain(|item| {

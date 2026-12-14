@@ -309,9 +309,10 @@ fn matches_since(page: &RunPage, started: &str, name: &str) -> Result<bool, Serv
     Ok(started_at >= since)
 }
 
-/// Drop facts whose journal stamp moved (or was never known) so the caller
-/// re-reads them: a replaced journal keeps its run ID but changes length or
-/// modification time. Metadata stats only; unchanged runs cost no reads.
+/// Drop facts whose journal revision moved (or was never known) so the
+/// caller re-reads them: a replaced journal keeps its run ID but changes
+/// file identity, length, or modification time. Metadata only; unchanged
+/// runs cost no journal reads.
 fn drop_stale_facts(runs_dir: &Utf8Path, facts: &mut crate::read_store::RunFacts) {
     let stale: Vec<String> = facts
         .iter()
@@ -320,7 +321,7 @@ fn drop_stale_facts(runs_dir: &Utf8Path, facts: &mut crate::read_store::RunFacts
             Some(old) => {
                 let current =
                     journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
-                (current != Some(*old)).then(|| name.clone())
+                (current.as_ref() != Some(old)).then(|| name.clone())
             }
         })
         .collect();

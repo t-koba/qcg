@@ -29,23 +29,17 @@ use std::{
 };
 
 const READ_CONCURRENCY: usize = 8;
-pub(crate) type RunFacts = BTreeMap<String, (String, String, Option<JournalStamp>)>;
+pub(crate) type RunFacts = BTreeMap<String, (String, String, Option<Revision>)>;
 type RunKey = (String, String);
-/// Identity of a run journal file: length plus modification time.
-/// `None` means the metadata was unavailable and must be treated as changed.
-pub(crate) type JournalStamp = (u64, u128);
 
-/// Best-effort stamp of the journal at `path`. Any metadata or clock
-/// failure yields `None` so the caller re-reads instead of trusting
-/// a cached fact.
-pub(crate) fn journal_stamp(path: &Utf8Path) -> Option<JournalStamp> {
-    let meta = std::fs::metadata(path.as_std_path()).ok()?;
-    let modified = meta.modified().ok()?;
-    let nanos = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((meta.len(), nanos))
+/// Best-effort revision stamp of the journal at `path`, using the same
+/// file-identity mechanism as the read cache (length, modification time,
+/// and file identity) so a same-length/same-mtime atomic replacement is
+/// still detected. Any failure yields `None` so the caller re-reads
+/// instead of trusting a cached fact.
+pub(crate) fn journal_stamp(path: &Utf8Path) -> Option<Revision> {
+    let file = std::fs::File::open(path.as_std_path()).ok()?;
+    Revision::of(&file).ok()
 }
 
 // Upper-bound accounting includes collection storage and string capacities,
@@ -75,7 +69,7 @@ fn value_memory(value: &Value) -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Revision {
+pub(crate) struct Revision {
     len: u64,
     modified: SystemTime,
     identity: Option<FileIdentity>,
@@ -442,7 +436,7 @@ impl ReadStore {
         &self,
         cache: &mut Cache,
         name: String,
-        fact: (String, String, Option<JournalStamp>),
+        fact: (String, String, Option<Revision>),
     ) -> bool {
         let tracks_generators = cache.order_by_generator.is_some();
         if let Some((old_name, (started, generator, _))) = cache.facts.remove_entry(&name) {
