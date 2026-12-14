@@ -274,7 +274,7 @@ pub fn run_event_reference_markdown() -> String {
                 "; optional: `inference`, `failed_retry_tokens`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
             );
         } else if event == "llm_route_failed" {
-            markdown.push_str("; optional: `inference`, `tokens`, `cost_estimated`");
+            markdown.push_str("; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated`");
         } else if event == "llm_memo" {
             markdown.push_str("; optional: `anthropic_continuation`, `reused_from`");
         } else if event == "run_finished" {
