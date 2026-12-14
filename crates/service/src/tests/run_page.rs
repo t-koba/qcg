@@ -733,6 +733,41 @@ async fn populated_bucket_replacement_found_with_since_filter() {
 }
 
 #[tokio::test]
+async fn same_bucket_replacement_found_after_rescan_with_since_filter() {
+    let root = temp_run_dir("run-page-same-bucket-since");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "B", Some("success"));
+    write_run(&root, "guard", "2026-01-03T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |since: Option<chrono::DateTime<chrono::FixedOffset>>| RunPage {
+        generator_id: Some("B".into()),
+        since,
+        descending: true,
+        ..page(10)
+    };
+    // Warm the complete shared index: both runs already share the `B` bucket,
+    // with `old` below the since bound and `guard` above it.
+    assert_eq!(ids(&reader, target(None)).await, ["guard", "old"]);
+    // Atomically replace `old` out of band with a newer `B` journal above the
+    // since bound. Same run ID and generator, so the stale fact still names
+    // `B` with the old started_at; only the stamp moved.
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+    write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
+    // The real rescan path stamp-validates cached facts and invalidates the
+    // index when the stamp moved; the next filtered page then censuses.
+    reader.refresh_shared_runs().await.unwrap();
+    let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
+    let response = reader.list_run_page(target(Some(since))).await.unwrap();
+    let got: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| item.run_id.as_str())
+        .collect();
+    assert_eq!(got, ["old", "guard"]);
+    assert_eq!(response.next_cursor, None);
+}
+
+#[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
     let root = temp_run_dir("run-page-absent-generator");
     let _guard = TempGuard(root.clone());

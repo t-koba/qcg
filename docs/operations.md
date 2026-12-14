@@ -1738,8 +1738,8 @@ when it cannot supply a valid page (stale or unreadable membership
 generation, a missing or replaced candidate, or an empty first
 filtered page). Out-of-band same-ID replacements outside the examined rows
 are detected by the background shared rescan, which stamp-validates cached
-facts once per rescan interval (5 seconds by default) and invalidates the
-index when a stamp moved; until the next rescan a shared filtered page may
+facts (stats only) and invalidates the
+index when a stamp moved, so the replacement is reflected after the next successful shared rescan (default sleep 5s between successful passes; longer after failures); until that rescan a shared filtered page may
 miss such a replacement (same staleness bound as shared membership between
 rescans). A budget-dropped secondary (generator) order does not by
 itself fall back to a census: the warm global order is scanned and filtered

@@ -156,9 +156,9 @@ generator-filtered result
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
 (`shared_absent_generator_returns_empty_without_journal_reads`). The background shared rescan stamp-validates the cached facts (stats
-only, once per rescan interval, 5 seconds by default) and invalidates the
+only) and invalidates the
 index when a stamp moved, so a replacement into a generator that already has
-a bucket is found by the next filtered page through the census instead of
+a bucket is reflected after the next successful shared rescan (default sleep 5s between successful passes; longer after failures) and is found by the next filtered page through the census instead of
 hiding behind the populated bucket
 (`populated_bucket_replacement_found_without_state_filter`,
 `populated_bucket_limit_one_first_page_finds_newer_replacement`), as is a
