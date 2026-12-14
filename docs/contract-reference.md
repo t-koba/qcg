@@ -203,10 +203,11 @@ Fields:
 - `reasoning_effort`: optional `none`, `minimal`, `low`, `medium`, `high`,
   `xhigh`, or `max`. Supported values are model-specific and must also appear
   in the selected registry row. Omission means that qcg sends no effort value;
-  it is distinct from the explicit value `none`. Node-level and generator-wide
-  values may be minijinja templates resolved from durable run variables
-  immediately before each request; the resolved value is validated against the
-  selected model's advertised list and follows the same incompatibility rules.
+  it is distinct from the explicit value `none`. Node-level, specialist-level,
+  and generator-wide values may be minijinja templates resolved from durable run
+  variables immediately before each request; the resolved value is validated
+  against the selected model's advertised list and follows the same
+  incompatibility rules.
   A template that renders empty (for example when an optional `ask_user`
   effort selection was skipped) leaves that layer unset instead of sending an
   invalid value.
