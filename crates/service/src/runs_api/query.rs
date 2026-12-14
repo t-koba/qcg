@@ -704,9 +704,11 @@ impl LocalService {
     /// service instance, not one per snapshot.
     /// Memory-tracked runs (every local admission) are always merged fresh,
     /// so local subscribers never observe stale self-positions; only
-    /// disk-only peer runs can lag by at most the TTL, which delays
-    /// position display without ever misordering execution (the scheduler
-    /// never consults this cache).
+    /// disk-only peer runs can lag, and the TTL (measured from scan start)
+    /// bounds cache reuse rather than estimate age: a slow scan serves its
+    /// earlier observation as Estimated, which delays position display
+    /// without ever misordering execution (the scheduler never consults
+    /// this cache).
     pub(super) async fn queued_position_for_snapshot(
         &self,
         id: &str,

@@ -1682,12 +1682,14 @@ under one FIFO; the on-disk half stops at the configured directory-scan cap
 (`MAX_DIRECTORY_SCAN_ENTRIES`, default 100,000) and the position degrades to
 `Estimated` instead of failing the snapshot, so the scan stays bounded as
 run count grows. The on-disk half is served from a 1 s per-service cache
-shared across that service's subscribers: only
-disk-only peer runs can lag a queue move by at most the TTL, which delays
-position display without misordering execution (the scheduler never consults
-this cache). A lagging position still serves the exact-body validator for
-the lagging body, so the ETag stays exact for what is served — display
-staleness by design, never a mismatched validator (E12/E16).
+shared across that service's subscribers. The TTL runs from scan start and
+bounds cache reuse, not the age of a displayed estimate: a slow scan can
+observe a peer early and still serve that observation after the TTL, marked
+`Estimated`, which delays position display without misordering execution
+(the scheduler never consults this cache). Stale or capped scans likewise
+serve `Estimated` positions; the ETag remains exact for the served body
+regardless of position freshness — display staleness by design, never a
+mismatched validator (E12/E16).
 `GET /api/runs/{id}/queue-position` exposes the same merged order as a
 lightweight read (state plus display-only position, no artifacts or metrics)
 for staleness polling; the scheduler never consults it. The SPA polls only
