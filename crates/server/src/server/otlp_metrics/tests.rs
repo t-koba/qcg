@@ -645,6 +645,57 @@ async fn failed_first_marker_holds_publish_and_recovers_through_terminal() {
     assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
 }
 
+fn unrelated_page() -> Vec<Value> {
+    let mut seed = genai_trace::records().remove(2);
+    seed["t"] = json!("audit_degraded");
+    (1..=service::EVENT_BATCH_COUNT)
+        .map(|seq| {
+            seed["seq"] = json!(seq);
+            seed.clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn double_marker_failure_recovers_terminal_without_another_append() {
+    let store = Store::new();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(lease.start, 32);
+    store.journal("run", &unrelated_page());
+    let writer = store.writer("run");
+    // Neither slot can be written, even as root. Remove both obstructions
+    // before discovery so no entry in the index can hint at the run ID.
+    let slots = [
+        store.index().join("run.staged"),
+        store.index().join("run.failed"),
+    ];
+    for slot in &slots {
+        fs::create_dir(slot).unwrap();
+    }
+    writer.event("llm_call", route(2)).unwrap();
+    writer
+        .event(
+            "run_interrupted",
+            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        )
+        .unwrap();
+    for slot in slots {
+        fs::remove_dir(slot).unwrap();
+    }
+    assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
+    // Publication must wait for the second page containing the route and terminal.
+    assert!(metrics.read_store(&service, &lease).await.is_err());
+    assert!(metrics.unresolved.contains("run"));
+    assert!(store.marker("run").exists());
+    for _ in 0..2 {
+        metrics.read_store(&service, &lease).await.unwrap();
+        assert_eq!(counts(&metrics), (1, 1));
+        assert!(metrics.cursors.is_empty());
+        assert!(!store.marker("run").exists());
+    }
+}
+
 #[tokio::test]
 async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
     let store = Store::new();
@@ -687,7 +738,14 @@ async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
         )
         .unwrap();
     fs::remove_file(store.marker("run")).unwrap();
-    fs::write(failed, "").unwrap();
+    fs::write(
+        store
+            .runs()
+            .join("run/meta")
+            .join(engine::metrics_index::FALLBACK),
+        "9 18446",
+    )
+    .unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
     assert!(metrics.cursors.is_empty());
     assert_eq!(counts(&metrics), (3, 3));
@@ -741,14 +799,7 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
     assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
 
     let id = "long-run";
-    let mut seed = genai_trace::records().remove(2);
-    seed["t"] = json!("audit_degraded");
-    let mut events: Vec<_> = (1..=service::EVENT_BATCH_COUNT)
-        .map(|seq| {
-            seed["seq"] = json!(seq);
-            seed.clone()
-        })
-        .collect();
+    let mut events = unrelated_page();
     let seq = events.len() + 1;
     let mut indexed = genai_trace::records().remove(2);
     indexed["seq"] = json!(seq);
@@ -985,18 +1036,25 @@ async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
     )
     .unwrap();
     fs::write(store.marker("a-broken"), "1 1\n").unwrap();
+    // No index entry: deletion must also release a discovered fallback
+    // whose missing journal lock prevents consolidation.
+    let orphan = store.runs().join("no-lock/meta");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join(engine::metrics_index::FALLBACK), "").unwrap();
     store.journal("z-good", std::slice::from_ref(&event));
     fs::write(store.marker("z-good"), "1 1\n").unwrap();
 
     assert!(metrics.read_store(&service, &lease).await.is_err());
     assert_eq!(counts(&metrics), (1, 1));
     assert!(metrics.unresolved.contains("a-broken"));
+    assert!(metrics.unresolved.contains("no-lock"));
     assert!(store.marker("a-broken").exists());
     assert!(!store.marker("z-good").exists());
 
     // Only the run's deletion resolves an observation that can never
     // succeed; the orphan marker then drains without observations.
     fs::remove_dir_all(store.runs().join("a-broken")).unwrap();
+    fs::remove_dir_all(store.runs().join("no-lock")).unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
     assert!(metrics.unresolved.is_empty());
     assert_eq!(counts(&metrics), (1, 1));

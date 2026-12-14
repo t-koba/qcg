@@ -780,7 +780,7 @@ impl JournalWriter {
             // A route marker must refer to a unique sequence even when a
             // control append or another route writer advanced either stream.
             let mut tail = state.last_seq.max(state.audit_seq);
-            if matches!(metrics, WriteGuard::Indexed(_)) {
+            if matches!(metrics, WriteGuard::Indexed(..)) {
                 tail = tail
                     .max(read_last_seq_from_file_tail(
                         &self.journal_path,
@@ -2320,7 +2320,12 @@ mod tests {
         // Writers tolerate a broken lock both without an exporter and
         // after an exporter has locked the original file. Only the latter
         // normally needs a valid pending directory.
-        for case in ["metrics-lock", "metrics-replaced-lock", "metrics-directory"] {
+        for case in [
+            "metrics-lock",
+            "metrics-replaced-lock",
+            "metrics-directory",
+            "metrics-slots",
+        ] {
             let (dir, standalone) = marker_fail_dir(case);
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
@@ -2328,6 +2333,10 @@ mod tests {
             let lease = (case != "metrics-lock").then(|| Lease::acquire(root).unwrap());
             if case == "metrics-directory" {
                 fs::remove_dir(root.join(DIRECTORY)).unwrap();
+            } else if case == "metrics-slots" {
+                for slot in ["run.staged", "run.failed"] {
+                    fs::create_dir(root.join(DIRECTORY).join(slot)).unwrap();
+                }
             } else {
                 let lock = root.join(".otlp-metrics.lock");
                 if lease.is_some() {
@@ -2345,6 +2354,11 @@ mod tests {
             )
             .expect("metrics acquisition must not veto a terminal append");
             fold_is_readable(&path, "run_finished");
+            assert_eq!(
+                fs::read_to_string(path.parent().unwrap().join(super::metrics_index::FALLBACK))
+                    .unwrap(),
+                format!("2 {}\n", u64::MAX)
+            );
             drop(lease);
             if case == "metrics-lock" {
                 assert!(

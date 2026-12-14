@@ -265,10 +265,12 @@ impl EventCursor {
         })
     }
 }
-/// Resumes an index traversal across intervals so continuously updated
-/// entries cannot monopolize the first page. Never enumerates the run store.
+/// Independent pages keep both discovery paths moving even under index churn.
 #[derive(Default)]
-pub struct MetricsPendingRuns(Option<ReadDir>);
+pub struct MetricsPendingRuns {
+    index: Option<ReadDir>,
+    runs: Option<ReadDir>,
+}
 
 const METRICS_PENDING_BATCH: usize = 32;
 
@@ -332,27 +334,38 @@ impl MetricsFailure {
     }
 }
 
-type IndexPage = (Option<ReadDir>, Vec<String>, Vec<String>);
+type IndexPage = (MetricsPendingRuns, Vec<String>, Vec<String>);
+
+fn scan_page(
+    root: &Utf8Path,
+    directory: &str,
+    cursor: &mut Option<ReadDir>,
+    mut visit: impl FnMut(fs::DirEntry) -> Result<(), MetricsFailure>,
+) -> Result<(), MetricsFailure> {
+    let scan_error = |e: std::io::Error| At("scan_directory", directory.into(), e.into());
+    if cursor.is_none() {
+        *cursor = Some(fs::read_dir(root.join(directory)).map_err(scan_error)?);
+    }
+    for _ in 0..METRICS_PENDING_BATCH {
+        let Some(entry) = cursor.as_mut().and_then(Iterator::next) else {
+            *cursor = None;
+            break;
+        };
+        visit(entry.map_err(scan_error)?)?;
+    }
+    Ok(())
+}
 
 fn scan_index(
     root: &Utf8Path,
-    prior: Option<ReadDir>,
+    mut prior: MetricsPendingRuns,
     active: Vec<String>,
 ) -> Result<IndexPage, MetricsFailure> {
     let directory = root.join(index::DIRECTORY);
     index::require_directory(&directory).map_err(ServiceError::from)?;
-    let mut entries = match prior {
-        Some(entries) => entries,
-        None => fs::read_dir(&directory).map_err(ServiceError::from)?,
-    };
-    let mut exhausted = false;
     let mut pending = std::collections::BTreeSet::new();
-    for _ in 0..METRICS_PENDING_BATCH {
-        let Some(entry) = entries.next() else {
-            exhausted = true;
-            break;
-        };
-        let name = entry.map_err(ServiceError::from)?.file_name();
+    scan_page(root, index::DIRECTORY, &mut prior.index, |entry| {
+        let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| {
             At(
                 "non_utf8_entry",
@@ -368,7 +381,35 @@ fn scan_index(
             )
         })?;
         pending.insert(id.to_owned());
-    }
+        Ok(())
+    })?;
+    // Probe only metadata. The journal-locked read rechecks the slot and
+    // handles concurrent consolidation or deletion exactly like an index hit.
+    scan_page(root, ".", &mut prior.runs, |entry| {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().filter(|id| {
+            !crate::run_dirs::is_store_coordination_name(id) && policy::is_safe_path_component(id)
+        }) else {
+            return Ok(());
+        };
+        let meta = run_meta_dir(&root.join(id));
+        let probe = || -> std::io::Result<bool> {
+            if !entry.file_type()?.is_dir() || !fs::symlink_metadata(&meta)?.is_dir() {
+                return Ok(false);
+            }
+            fs::symlink_metadata(meta.join(index::FALLBACK))?;
+            Ok(true)
+        };
+        match probe() {
+            Ok(true) => {
+                pending.insert(id.to_owned());
+            }
+            Ok(false) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(At("probe_fallback", id.into(), e.into())),
+        }
+        Ok(())
+    })?;
     let mut deleted = Vec::new();
     for id in active {
         if !policy::is_safe_path_component(&id) {
@@ -384,11 +425,7 @@ fn scan_index(
             deleted.push(id);
         }
     }
-    Ok((
-        (!exhausted).then_some(entries),
-        pending.into_iter().collect(),
-        deleted,
-    ))
+    Ok((prior, pending.into_iter().collect(), deleted))
 }
 
 fn read_pending(
@@ -527,14 +564,14 @@ impl LocalService {
         active: Vec<String>,
     ) -> Result<(Vec<String>, Vec<String>), ApiError> {
         let root = self.inner.runs_dir.clone();
-        let prior = traversal.0.take();
+        let prior = std::mem::take(traversal);
         let (next, pending, deleted) = self
             .blocking_work(move || Ok(scan_index(&root, prior, active)))
             .await
             .map_err(MetricsFailure::from)
             .flatten()
             .map_err(|failure| failure.report(None))?;
-        traversal.0 = next;
+        *traversal = next;
         Ok((pending, deleted))
     }
 
@@ -731,6 +768,31 @@ mod tests {
         if let Some(hook) = CAPTURE_HOOK.with_borrow_mut(Option::take) {
             hook();
         }
+    }
+
+    #[test]
+    fn metrics_fallback_scan_resumes_after_one_page() {
+        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-page-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(root.join(index::DIRECTORY)).unwrap();
+        for i in 0..=METRICS_PENDING_BATCH {
+            let meta = run_meta_dir(&root.join(i.to_string()));
+            fs::create_dir_all(&meta).unwrap();
+            fs::write(meta.join(index::FALLBACK), "").unwrap();
+        }
+        let (next, mut ids, _) = scan_index(&root, MetricsPendingRuns::default(), vec![])
+            .ok()
+            .unwrap();
+        assert!(next.runs.is_some());
+        assert!(ids.len() <= METRICS_PENDING_BATCH);
+        let (next, more, _) = scan_index(&root, next, vec![]).ok().unwrap();
+        assert!(next.runs.is_none());
+        ids.extend(more);
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), METRICS_PENDING_BATCH + 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::{
 pub const DIRECTORY: &str = ".otlp-metrics-pending";
 const PENDING: &str = ".pending";
 const FAILED: &str = ".failed";
+pub const FALLBACK: &str = ".otlp-metrics-failed";
 const TERMINAL: &str = ".otlp-metrics-terminal";
 const STAGED: &str = ".staged";
 
@@ -177,20 +178,22 @@ impl Marker {
     // A separate create-only slot survives acknowledgement of an older
     // pending range. Later failures need no rewrite: MAX tells the locked
     // reader to drain both streams to their complete-line boundaries.
-    fn record_failure(&self, seq: u64) -> Result<(), JournalError> {
-        let path = self.path(FAILED);
-        match File::create_new(&path) {
-            Ok(mut file) => writeln!(file, "{seq} {}", u64::MAX).at("write_metrics_failure", &path),
+    fn record_failure(path: &Utf8Path, seq: u64) -> Result<(), JournalError> {
+        let object = Utf8Path::new(path.file_name().unwrap_or("."));
+        match File::create_new(path) {
+            Ok(mut file) => {
+                writeln!(file, "{seq} {}", u64::MAX).at("write_metrics_failure", object)
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                self.failure_range().at("read_metrics_failure", &path)?;
+                Self::failure_range(path).at("read_metrics_failure", object)?;
                 Ok(())
             }
-            Err(error) => Err(error).at("create_metrics_failure", &path),
+            Err(error) => Err(error).at("create_metrics_failure", object),
         }
     }
 
-    fn failure_range(&self) -> io::Result<Option<RangeInclusive<u64>>> {
-        let range = Self::read_path(&self.path(FAILED))?;
+    fn failure_range(path: &Utf8Path) -> io::Result<Option<RangeInclusive<u64>>> {
+        let range = Self::read_path(path)?;
         if range.as_ref().is_some_and(|r| *r.end() != u64::MAX) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -200,23 +203,25 @@ impl Marker {
         Ok(range)
     }
 
-    /// Consolidate before reading, even if the run has ended. Never delete
-    /// either range until one atomic pending marker covers both: a partial
-    /// two-file acknowledgement could otherwise lose unobserved events.
+    /// Check both sources under the journal lock even for an ordinary pending
+    /// hit: a later successful write may start after the first missed seq.
+    /// Each slot survives until atomic replacement covers its entire range.
     pub fn recover(&self, meta: &Utf8Path) -> io::Result<()> {
-        let failure = match self.failure_range() {
-            // create_new may have succeeded without even the first digit
-            // reaching disk. Never infer a lower bound from a torn prefix.
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                let first = Self::read_path(&meta.join(TERMINAL))?
-                    .map_or(1, |last| last.end().saturating_add(1));
-                Some(first..=u64::MAX)
+        for path in [self.path(FAILED), meta.join(FALLBACK)] {
+            let failure = match Self::failure_range(&path) {
+                // create_new may have succeeded without even the first digit
+                // reaching disk. Never infer a lower bound from a torn prefix.
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    let first = Self::read_path(&meta.join(TERMINAL))?
+                        .map_or(1, |last| last.end().saturating_add(1));
+                    Some(first..=u64::MAX)
+                }
+                result => result?,
+            };
+            if let Some(range) = failure {
+                self.update(range).map_err(Self::io_error)?;
+                files::remove_reporting(&path)?;
             }
-            result => result?,
-        };
-        if let Some(range) = failure {
-            self.update(range).map_err(Self::io_error)?;
-            files::remove_reporting(&self.path(FAILED))?;
         }
         Ok(())
     }
@@ -297,16 +302,16 @@ impl Marker {
     }
 }
 
-pub(super) enum WriteGuard {
+pub(super) enum WriteGuard<'a> {
     Unindexed,
     Shared(File),
-    Indexed(Marker),
+    Indexed(Option<Marker>, &'a Utf8Path),
 }
 
-impl WriteGuard {
+impl<'a> WriteGuard<'a> {
     /// Acquire before stamping a relevant event, inside its journal lock.
     /// Standalone journals outside the run-store layout have no exporter.
-    pub(super) fn acquire(path: &Utf8Path, id: &str) -> Self {
+    pub(super) fn acquire(path: &'a Utf8Path, id: &str) -> Self {
         let Some(meta) = path.parent().filter(|p| p.file_name() == Some("meta")) else {
             return Self::Unindexed;
         };
@@ -319,52 +324,68 @@ impl WriteGuard {
         else {
             return Self::Unindexed;
         };
-        Self::try_acquire(root, id).unwrap_or_else(|error| {
+        Self::try_acquire(root, id, meta).unwrap_or_else(|error| {
             report_failure(
                 "otlp_metrics_acquire_failed",
                 "acquire_metrics_guard",
                 Utf8Path::new(LOCK),
                 &error,
             );
-            Self::Unindexed
+            Self::Indexed(None, meta)
         })
     }
 
-    fn try_acquire(root: &Utf8Path, id: &str) -> Result<Self, JournalError> {
+    fn try_acquire(root: &Utf8Path, id: &str, meta: &'a Utf8Path) -> Result<Self, JournalError> {
         // Diagnostic objects are store-relative; never log the store root.
         let lock = Utf8Path::new(LOCK);
         let file = open_lease_file(&root.join(lock)).at("open_metrics_lock", lock)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Self::Shared(file)),
             Err(TryLockError::WouldBlock) => Ok(Self::Indexed(
-                Marker::new(root, id).at("check_metrics_directory", Utf8Path::new(DIRECTORY))?,
+                Some(
+                    Marker::new(root, id)
+                        .at("check_metrics_directory", Utf8Path::new(DIRECTORY))?,
+                ),
+                meta,
             )),
             Err(TryLockError::Error(error)) => Err(error).at("lock_metrics_store", lock),
         }
     }
 
-    /// Best-effort marker cover for one durable seq. The journal is
-    /// authoritative: a marker failure is logged with typed operator fields
-    /// and never fails the append. If neither slot can be written, only
-    /// the diagnostics remain; the reader cannot discover an unindexed run.
+    /// Keep a create-only run-local slot when the store index is unavailable.
+    /// No indexing failure may veto the authoritative journal append.
     pub(super) fn before_append(&self, seq: u64) {
-        if let Self::Indexed(marker) = self
-            && let Err(error) = marker.update(seq..=seq)
-        {
+        let Self::Indexed(marker, meta) = self else {
+            return;
+        };
+        if let Some(marker) = marker {
+            let Err(error) = marker.update(seq..=seq) else {
+                return;
+            };
             report_failure(
                 "otlp_metrics_marker_update_failed",
                 "update_metrics_marker",
                 &marker.0,
                 &error,
             );
-            if let Err(error) = marker.record_failure(seq) {
-                report_failure(
-                    "otlp_metrics_failure_record_failed",
-                    "record_metrics_failure",
-                    &marker.0,
-                    &error,
-                );
-            }
+            let Err(error) = Marker::record_failure(&marker.path(FAILED), seq) else {
+                return;
+            };
+            report_failure(
+                "otlp_metrics_failure_record_failed",
+                "record_metrics_failure",
+                &marker.0,
+                &error,
+            );
+        }
+        let path = meta.join(FALLBACK);
+        if let Err(error) = Marker::record_failure(&path, seq) {
+            report_failure(
+                "otlp_metrics_fallback_record_failed",
+                "record_metrics_fallback",
+                &path,
+                &error,
+            );
         }
     }
 }
@@ -398,7 +419,7 @@ fn report_failure(
     }
 }
 
-impl Drop for WriteGuard {
+impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         if let Self::Shared(file) = self {
             // A fork can retain the descriptor until exec.
