@@ -232,6 +232,28 @@ pub async fn await_outstanding_cleanups(timeout: Duration) -> CleanupWaitOutcome
     }
 }
 
+/// Removes a provisioned container's config file; absence is the goal state.
+/// A missing file is success and stays silent. Any other removal failure
+/// strands the file, so it is logged with the instance identity like the
+/// other teardown diagnostics.
+fn remove_container_config(session: &Session, path: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        let (Backend::Docker { binary, .. } | Backend::Incus { binary }) = &session.backend;
+        tracing::warn!(
+            diagnostic_code = "container_config_remove_failed",
+            operation = "remove_container_config",
+            instance = %safe(&session.name),
+            client = %safe(binary),
+            path = %safe(&path.display().to_string()),
+            error_kind = ?error.kind(),
+            os_error = error.raw_os_error(),
+            "container config file removal failed"
+        );
+    }
+}
+
 /// Runs a blocking bounded teardown off the dropping thread and tracks it
 /// for shutdown joining. Failures are logged with the instance identity;
 /// an unspawnable thread falls back to inline teardown because blocking is
@@ -264,7 +286,7 @@ fn spawn_cleanup_with(
             );
         }
         if let Some(path) = &thread_config {
-            let _ = std::fs::remove_file(path);
+            remove_container_config(&thread_session, path);
         }
         OUTSTANDING_CLEANUPS.fetch_sub(1, Ordering::AcqRel);
     }));
@@ -285,7 +307,7 @@ fn spawn_cleanup_with(
             );
         }
         if let Some(path) = config_path {
-            let _ = std::fs::remove_file(path);
+            remove_container_config(&session, &path);
         }
         OUTSTANDING_CLEANUPS.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1474,6 +1496,148 @@ mod tests {
     #[tokio::test]
     async fn idle_cleanup_await_returns_immediately() {
         await_outstanding_cleanups(std::time::Duration::from_secs(5)).await;
+    }
+
+    fn capture_warns(operation: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+
+        struct Capture(Arc<Mutex<String>>);
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Recorder<'a>(&'a mut String);
+
+                impl tracing::field::Visit for Recorder<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, " {field}={value:?}");
+                    }
+                }
+
+                let mut text = String::new();
+                event.record(&mut Recorder(&mut text));
+                text.push('\n');
+                self.0.lock().expect("log buffer").push_str(&text);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let buffer = Arc::new(Mutex::new(String::new()));
+        tracing::subscriber::with_default(Capture(Arc::clone(&buffer)), || {
+            tracing::callsite::rebuild_interest_cache();
+            operation();
+        });
+        buffer.lock().expect("log buffer").clone()
+    }
+
+    fn config_test_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let nonce = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "qcg-config-remove-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("config removal test root should be creatable");
+        root
+    }
+
+    #[test]
+    fn config_removal_failure_warns_and_absence_stays_silent() {
+        let root = config_test_root("unit");
+        let session = bogus_docker_session();
+
+        // Success removes silently: goal state reached, no diagnostic.
+        let file = root.join("config.json");
+        std::fs::write(&file, b"{}").expect("config file should be writable");
+        let logs = capture_warns(|| remove_container_config(&session, &file));
+        assert!(!file.exists(), "successful removal must delete the file");
+        assert!(
+            !logs.contains("container_config_remove_failed"),
+            "successful removal must stay silent, got: {logs}"
+        );
+
+        // Root-proof obstruction: a directory at the config path makes
+        // `remove_file` fail even for privileged users. The stranded file
+        // must be reported with the teardown diagnostic style.
+        let obstructed = root.join("obstructed.json");
+        std::fs::create_dir(&obstructed).expect("obstruction directory should be creatable");
+        let logs = capture_warns(|| remove_container_config(&session, &obstructed));
+        assert!(
+            logs.contains("container_config_remove_failed"),
+            "stranded config must warn, got: {logs}"
+        );
+        assert!(
+            logs.contains("remove_container_config"),
+            "warn must name the removal operation, got: {logs}"
+        );
+        assert!(
+            obstructed.is_dir(),
+            "a failed removal must leave the obstructed path untouched"
+        );
+
+        // Absence is the goal state: no diagnostic.
+        let missing = root.join("missing.json");
+        let logs = capture_warns(|| remove_container_config(&session, &missing));
+        assert!(
+            !logs.contains("container_config_remove_failed"),
+            "missing config must stay silent, got: {logs}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inline_fallback_config_removal_failure_preserves_teardown() {
+        // The detached thread cannot inherit a thread-local test subscriber,
+        // so the synchronous inline fallback (`spawn` returning false) is the
+        // deterministic seam. Both branches share `remove_container_config`,
+        // so covering the fallback covers the removal logic for both.
+        let root = config_test_root("fallback");
+        let obstructed = root.join("config.json");
+        std::fs::create_dir(&obstructed).expect("obstruction directory should be creatable");
+        let session = bogus_docker_session();
+        let before = CLEANUP_FAILURES.load(Ordering::Acquire);
+        let logs = capture_warns(|| {
+            spawn_cleanup_with(session, Some(obstructed.clone()), |_| false);
+        });
+        // Primary teardown outcome/log is unchanged: the bogus binary still
+        // fails teardown and the failure is still recorded and logged.
+        assert!(
+            logs.contains("container_teardown_failed"),
+            "primary teardown diagnostic must be unchanged, got: {logs}"
+        );
+        assert!(
+            CLEANUP_FAILURES.load(Ordering::Acquire) > before,
+            "teardown failure must still be recorded"
+        );
+        // The stranded config is now reported instead of silently dropped.
+        assert!(
+            logs.contains("container_config_remove_failed"),
+            "stranded config must warn, got: {logs}"
+        );
+        assert!(
+            obstructed.is_dir(),
+            "a failed removal must leave the obstructed path untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

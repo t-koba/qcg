@@ -760,13 +760,26 @@ where
             {
                 settle_orphan(run_id.clone()).await?;
                 // Owner-checked release protects successors; preserve the original storage error.
-                let _ = release_durable_pending_async(
+                if let Err(error) = release_durable_pending_async(
                     gate.clone(),
                     idempotency_key.clone(),
                     claim_owner.clone(),
                     claim_generation,
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        diagnostic_code = "idempotency_orphan_release_failed",
+                        operation = "release_orphan_pending",
+                        key = %policy::sanitize_diagnostic_value(&idempotency_key),
+                        run_id = %policy::sanitize_diagnostic_value(&run_id),
+                        generation = claim_generation,
+                        error_operation = error.operation,
+                        file = error.file(),
+                        cause = %error,
+                        "idempotency orphan claim release failed after surplus settlement; original storage error preserved"
+                    );
+                }
             }
             // Withdraw memory only; retain durable Pending and its executed run for
             // reconciliation. Age alone never retires ambiguous evidence.
@@ -1812,6 +1825,240 @@ mod tests {
         // The surplus orphan must be settled (canceled to terminal), not
         // left running: the backstop cancels it even though the commit was
         // refused.
+        let surplus_id = {
+            let items = state
+                .service
+                .list_run_items()
+                .await
+                .expect("runs should list");
+            items
+                .iter()
+                .map(|item| item.run_id.clone())
+                .find(|id| *id != winner)
+                .expect("surplus run should exist")
+        };
+        let snapshot = state
+            .service
+            .snapshot(surplus_id.clone())
+            .await
+            .expect("surplus snapshot should load");
+        assert!(
+            snapshot.state.is_terminal(),
+            "stale surplus run must be settled to terminal, got: {:?}",
+            snapshot.state
+        );
+    }
+
+    async fn capture_warns_async<T>(
+        operation: impl std::future::Future<Output = T>,
+    ) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+
+        struct Capture(Arc<Mutex<String>>);
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Recorder<'a>(&'a mut String);
+
+                impl tracing::field::Visit for Recorder<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, " {field}={value:?}");
+                    }
+                }
+
+                let mut text = String::new();
+                event.record(&mut Recorder(&mut text));
+                text.push('\n');
+                self.0.lock().expect("log buffer").push_str(&text);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        // Thread-local dispatcher: the current-thread runtime below keeps
+        // every polled future on this thread, so the capture sees the
+        // orphan-settlement warn without touching any global subscriber.
+        // Blocking-pool work keeps its own threads and is not captured.
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let dispatch = tracing::Dispatch::new(Capture(Arc::clone(&buffer)));
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        tracing::callsite::rebuild_interest_cache();
+        let output = operation.await;
+        (output, buffer.lock().expect("log buffer").clone())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn orphan_settlement_release_failure_warns_and_preserves_storage_error() {
+        // The orphan-settlement path settles a surplus run, then releases the
+        // damaged Pending claim without letting the release outcome replace
+        // the original storage error. A structurally obstructed Pending
+        // (torn JSON, root-proof because no permission bit is involved) makes
+        // the owner-checked release fail after the settle: the failure must
+        // warn in this file's diagnostic style while the original 500 still
+        // surfaces unchanged. Real service and tempdir storage, no mocks.
+        use api::StartRun;
+        use axum::http::{HeaderMap, HeaderValue};
+        use serde_json::json;
+        use sha2::Digest as _;
+
+        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("mod-orphan-release-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = ModTempGuard(runs.clone());
+        let state = mod_test_state(&runs);
+        // Winner run that the planted Ready will point to.
+        let winner = state
+            .service
+            .start_run(StartRun {
+                generator_id: "hello-template".into(),
+                inputs: BTreeMap::from([("name".into(), json!("winner"))]),
+                ..Default::default()
+            })
+            .await
+            .expect("winner run should start");
+        let request = StartRun {
+            generator_id: "hello-template".into(),
+            inputs: BTreeMap::from([("name".into(), json!("orphan"))]),
+            ..Default::default()
+        };
+        let body = serde_json::to_vec(&request).expect("request should serialize");
+        // Token-shaped: the sanitizer must redact this client-supplied
+        // value instead of echoing it into the diagnostic.
+        let key = "orphan-release-warn-token";
+        let mut headers = HeaderMap::new();
+        headers.insert(policy::IDEMPOTENCY_HEADER, HeaderValue::from_static(key));
+        // Digest as `with_idempotency` computes it for scope start_run.
+        let mut digest_input = Vec::with_capacity("start_run".len() + body.len() + 2);
+        digest_input.extend_from_slice(b"start_run");
+        digest_input.push(0);
+        digest_input.push(0);
+        digest_input.extend_from_slice(&body);
+        let digest = hex::encode(sha2::Sha256::digest(&digest_input));
+        let runs_for_execute = runs.clone();
+        let winner_for_execute = winner.clone();
+        let digest_for_execute = digest.clone();
+        let key_for_execute = key.to_string();
+        let reserved = state
+            .service
+            .reserve_start_run_id(&request.generator_id)
+            .expect("reservation should succeed");
+        let service = state.service.clone();
+        let req = request.clone();
+        let (result, logs) = capture_warns_async(with_idempotency(IdempotentCall {
+            state: &state,
+            headers: &headers,
+            scope: "start_run",
+            target: "",
+            body: &body,
+            digest_context: None,
+            created: true,
+            reserved_run_id: Some(reserved),
+            execute: |context| async move {
+                let adopted = context.reserved_run_id;
+                let Some(adopted) = adopted else {
+                    return Err(api::ApiError::Internal {
+                        detail: "idempotency reservation is missing; commit refused".into(),
+                    });
+                };
+                // Execute the surplus run first.
+                let surplus = service.start_run_with_id(req, Some(adopted)).await?;
+                // Race: a same-digest Ready wins before our commit, and our
+                // pending claim is damaged (Unusable) so the commit refuses
+                // as stale instead of converging.
+                let idempotency_dir = runs_for_execute.join("idempotency");
+                std::fs::create_dir_all(idempotency_dir.as_std_path()).map_err(|error| {
+                    api::ApiError::Internal {
+                        detail: format!("test setup failed: {error}"),
+                    }
+                })?;
+                let ready_path = idempotency_dir.join(format!(
+                    "{}.json",
+                    hex::encode(sha2::Sha256::digest(key_for_execute.as_bytes())),
+                ));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(1);
+                let ready = serde_json::json!({
+                    "key": key_for_execute,
+                    "digest": digest_for_execute,
+                    "run_id": winner_for_execute,
+                    "created_at_unix": now,
+                    "generation": 1u64,
+                });
+                std::fs::write(
+                    ready_path.as_std_path(),
+                    serde_json::to_vec(&ready).map_err(|error| api::ApiError::Internal {
+                        detail: format!("test setup failed: {error}"),
+                    })?,
+                )
+                .map_err(|error| api::ApiError::Internal {
+                    detail: format!("test setup failed: {error}"),
+                })?;
+                // Torn Pending: the owner-checked release after the settle
+                // cannot parse it, so the release fails structurally.
+                let pending_path = idempotency_dir.join(format!(
+                    "{}.pending.json",
+                    hex::encode(sha2::Sha256::digest(key_for_execute.as_bytes())),
+                ));
+                std::fs::write(pending_path.as_std_path(), b"{torn").map_err(|error| {
+                    api::ApiError::Internal {
+                        detail: format!("test setup failed: {error}"),
+                    }
+                })?;
+                Ok(surplus)
+            },
+        }))
+        .await;
+        let error = result.expect_err("stale commit with Ready present must fail closed");
+        // The release failure must not replace the original storage error.
+        assert_eq!(
+            error.problem.status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            "stale storage refusal must surface as 500, got: {error:?}"
+        );
+        // The orphan-settlement release failure must warn with this file's
+        // diagnostic style: dedicated code, the release operation, and the
+        // sanitized client-supplied key.
+        assert!(
+            logs.contains("idempotency_orphan_release_failed"),
+            "orphan release failure must warn, got: {logs}"
+        );
+        assert!(
+            logs.contains("release_orphan_pending"),
+            "warn must name the release operation, got: {logs}"
+        );
+        assert!(
+            logs.contains("[REDACTED]"),
+            "warn must carry the sanitized idempotency key, got: {logs}"
+        );
+        assert!(
+            !logs.contains(key),
+            "warn must never echo the raw client-supplied key, got: {logs}"
+        );
+        assert!(
+            logs.contains("hello-template-"),
+            "warn must carry the sanitized surplus run id, got: {logs}"
+        );
+        // The surplus orphan must still be settled (canceled to terminal):
+        // the release failure changes nothing about the settlement.
         let surplus_id = {
             let items = state
                 .service
