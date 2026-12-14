@@ -3075,6 +3075,7 @@ impl LlmProvider for RetryProvider {
                 reasoning: 0,
                 cached_input: 0,
                 cache_creation_input: 0,
+                ..Default::default()
             },
             stop: StopReason::EndTurn,
             provider_state: None,

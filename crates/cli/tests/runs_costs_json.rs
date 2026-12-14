@@ -393,3 +393,78 @@ fn failed_attempt_without_charge_is_flagged_unpriced_not_dropped() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn write_omitted_split_run(root: &Utf8PathBuf, name: &str, estimated: bool) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    // Auditor shape settled conservatively: 100 inclusive input with the
+    // creation split omitted prices the residual at the dearest candidate
+    // (2.0), settling 200 with the estimate marker. The explicit-zero twin
+    // settles the same counters at the ordinary rate (1.0) with no marker.
+    let mut call = json!({"node": "generate", "provider": "provider", "model": "model",
+        "seed": 1_u64, "max_tokens": 16,
+        "tokens": {"input": 100, "output": 0, "cached_input": 0, "cache_creation_input": 0},
+        "cost_microusd": if estimated { 200_u64 } else { 100_u64 }});
+    if estimated {
+        call["tokens"]["cache_creation_input_omitted"] = json!(true);
+        call["cost_estimated"] = json!(true);
+    }
+    journal.event("llm_call", call).unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+#[test]
+fn omitted_split_settlement_is_flagged_not_exact() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-omitted-{}", uuid::Uuid::now_v7()));
+    let runs = write_omitted_split_run(&root, "omitted-run", true);
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 200);
+    assert_eq!(value["runs"][0]["cost_microusd"], 200);
+    assert_eq!(value["runs"][0]["tokens_input"], 100);
+    assert_eq!(value["runs"][0]["unpriced"], true);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models[0]["cost_microusd"], 200);
+    assert_eq!(models[0]["unpriced_calls"], 1);
+
+    let plain = costs(&runs, false);
+    assert_eq!(plain["runs"][0]["unpriced"], true);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn explicit_zero_split_settlement_stays_exact() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-explicit-{}", uuid::Uuid::now_v7()));
+    let runs = write_omitted_split_run(&root, "explicit-run", false);
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 100);
+    assert_eq!(value["runs"][0]["cost_microusd"], 100);
+    assert_eq!(value["runs"][0]["unpriced"], false);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models[0]["cost_microusd"], 100);
+    assert_eq!(models[0]["unpriced_calls"], 0);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

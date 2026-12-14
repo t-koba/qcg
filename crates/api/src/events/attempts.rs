@@ -45,4 +45,14 @@ pub struct TokenUsageEventData {
     /// Input tokens used to create cache entries, included in total input.
     #[serde(default)]
     pub cache_creation_input: u64,
+    /// True when the provider omitted the cache-read split: the zero
+    /// `cached_input` is unattributed residual inside `input`, not a
+    /// reported zero. Absent on historical records, which read as explicit.
+    #[serde(default)]
+    pub cached_input_omitted: bool,
+    /// True when the provider omitted the cache-creation split: the zero
+    /// `cache_creation_input` is unattributed residual inside `input`, not
+    /// a reported zero. Absent on historical records, which read as explicit.
+    #[serde(default)]
+    pub cache_creation_input_omitted: bool,
 }

@@ -637,3 +637,93 @@ params = { content = "x", output_file = "x.txt" }
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
+    // The gateway settles an omitted cache split at the dearest candidate
+    // rate: the journaled figure is exact-or-higher, never an exact
+    // metering. `run_cost_metrics.priced` reuses the not-exact signal; an
+    // explicit-zero settlement with the same counters stays priced.
+    let root = temp_run_dir("cache-estimate-priced");
+    let _ = std::fs::remove_dir_all(&root);
+    let service = test_service(vec![], root.clone());
+    let contract_dir = root.join("contract");
+    std::fs::create_dir_all(&contract_dir).unwrap();
+    std::fs::write(
+        contract_dir.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "cache-fixture"
+name = "Cache Fixture"
+version = "0.1.0"
+
+[llm]
+max_tokens = 1024
+[llm.model]
+provider = "provider"
+model = "model"
+input_cost_per_million_usd = 1.0
+output_cost_per_million_usd = 1.0
+cache_read_input_cost_per_million_usd = 1.0
+cache_creation_input_cost_per_million_usd = 2.0
+
+[[flow]]
+id = "emit"
+type = "write"
+params = { content = "x", output_file = "x.txt" }
+"#,
+    )
+    .unwrap();
+    let generator_path = contract_dir.as_str();
+    for (id, estimated) in [("cache-estimated", true), ("cache-exact", false)] {
+        let meta = root.join(id).join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        let journal =
+            engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
+        journal
+            .event(
+                "run_started",
+                json!({"generator": "cache-fixture@0.1.0",
+                    "generator_path": generator_path,
+                    "contract_sha256": "test", "inputs": {},
+                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "elapsed_budget_mode": "wall_clock"}),
+            )
+            .unwrap();
+        let mut call = json!({"node": "generate", "provider": "provider", "model": "model",
+            "max_tokens": 16,
+            "tokens": {"input": 100, "output": 0, "cached_input": 0, "cache_creation_input": 0},
+            "cost_microusd": if estimated { 200_u64 } else { 100_u64 }});
+        if estimated {
+            call["tokens"]["cache_creation_input_omitted"] = json!(true);
+            call["cost_estimated"] = json!(true);
+        }
+        journal.event("llm_call", call).unwrap();
+        // Terminal metrics are what the writer embeds from the folded
+        // budget: the conservative figure, exactly as a live run settles it.
+        let settled = if estimated { 200_u64 } else { 100_u64 };
+        journal
+            .event(
+                "run_finished",
+                json!({"status": "success", "metrics": {
+                    "llm_calls": 1, "tokens_input": 100, "cost_microusd": settled,
+                }}),
+            )
+            .unwrap();
+        drop(journal);
+        let costs = service
+            .run_cost_metrics(id.into())
+            .await
+            .expect("cost metrics should load");
+        assert_eq!(
+            costs.priced, !estimated,
+            "estimated settlements degrade priced, exact ones do not"
+        );
+        assert_eq!(
+            costs.metrics.as_ref().map(|metrics| metrics.cost_microusd),
+            Some(settled),
+            "the conservative figure is what the metrics carry"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

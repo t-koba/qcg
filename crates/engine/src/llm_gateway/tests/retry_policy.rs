@@ -298,6 +298,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
         reasoning: 2,
         cached_input: 3,
         cache_creation_input: 5,
+        ..Default::default()
     });
     let invalid = Some(TokenUsage {
         cached_input: 1,

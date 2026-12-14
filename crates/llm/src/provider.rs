@@ -1351,6 +1351,8 @@ impl FakeLlmProvider {
         ChatResponse {
             content: vec![content],
             usage: TokenUsage {
+                // Synthetic input-only usage with no cache counters on the
+                // wire: absence is zero by definition, never omitted.
                 input: prompt.len() as u64,
                 ..Default::default()
             },

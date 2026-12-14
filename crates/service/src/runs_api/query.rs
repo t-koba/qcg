@@ -1065,8 +1065,11 @@ impl LocalService {
             .map(|record| record.state);
         // Pricing coverage degrades loudly, never silently: an unloadable
         // contract reports totals as potentially understated instead of
-        // failing metrics the journal already supports.
+        // failing metrics the journal already supports. A conservative
+        // cache-split settlement degrades the same signal: the total is an
+        // exact-or-higher estimate, not an exact metering.
         let priced = !state.budget.unresolved_search_cost
+            && !settled_cost_is_estimated(journal_events)
             && pricing_coverage_or_unpriced(
                 &id,
                 self.pricing_covered(journal_events, &run_dir).await,
@@ -1156,6 +1159,20 @@ fn pricing_contract_failure(error: ContractError) -> RunFailure {
             api_internal(other),
         ),
     }
+}
+
+/// True when any settled LLM charge is a conservative cache-split estimate
+/// rather than an exact metering. Both settled call charges and settled
+/// failed-attempt charges carry the marker; an unpriced (absent) charge is
+/// not estimated, it is unknown.
+fn settled_cost_is_estimated(events: &[api::RunEvent]) -> bool {
+    events.iter().any(|event| match &event.data {
+        api::RunEventData::LlmCall(data) => data.cost_estimated,
+        api::RunEventData::LlmRouteFailed(data) => {
+            data.cost_estimated && data.cost_microusd.is_some()
+        }
+        _ => false,
+    })
 }
 
 fn pricing_coverage_or_unpriced(run_id: &str, coverage: Result<bool, RunFailure>) -> bool {

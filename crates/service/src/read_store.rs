@@ -825,11 +825,35 @@ impl ReadStore {
             {
                 continue;
             }
-            let unpriced = match &event.data {
-                api::RunEventData::LlmCall(call) if call.tokens.input.saturating_add(call.tokens.output)>0 && call.cost_microusd==0 => !view.events.iter().any(|prior| matches!(&prior.data,api::RunEventData::LlmCall(old) if old.provider==call.provider && old.model==call.model)),
+            // Retained for pricing coverage: billed-but-zero charges
+            // (unknown, never free) and conservatively settled cache-split
+            // estimates (exact-or-higher, never exact). One representative
+            // per provider/model bounds retention; any single retained
+            // estimate degrades `run_cost_metrics.priced`, and any billed
+            // call the contract cannot price degrades it through
+            // `pricing_covered`.
+            let coverage_relevant = match &event.data {
+                api::RunEventData::LlmCall(call)
+                    if (call.tokens.input.saturating_add(call.tokens.output) > 0
+                        && call.cost_microusd == 0)
+                        || call.cost_estimated =>
+                {
+                    !view.events.iter().any(|prior| {
+                        matches!(&prior.data,
+                        api::RunEventData::LlmCall(old) if old.provider == call.provider && old.model == call.model)
+                    })
+                }
+                api::RunEventData::LlmRouteFailed(failed)
+                    if failed.cost_estimated && failed.cost_microusd.is_some() =>
+                {
+                    !view.events.iter().any(|prior| {
+                        matches!(&prior.data,
+                        api::RunEventData::LlmRouteFailed(old) if old.provider == failed.provider && old.model == failed.model)
+                    })
+                }
                 _ => false,
             };
-            if identity || api::is_terminal_event_kind(&event.kind) || unpriced {
+            if identity || api::is_terminal_event_kind(&event.kind) || coverage_relevant {
                 view.events.push(event);
             }
         }

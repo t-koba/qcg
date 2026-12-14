@@ -27,6 +27,7 @@ impl LlmProvider for ContextExhaustedProvider {
                 cached_input: 4,
                 cache_creation_input: 2,
                 reasoning: 0,
+                ..Default::default()
             },
             stop: StopReason::ModelContextWindowExceeded,
             provider_state: None,

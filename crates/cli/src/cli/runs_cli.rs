@@ -1281,9 +1281,13 @@ pub(crate) fn show_costs(
                     .as_ref()
                     .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
                 // A missing journaled charge for known usage is unpriced
-                // (unknown, never free), not silently dropped.
+                // (unknown, never free), not silently dropped. A
+                // conservatively settled cache split is exact-or-higher, so
+                // it joins the same not-exact signal via the existing flag.
                 let unpriced_call = (billed && data.cost_microusd.is_none())
                     || (billed && cost == 0 && pricing.is_none());
+                let unpriced_call =
+                    unpriced_call || (data.cost_estimated && data.cost_microusd.is_some());
                 unpriced |= unpriced_call;
                 if !by_model {
                     continue;
@@ -1330,7 +1334,10 @@ pub(crate) fn show_costs(
                 .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
             let search = data.web_search.as_ref();
             let unpriced_call = search.is_some_and(|usage| usage.cost_microusd.is_none())
-                || (billed && data.cost_microusd == 0 && pricing.is_none());
+                || (billed && data.cost_microusd == 0 && pricing.is_none())
+                // A conservatively settled cache split is exact-or-higher,
+                // so it joins the same not-exact signal via the existing flag.
+                || data.cost_estimated;
             unpriced |= unpriced_call;
             if !by_model {
                 continue;

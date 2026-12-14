@@ -562,6 +562,13 @@ type QcgModel64 = {
      */
     cache_write_policy?: QcgModel17 | null;
     /**
+     * True when the settled charge priced an omitted cache split at the
+     * dearest candidate rate: the total is a conservative estimate that is
+     * exact-or-higher, never an exact metering. Absent on historical
+     * records, which are exact.
+     */
+    cost_estimated: boolean;
+    /**
      * Estimated priced portion of the call; excludes explicitly unmetered components.
      */
     cost_microusd: number;
@@ -789,6 +796,19 @@ type QcgModel76 = {
 
 type QcgModel77 = {
     attempt: number;
+    /**
+     * True when the settled charge priced an omitted cache split at the
+     * dearest candidate rate: the total is a conservative estimate that is
+     * exact-or-higher, never an exact metering. Absent on historical
+     * records, which are exact.
+     */
+    cost_estimated: boolean;
+    /**
+     * Settled charge for the failed attempt's known usage, priced with the
+     * same tier rates as `llm_call` charges. Absent when the charge could
+     * not be established from journaled pricing (unpriced, never free).
+     */
+    cost_microusd?: number | null;
     /**
      * Zero-based index into the declared route list (0 is the primary route).
      */
@@ -1110,7 +1130,8 @@ type QcgModel110 = {
     metrics: QcgModel121 | null;
     /**
      * False when a billed call lacked contract pricing, search is unmetered,
-     * or the pricing contract cannot be resolved; the total may understate.
+     * a settled cache-split charge is a conservative estimate, or the
+     * pricing contract cannot be resolved; the total is not exact.
      */
     priced: boolean;
     run_id: string;
@@ -1636,9 +1657,21 @@ type QcgModel148 = {
      */
     cache_creation_input: number;
     /**
+     * True when the provider omitted the cache-creation split: the zero
+     * `cache_creation_input` is unattributed residual inside `input`, not
+     * a reported zero. Absent on historical records, which read as explicit.
+     */
+    cache_creation_input_omitted: boolean;
+    /**
      * Input tokens served from provider cache, included in `input`.
      */
     cached_input: number;
+    /**
+     * True when the provider omitted the cache-read split: the zero
+     * `cached_input` is unattributed residual inside `input`, not a
+     * reported zero. Absent on historical records, which read as explicit.
+     */
+    cached_input_omitted: boolean;
     input: number;
     output: number;
     /**

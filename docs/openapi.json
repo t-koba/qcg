@@ -1690,6 +1690,11 @@
             ],
             "description": "Requested cache write policy when non-default (`forbid` only).\nAbsent means the default `allow`: the request left provider caching\nalone. Present only to make the TTL cost basis inspectable."
           },
+          "cost_estimated": {
+            "default": false,
+            "description": "True when the settled charge priced an omitted cache split at the\ndearest candidate rate: the total is a conservative estimate that is\nexact-or-higher, never an exact metering. Absent on historical\nrecords, which are exact.",
+            "type": "boolean"
+          },
           "cost_microusd": {
             "description": "Estimated priced portion of the call; excludes explicitly unmetered components.",
             "format": "uint64",
@@ -2370,6 +2375,20 @@
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "cost_estimated": {
+            "default": false,
+            "description": "True when the settled charge priced an omitted cache split at the\ndearest candidate rate: the total is a conservative estimate that is\nexact-or-higher, never an exact metering. Absent on historical\nrecords, which are exact.",
+            "type": "boolean"
+          },
+          "cost_microusd": {
+            "description": "Settled charge for the failed attempt's known usage, priced with the\nsame tier rates as `llm_call` charges. Absent when the charge could\nnot be established from journaled pricing (unpriced, never free).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "fallback_index": {
             "default": 0,
@@ -3251,7 +3270,7 @@
             "default": null
           },
           "priced": {
-            "description": "False when a billed call lacked contract pricing, search is unmetered,\nor the pricing contract cannot be resolved; the total may understate.",
+            "description": "False when a billed call lacked contract pricing, search is unmetered,\na settled cache-split charge is a conservative estimate, or the\npricing contract cannot be resolved; the total is not exact.",
             "type": "boolean"
           },
           "run_id": {
@@ -4777,12 +4796,22 @@
             "minimum": 0,
             "type": "integer"
           },
+          "cache_creation_input_omitted": {
+            "default": false,
+            "description": "True when the provider omitted the cache-creation split: the zero\n`cache_creation_input` is unattributed residual inside `input`, not\na reported zero. Absent on historical records, which read as explicit.",
+            "type": "boolean"
+          },
           "cached_input": {
             "default": 0,
             "description": "Input tokens served from provider cache, included in `input`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "cached_input_omitted": {
+            "default": false,
+            "description": "True when the provider omitted the cache-read split: the zero\n`cached_input` is unattributed residual inside `input`, not a\nreported zero. Absent on historical records, which read as explicit.",
+            "type": "boolean"
           },
           "input": {
             "format": "uint64",

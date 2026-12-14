@@ -62,6 +62,7 @@ fn metered_echo(down: bool) -> Arc<Echo> {
             reasoning: 0,
             cached_input: 2,
             cache_creation_input: 1,
+            ..Default::default()
         },
     })
 }

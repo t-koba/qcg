@@ -65,6 +65,12 @@ pub struct LlmCallEventData {
     pub failed_retry_tokens: Option<TokenUsageEventData>,
     /// Estimated priced portion of the call; excludes explicitly unmetered components.
     pub cost_microusd: u64,
+    /// True when the settled charge priced an omitted cache split at the
+    /// dearest candidate rate: the total is a conservative estimate that is
+    /// exact-or-higher, never an exact metering. Absent on historical
+    /// records, which are exact.
+    #[serde(default)]
+    pub cost_estimated: bool,
     /// Failed provider attempts, including retries preceding a successful call.
     #[serde(default)]
     pub retry_decisions: Vec<model::RetryDecision>,
@@ -252,6 +258,12 @@ pub struct LlmRouteFailedEventData {
     /// not be established from journaled pricing (unpriced, never free).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_microusd: Option<u64>,
+    /// True when the settled charge priced an omitted cache split at the
+    /// dearest candidate rate: the total is a conservative estimate that is
+    /// exact-or-higher, never an exact metering. Absent on historical
+    /// records, which are exact.
+    #[serde(default)]
+    pub cost_estimated: bool,
     pub attempt: usize,
     pub kind: LlmRouteFailureKind,
     #[serde(default)]

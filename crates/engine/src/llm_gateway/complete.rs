@@ -332,7 +332,7 @@ impl<'a> LlmGateway<'a> {
             output: tokens,
             ..TokenUsage::default()
         };
-        let cost_microusd = self.cost_microusd(
+        let settled = self.cost_microusd(
             node,
             routes,
             &model.provider,
@@ -343,7 +343,7 @@ impl<'a> LlmGateway<'a> {
         )?;
         let reservation = PendingReservation {
             tokens,
-            cost_microusd,
+            cost_microusd: settled.microusd,
             unresolved_cost_writes: 0,
             unresolved_cost_poisoned: false,
         };
@@ -373,7 +373,7 @@ impl<'a> LlmGateway<'a> {
             }
         };
         let usage = response.token_usage();
-        let cost_microusd = match self.cost_microusd(
+        let settled = match self.cost_microusd(
             node,
             routes,
             &model.provider,
@@ -382,22 +382,23 @@ impl<'a> LlmGateway<'a> {
             None,
             None,
         ) {
-            Ok(cost) => cost,
+            Ok(settled) => settled,
             Err(super::cost::CostError::Invalid(error)) => return Err(error),
             Err(super::cost::CostError::Unrepresentable(error)) => {
                 self.record_unrepresentable_liability(node, &model.provider, &model.model, &usage)?;
                 return Err(error);
             }
         };
+        let mut decision_event = json!({
+            "node": node.id, "provider": model.provider, "model": model.model,
+            "max_tokens": max_tokens, "tokens": usage, "cost_microusd": settled.microusd,
+            "retry_decisions": trace.decisions(), "inference": inference
+        });
+        if settled.estimated {
+            decision_event["cost_estimated"] = json!(true);
+        }
         self.journal
-            .event(
-                "llm_call",
-                json!({
-                    "node": node.id, "provider": model.provider, "model": model.model,
-                    "max_tokens": max_tokens, "tokens": usage, "cost_microusd": cost_microusd,
-                    "retry_decisions": trace.decisions(), "inference": inference
-                }),
-            )
+            .event("llm_call", decision_event)
             .step_err(&node.id)?;
         let used = checked_budget_add("completion token usage", usage.input, usage.output)?;
         if used > tokens {
@@ -1097,7 +1098,7 @@ impl<'a> LlmGateway<'a> {
         let web_search_calls = web_search.as_ref().and_then(|outcome| outcome.calls);
         let search_cost =
             self.web_search_cost_microusd(routes, &provider_id, &model_id, web_search_calls);
-        let cost_microusd = match self.cost_microusd(
+        let settled = match self.cost_microusd(
             node,
             routes,
             &provider_id,
@@ -1106,7 +1107,7 @@ impl<'a> LlmGateway<'a> {
             request.cache_retention,
             web_search_calls,
         ) {
-            Ok(cost) => cost,
+            Ok(settled) => settled,
             Err(super::cost::CostError::Invalid(error)) => return Err(error),
             Err(super::cost::CostError::Unrepresentable(error)) => {
                 self.record_unrepresentable_liability(node, &provider_id, &model_id, &usage)?;
@@ -1130,8 +1131,14 @@ impl<'a> LlmGateway<'a> {
             "stream": request.stream,
             "tokens": usage,
             "stop_reason": response.stop,
-            "cost_microusd": cost_microusd,
+            "cost_microusd": settled.microusd,
         });
+        // A conservative settlement is replay-visible as an estimate: the
+        // journaled figure is exact-or-higher, never an exact metering.
+        // Absent on exact calls so older journals keep decoding as exact.
+        if settled.estimated {
+            event["cost_estimated"] = json!(true);
+        }
         // The requested cache policy is the TTL cost basis: usage totals may
         // omit the TTL breakdown, so the requested tier rides with the call.
         // Defaults stay absent so older journals keep decoding.
@@ -1313,6 +1320,10 @@ impl<'a> LlmGateway<'a> {
         let mut unrepresentable_tokens: Option<TokenUsage> = None;
         if let Some(tokens) = &error.stream_usage {
             let aggregate: TokenUsage = (**tokens).clone();
+            // A conservative per-attempt settlement marks the failed charge
+            // estimated exactly like the success path: the journaled figure
+            // is exact-or-higher, never an exact metering.
+            let mut estimated = false;
             let priced: Option<u64> = if attempt_usages.is_empty() {
                 match self.cost_microusd(
                     node,
@@ -1323,7 +1334,10 @@ impl<'a> LlmGateway<'a> {
                     retention,
                     None,
                 ) {
-                    Ok(cost) => Some(cost),
+                    Ok(settled) => {
+                        estimated |= settled.estimated;
+                        Some(settled.microusd)
+                    }
                     Err(super::cost::CostError::Unrepresentable(_)) => {
                         unrepresentable_tokens = Some(aggregate.clone());
                         None
@@ -1344,8 +1358,9 @@ impl<'a> LlmGateway<'a> {
                         retention,
                         None,
                     ) {
-                        Ok(cost) => {
-                            if let Some(sum) = total.checked_add(cost) {
+                        Ok(settled) => {
+                            estimated |= settled.estimated;
+                            if let Some(sum) = total.checked_add(settled.microusd) {
                                 total = sum;
                             } else {
                                 unrepresentable = true;
@@ -1373,6 +1388,9 @@ impl<'a> LlmGateway<'a> {
                 event["tokens"] = json!(tokens);
                 if let Some(cost) = priced {
                     event["cost_microusd"] = json!(cost);
+                    if estimated {
+                        event["cost_estimated"] = json!(true);
+                    }
                 }
                 if retention == Some(llm::CacheRetention::Extended) {
                     event["cache_retention"] = json!("extended");

@@ -293,6 +293,8 @@ impl DecisionResponse {
     }
 
     pub fn token_usage(&self) -> TokenUsage {
+        // The typed-decision wire protocol carries no cache counters, so
+        // absence is zero by definition: the omitted flags stay explicit.
         TokenUsage {
             input: self.usage.input_tokens,
             output: self.usage.output_tokens,

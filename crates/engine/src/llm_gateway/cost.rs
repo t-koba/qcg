@@ -4,6 +4,18 @@ use llm::{CacheRetention, PromptCacheRetention, TokenUsage};
 
 use super::types::LlmGateway;
 
+/// A settled charge plus whether it is a conservative estimate. When the
+/// provider omitted a cache split, the unattributed residual inside
+/// `usage.input` could be billed at any candidate rate (the ordinary
+/// input rate or the omitted split's own rate), so the residual settles
+/// at the dearest candidate: never below the possible charge, exact when
+/// the candidates agree.
+#[derive(Debug)]
+pub(super) struct SettledCost {
+    pub microusd: u64,
+    pub estimated: bool,
+}
+
 #[derive(Debug)]
 pub(super) enum CostError {
     Invalid(StepError),
@@ -125,8 +137,11 @@ impl<'a> LlmGateway<'a> {
         usage: &TokenUsage,
         retention: Option<CacheRetention>,
         web_search_calls: Option<u64>,
-    ) -> Result<u64, CostError> {
-        let ordinary_input = usage
+    ) -> Result<SettledCost, CostError> {
+        // Validate the disjoint cache subsets before metering: they must
+        // fit in `usage.input`, with omitted splits counting as zero here
+        // (their share stays inside the residual priced below).
+        usage
             .ordinary_input()
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
         let Some(route) = self.selected_route(routes, provider, model) else {
@@ -137,11 +152,14 @@ impl<'a> LlmGateway<'a> {
                 )
                 .into());
             }
-            return Ok(0);
+            return Ok(SettledCost {
+                microusd: 0,
+                estimated: false,
+            });
         };
         // The tier is decided by whole prompt input (ordinary plus the
         // disjoint cache subsets); the selected tier prices the request.
-        // `ordinary_input` validated that the disjoint cache subsets fit in
+        // The validation above proved the reported subsets fit in
         // `usage.input`; all three categories therefore total this exact value.
         let prompt_input = usage.input;
         let tier = policy::select_cost_tier(&route.cost_tiers, prompt_input);
@@ -150,11 +168,16 @@ impl<'a> LlmGateway<'a> {
         if let Some(factor) = self.cache_write_multiplier(provider, model, retention) {
             rates.cache_creation = rates.input.map(|rate| rate * factor);
         }
+        // An omitted split still needs its rate under required pricing: the
+        // unattributed residual may be billed at that rate, so settling
+        // without it would be blind spend, not a known charge.
         if self.budget.require_pricing
             && (rates.input.is_none()
                 || rates.output.is_none()
                 || (usage.cached_input > 0 && rates.cache_read.is_none())
-                || (usage.cache_creation_input > 0 && rates.cache_creation.is_none()))
+                || (usage.cache_creation_input > 0 && rates.cache_creation.is_none())
+                || (usage.cached_input_omitted && rates.cache_read.is_none())
+                || (usage.cache_creation_input_omitted && rates.cache_creation.is_none()))
         {
             return Err(StepError::failed(
                 &node.id,
@@ -171,9 +194,39 @@ impl<'a> LlmGateway<'a> {
         let output = rates.output.unwrap_or_default();
         let read = rates.cache_read.unwrap_or_default();
         let creation = rates.cache_creation.unwrap_or_default();
-        let mut microusd = ordinary_input as f64 * input
-            + usage.cached_input as f64 * read
-            + usage.cache_creation_input as f64 * creation
+        // Explicitly reported splits settle at their own rates. Omitted
+        // splits left no counter, so the whole unattributed residual (input
+        // minus the reported splits, which includes the true ordinary share
+        // plus whatever the omitted splits really were) settles at the
+        // dearest candidate rate. That covers both directions: omitted
+        // creation tokens priced above ordinary, and omitted creation tokens
+        // masked as ordinary when the creation rate sits below it. Equal
+        // candidates price the residual at the ordinary rate, which is exact.
+        let cached_billed = if usage.cached_input_omitted {
+            0
+        } else {
+            usage.cached_input
+        };
+        let creation_billed = if usage.cache_creation_input_omitted {
+            0
+        } else {
+            usage.cache_creation_input
+        };
+        // `ordinary_input` already proved the reported splits fit in `input`.
+        let residual = usage.input - cached_billed - creation_billed;
+        let mut candidate = input;
+        if usage.cached_input_omitted {
+            candidate = candidate.max(read);
+        }
+        if usage.cache_creation_input_omitted {
+            candidate = candidate.max(creation);
+        }
+        let estimated = (usage.cached_input_omitted || usage.cache_creation_input_omitted)
+            && residual > 0
+            && candidate != input;
+        let mut microusd = cached_billed as f64 * read
+            + creation_billed as f64 * creation
+            + residual as f64 * candidate
             + usage.output as f64 * output;
         // The count is provider-specific and contains only billable units.
         // Unpriced search stays out of this priced portion. The completion
@@ -186,11 +239,15 @@ impl<'a> LlmGateway<'a> {
             }
             microusd += calls as f64 * price * 1_000_000.0;
         }
-        bounded_microusd(microusd, false).ok_or_else(|| {
+        let microusd = bounded_microusd(microusd, false).ok_or_else(|| {
             CostError::Unrepresentable(StepError::failed(
                 &node.id,
                 "model cost is not representable in microusd",
             ))
+        })?;
+        Ok(SettledCost {
+            microusd,
+            estimated,
         })
     }
 }

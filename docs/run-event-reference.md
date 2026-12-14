@@ -180,7 +180,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `repair_attempt_finished` | `attempt`, `status` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
 | `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
@@ -191,7 +191,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `agent_handoff` | `agent`, `tool_call_id` |
 | `context_compacted` | none |
 | `llm_validation_failed` | `attempt`, `message` |
-| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference`, `tokens` |
+| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference`, `tokens`, `cost_estimated` |
 | `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire` |

@@ -30,6 +30,7 @@ impl LlmProvider for RetentionProvider {
                 cache_creation_input: 200_000,
                 output: 10,
                 reasoning: 0,
+                ..Default::default()
             },
             stop: StopReason::EndTurn,
             provider_state: None,
@@ -254,8 +255,9 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                     cache_creation_input: 200_000,
                     output: 10,
                     reasoning: 0,
+                    ..Default::default()
                 };
-                let cost = gateway
+                let settled = gateway
                     .cost_microusd(
                         &test_node(),
                         &[route.clone()],
@@ -266,7 +268,9 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                         None,
                     )
                     .expect("TTL-derived creation must satisfy required pricing");
-                assert_eq!(cost, expected, "{mechanism:?}, tier={tier}");
+                // The fixture usage is fully reported, so the settlement is exact.
+                assert!(!settled.estimated, "{mechanism:?}, tier={tier}");
+                assert_eq!(settled.microusd, expected, "{mechanism:?}, tier={tier}");
                 gateway
                     .complete(&test_node(), request(true), &[route.clone()], |_| json!({}))
                     .await
@@ -321,6 +325,7 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
             cache_creation_input: 200_000,
             output: 10,
             reasoning: 0,
+            ..Default::default()
         };
         assert!(
             gateway
@@ -347,7 +352,8 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                 None,
             )
             .expect("tier TTL must derive creation from tier input");
-        assert_eq!(cost, 4_200_060);
+        assert!(!cost.estimated);
+        assert_eq!(cost.microusd, 4_200_060);
         let _ = std::fs::remove_dir_all(dir);
     }
     // No requested TTL, or a non-multiplier retention mechanism, cannot

@@ -19,6 +19,7 @@ impl LlmProvider for CacheMeteredProvider {
                 cached_input: 400_000,
                 cache_creation_input: 200_000,
                 reasoning: 0,
+                ..Default::default()
             },
             stop: StopReason::EndTurn,
             provider_state: None,
@@ -154,6 +155,7 @@ fn cache_cost_validates_counts_and_does_not_mix_pricing_rows() {
         cached_input: 40,
         cache_creation_input: 20,
         reasoning: 0,
+        ..Default::default()
     };
     let cost = |routes: &[ModelRef], usage: &TokenUsage| {
         gateway.cost_microusd(
@@ -168,8 +170,13 @@ fn cache_cost_validates_counts_and_does_not_mix_pricing_rows() {
     };
     // A complete invocation row wins as a whole: its omitted cache rates
     // fall back to its own input rate, not the discounted registry row.
-    assert_eq!(cost(&[cache_pricing(None, None)], &usage).unwrap(), 230);
-    assert_eq!(cost(&[], &usage).unwrap(), 110);
+    // Both usages are fully reported, so both settlements are exact.
+    let settled = cost(&[cache_pricing(None, None)], &usage).unwrap();
+    assert_eq!(settled.microusd, 230);
+    assert!(!settled.estimated);
+    let settled = cost(&[], &usage).unwrap();
+    assert_eq!(settled.microusd, 110);
+    assert!(!settled.estimated);
     for (input, read, creation) in [(100, 80, 30), (u64::MAX, u64::MAX, 1)] {
         assert!(
             cost(
@@ -747,6 +754,7 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
                         cached_input: read,
                         cache_creation_input: creation,
                         reasoning: 0,
+                        ..Default::default()
                     },
                 });
                 let mut route = tier_without_base_input_pricing();
@@ -836,6 +844,7 @@ async fn required_cache_pricing_preflights_fallback_before_dispatch() {
                     cached_input: 40,
                     cache_creation_input: 20,
                     reasoning: 0,
+                    ..Default::default()
                 },
             });
             let gateway = LlmGateway::new(

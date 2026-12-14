@@ -73,6 +73,7 @@ fn usage(input: u64, cached_input: u64, cache_creation_input: u64) -> TokenUsage
         reasoning: 0,
         cached_input,
         cache_creation_input,
+        ..Default::default()
     }
 }
 

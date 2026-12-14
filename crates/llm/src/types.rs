@@ -238,6 +238,10 @@ pub enum ChatContent {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenUsage {
     /// Total input, including the disjoint cache read and creation subsets.
@@ -250,10 +254,23 @@ pub struct TokenUsage {
     /// Input tokens used to create provider cache entries, included in `input`.
     #[serde(default)]
     pub cache_creation_input: u64,
+    /// True when the provider response omitted the cache-read split: the
+    /// zero `cached_input` is unattributed residual inside `input`, not a
+    /// reported zero. Absent on historical records, which read as explicit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_input_omitted: bool,
+    /// True when the provider response omitted the cache-creation split:
+    /// the zero `cache_creation_input` is unattributed residual inside
+    /// `input`, not a reported zero. Absent on historical records, which
+    /// read as explicit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache_creation_input_omitted: bool,
 }
 
 impl TokenUsage {
     /// Sum counters already reported and settled on separate requests.
+    /// Omission is contagious: when either side left a split unreported,
+    /// the sum's split stays unreported too.
     pub fn checked_add(&self, other: &Self) -> Result<Self, LlmError> {
         let add = |left: u64, right: u64| {
             left.checked_add(right)
@@ -265,6 +282,9 @@ impl TokenUsage {
             reasoning: add(self.reasoning, other.reasoning)?,
             cached_input: add(self.cached_input, other.cached_input)?,
             cache_creation_input: add(self.cache_creation_input, other.cache_creation_input)?,
+            cached_input_omitted: self.cached_input_omitted || other.cached_input_omitted,
+            cache_creation_input_omitted: self.cache_creation_input_omitted
+                || other.cache_creation_input_omitted,
         })
     }
 

@@ -23,6 +23,8 @@ mod tests {
     mod cache_retention_cost;
     #[path = "context_exhaustion.rs"]
     mod context_exhaustion;
+    #[path = "omitted_cache_cost.rs"]
+    mod omitted_cache_cost;
     #[path = "retry_policy.rs"]
     mod retry_policy;
     #[path = "reuse_digest.rs"]
@@ -125,6 +127,7 @@ mod tests {
                     reasoning: 0,
                     cached_input: 0,
                     cache_creation_input: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::EndTurn,
                 provider_state: None,
@@ -252,6 +255,7 @@ mod tests {
                     reasoning: 0,
                     cached_input: 0,
                     cache_creation_input: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::EndTurn,
                 provider_state: None,
@@ -283,6 +287,7 @@ mod tests {
                     reasoning: 0,
                     cached_input: 0,
                     cache_creation_input: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::ToolUse,
                 provider_state: None,
@@ -377,6 +382,7 @@ mod tests {
                     reasoning: 0,
                     cached_input: 0,
                     cache_creation_input: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::EndTurn,
                 provider_state: None,
@@ -408,6 +414,7 @@ mod tests {
                     reasoning: 5,
                     cached_input: 0,
                     cache_creation_input: 0,
+                    ..Default::default()
                 },
                 stop: StopReason::MaxTokens,
                 provider_state: None,
