@@ -404,9 +404,10 @@ mechanism. Size the `runs-dir` volume externally and export a run bundle
 (`qcg runs export`) before GC when audit evidence must survive deletion:
 deletion removes journals, FileValue content, and artifacts together.
 Queue-position snapshots degrade rather than refuse: the disk half of the
-queue scan stops at the same 100,000-entry store cap above and the position
-is reported as `Estimated`, never as exact. Treat sustained growth as
-capacity policy owned by the orchestrator.
+queue scan stops at the configured directory-scan cap
+(`MAX_DIRECTORY_SCAN_ENTRIES`, default 100,000) and the position is reported
+as `Estimated`, never as exact. Treat sustained growth as capacity policy
+owned by the orchestrator.
 No aging, quota, or starvation avoidance exists: low-priority runs wait in
 priority order with FIFO ties by design.
 
@@ -1677,10 +1678,11 @@ actual event time. `queue_position` follows descending priority, then ascending
 `queued_at`, then id (E16). Memory state is only a fallback for journals written before
 the stamp existed; the journaled instant always wins, so every process
 observes identical FIFO order. Position merges live and on-disk queued runs
-under one FIFO; stores beyond 10,000 entries refuse the snapshot with an
-internal error instead of letting latency grow with run count. The on-disk
-half is served from a 1 s process-wide cache shared across subscribers (at
-most 128 runs-directory keys with whole-map clear on overflow): only
+under one FIFO; the on-disk half stops at the configured directory-scan cap
+(`MAX_DIRECTORY_SCAN_ENTRIES`, default 100,000) and the position degrades to
+`Estimated` instead of failing the snapshot, so the scan stays bounded as
+run count grows. The on-disk half is served from a 1 s process-wide cache
+shared across subscribers: only
 disk-only peer runs can lag a queue move by at most the TTL, which delays
 position display without misordering execution (the scheduler never consults
 this cache). A lagging position still serves the exact-body validator for
