@@ -1,6 +1,6 @@
 use super::super::run_dirs::{is_regular_file, journal_is_empty};
 use super::super::types::ServiceError;
-use crate::read_store::{IndexScope, ReadStore, journal_stamp};
+use crate::read_store::{IndexScope, ReadStore, Revision, journal_stamp};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::collections::BTreeSet;
 
@@ -84,13 +84,13 @@ fn run_dir_names(
     Ok(names)
 }
 
-/// Fresh list view of one run directory; `None` when it has no non-empty
-/// regular-file journal (not a run yet).
-fn read_run(
+/// Resolved run directory for a list read; `None` when it has no
+/// non-empty regular-file journal (not a run yet).
+fn listable_run_path(
     runs_dir: &Utf8Path,
     name: &str,
     store: &ReadStore,
-) -> Result<Option<api::RunListItem>, ServiceError> {
+) -> Result<Option<Utf8PathBuf>, ServiceError> {
     let path = runs_dir.join(name);
     let journal = run_meta_dir(&path).join("journal.jsonl");
     if crate::run_dirs::fork_admission_pending(&path)?
@@ -100,7 +100,38 @@ fn read_run(
         store.forget_view(&path);
         return Ok(None);
     }
-    store.list_item(&path).map(Some)
+    Ok(Some(path))
+}
+
+/// Fresh list view of one run directory; `None` when it has no non-empty
+/// regular-file journal (not a run yet).
+fn read_run(
+    runs_dir: &Utf8Path,
+    name: &str,
+    store: &ReadStore,
+) -> Result<Option<api::RunListItem>, ServiceError> {
+    // Comparison-only callers (indexed fast paths) need no stamp; fact
+    // publishers use `read_run_stamped` for a handle-bound stamp.
+    match listable_run_path(runs_dir, name, store)? {
+        Some(path) => store.list_item(&path).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Fresh list view stamped with the reading handle's [`Revision`]: `Some`
+/// only when the revision carries a file identity, else `None` (always
+/// stale). Ordering-fact publishers must use this stamp so an atomic
+/// same-ID replacement between the read and publication cannot certify old
+/// facts with the new file's stamp.
+fn read_run_stamped(
+    runs_dir: &Utf8Path,
+    name: &str,
+    store: &ReadStore,
+) -> Result<Option<(api::RunListItem, Option<Revision>)>, ServiceError> {
+    match listable_run_path(runs_dir, name, store)? {
+        Some(path) => store.list_item_stamped(&path).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// One page of run history. `cursor` is `(started_at, run_id)`.
@@ -382,10 +413,8 @@ fn census_page(
         drop_stale_facts(runs_dir, &mut facts);
         for name in &names {
             if !facts.contains_key(name)
-                && let Some(item) = read_run(runs_dir, name, store)?
+                && let Some((item, stamp)) = read_run_stamped(runs_dir, name, store)?
             {
-                let stamp =
-                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
                 facts.insert(item.run_id, (item.started_at, item.generator_id, stamp));
             }
         }
@@ -405,10 +434,8 @@ fn census_page(
         let mut changed = facts.len() != before;
         for name in &live {
             if !facts.contains_key(name)
-                && let Some(item) = read_run(runs_dir, name, store)?
+                && let Some((item, stamp)) = read_run_stamped(runs_dir, name, store)?
             {
-                let stamp =
-                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
                 facts.insert(item.run_id, (item.started_at, item.generator_id, stamp));
                 changed = true;
             }
@@ -463,15 +490,14 @@ fn census_page(
             if !matches_since(page, started, name)? {
                 continue;
             }
-            let Some(item) = read_run(runs_dir, name, store)? else {
+            let Some((item, stamp)) = read_run_stamped(runs_dir, name, store)? else {
                 facts.remove(name);
                 rebuild_shared = true;
                 continue;
             };
             if (&item.started_at, &item.generator_id) != (started, generator) {
-                // The journal was replaced: order again from what was read.
-                let stamp =
-                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"));
+                // The journal was replaced: order again from what was read,
+                // stamped with the handle that read it.
                 facts.insert(item.run_id, (item.started_at, item.generator_id, stamp));
                 rebuild_shared = true;
                 continue 'order;

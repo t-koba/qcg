@@ -42,6 +42,36 @@ pub(crate) fn journal_stamp(path: &Utf8Path) -> Option<Revision> {
     Revision::of(&file).ok()
 }
 
+/// Test-only hook fired inside the stamped read after the journal has been
+/// read from its open handle but before the handle-derived [`Revision`] is
+/// handed out for fact publication. It lets a regression test atomically
+/// replace the journal in the window where a reopen-based stamp would have
+/// certified the old facts with the new file's stamp. Never set outside
+/// tests; the hook must not call back into the [`ReadStore`].
+#[cfg(test)]
+pub(crate) type StampRaceHook = Box<dyn Fn(&Utf8Path) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static STAMP_RACE_HOOK: std::sync::Mutex<Option<StampRaceHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_stamp_race_hook(hook: Option<StampRaceHook>) {
+    *STAMP_RACE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+#[cfg(test)]
+fn fire_stamp_race_hook(directory: &Utf8Path) {
+    let hook = STAMP_RACE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = hook.as_ref() {
+        hook(directory);
+    }
+}
+
 // Upper-bound accounting includes collection storage and string capacities,
 // rather than assuming a fixed multiple of the serialized JSON length.
 fn value_memory(value: &Value) -> usize {
@@ -75,6 +105,13 @@ pub(crate) struct Revision {
     identity: Option<FileIdentity>,
 }
 impl Revision {
+    /// Stamp for published ordering facts: `Some` only when the revision
+    /// carries a file identity. Identity-less revisions cannot distinguish
+    /// an atomic replacement, so callers must treat the facts as always
+    /// stale (`None`, the safe existing semantics).
+    fn into_stamp(self) -> Option<Revision> {
+        self.identity.is_some().then_some(self)
+    }
     fn of(file: &File) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
@@ -267,12 +304,24 @@ impl ReadStore {
         }
     }
     pub fn list_item(&self, directory: &Utf8Path) -> Result<api::RunListItem, ServiceError> {
+        Ok(self.list_item_stamped(directory)?.0)
+    }
+    /// List view stamped with the reading handle's [`Revision`]: `Some`
+    /// only when the revision carries a file identity, else `None` (always
+    /// stale). Fact publishers must use this stamp so an atomic same-ID
+    /// replacement between the read and publication cannot certify old
+    /// facts with the new file's stamp.
+    pub fn list_item_stamped(
+        &self,
+        directory: &Utf8Path,
+    ) -> Result<(api::RunListItem, Option<Revision>), ServiceError> {
         #[cfg(test)]
         self.list_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut item = self.read_cached(directory, true)?.list(directory)?;
+        let (view, stamp) = self.read_cached_stamped(directory, true)?;
+        let mut item = view.list(directory)?;
         item.invalidation = crate::invalidation::read_invalidation(directory)?;
-        Ok(item)
+        Ok((item, stamp))
     }
     pub fn invalidate_index(&self) {
         let mut cache = self.lock();
@@ -590,6 +639,26 @@ impl ReadStore {
         }
     }
     fn read_cached(&self, directory: &Utf8Path, list: bool) -> Result<CachedView, ServiceError> {
+        Ok(self.read_cached_stamped(directory, list)?.0)
+    }
+    /// Read the journal through one open handle and stamp the view with
+    /// that handle's [`Revision`], so published ordering facts stay
+    /// associated with the file that was actually read.
+    fn read_cached_stamped(
+        &self,
+        directory: &Utf8Path,
+        list: bool,
+    ) -> Result<(CachedView, Option<Revision>), ServiceError> {
+        let (view, revision) = self.read_cached_inner(directory, list)?;
+        #[cfg(test)]
+        fire_stamp_race_hook(directory);
+        Ok((view, revision.into_stamp()))
+    }
+    fn read_cached_inner(
+        &self,
+        directory: &Utf8Path,
+        list: bool,
+    ) -> Result<(CachedView, Revision), ServiceError> {
         use std::hash::{Hash, Hasher};
         let path = run_meta_dir(directory).join("journal.jsonl");
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -635,7 +704,7 @@ impl ReadStore {
                 let view = entry.view.clone();
                 entries.recency.remove(&(old, path.clone()));
                 entries.recency.insert((used, path.clone()), ());
-                return Ok(view);
+                return Ok((view, revision));
             }
             entries.remove(&path)
         };
@@ -801,7 +870,7 @@ impl ReadStore {
                 .saturating_add(bytes)
                 > self.max_bytes
             {
-                return Ok(view);
+                return Ok((view, revision));
             }
             let used = Instant::now();
             entries.bytes += bytes;
@@ -810,7 +879,7 @@ impl ReadStore {
             entries.views.insert(
                 path,
                 Entry {
-                    revision,
+                    revision: revision.clone(),
                     prefix_digest: (!list).then(|| prefix_hash.finalize().into()),
                     view: view.clone(),
                     bytes,
@@ -818,7 +887,7 @@ impl ReadStore {
                 },
             );
         }
-        Ok(view)
+        Ok((view, revision))
     }
 }
 
@@ -827,10 +896,9 @@ impl ReadStore {
 pub(crate) struct MembershipWrite(Arc<ReadStore>, bool);
 impl MembershipWrite {
     pub fn admitted(&mut self, directory: &Utf8Path) {
-        match self.0.list_item(directory) {
-            Ok(item) => {
+        match self.0.list_item_stamped(directory) {
+            Ok((item, stamp)) => {
                 let mut cache = self.0.lock();
-                let stamp = journal_stamp(&run_meta_dir(directory).join("journal.jsonl"));
                 self.0.retain_fact(
                     &mut cache,
                     item.run_id,
@@ -970,6 +1038,87 @@ mod tests {
             .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"schema_version":1}))
             .unwrap();
         (directory, writer)
+    }
+    /// Admission stamps facts with the handle that read them: an atomic
+    /// same-ID replacement landing after the read but before publication
+    /// must not certify the old facts with the new file's stamp. The
+    /// [`STAMP_RACE_HOOK`] replaces the journal inside the stamped read,
+    /// deterministically hitting the window a reopen-based stamp would miss.
+    #[test]
+    fn admitted_stamp_tracks_read_handle_across_atomic_replacement() {
+        let root =
+            crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("admitted-stamp"));
+        let root = root.0.as_path();
+        let (run, writer) = journal_at(root.join("victim"));
+        drop(writer);
+        let journal_path = run_meta_dir(&run).join("journal.jsonl");
+        // A replacement journal with a different generator identity.
+        let staging_guard = crate::tests::support::TempGuard(crate::tests::support::temp_run_dir(
+            "admitted-stamp-staging",
+        ));
+        let staging = staging_guard.0.join("victim");
+        std::fs::create_dir_all(run_meta_dir(&staging)).unwrap();
+        let staging_writer = engine::JournalWriter::create(
+            &run_meta_dir(&staging).join("journal.jsonl"),
+            "replaced",
+            false,
+            None,
+        )
+        .unwrap();
+        staging_writer
+            .event(
+                "run_started",
+                serde_json::json!({"generator":"replaced","generator_path":"replaced","contract_sha256":"abc","inputs":{},"resource_hashes":[],"schema_version":1}),
+            )
+            .unwrap();
+        drop(staging_writer);
+        let replacement = std::fs::read(run_meta_dir(&staging).join("journal.jsonl")).unwrap();
+        let target = run.clone();
+        set_stamp_race_hook(Some(Box::new(move |directory: &Utf8Path| {
+            if directory.as_str() == target.as_str() {
+                let pending = run_meta_dir(&target).join("journal.jsonl.replacement");
+                std::fs::write(&pending, &replacement).unwrap();
+                std::fs::rename(&pending, run_meta_dir(&target).join("journal.jsonl")).unwrap();
+            }
+        })));
+        // Cleared explicitly below; dropped on panic so no later test can
+        // trip over a stale hook.
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                set_stamp_race_hook(None);
+            }
+        }
+        let guard = HookGuard;
+        let store = Arc::new(ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES));
+        let mut admission = store.membership_write();
+        admission.admitted(&run);
+        drop(admission);
+        drop(guard);
+        // The published facts come from the pre-replacement read ...
+        let (_, generator, stamp) = store
+            .known_facts(None)
+            .get("victim")
+            .cloned()
+            .expect("admitted run publishes facts");
+        assert_eq!(generator, "test");
+        // ... and the stamp still names the file that was read, so the next
+        // probe sees the mismatch and re-reads instead of trusting them.
+        let current = journal_stamp(&journal_path).expect("replacement journal is stampable");
+        assert!(
+            stamp.is_some(),
+            "identity-bearing journals must publish an associated stamp"
+        );
+        assert_ne!(
+            stamp,
+            Some(current),
+            "admitted facts must not carry the replacement file's stamp"
+        );
+        // A later probe re-reads through the stale stamp and serves the
+        // replacement instead of the admitted facts.
+        let items = census(root, &store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].generator_id, "replaced");
     }
     fn page(limit: usize) -> crate::RunPage {
         crate::RunPage {
