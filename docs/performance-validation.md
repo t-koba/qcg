@@ -156,17 +156,25 @@ generator-filtered result
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
 (`shared_absent_generator_returns_empty_without_journal_reads`). Filtered
-pages additionally stamp-sweep the complete cached facts before serving from
-the index, so a replacement into a generator that already has a bucket is
-found by the next query instead of hiding behind the populated bucket
-(`populated_bucket_replacement_found_without_state_filter`), as is a
+pages additionally stamp-sweep the complete cached facts only on concluding
+pages (the batch walk exhausted the index, with no continuation) before
+serving from the index, so a replacement into a generator that already has a
+bucket is found at the concluding page instead of hiding behind the populated
+bucket (`populated_bucket_replacement_found_without_state_filter`), as is a
 replacement that changes state while another run still matches the stale
-probe (`populated_bucket_replacement_found_with_state_filter`). The sparse
-gain is preserved: the sweep and the census probe are stats-only for
-unchanged runs, with no journal reads or parses. Fresh per-row validation is
-unchanged: it is what discovers replacements on rows the page actually
-examines (`a_replaced_journal_reorders_the_page_it_is_listed_on`) and
-reorders through the census repair path. No warm query in either sample
+probe (`populated_bucket_replacement_found_with_state_filter`), or a
+replacement newer than the since bound while the bucket's older rows are
+skipped (`populated_bucket_replacement_found_with_since_filter`). Mid-walk
+pages that return a continuation stay page-proportional and rely on per-row
+fresh validation. Fresh per-row validation discovers replacements only on
+rows the page actually examines (`a_replaced_journal_reorders_the_page_it_is_listed_on`)
+and reorders through the census repair path. Boundary: an out-of-band
+same-ID replacement that sorts before the current cursor may be missed by
+earlier pages of a walk; it is found at the concluding page's sweep, at
+census enumeration, or at shared rescan — restart/complete the walk to
+refresh. The sparse
+gain is preserved: the concluding sweep and the census probe are stats-only for
+unchanged runs, with no journal reads or parses. No warm query in either sample
 enumerated directory entries except the deliberately empty generator probe
 described above, which is outside both samples.
 

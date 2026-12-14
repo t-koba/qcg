@@ -635,6 +635,39 @@ async fn populated_bucket_replacement_found_with_state_filter() {
 }
 
 #[tokio::test]
+async fn populated_bucket_replacement_found_with_since_filter() {
+    let root = temp_run_dir("run-page-populated-bucket-since");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "A", Some("success"));
+    write_run(&root, "guard", "2026-01-02T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |since: Option<chrono::DateTime<chrono::FixedOffset>>| RunPage {
+        generator_id: Some("B".into()),
+        since,
+        descending: true,
+        ..page(10)
+    };
+    // Warm the complete shared index: the `B` bucket exists via `guard`.
+    assert_eq!(ids(&reader, target(None)).await, ["guard"]);
+    // Replace `old` in place with a newer `B` journal; membership is
+    // untouched, so the cached facts still point at `A`.
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+    write_run(&root, "old", "2026-01-03T00:00:00Z", "B", Some("success"));
+    // `guard` falls below the since bound, so the stale `B` bucket alone
+    // would serve an empty first page. The concluding sweep must fall back
+    // to the census and find the replacement.
+    let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
+    let response = reader.list_run_page(target(Some(since))).await.unwrap();
+    let got: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| item.run_id.as_str())
+        .collect();
+    assert_eq!(got, ["old"]);
+    assert_eq!(response.next_cursor, None);
+}
+
+#[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
     let root = temp_run_dir("run-page-absent-generator");
     let _guard = TempGuard(root.clone());
