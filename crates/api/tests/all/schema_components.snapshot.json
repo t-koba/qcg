@@ -70,6 +70,7 @@
   "LlmCatalogProvider",
   "LlmCatalogResponse",
   "LlmCatalogSource",
+  "LlmCostUnresolvedEventData",
   "LlmDeltaEventData",
   "LlmErrorKind",
   "LlmInferenceEventData",

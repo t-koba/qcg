@@ -263,52 +263,53 @@ pub(crate) fn retry_prompt(
     attempt: usize,
     last_error: Option<&str>,
 ) -> Result<String, StepError> {
+    let Some(error) = last_error else {
+        return Ok(base_prompt.to_string());
+    };
     let mut prompt = base_prompt.to_string();
     prompt.push_str("\n\nRETRY_ATTEMPT: ");
     prompt.push_str(&attempt.to_string());
     prompt.push('\n');
-    if let Some(error) = last_error {
-        let llm = ctx
-            .run
-            .contract
-            .manifest
-            .llm
-            .as_ref()
-            .ok_or_else(|| StepError::failed(&node.id, "[llm] is required"))?;
-        let policy = effective_request_policy(node, llm, None)?;
-        let template = policy
-            .retry_prompt
-            .as_deref()
-            .unwrap_or_else(|| contract::shipped_retry_prompt());
-        let reads = ctx
-            .vars
-            .read_recorder()
-            .for_owner(contract::ReadOwner::Node(node.id.clone()));
-        let attempt_value = json!(attempt);
-        let error_value = json!(error);
-        reads.record(
-            &["retry".into(), "attempt".into()],
-            contract::ReadKind::Lookup,
-            contract::ReadIdentity::of(Some(&attempt_value)),
-        );
-        reads.record(
-            &["retry".into(), "error".into()],
-            contract::ReadKind::Lookup,
-            contract::ReadIdentity::of(Some(&error_value)),
-        );
-        let rendered = ctx
-            .run
-            .templates
-            .render_context_scoped(
-                contract::ReadOwner::Node(node.id.clone()),
-                template,
-                json!({ "error": error, "attempt": attempt }),
-                &ctx.run.contract.manifest.runtime,
-                ctx.vars.read_recorder(),
-            )
-            .map_err(|_| StepError::failed(&node.id, "[llm].retry_prompt failed to render"))?;
-        prompt.push_str(&rendered);
-    }
+    let llm = ctx
+        .run
+        .contract
+        .manifest
+        .llm
+        .as_ref()
+        .ok_or_else(|| StepError::failed(&node.id, "[llm] is required"))?;
+    let policy = effective_request_policy(node, llm, None)?;
+    let template = policy
+        .retry_prompt
+        .as_deref()
+        .unwrap_or_else(|| contract::shipped_retry_prompt());
+    let reads = ctx
+        .vars
+        .read_recorder()
+        .for_owner(contract::ReadOwner::Node(node.id.clone()));
+    let attempt_value = json!(attempt);
+    let error_value = json!(error);
+    reads.record(
+        &["retry".into(), "attempt".into()],
+        contract::ReadKind::Lookup,
+        contract::ReadIdentity::of(Some(&attempt_value)),
+    );
+    reads.record(
+        &["retry".into(), "error".into()],
+        contract::ReadKind::Lookup,
+        contract::ReadIdentity::of(Some(&error_value)),
+    );
+    let rendered = ctx
+        .run
+        .templates
+        .render_context_scoped(
+            contract::ReadOwner::Node(node.id.clone()),
+            template,
+            json!({ "error": error, "attempt": attempt }),
+            &ctx.run.contract.manifest.runtime,
+            ctx.vars.read_recorder(),
+        )
+        .map_err(|_| StepError::failed(&node.id, "[llm].retry_prompt failed to render"))?;
+    prompt.push_str(&rendered);
     Ok(prompt)
 }
 

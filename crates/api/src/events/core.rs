@@ -10,8 +10,8 @@ use super::interaction::{
 use super::llm::{
     AgentCheckpointEventData, AgentCompletedEventData, AgentDelegatedEventData,
     AgentFailedEventData, AgentFileChangesEventData, AgentHandoffEventData,
-    ContextCompactedEventData, LlmCallEventData, LlmDeltaEventData, LlmMemoEventData,
-    LlmRouteFailedEventData, LlmValidationFailedEventData,
+    ContextCompactedEventData, LlmCallEventData, LlmCostUnresolvedEventData, LlmDeltaEventData,
+    LlmMemoEventData, LlmRouteFailedEventData, LlmValidationFailedEventData,
 };
 use super::resources::{ResourceEventData, SkillReadEventData};
 use super::run::{GraphResolvedEventData, RunResumedEventData, RunStartedEventData};
@@ -114,6 +114,7 @@ run_event_data_registry! {
     "context_compacted" => ContextCompacted: ContextCompactedEventData,
     "llm_validation_failed" => LlmValidationFailed: LlmValidationFailedEventData,
     "llm_route_failed" => LlmRouteFailed: LlmRouteFailedEventData,
+    "llm_cost_unresolved" => LlmCostUnresolved: LlmCostUnresolvedEventData,
     "tool_call" => ToolCall: ToolCallEventData,
     "mcp_cleanup_settled" => McpCleanupSettled: ToolCallEventData,
     "guardrail_evaluated" => GuardrailEvaluated: GuardrailEvaluatedEventData,

@@ -275,6 +275,8 @@ pub fn run_event_reference_markdown() -> String {
             );
         } else if event == "llm_route_failed" {
             markdown.push_str("; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated`");
+        } else if event == "llm_cost_unresolved" {
+            markdown.push_str("; optional: `web_search` (`calls`, `cost_microusd` — null hosted-search liability marker)");
         } else if event == "llm_memo" {
             markdown.push_str("; optional: `anthropic_continuation`, `reused_from`");
         } else if event == "run_finished" {

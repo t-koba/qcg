@@ -2607,6 +2607,27 @@ fn with_test_context<R>(
 }
 
 #[test]
+fn first_attempt_prompt_has_no_retry_marker() {
+    let root = std::env::temp_dir().join(format!("first-attempt-no-marker-{0}", uuid_suffix()));
+    let contract = contract_with_provider_web_search(&root, "responses");
+    let node = &contract.manifest.flow[0];
+    with_test_context(&contract, &root, |ctx| {
+        let first = crate::context::retry_prompt(ctx, node, "base", 0, None).unwrap();
+        assert_eq!(first, "base");
+        assert!(
+            !first.contains("RETRY_ATTEMPT"),
+            "first attempt must not carry a retry marker"
+        );
+        let retry = crate::context::retry_prompt(ctx, node, "base", 1, Some("invalid")).unwrap();
+        assert!(
+            retry.starts_with("base\n\nRETRY_ATTEMPT: 1\n"),
+            "retry attempts keep today's marker value"
+        );
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn retry_local_prompt_records_its_owner_dependencies() {
     let root = std::env::temp_dir().join(format!("retry-read-trace-{}", uuid_suffix()));
     let contract = contract_with_provider_web_search(&root, "responses");

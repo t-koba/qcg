@@ -192,6 +192,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `context_compacted` | none |
 | `llm_validation_failed` | `attempt`, `message` |
 | `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated` |
+| `llm_cost_unresolved` | `provider`, `model`, `tokens`, `liability`; optional: `web_search` (`calls`, `cost_microusd` — null hosted-search liability marker) |
 | `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
 | `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire` |

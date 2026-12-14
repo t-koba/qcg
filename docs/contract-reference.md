@@ -93,6 +93,9 @@ Fields:
   with a null search charge. `cost_microusd` then covers only priced components.
   The run budget persists/replays an unresolved-search-cost marker; required
   pricing refuses subsequent provider requests, even without a cost cap.
+  An unrepresentable failed charge journals `llm_cost_unresolved` and sets
+  `unresolved_llm_cost`, which refuses further LLM spend even after replay.
+  The search-cost marker above refuses spend only when `require_pricing` is set.
   No request and known zero usage are distinct and do not set that marker. A configured
   Extended TTL may derive creation pricing instead, but then ordinary input pricing must exist
   in every row. A maximum across tiers cannot fill an unpriced row. With `require_pricing: false`, missing

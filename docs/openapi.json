@@ -2220,6 +2220,42 @@
         "title": "LlmCatalogSource",
         "type": "object"
       },
+      "LlmCostUnresolvedEventData": {
+        "additionalProperties": false,
+        "description": "Unrepresentable failed-charge liability journaled before its audit record.\n\nThe first durable record of a combined token and hosted-search failure:\nknown token usage with the `actual_cost_unrepresentable` marker, plus the\nnull-unit hosted-search marker when search spend is also unresolved.",
+        "properties": {
+          "liability": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/TokenUsageEventData"
+          },
+          "web_search": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebSearchLiability"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null-unit hosted-search liability on a combined failure; absent on\nsearch-free failures. No events, citations, or response metadata."
+          }
+        },
+        "required": [
+          "provider",
+          "model",
+          "tokens",
+          "liability"
+        ],
+        "type": "object"
+      },
       "LlmDeltaEventData": {
         "additionalProperties": false,
         "properties": {
@@ -3608,6 +3644,9 @@
           },
           {
             "$ref": "#/components/schemas/LlmRouteFailedEventData"
+          },
+          {
+            "$ref": "#/components/schemas/LlmCostUnresolvedEventData"
           },
           {
             "$ref": "#/components/schemas/ToolCallEventData"

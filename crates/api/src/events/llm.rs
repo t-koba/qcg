@@ -316,3 +316,21 @@ pub struct WebSearchLiability {
     pub calls: (),
     pub cost_microusd: (),
 }
+
+/// Unrepresentable failed-charge liability journaled before its audit record.
+///
+/// The first durable record of a combined token and hosted-search failure:
+/// known token usage with the `actual_cost_unrepresentable` marker, plus the
+/// null-unit hosted-search marker when search spend is also unresolved.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LlmCostUnresolvedEventData {
+    pub provider: String,
+    pub model: String,
+    pub tokens: TokenUsageEventData,
+    pub liability: String,
+    /// Null-unit hosted-search liability on a combined failure; absent on
+    /// search-free failures. No events, citations, or response metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchLiability>,
+}
