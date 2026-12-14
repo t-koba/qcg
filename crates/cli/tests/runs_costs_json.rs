@@ -521,3 +521,173 @@ fn explicit_zero_split_settlement_stays_exact() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn write_liability_two_record_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    // Engine seq939 shape for an unrepresentable failed charge: the
+    // liability settles the known tokens FIRST (durable, unknown dollars),
+    // then the token-less audit record carries the failure detail.
+    journal
+        .event(
+            "llm_cost_unresolved",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "tokens": {"input": 10, "output": 5, "cached_input": 0},
+                "liability": "actual_cost_unrepresentable"}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_route_failed",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "attempt": 2, "fallback_index": 0, "routes_total": 2,
+                "kind": "network", "retry_decisions": [], "fallback_taken": false}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+fn write_liability_prefix_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    // Crash prefix: the journal ends after the durable liability, before
+    // the token-less audit record is appended. Replay still refuses spend
+    // from the liability alone, so costs must flag it the same way.
+    journal
+        .event(
+            "llm_cost_unresolved",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "tokens": {"input": 10, "output": 5, "cached_input": 0},
+                "liability": "actual_cost_unrepresentable"}),
+        )
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+#[test]
+fn unresolved_liability_keeps_report_from_reading_fully_priced() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-liability-{}", uuid::Uuid::now_v7()));
+    let runs = write_liability_two_record_run(&root, "liability-run");
+
+    let plain = costs(&runs, false);
+    assert_eq!(plain["total_cost_microusd"], 42);
+    assert_eq!(plain["runs"][0]["cost_microusd"], 42);
+    assert_eq!(plain["runs"][0]["unpriced"], true);
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 42);
+    assert_eq!(value["runs"][0]["cost_microusd"], 42);
+    assert_eq!(value["runs"][0]["tokens_input"], 110);
+    assert_eq!(value["runs"][0]["tokens_output"], 25);
+    assert_eq!(value["runs"][0]["llm_calls"], 2);
+    assert_eq!(value["runs"][0]["unpriced"], true);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["provider"], "provider");
+    assert_eq!(models[0]["model"], "model");
+    assert_eq!(models[0]["llm_calls"], 2);
+    assert_eq!(models[0]["tokens_input"], 110);
+    assert_eq!(models[0]["tokens_output"], 25);
+    assert_eq!(models[0]["cost_microusd"], 42);
+    assert_eq!(models[0]["unpriced_calls"], 1);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "costs", "--runs-dir"])
+        .arg(&runs)
+        .arg("--by-model")
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("42 microUSD"),
+        "totals must stay at the priced charge: {stdout}"
+    );
+    assert!(
+        stdout.contains("	yes"),
+        "text must flag the liability run as unpriced: {stdout}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn liability_prefix_without_audit_record_is_flagged_the_same_way() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "runs-costs-liability-prefix-{}",
+            uuid::Uuid::now_v7()
+        ));
+    let runs = write_liability_prefix_run(&root, "liability-prefix-run");
+
+    let plain = costs(&runs, false);
+    assert_eq!(plain["total_cost_microusd"], 42);
+    assert_eq!(plain["runs"][0]["cost_microusd"], 42);
+    assert_eq!(plain["runs"][0]["unpriced"], true);
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 42);
+    assert_eq!(value["runs"][0]["tokens_input"], 110);
+    assert_eq!(value["runs"][0]["tokens_output"], 25);
+    assert_eq!(value["runs"][0]["unpriced"], true);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["tokens_input"], 110);
+    assert_eq!(models[0]["tokens_output"], 25);
+    assert_eq!(models[0]["cost_microusd"], 42);
+    assert_eq!(models[0]["unpriced_calls"], 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

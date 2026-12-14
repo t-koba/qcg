@@ -1265,6 +1265,55 @@ pub(crate) fn show_costs(
         let contract = load_run_contract(&run_dir).ok();
         let mut unpriced = false;
         for event in read_run_events(&run_dir)? {
+            // An unrepresentable failed charge journals its liability FIRST
+            // (`llm_cost_unresolved`, durable) and then its token-less
+            // `llm_route_failed` audit record. The folded
+            // `budget.unresolved_llm_cost` flag is set exactly by that
+            // liability and never cleared, so liability presence here is the
+            // folded-state signal: known tokens with unknown dollars keep
+            // the report from reading as fully priced. Tokens join the
+            // provider/model aggregates; the unknown charge never invents a
+            // value and never changes cost totals. The token-less audit row
+            // stays audit-only below and settles nothing twice.
+            if let api::RunEventData::LlmCostUnresolved(data) = &event.data {
+                unpriced = true;
+                if !by_model {
+                    continue;
+                }
+                let billed = data.tokens.input.saturating_add(data.tokens.output) > 0;
+                let pricing = contract
+                    .as_ref()
+                    .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
+                let entry = models
+                    .entry((data.provider.clone(), data.model.clone()))
+                    .or_insert_with(|| ModelAggregate {
+                        provider: data.provider.clone(),
+                        model: data.model.clone(),
+                        ..Default::default()
+                    });
+                entry.calls = entry.calls.saturating_add(1);
+                entry.tokens_input = entry.tokens_input.saturating_add(data.tokens.input);
+                entry.tokens_output = entry.tokens_output.saturating_add(data.tokens.output);
+                entry.tokens_cached_input = entry
+                    .tokens_cached_input
+                    .saturating_add(data.tokens.cached_input);
+                entry.tokens_cache_creation_input = entry
+                    .tokens_cache_creation_input
+                    .saturating_add(data.tokens.cache_creation_input);
+                entry.unpriced_calls = entry.unpriced_calls.saturating_add(1);
+                match pricing {
+                    Some(rates) => {
+                        entry.base_rates = match entry.base_rates {
+                            None => Some(Some(rates)),
+                            Some(Some(previous)) if previous == rates => Some(Some(rates)),
+                            _ => Some(None),
+                        };
+                    }
+                    None if billed => entry.base_rates = Some(None),
+                    None => {}
+                }
+                continue;
+            }
             // Failed attempts settle exactly once via their journaled charge:
             // usage-bearing `llm_route_failed` rows join the same
             // provider/model aggregates as settled calls, while
