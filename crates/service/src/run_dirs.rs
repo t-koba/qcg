@@ -294,6 +294,25 @@ fn cancel_scan_io(operation: &'static str, path: &Utf8Path, error: std::io::Erro
     ))
 }
 
+/// Attribute a structural cancel-scan refusal to the mailbox inside the quiet
+/// denial-settlement scan: the refusal carries no OS error, so the settle
+/// site attaches the `JournalIo` context here (typed operation/path, never
+/// string-inferred) so the settlement owner logs the controls path exactly
+/// like an I/O scan fault. Display text is unchanged (the detail survives as
+/// the I/O source message), so the public `ApiError` mapping is unchanged.
+fn cancel_scan_refusal_as_journal(detail: String, dir: &Utf8Path) -> JournalError {
+    let source = std::io::Error::other(detail);
+    let kind = source.kind();
+    JournalError::Io(std::io::Error::new(
+        kind,
+        engine::JournalIo {
+            operation: "cancel_scan_directory",
+            path: dir.to_owned(),
+            source,
+        },
+    ))
+}
+
 /// Native control path for a scan I/O context: the probed file when it is
 /// representable, otherwise the mailbox directory it was probed under.
 fn cancel_scan_path(path: &std::path::Path, dir: &Utf8Path) -> Utf8PathBuf {
@@ -334,9 +353,17 @@ pub(crate) fn settle_confirmed_denial(
         };
         // Quiet scan: a mailbox fault is the settlement owner's single
         // diagnostic (with the typed scan target below), never a second
-        // scan warn misattributed to the journal.
+        // scan warn misattributed to the journal. Structural refusals carry
+        // no OS error, so the settle site attaches the mailbox operation/path
+        // here (typed, never string-inferred) to match I/O faults; genuine
+        // journal failures keep the journal path.
         if !list_pending_cancel_controls_quiet(run_dir)
-            .map_err(cancel_scan_as_journal)?
+            .map_err(|error| match error {
+                ServiceError::Invalid(detail) => {
+                    cancel_scan_refusal_as_journal(detail, &control_dir(run_dir))
+                }
+                error => cancel_scan_as_journal(error),
+            })?
             .is_empty()
             || state.confirmations.get(confirmation_id) != Some(&false)
         {

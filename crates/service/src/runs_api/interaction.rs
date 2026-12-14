@@ -432,9 +432,11 @@ impl LocalService {
             // `reconcile_denial` operation so the failure is never duplicated.
             // A cancel-scan fault inside settlement carries its true
             // operation/path typed in the I/O context (captured at the scan
-            // source); prefer it over the settle-phase journal object so the
-            // single log names the actual fault without string-inferring the
-            // error text. Genuine journal failures keep the phase object.
+            // source, or attached at the settle site for structural refusals
+            // that carry no OS error); prefer it over the settle-phase journal
+            // object so the single log names the actual fault without
+            // string-inferring the error text. Genuine journal failures keep
+            // the phase object.
             let phase = failing_phase
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
