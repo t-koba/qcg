@@ -289,11 +289,13 @@ directory. On Unix, qcg requests this for selected atomic sidecar and workspace
 replacement paths; it does not claim a power-loss transaction across a complete
 new run tree. On non-Unix, `sync_dir_entry`, `sync_parent_dir`, and the shared
 atomic writer do not sync parent directories: file contents may be synced, but
-entry persistence is best effort. Journal appends use operation-driven file
-sync plus repair; terminal records and operation mappings
-(`operation_started` / `operation_finished`) also request parent-directory
-sync on Unix (`JournalWriter::event` fast path and `append_events_if` batch
-path in `crates/engine/src/journal/writer.rs`). Non-terminal appends rely on
+entry persistence is best effort. Journal appends use file
+sync plus repair; events matching `event_requires_journal_sync` in
+`crates/engine/src/journal/writer.rs` — terminal kinds plus `run_queued`,
+`llm_cost_unresolved`, `operation_started`, `effect_intent`,
+`operation_finished`, `run_yielded`, and `elapsed_accounted` — also request
+parent-directory sync on Unix (`JournalWriter::event` fast path and
+`append_events_if` batch path). Non-terminal appends rely on
 the next terminal sync or clean shutdown, and a crash-truncated tail without
 a trailing newline is repaired on the next open under the journal lock. Repair
 marker: a terminal event writes `.clean_shutdown` next to the journal; any
