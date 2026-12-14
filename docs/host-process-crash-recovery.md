@@ -248,7 +248,7 @@ indeterminate operation or bypasses Started/Repeat policy.
   2016 or later). Microsoft describes the behavior in its [job-list
   explanation](https://devblogs.microsoft.com/oldnewthing/20230209-00/?p=107812):
   the child is assigned before its initial thread is allowed to run. The
-  locked Rust 1.99/Tokio 1.53.3 stack has no supported stable Tokio hook for
+  pinned Rust 1.100.0 (MSRV 1.99)/Tokio 1.53.3 stack has no supported stable Tokio hook for
   those process attributes: Rust's
   `CommandExt::spawn_with_attributes` remains nightly-only, and Tokio's
   `Command::spawn_with` requires `tokio_unstable`. Stable Rust can call the
