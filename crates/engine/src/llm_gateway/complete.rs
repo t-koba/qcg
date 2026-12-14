@@ -215,8 +215,10 @@ pub struct CompletionOutcome {
 ///
 /// A fresh response or stream delta confirms exposure even if the stream
 /// disconnects, local settlement rejects the response, or a continuation
-/// fails. Memo hits, pre-attempt refusals and unanswered dispatches do not
-/// establish remote receipt.
+/// fails; so does validated positive input usage attached to a failed
+/// stream, which is the provider accounting for this request. Memo hits,
+/// pre-attempt refusals and unanswered dispatches do not establish remote
+/// receipt.
 #[derive(Debug)]
 pub struct CompletionFailure {
     /// The failure that stopped the completion; retry semantics are
@@ -854,6 +856,10 @@ impl<'a> LlmGateway<'a> {
                         .stream_usage
                         .take()
                         .filter(|usage| request.stream && usage.ordinary_input().is_ok());
+                    // Validated usage the failed stream attached is itself
+                    // fresh provider evidence: the provider accounted for
+                    // this request's input even though no delta arrived.
+                    *received |= usage.as_ref().is_some_and(|usage| usage.input > 0);
                     let unknown_search = error.unresolved_hosted_search
                         || (acc.rejection.is_some() && request.provider_web_search.is_some());
                     let inference = inference.filter(|_| {

@@ -918,6 +918,7 @@ mod tests {
 
     struct DisconnectingStream {
         send_delta: bool,
+        usage: Option<TokenUsage>,
     }
 
     #[async_trait]
@@ -947,7 +948,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            Err(LlmError::new("stream disconnected"))
+            let mut error = LlmError::new("stream disconnected");
+            error.stream_usage = self.usage.clone().map(Box::new);
+            Err(error)
         }
     }
 
@@ -958,7 +961,10 @@ mod tests {
         let secrets = SecretStore::default();
         for send_delta in [false, true] {
             let gateway = test_gateway(
-                Arc::new(DisconnectingStream { send_delta }),
+                Arc::new(DisconnectingStream {
+                    send_delta,
+                    usage: None,
+                }),
                 &secrets,
                 &journal,
             );
@@ -975,6 +981,58 @@ mod tests {
                 .expect_err("stream disconnected");
             assert!(failure.error.to_string().contains("stream disconnected"));
             assert_eq!(failure.fresh_segment_received, send_delta);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stream_disconnect_reports_exposure_from_validated_positive_usage() {
+        // A failed stream that attached validated positive input usage
+        // proves the provider received and accounted for the request, even
+        // with no forwarded delta; zero or invalid usage proves nothing.
+        let dir = test_dir("stream-usage-exposure");
+        let journal = test_journal(&dir, "stream-usage-exposure-test");
+        let secrets = SecretStore::default();
+        for (usage, expected) in [
+            (
+                Some(TokenUsage {
+                    input: 7,
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (Some(TokenUsage::default()), false),
+            (
+                Some(TokenUsage {
+                    cached_input: 1,
+                    ..Default::default()
+                }),
+                false,
+            ),
+        ] {
+            let gateway = test_gateway(
+                Arc::new(DisconnectingStream {
+                    send_delta: false,
+                    usage,
+                }),
+                &secrets,
+                &journal,
+            );
+            let mut request = test_request();
+            request.stream = true;
+            let failure = gateway
+                .complete_with_reuse_and_exposure(
+                    &test_node(),
+                    request,
+                    &test_routes(&[("leak", "test")]),
+                    |_| json!({}),
+                )
+                .await
+                .expect_err("stream disconnected");
+            assert_eq!(
+                failure.fresh_segment_received, expected,
+                "validated positive usage only"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
