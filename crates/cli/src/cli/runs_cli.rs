@@ -1147,6 +1147,24 @@ pub(crate) fn format_usd(cost_microusd: u64) -> String {
     format!("${:.6}", cost_microusd as f64 / 1_000_000.0)
 }
 
+/// Failure-inclusive total plus quality-adjusted per-success figure.
+/// Input is `(is_succeeded, cost_microusd)` per in-scope run; the total keeps
+/// every run while the per-success figure divides that total by the succeeded
+/// count only.
+fn cost_totals(costs: &[(bool, u64)]) -> (u64, u64, Option<f64>) {
+    let total_microusd = costs
+        .iter()
+        .map(|(_, cost)| *cost)
+        .fold(0_u64, u64::saturating_add);
+    let succeeded_runs = costs.iter().filter(|(succeeded, _)| *succeeded).count() as u64;
+    let cost_per_succeeded_run_usd = if succeeded_runs > 0 {
+        Some((total_microusd as f64 / 1_000_000.0) / (succeeded_runs as f64))
+    } else {
+        None
+    };
+    (total_microusd, succeeded_runs, cost_per_succeeded_run_usd)
+}
+
 fn print_run_metrics(metrics: &model::RunMetrics) {
     println!(
         "tokens: in={} out={} cached={} creation={} total={} ({} calls)",
@@ -1310,14 +1328,22 @@ pub(crate) fn show_costs(
                 })
             })
             .collect::<Vec<_>>();
-        let total_microusd = runs
+        let flagged: Vec<(bool, u64)> = runs
             .iter()
-            .map(|run| run.metrics.cost_microusd)
-            .fold(0_u64, u64::saturating_add);
+            .map(|run| {
+                (
+                    run.state == service::SUCCEEDED_STATUS_NAME,
+                    run.metrics.cost_microusd,
+                )
+            })
+            .collect();
+        let (total_microusd, succeeded_runs, cost_per_succeeded_run_usd) = cost_totals(&flagged);
         let mut payload = json!({
             "runs": items,
             "total_cost_microusd": total_microusd,
             "total_cost_usd": total_microusd as f64 / 1_000_000.0,
+            "succeeded_runs": succeeded_runs,
+            "cost_per_succeeded_run_usd": cost_per_succeeded_run_usd,
         });
         if by_model {
             payload["models"] = json!(
@@ -1368,14 +1394,29 @@ pub(crate) fn show_costs(
             if run.unpriced { "yes" } else { "no" },
         );
     }
-    let total_microusd = runs
+    let flagged: Vec<(bool, u64)> = runs
         .iter()
-        .map(|run| run.metrics.cost_microusd)
-        .fold(0_u64, u64::saturating_add);
+        .map(|run| {
+            (
+                run.state == service::SUCCEEDED_STATUS_NAME,
+                run.metrics.cost_microusd,
+            )
+        })
+        .collect();
+    let (total_microusd, succeeded_runs, _) = cost_totals(&flagged);
     println!(
         "total\t\t\t\t\t\t{}\t{total_microusd} microUSD",
         format_usd(total_microusd),
     );
+    match total_microusd.checked_div(succeeded_runs) {
+        Some(per_run) => println!(
+            "per succeeded run\t{succeeded_runs}\t{}",
+            format_usd(per_run),
+        ),
+        None => {
+            println!("per succeeded run\t{succeeded_runs}\tn/a (no succeeded runs in scope)");
+        }
+    }
     if by_model && !models.is_empty() {
         println!(
             "model\tprovider\ttokens(in/out/cached/creation)\tcalls\tbase(contract input/read/write/output USD per 1M)\tcost\tunpriced_calls"
@@ -1441,6 +1482,37 @@ pub(crate) fn find_pricing(
             _ => None,
         }
     })
+}
+
+#[cfg(test)]
+mod cost_totals_tests {
+    use super::*;
+
+    #[test]
+    fn total_keeps_failed_cost_but_divides_by_succeeded_only() {
+        let (total, succeeded, per_success) =
+            cost_totals(&[(true, 1_000_000), (false, 3_000_000), (true, 2_000_000)]);
+        assert_eq!(total, 6_000_000);
+        assert_eq!(succeeded, 2);
+        assert_eq!(per_success, Some(3.0));
+        assert_eq!(
+            serde_json::to_value(per_success).unwrap(),
+            serde_json::Value::from(3.0)
+        );
+        assert_eq!(format_usd(total / succeeded), "$3.000000");
+    }
+
+    #[test]
+    fn zero_succeeded_scope_has_no_per_success_figure() {
+        let (total, succeeded, per_success) = cost_totals(&[(false, 100), (false, 200)]);
+        assert_eq!(total, 300);
+        assert_eq!(succeeded, 0);
+        assert_eq!(per_success, None);
+        assert!(serde_json::to_value(per_success).unwrap().is_null());
+
+        let (empty_total, empty_succeeded, empty_per) = cost_totals(&[]);
+        assert_eq!((empty_total, empty_succeeded, empty_per), (0, 0, None));
+    }
 }
 
 #[cfg(test)]

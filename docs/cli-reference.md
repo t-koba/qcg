@@ -276,6 +276,10 @@ JSON event output go to stdout.
   counts. Neither format includes private continuation state or recommendations.
 - `qcg runs costs [--runs-dir dir] [--state <s>] [--generator <id>]
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
+  The grand total always includes failed runs in scope; a
+  `per succeeded run` line (JSON: `succeeded_runs` and
+  `cost_per_succeeded_run_usd`, null when no run in scope succeeded)
+  divides that failure-inclusive total by the succeeded count.
   `--by-model` adds a provider/model breakdown with tokens, calls, the
   contract model's base-row unit prices (USD per 1M tokens, `n/a` when the
   base row lacks input or output pricing, or its calls resolved to different

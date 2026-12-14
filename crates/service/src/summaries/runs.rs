@@ -113,10 +113,13 @@ pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, S
     })
 }
 
+/// `RunSummary::status` name for a succeeded run.
+pub const SUCCEEDED_STATUS_NAME: &str = "success";
+
 pub(crate) fn status_name_from_state(state: &engine::RunState) -> &'static str {
     use engine::{Interaction, TerminalState};
     match (&state.terminal, state.settled_pending()) {
-        (Some(TerminalState::Succeeded), _) => "success",
+        (Some(TerminalState::Succeeded), _) => SUCCEEDED_STATUS_NAME,
         (Some(TerminalState::Failed), _) => "failed",
         (Some(TerminalState::Canceled), _) => "canceled",
         (Some(TerminalState::Interrupted), _) => "interrupted",
