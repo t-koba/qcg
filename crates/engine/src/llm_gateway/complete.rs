@@ -1941,4 +1941,104 @@ mod budget_overflow_tests {
         drop(journal);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn rejected_fallback_transfer_leaves_concurrent_reservations_intact() {
+        let run_id = format!("transfer-reject-{}", uuid::Uuid::now_v7());
+        let root = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("llm-{run_id}-{}", std::process::id())),
+        )
+        .expect("temporary path must be UTF-8");
+        let journal = JournalWriter::create(&root.join("journal.jsonl"), &run_id, false, None)
+            .expect("test journal should open");
+        journal.state.lock().unwrap().run_id = Some(run_id.clone());
+        let secrets = SecretStore::default();
+        let mut gateway = LlmGateway::new(
+            Arc::new(UnusedProvider),
+            &secrets,
+            &journal,
+            CancellationToken::new(),
+            LlmCostBudget {
+                max_tokens: Some(90),
+                max_cost_microusd: None,
+                require_pricing: false,
+            },
+            Vec::new(),
+        );
+
+        let held = || PendingReservation {
+            tokens: 40,
+            cost_microusd: 0,
+            unresolved_cost_writes: 0,
+            unresolved_cost_poisoned: false,
+        };
+        let aggregate_tokens = || {
+            reservations()
+                .lock()
+                .unwrap()
+                .get(&run_id)
+                .map(|entry| (entry.tokens, entry.cost_microusd))
+        };
+
+        // Two segments on the same run each hold 40 tokens (aggregate 80).
+        gateway
+            .try_reserve(Some(held()))
+            .expect("first segment reserves");
+        gateway
+            .try_reserve(Some(held()))
+            .expect("second segment reserves");
+        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        let mut held_a = Some(held());
+        let held_b = Some(held());
+
+        // Segment A settles 20 tokens, then probes a 40-token fallback.
+        // Transfer semantics exclude the held 40 from the projection, so
+        // settled 20 + other 40 + next 40 = 100 exceeds the limit of 90.
+        journal.state.lock().unwrap().budget.tokens_input = 20;
+        let rejected = gateway.transfer_reservation(&mut held_a, Some(held()));
+        assert!(
+            matches!(
+                rejected,
+                Err(StepError::BudgetExceeded {
+                    resource: "tokens",
+                    used: 100,
+                    limit: 90,
+                })
+            ),
+            "transfer over budget must be rejected, got {rejected:?}"
+        );
+        // Rejection leaves the concurrent reservation byte-identical.
+        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        assert!(
+            matches!(
+                &held_a,
+                Some(held) if held.tokens == 40 && held.cost_microusd == 0
+            ),
+            "rejected transfer must leave the segment holding unchanged"
+        );
+
+        // The same transfer is admitted once the limit covers the projection.
+        gateway.budget.max_tokens = Some(120);
+        gateway
+            .transfer_reservation(&mut held_a, Some(held()))
+            .expect("transfer within budget is admitted");
+        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        assert!(
+            matches!(
+                &held_a,
+                Some(held) if held.tokens == 40 && held.cost_microusd == 0
+            ),
+            "admitted transfer replaces the segment holding"
+        );
+
+        // Normal release drains each segment exactly once.
+        gateway.release_reservation(held_a);
+        assert_eq!(aggregate_tokens(), Some((40, 0)));
+        gateway.release_reservation(held_b);
+        assert!(!reservations().lock().unwrap().contains_key(&run_id));
+
+        drop(gateway);
+        drop(journal);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
