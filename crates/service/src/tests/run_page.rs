@@ -512,6 +512,50 @@ fn reference(mut items: Vec<RunListItem>, page: &RunPage) -> api::RunListRespons
 }
 
 #[tokio::test]
+async fn shared_state_filter_observes_failure_after_running_census() {
+    let root = temp_run_dir("run-page-state-transition");
+    let _guard = TempGuard(root.clone());
+    let reader = service(&root);
+    let journal = write_run(&root, "live", "", "demo", None);
+    let initial = reader.list_run_page(page(1)).await.unwrap();
+    assert_eq!(initial.items[0].state, RunStatus::Running);
+    let store = &reader.inner.read_store;
+    let enumerated = store.enumerated.load(Ordering::Relaxed);
+    journal
+        .event("run_finished", json!({"status": "failed"}))
+        .unwrap();
+    let filtered = |state| RunPage {
+        state: Some(state),
+        ..page(1)
+    };
+    assert_eq!(ids(&reader, filtered(RunStatus::Failed)).await, ["live"]);
+    assert!(
+        ids(&reader, filtered(RunStatus::Succeeded))
+            .await
+            .is_empty()
+    );
+    assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+}
+
+#[tokio::test]
+async fn shared_state_filter_finds_replaced_failed_journal() {
+    let root = temp_run_dir("run-page-state-replaced");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
+    write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let reader = service(&root);
+    assert_eq!(ids(&reader, page(10)).await, ["a", "b"]);
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    write_run(&root, "a", "2026-01-03T00:00:00Z", "demo", Some("failed"));
+    let filtered = |state| RunPage {
+        state: Some(state),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, filtered(RunStatus::Failed)).await, ["a"]);
+    assert_eq!(ids(&reader, filtered(RunStatus::Succeeded)).await, ["b"]);
+}
+
+#[tokio::test]
 async fn pages_match_the_full_census_reference_on_a_randomized_store() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
         let root = temp_run_dir("run-page-reference");
