@@ -1501,20 +1501,12 @@ type QcgModel134 = 'none' | 'confirm' | 'dry_run_first' | 'allowed';
  * removed before dispatch (prompt compaction cut the whole range). Tool
  * reads fail closed past their byte bounds, so an instruction or file read
  * that returns is `complete`; a capped tree listing is `partial`.
- * Prompt-path events are journaled once a fresh provider segment response
- * is received, recorded at receipt before local settlement of that
- * response; settlement failure does not erase the exposure. Local refusal
- * — request build, validation, media preparation, request-level context
- * refusal, or gateway admission/scan refusal before any provider attempt
- * — leaves no new prompt-path trace, and a memo-reused completion replays
- * an already-recorded exposure and journals nothing new. A failure after
- * at least one fresh provider segment — a single-segment response that
- * is received and then rejected at settlement (response scan, post-usage
- * budget, pricing enforcement), or a hosted-search continuation that
- * fails after its first segment completed — still journals the confirmed
- * exposure; only undelivered attempts make no claim about remote receipt.
- * A journaled prompt-path `skill_read` therefore always describes
- * confirmed fresh provider exposure, never a refused or replayed request.
+ * Prompt-path events are journaled once a fresh provider response or
+ * streamed text delta confirms exposure. A stream disconnect, local
+ * settlement failure (response scan, budget or pricing enforcement), or
+ * failed hosted-search continuation does not erase that exposure.
+ * Local refusals and memo hits alone journal nothing new. Dispatch
+ * without provider output makes no claim about remote receipt.
  */
 type QcgModel135 = {
     already_active: boolean;

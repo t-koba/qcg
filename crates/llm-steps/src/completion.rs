@@ -17,25 +17,14 @@ pub(crate) struct TextCompletion {
 /// Pending prompt `skill_read` occurrences carried into `complete_llm`.
 /// The `reads` ranges are byte offsets into `prompt`; the two travel
 /// together so the request-level context check can remap the ranges against
-/// the final message contents and journal them only after a fresh provider
-/// completion succeeds.
+/// the final message contents and journal them only after fresh provider
+/// output is observed.
 pub(crate) struct PendingPromptReads<'a> {
     pub(crate) reads: Vec<crate::prompting::PendingSkillRead>,
     pub(crate) prompt: &'a str,
 }
 
-/// Single-shot prompt completion that journals pending `skill_read` events
-/// once a fresh provider segment response is received, recorded at receipt
-/// before local settlement of that response. A locally refused request —
-/// failed request build, request-level overflow before dispatch, or gateway
-/// admission/scan refusal before any provider attempt — returns before
-/// emission, and a memo-reused completion replays an already-recorded
-/// exposure, so neither journals a new `skill_read`. A failure after at
-/// least one fresh provider segment — a single-segment response received
-/// and then rejected at settlement, or a hosted-search continuation that
-/// fails — still journals the exposure the confirmed segment received;
-/// settlement failure does not erase it. Only undelivered attempts make no
-/// claim about remote receipt.
+/// Single-shot completion with the prompt-read semantics of [`complete_llm`].
 pub(crate) async fn complete_text_with_prompt(
     ctx: &mut StepContext<'_>,
     node: &NodeDef,
@@ -111,27 +100,10 @@ pub(crate) fn checked_usage_total(
         .ok_or_else(|| StepError::failed(&node.id, "LLM token accounting overflowed"))
 }
 
-/// Dispatches one LLM request, journaling pending prompt `skill_read`
-/// events once a fresh provider segment response is received, recorded at
-/// receipt before local settlement of that response.
-///
-/// `pending` carries the render-time skill reads with their prompt text into
-/// the final request-level context check: `pending.prompt` is the
-/// pre-dispatch prompt text the ranges are valid offsets into. A
-/// request-level rejection returns before emission (like a `build_request`
-/// refusal), request-level compaction first remaps the reads against the
-/// final message contents, and emission additionally waits for the gateway
-/// outcome: `Ok` with `reused == false` journals, as does `Err` when the
-/// gateway confirms at least one fresh provider segment response arrived
-/// before the failure — a single-segment response received and then
-/// rejected at settlement (response scan, post-usage budget, pricing
-/// enforcement), or a hosted-search continuation that fails after its first
-/// segment completed. Settlement failure does not erase the exposure. A
-/// memo hit replays an already-recorded exposure, so it journals nothing
-/// new, and pre-attempt refusals or undelivered provider attempts journal
-/// nothing, because no received segment confirms remote receipt. The
-/// journaled `exposure` therefore always describes what the model freshly
-/// received, remapped against the final enforced request.
+/// Remap pending prompt reads against the final request after compaction.
+/// Journal them on fresh success or when the gateway confirms a fresh
+/// response or stream delta before failure. Refusals, memo hits and
+/// unanswered dispatches alone do not establish new exposure.
 pub(crate) async fn complete_llm<F>(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -180,12 +152,6 @@ where
         .llm
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "LLM gateway is not configured"))?;
-    // Emission waits for the gateway outcome: a fresh provider success
-    // journals the remapped reads, as does a failure that already received
-    // at least one fresh provider segment response (the provider definitely
-    // received the prompt for that segment). A memo hit (no new exposure),
-    // a pre-attempt refusal, or an undelivered provider attempt journals
-    // nothing.
     match gateway
         .complete_with_reuse_and_exposure(node, request, &routes, event_extra)
         .await

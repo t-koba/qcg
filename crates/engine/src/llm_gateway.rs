@@ -916,6 +916,69 @@ mod tests {
         request
     }
 
+    struct DisconnectingStream {
+        send_delta: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for DisconnectingStream {
+        fn id(&self) -> &str {
+            "leak"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                ..Default::default()
+            }
+        }
+        async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+            unreachable!()
+        }
+        async fn stream(
+            &self,
+            _: ChatRequest,
+            events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+        ) -> Result<(), LlmError> {
+            if self.send_delta {
+                events
+                    .send(llm::ChatStreamEvent::TextDelta {
+                        text: "partial".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            Err(LlmError::new("stream disconnected"))
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_disconnect_reports_exposure_only_after_output() {
+        let dir = test_dir("stream-disconnect");
+        let journal = test_journal(&dir, "stream-disconnect");
+        let secrets = SecretStore::default();
+        for send_delta in [false, true] {
+            let gateway = test_gateway(
+                Arc::new(DisconnectingStream { send_delta }),
+                &secrets,
+                &journal,
+            );
+            let mut request = test_request();
+            request.stream = true;
+            let failure = gateway
+                .complete_with_reuse_and_exposure(
+                    &test_node(),
+                    request,
+                    &test_routes(&[("leak", "test")]),
+                    |_| json!({}),
+                )
+                .await
+                .expect_err("stream disconnected");
+            assert!(failure.error.to_string().contains("stream disconnected"));
+            assert_eq!(failure.fresh_segment_received, send_delta);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn undelivered_attempt_reports_no_confirmed_exposure() {
         let dir = test_dir("undelivered-attempt");

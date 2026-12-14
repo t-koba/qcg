@@ -1732,10 +1732,8 @@ async fn gateway_single_segment_settlement_failure_still_emits_skill_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A provider whose attempt never delivers a response: the transport fails
-/// before any segment is received, so no exposure is confirmed and no
-/// `skill_read` is journaled.
 struct TransportFailProvider {
+    send_delta: bool,
     calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -1745,7 +1743,25 @@ impl llm::LlmProvider for TransportFailProvider {
         "fake"
     }
     fn capabilities(&self) -> llm::Capabilities {
-        llm::Capabilities::default()
+        llm::Capabilities {
+            streaming: true,
+            ..Default::default()
+        }
+    }
+    async fn stream(
+        &self,
+        request: llm::ChatRequest,
+        events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+    ) -> Result<(), llm::LlmError> {
+        if self.send_delta {
+            events
+                .send(llm::ChatStreamEvent::TextDelta {
+                    text: "partial".into(),
+                })
+                .await
+                .unwrap();
+        }
+        self.complete(request).await.map(|_| ())
     }
     async fn complete(
         &self,
@@ -1761,8 +1777,29 @@ impl llm::LlmProvider for TransportFailProvider {
 /// received segment response there is no confirmed exposure.
 #[tokio::test]
 async fn gateway_undelivered_attempt_emits_no_skill_read() {
+    assert!(failed_transport_reads(false, false).await.is_empty());
+}
+
+#[tokio::test]
+async fn gateway_stream_error_before_output_emits_no_skill_read() {
+    assert!(failed_transport_reads(true, false).await.is_empty());
+}
+
+#[tokio::test]
+async fn gateway_stream_delta_then_disconnect_emits_one_skill_read() {
+    let events = failed_transport_reads(true, true).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["exposure"], "complete");
+    assert_eq!(events[0]["resource"], "demo");
+}
+
+async fn failed_transport_reads(stream: bool, send_delta: bool) -> Vec<Value> {
     use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("undelivered");
+    let (root, contract, mut node) = skill_boundary_fixture("undelivered");
+    node.params.insert(
+        "request".into(),
+        serde_json::from_value(json!({"stream": stream})).unwrap(),
+    );
     let run_id = format!(
         "skill-read-gateway-undelivered-{}-{}",
         std::process::id(),
@@ -1782,6 +1819,7 @@ async fn gateway_undelivered_attempt_emits_no_skill_read() {
         .expect("journal should open");
     let runtime = llm::LlmRuntime::builtins();
     let provider = std::sync::Arc::new(TransportFailProvider {
+        send_delta,
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
     let gateway = engine::LlmGateway::new(
@@ -1820,10 +1858,8 @@ async fn gateway_undelivered_attempt_emits_no_skill_read() {
             0,
         )
         .await;
-        assert!(
-            result.is_err(),
-            "the undelivered attempt must fail the completion"
-        );
+        let error = result.err().expect("transport failure");
+        assert!(error.to_string().contains("transport failed"), "{error}");
     }
     drop(journal);
     assert_eq!(
@@ -1832,9 +1868,6 @@ async fn gateway_undelivered_attempt_emits_no_skill_read() {
         "the attempt must reach the provider exactly once"
     );
     let events = read_skill_read_events(&journal_path);
-    assert!(
-        events.is_empty(),
-        "an undelivered attempt must journal no skill_read: {events:?}"
-    );
     let _ = std::fs::remove_dir_all(&root);
+    events
 }
