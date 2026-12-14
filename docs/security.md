@@ -295,7 +295,9 @@ sync plus repair; events matching `event_requires_journal_sync` in
 `llm_cost_unresolved`, `operation_started`, `effect_intent`,
 `operation_finished`, `run_yielded`, and `elapsed_accounted` — also request
 parent-directory sync on Unix (`JournalWriter::event` fast path and
-`append_events_if` batch path). Non-terminal appends rely on
+`append_events_if` batch path); the single-event path also syncs when it
+writes or retires a private MCP URL, and a private answer forces the batch
+path's sync as well. Non-terminal appends rely on
 the next terminal sync or clean shutdown, and a crash-truncated tail without
 a trailing newline is repaired on the next open under the journal lock. Repair
 marker: a terminal event writes `.clean_shutdown` next to the journal; any

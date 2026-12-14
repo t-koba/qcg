@@ -881,8 +881,8 @@ Journal synchronization mapping (`crates/engine/src/journal/writer.rs`):
 
 | path | what is fsynced | when |
 |---|---|---|
-| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted` (see `writer.rs`) |
-| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`) |
+| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted`; or when the event writes or retires a private MCP URL (`changes_private_url`: a pending URL or private answer is written, or a pinned pending URL is retired by `mcp_input_pending`, `mcp_continuation_resumed`, or `mcp_continuation_consumed`) (see `writer.rs`) |
+| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`), or writes a private MCP answer (`user_answered` with pending entries) |
 | torn-tail repair `truncate_to` / newline commit | `sync_data()` after truncate or newline commit | every repair |
 | `state.json` persist | synced staged file + atomic replace; parent-directory sync on Unix only | every append (state always follows the journal) |
 | private dependency trace capture | outcome journal `sync_data()`, then private trace file and parent-directory sync on Unix | terminal node/iteration outcomes with runtime read recorders; evidence failures are nonfatal |
@@ -1736,8 +1736,11 @@ mode, filtered pages (state, generator, or since) reuse a current complete
 ordered index when one exists and fall back to the capped directory census
 when it cannot supply a valid page (stale or unreadable membership
 generation, a missing or replaced candidate, a changed journal stamp on a run
-the page did not examine, detected when the page concludes, a budget-dropped secondary
-order, or an empty first filtered page). In exclusive mode, filtered pages
+the page did not examine, detected when the page concludes, or an empty first
+filtered page). A budget-dropped secondary (generator) order does not by
+itself fall back to a census: the warm global order is scanned and filtered
+in memory instead, raising key-scan work rather than directory I/O (an empty
+first page in that state still falls back, above). In exclusive mode, filtered pages
 use the capped census directly. Enumeration and freshness are separate
 costs: a census enumerates directory entries under
 `MAX_DIRECTORY_SCAN_ENTRIES`, while every run examined to fill a page
