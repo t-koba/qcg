@@ -1151,6 +1151,21 @@ pub(crate) fn format_usd(cost_microusd: u64) -> String {
 /// Input is `(is_succeeded, cost_microusd)` per in-scope run; the total keeps
 /// every run while the per-success figure divides that total by the succeeded
 /// count only.
+/// Half-up rounded microUSD per succeeded run, computed in integers:
+/// converting the f64 USD figure back would lose exact-half cases
+/// (249 microUSD over 2 runs is 124.49999... in binary floating point).
+fn per_succeeded_microusd(total_microusd: u64, succeeded_runs: u64) -> Option<u64> {
+    if succeeded_runs == 0 {
+        return None;
+    }
+    Some(
+        total_microusd
+            .saturating_add(succeeded_runs / 2)
+            .checked_div(succeeded_runs)
+            .unwrap_or(u64::MAX),
+    )
+}
+
 fn cost_totals(costs: &[(bool, u64)]) -> (u64, u64, Option<f64>) {
     let total_microusd = costs
         .iter()
@@ -1403,18 +1418,15 @@ pub(crate) fn show_costs(
             )
         })
         .collect();
-    let (total_microusd, succeeded_runs, per_succeeded_usd) = cost_totals(&flagged);
+    let (total_microusd, succeeded_runs, _) = cost_totals(&flagged);
     println!(
         "total\t\t\t\t\t\t{}\t{total_microusd} microUSD",
         format_usd(total_microusd),
     );
-    // Format from the same f64 value JSON carries, rounded to microUSD:
-    // integer division would truncate fractional averages (1 microUSD over
-    // 2 succeeded runs must not display as $0.000000).
-    match per_succeeded_usd {
-        Some(per_usd) => println!(
+    match per_succeeded_microusd(total_microusd, succeeded_runs) {
+        Some(per_run) => println!(
             "per succeeded run\t{succeeded_runs}\t{}",
-            format_usd((per_usd * 1_000_000.0).round() as u64),
+            format_usd(per_run),
         ),
         None => {
             println!("per succeeded run\t{succeeded_runs}\tn/a (no succeeded runs in scope)");
@@ -1503,7 +1515,7 @@ mod cost_totals_tests {
             serde_json::Value::from(3.0)
         );
         assert_eq!(
-            format_usd((per_success.unwrap() * 1_000_000.0).round() as u64),
+            format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
             "$3.000000"
         );
     }
@@ -1517,9 +1529,23 @@ mod cost_totals_tests {
         let per_usd = per_success.unwrap();
         assert_eq!(per_usd, 0.0000005);
         assert_eq!(
-            format_usd((per_usd * 1_000_000.0).round() as u64),
+            format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
             "$0.000001"
         );
+    }
+
+    #[test]
+    fn exact_half_microusd_average_rounds_up() {
+        // 249 microUSD over 2 succeeded runs is exactly 124.5: half-up is
+        // 125 ($0.000125). The f64 round trip (249.0/1e6/2*1e6) lands just
+        // below 124.5 and would display $0.000124.
+        assert_eq!(per_succeeded_microusd(249, 2), Some(125));
+        assert_eq!(format_usd(125), "$0.000125");
+        assert_eq!(per_succeeded_microusd(1, 2), Some(1));
+        assert_eq!(per_succeeded_microusd(0, 3), Some(0));
+        assert_eq!(per_succeeded_microusd(5, 3), Some(2));
+        assert_eq!(per_succeeded_microusd(4, 3), Some(1));
+        assert_eq!(per_succeeded_microusd(123, 0), None);
     }
 
     #[test]
