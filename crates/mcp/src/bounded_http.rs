@@ -16,7 +16,10 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use crate::http_egress::{check_ip_literal, client_builder, egress_client_builder};
-use crate::mcp::{error::TaskSessionPin, validate::validate_elicitation_wire};
+use crate::mcp::{
+    error::TaskSessionPin,
+    validate::{error_chain, validate_elicitation_wire},
+};
 
 const JSON_MIME_TYPE: &str = "application/json";
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
@@ -31,8 +34,8 @@ pub(crate) fn stale_task_session() -> StreamableHttpError<reqwest::Error> {
 /// A paused-cancel send completed: the reply is discarded by design, so this
 /// marker reads as delivered, never as a failure.
 const PAUSED_CANCEL_REPLY_NOT_INSPECTED: &str = "paused task cancellation reply not inspected";
-/// A paused-cancel send never left the client: the request was not delivered.
-const PAUSED_CANCEL_SEND_FAILED: &str = "paused task cancellation send failed";
+/// A paused-cancel send failed at transport; whether the peer received it is unknown.
+const PAUSED_CANCEL_SEND_FAILED: &str = "paused task cancellation transport failed";
 
 /// Whether a `tasks/cancel` outcome on a paused-cancel connection means the
 /// request was delivered. Both markers stay `UnexpectedServerResponse` so SDK
@@ -244,11 +247,14 @@ impl StreamableHttpClient for BoundedHttpClient {
             // It may echo the private handle in a body or header that the
             // SDK would otherwise include in diagnostics. An ACK is not
             // evidence of termination, and this result must not be retried:
-            // both markers below stay `UnexpectedServerResponse`.
-            if request.send().await.is_err() {
-                return Err(StreamableHttpError::UnexpectedServerResponse(
-                    Cow::Borrowed(PAUSED_CANCEL_SEND_FAILED),
-                ));
+            // both outcomes stay `UnexpectedServerResponse`, and an error
+            // does not prove whether the peer received the request.
+            if let Err(error) = request.send().await {
+                let cause = error_chain(&error);
+                let cause = policy::sanitize_diagnostic_value(&cause);
+                return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                    format!("{PAUSED_CANCEL_SEND_FAILED}: {cause}"),
+                )));
             }
             return Err(StreamableHttpError::UnexpectedServerResponse(
                 Cow::Borrowed(PAUSED_CANCEL_REPLY_NOT_INSPECTED),

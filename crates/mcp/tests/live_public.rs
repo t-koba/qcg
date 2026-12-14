@@ -175,6 +175,7 @@ fn classify_call_error(error: McpError, stage: &'static str) -> Failure {
         McpError::TaskUnrecoverable | McpError::ToolListChanged => ContractMismatch(stage),
         McpError::Authorization(_)
         | McpError::Transport(_)
+        | McpError::TransportDiagnostic { .. }
         | McpError::TimedOut { .. }
         | McpError::Canceled => Unavailable(stage),
     }

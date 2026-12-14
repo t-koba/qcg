@@ -127,6 +127,12 @@ pub(crate) fn guarded_initialize_error(
 ) -> McpError {
     use rmcp::service::ClientInitializeError;
 
+    let diagnostic = match &error {
+        ClientInitializeError::TransportError { error, .. } => {
+            Some(initialize_transport_error_chain(error))
+        }
+        _ => None,
+    };
     match error {
         ClientInitializeError::JsonRpcError(error) => {
             guarded_remote_error(error, "initialize", sensitive_values)
@@ -142,7 +148,30 @@ pub(crate) fn guarded_initialize_error(
             }
         }
         ClientInitializeError::Cancelled => McpError::Canceled,
-        error => guarded_transport_error(error, sensitive_values, configured_endpoint),
+        error => match diagnostic {
+            Some(diagnostic) => guarded_transport_error_with_diagnostic(
+                error.to_string(),
+                diagnostic,
+                sensitive_values,
+                configured_endpoint,
+            ),
+            None => {
+                guarded_transport_error_with_chain(&error, sensitive_values, configured_endpoint)
+            }
+        },
+    }
+}
+
+fn initialize_transport_error_chain(error: &rmcp::transport::DynamicTransportError) -> String {
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+
+    let source = error.error.as_ref();
+    if let Some(StreamableHttpError::Client(error)) =
+        source.downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    {
+        error_chain(error)
+    } else {
+        error_chain(source)
     }
 }
 
@@ -156,7 +185,7 @@ pub(crate) fn guarded_service_error(
         rmcp::service::ServiceError::McpError(error) => {
             guarded_remote_error(error, method, sensitive_values)
         }
-        error => guarded_transport_error(error, sensitive_values, configured_endpoint),
+        error => guarded_transport_error_with_chain(&error, sensitive_values, configured_endpoint),
     }
 }
 
@@ -195,19 +224,88 @@ fn guarded_remote_error(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn guarded_transport_error(
     error: impl std::fmt::Display,
     sensitive_values: &[String],
     configured_endpoint: Option<&Url>,
 ) -> McpError {
+    guarded_transport_error_parts(
+        error.to_string(),
+        None,
+        sensitive_values,
+        configured_endpoint,
+    )
+}
+
+pub(crate) fn guarded_transport_error_with_chain(
+    error: &dyn std::error::Error,
+    sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
+) -> McpError {
+    guarded_transport_error_with_diagnostic(
+        error.to_string(),
+        error_chain(error),
+        sensitive_values,
+        configured_endpoint,
+    )
+}
+
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut detail = String::new();
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        let message = cause.to_string();
+        if !message.is_empty() && !detail.contains(&message) {
+            if !detail.is_empty() {
+                detail.push_str(": ");
+            }
+            detail.push_str(&message);
+        }
+        current = cause.source();
+    }
+    detail
+}
+
+fn guarded_transport_error_with_diagnostic(
+    message: String,
+    diagnostic: String,
+    sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
+) -> McpError {
+    guarded_transport_error_parts(
+        message,
+        Some(diagnostic),
+        sensitive_values,
+        configured_endpoint,
+    )
+}
+
+fn guarded_transport_error_parts(
+    mut message: String,
+    mut diagnostic: Option<String>,
+    sensitive_values: &[String],
+    configured_endpoint: Option<&Url>,
+) -> McpError {
     // reqwest error Display includes the request URL, whose path may contain
     // private tenant or routing identifiers.
-    let mut message = error.to_string();
     if let Some(endpoint) = configured_endpoint {
         message = message.replace(endpoint.as_str(), "<configured endpoint>");
+        if let Some(diagnostic) = &mut diagnostic {
+            *diagnostic = diagnostic.replace(endpoint.as_str(), "<configured endpoint>");
+        }
     }
-    if contains_sensitive_value(&message, sensitive_values) {
+    if contains_sensitive_value(&message, sensitive_values)
+        || diagnostic
+            .as_deref()
+            .is_some_and(|diagnostic| contains_sensitive_value(diagnostic, sensitive_values))
+    {
         McpError::Transport("MCP server reflected credential material in an error".into())
+    } else if let Some(diagnostic) = diagnostic {
+        McpError::TransportDiagnostic {
+            message,
+            diagnostic,
+        }
     } else {
         McpError::Transport(message)
     }

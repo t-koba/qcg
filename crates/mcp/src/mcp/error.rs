@@ -15,6 +15,9 @@ pub enum McpError {
     Authorization(String),
     #[error("MCP transport failed: {0}")]
     Transport(String),
+    #[doc(hidden)]
+    #[error("MCP transport failed: {message}")]
+    TransportDiagnostic { message: String, diagnostic: String },
     #[error("MCP peer rejected `{method}` (JSON-RPC error {code})")]
     RemoteError { method: &'static str, code: i32 },
     #[error("MCP peer is incompatible at `{stage}`")]
@@ -35,6 +38,15 @@ pub enum McpError {
     Canceled,
 }
 
+impl McpError {
+    pub(crate) fn diagnostic_detail(&self) -> Option<&str> {
+        match self {
+            Self::TransportDiagnostic { diagnostic, .. } => Some(diagnostic),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for McpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -44,7 +56,9 @@ impl std::fmt::Debug for McpError {
                 .field("server", server)
                 .finish(),
             Self::Authorization(_) => f.debug_tuple("Authorization").field(&"<redacted>").finish(),
-            Self::Transport(_) => f.debug_tuple("Transport").field(&"<redacted>").finish(),
+            Self::Transport(_) | Self::TransportDiagnostic { .. } => {
+                f.debug_tuple("Transport").field(&"<redacted>").finish()
+            }
             Self::RemoteError { method, code } => f
                 .debug_struct("RemoteError")
                 .field("method", method)
@@ -68,6 +82,24 @@ impl std::fmt::Debug for McpError {
                 .finish(),
             Self::Canceled => f.write_str("Canceled"),
         }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::McpError;
+
+    #[test]
+    fn transport_diagnostic_does_not_change_public_or_debug_text() {
+        let error = McpError::TransportDiagnostic {
+            message: "connection failed at <configured endpoint>".into(),
+            diagnostic: "private-transport-cause-canary".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "MCP transport failed: connection failed at <configured endpoint>"
+        );
+        assert!(!format!("{error:?}").contains("private-transport-cause-canary"));
     }
 }
 

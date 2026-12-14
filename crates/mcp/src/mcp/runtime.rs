@@ -86,7 +86,7 @@ fn cancel_failure_kind(error: &McpError) -> &'static str {
         McpError::Configuration(_) => "configuration",
         McpError::AuthorizationRequired { .. } => "authorization_required",
         McpError::Authorization(_) => "authorization",
-        McpError::Transport(_) => "transport",
+        McpError::Transport(_) | McpError::TransportDiagnostic { .. } => "transport",
         McpError::RemoteError { .. } => "remote",
         McpError::ProtocolIncompatible { .. } => "protocol",
         McpError::ToolFailed { .. } => "tool",
@@ -96,6 +96,14 @@ fn cancel_failure_kind(error: &McpError) -> &'static str {
         McpError::TimedOut { .. } => "timeout",
         McpError::Canceled => "canceled",
     }
+}
+
+fn cancel_error_cause(error: &McpError) -> String {
+    let cause = error
+        .diagnostic_detail()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    policy::sanitize_diagnostic_value(&cause)
 }
 
 pub(super) fn signal_tool_list_changed(changes: &watch::Sender<Option<u64>>) {
@@ -962,6 +970,7 @@ impl McpRuntime {
                         operation = "cancel_paused_task",
                         server_id = %policy::sanitize_diagnostic_value(server_id),
                         failure_kind = cancel_failure_kind(&error),
+                        cause = %cancel_error_cause(&error),
                         "MCP paused task cancel skipped: reconnect failed"
                     );
                     return;
@@ -973,6 +982,7 @@ impl McpRuntime {
                     operation = "cancel_paused_task",
                     server_id = %policy::sanitize_diagnostic_value(server_id),
                     failure_kind = cancel_failure_kind(&error),
+                    cause = %cancel_error_cause(&error),
                     "MCP paused task cancel request failed"
                 );
             }
@@ -982,6 +992,7 @@ impl McpRuntime {
                     operation = "cancel_paused_task",
                     server_id = %policy::sanitize_diagnostic_value(server_id),
                     failure_kind = cancel_failure_kind(&error),
+                    cause = %cancel_error_cause(&error),
                     "MCP paused task cancel session close failed"
                 );
             }
@@ -993,6 +1004,7 @@ impl McpRuntime {
                 operation = "cancel_paused_task",
                 server_id = %policy::sanitize_diagnostic_value(server_id),
                 failure_kind = "timeout",
+                cause = "cleanup_deadline_elapsed",
                 "MCP paused task cancel timed out; the run-token guard still cancels the attempt"
             );
         }

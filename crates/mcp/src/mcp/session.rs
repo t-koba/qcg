@@ -30,7 +30,7 @@ use super::profile::{CredentialGuard, McpProfile};
 use super::runtime::{ActiveSessionReservation, McpClient, signal_tool_list_changed};
 use super::transport::McpLifecycle;
 use super::validate::{
-    guarded_initialize_error, guarded_service_error, guarded_transport_error,
+    guarded_initialize_error, guarded_service_error, guarded_transport_error_with_chain,
     reject_credential_reflection, reject_credential_reflection_in_encoded,
 };
 #[cfg(feature = "mcp-oauth")]
@@ -1112,12 +1112,19 @@ impl McpSession {
     pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) -> Result<(), McpError> {
         if self.supports_tasks() == Some(true)
             && let Some(client) = self.client.as_ref()
+            && let Err(error) = send_task_cancel(client.peer(), handle).await
         {
-            send_task_cancel(client.peer(), handle)
-                .await
-                .map_err(|error| {
-                    sanitize_task_error(McpError::Transport(error.to_string()), handle.task_id())
-                })?;
+            if crate::bounded_http::paused_cancel_reply_discarded(&error) {
+                return Ok(());
+            }
+            let sensitive_values = self.sensitive_values_until(None).await?;
+            let error = guarded_service_error(
+                error,
+                "tasks/cancel",
+                &sensitive_values,
+                self.profile.url.as_ref(),
+            );
+            return Err(sanitize_task_error(error, handle.task_id()));
         }
         Ok(())
     }
@@ -1150,7 +1157,11 @@ impl McpSession {
             .close_with_timeout(Duration::from_secs(5))
             .await
             .map_err(|error| {
-                guarded_transport_error(error, &sensitive_values, self.profile.url.as_ref())
+                guarded_transport_error_with_chain(
+                    &error,
+                    &sensitive_values,
+                    self.profile.url.as_ref(),
+                )
             })?;
         if result.is_none() {
             return Err(McpError::TimedOut { seconds: 5 });
@@ -1245,22 +1256,16 @@ async fn send_task_cancel(
     peer: &Peer<RoleClient>,
     handle: &McpTaskHandle,
 ) -> Result<(), ServiceError> {
-    // The receipt or error can reflect the private handle. Keep neither here:
-    // callers report only a static failure kind, never this value.
-    match send_private_request(
+    // The receipt or error can reflect the private handle. The caller discards
+    // the receipt and redacts errors before attaching them to local diagnostics.
+    send_private_request(
         peer,
         CancelTaskRequest::new(CancelTaskParams::new(handle.task_id())).into(),
         handle.session_pin(),
         None,
     )
     .await
-    {
-        // A paused-cancel send that completed reports "reply not inspected"
-        // by design; the reply is discarded without being read, so that
-        // outcome reads as delivered, not as a failure.
-        Err(error) if crate::bounded_http::paused_cancel_reply_discarded(&error) => Ok(()),
-        result => result.map(|_| ()),
-    }
+    .map(|_| ())
 }
 
 fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Result<(), McpError> {
@@ -1285,7 +1290,11 @@ fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Resul
 }
 
 fn sanitize_task_error(error: McpError, task_id: &str) -> McpError {
-    if error.to_string().contains(task_id) {
+    if error.to_string().contains(task_id)
+        || error
+            .diagnostic_detail()
+            .is_some_and(|diagnostic| diagnostic.contains(task_id))
+    {
         McpError::Transport("MCP task continuation failed".into())
     } else {
         error
@@ -1489,6 +1498,20 @@ mod tests {
     use crate::mcp::spec::McpServerSpec;
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn task_error_scrubs_private_handle_from_transport_diagnostics() {
+        let error = McpError::TransportDiagnostic {
+            message: "request failed".into(),
+            diagnostic: "private-task-handle-canary echoed by transport".into(),
+        };
+        let safe = sanitize_task_error(error, "private-task-handle-canary");
+        assert_eq!(
+            safe.to_string(),
+            "MCP transport failed: MCP task continuation failed"
+        );
+        assert!(safe.diagnostic_detail().is_none());
+    }
 
     #[test]
     fn tool_page_reflection_rechecks_prior_pages_when_credentials_change() {

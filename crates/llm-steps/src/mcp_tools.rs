@@ -224,7 +224,9 @@ fn mcp_error_summary(error: &McpError) -> String {
             "MCP server requires OAuth authorization; reconnect it from the web UI".to_owned()
         }
         McpError::Authorization(_) => "MCP authorization failed".to_owned(),
-        McpError::Transport(_) => "MCP transport failed".to_owned(),
+        McpError::Transport(_) | McpError::TransportDiagnostic { .. } => {
+            "MCP transport failed".to_owned()
+        }
         McpError::RemoteError { method, code } => {
             format!("MCP peer rejected `{method}` (JSON-RPC error {code})")
         }
@@ -1858,6 +1860,13 @@ mod tests {
             ),
             (
                 McpError::Transport("SENTINEL_TRANSPORT_7f3a1c /tmp/secret.sock token".to_owned()),
+                "transport",
+            ),
+            (
+                McpError::TransportDiagnostic {
+                    message: "SENTINEL_TRANSPORT_MESSAGE".to_owned(),
+                    diagnostic: "SENTINEL_TRANSPORT_CAUSE private token".to_owned(),
+                },
                 "transport",
             ),
             (

@@ -22,6 +22,7 @@ const ALL_CODES: [&str; 4] = [CONNECT_FAILED, CANCEL_FAILED, CLOSE_FAILED, TIMED
 
 /// Private handle content that must never appear in any diagnostic.
 const TASK_CANARY: &str = "private-task-canary-id";
+const CREDENTIAL_CANARY: &str = "private-bearer-canary";
 
 fn test_access() -> McpAccess {
     McpAccess {
@@ -131,6 +132,29 @@ async fn cancel_fixture(
     CancelFixture {
         server,
         runtime,
+        server_id: server_id.into(),
+    }
+}
+
+/// A configured HTTP profile whose ephemeral loopback port has no listener.
+async fn refused_connection_fixture(server_id: &str) -> CancelFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let url = format!("http://{address}/mcp");
+    let spec: McpServerSpec = toml::from_str(&format!(
+        r#"
+        id = "{server_id}"
+        url = "{url}"
+        allowed_hosts = ["127.0.0.1"]
+        lifecycle = "initialize"
+        timeout_seconds = 5
+        "#
+    ))
+    .unwrap();
+    CancelFixture {
+        server: tokio::spawn(std::future::pending()),
+        runtime: McpRuntime::from_specs(vec![spec]).unwrap(),
         server_id: server_id.into(),
     }
 }
@@ -267,6 +291,12 @@ fn assert_only(
     assert_eq!(failure.field("operation"), Some("cancel_paused_task"));
     assert_eq!(failure.field("server_id"), Some(server_id));
     assert_eq!(failure.field("failure_kind"), Some(failure_kind));
+    assert!(
+        failure
+            .field("cause")
+            .is_some_and(|cause| !cause.is_empty()),
+        "failure must retain safe cause detail, got: {failure:?}"
+    );
     for other in ALL_CODES {
         if other != code {
             assert!(
@@ -280,6 +310,19 @@ fn assert_only(
         !logs.joined().contains(TASK_CANARY),
         "private task handle must never reach diagnostics"
     );
+}
+
+#[test]
+fn paused_cancel_error_detail_redacts_credentials_and_url_queries() {
+    let error = super::McpError::TransportDiagnostic {
+        message: "transport failed".into(),
+        diagnostic: format!(
+            "request failed at https://host.invalid/mcp?access_token=private-query-canary with Authorization: Bearer {CREDENTIAL_CANARY}"
+        ),
+    };
+    let cause = super::cancel_error_cause(&error);
+    assert!(!cause.contains("private-query-canary"), "{cause}");
+    assert!(!cause.contains(CREDENTIAL_CANARY), "{cause}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -337,16 +380,46 @@ async fn paused_task_cancel_http_error_reply_stays_silent() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn paused_task_cancel_send_failure_warns_once() {
-    let fixture = reset_on_cancel_fixture("cancel-canary").await;
-    let handle = scoped_handle(&fixture.runtime, &fixture.server_id);
+async fn paused_task_cancel_distinguishes_refused_and_reset_causes() {
     let logs = crate::log_capture::CapturedLogs::default();
     let _guard = logs.install();
-    fixture
+
+    let refused = refused_connection_fixture("cancel-refused").await;
+    let refused_handle = scoped_handle(&refused.runtime, &refused.server_id);
+    refused
         .runtime
-        .cancel_paused_task(&fixture.server_id, &test_access(), &handle)
+        .cancel_paused_task(&refused.server_id, &test_access(), &refused_handle)
         .await;
-    assert_only(&logs, CANCEL_FAILED, "cancel-canary", "transport");
+
+    let reset = reset_on_cancel_fixture("cancel-reset").await;
+    let reset_handle = scoped_handle(&reset.runtime, &reset.server_id);
+    reset
+        .runtime
+        .cancel_paused_task(&reset.server_id, &test_access(), &reset_handle)
+        .await;
+
+    let refused_logs = logs.with_code(CONNECT_FAILED);
+    let reset_logs = logs.with_code(CANCEL_FAILED);
+    assert_eq!(refused_logs.len(), 1, "refusal warning: {refused_logs:?}");
+    assert_eq!(reset_logs.len(), 1, "reset warning: {reset_logs:?}");
+    assert_eq!(refused_logs[0].field("failure_kind"), Some("transport"));
+    assert_eq!(reset_logs[0].field("failure_kind"), Some("transport"));
+    let refused_cause = refused_logs[0].field("cause").unwrap();
+    let reset_cause = reset_logs[0].field("cause").unwrap();
+    assert!(
+        refused_cause.to_ascii_lowercase().contains("refus"),
+        "connection refusal cause should be actionable: {refused_cause:?}"
+    );
+    assert_ne!(
+        refused_cause, reset_cause,
+        "refusal and reset should retain distinct safe causes"
+    );
+    assert!(reset_cause.contains("paused task cancellation transport failed"));
+    assert!(reset_cause.contains("client error (SendRequest)"));
+    assert!(!logs.joined().contains(TASK_CANARY));
+    for code in [CLOSE_FAILED, TIMED_OUT] {
+        assert!(logs.with_code(code).is_empty());
+    }
 }
 
 #[cfg(feature = "test-probe")]
