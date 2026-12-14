@@ -294,10 +294,14 @@ executor to release resources; the outcome is still reported as elapsed and
 never as success.
 
 The durability model targets process termination: journal records, idempotency
-mappings, and admission records survive SIGKILL and restart. Non-terminal
-journal appends are not individually fsynced and survive a process crash via
-the page cache (a host power loss may lose them — outside the guaranteed
-boundary); terminal records are fsynced, and a crash-truncated tail is
+mappings, and admission records survive SIGKILL and restart. Journal appends
+that request sync — terminal kinds plus `run_queued`, `llm_cost_unresolved`,
+`operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, and
+`elapsed_accounted`, private-URL changes, and private-answer batches (see
+`event_requires_journal_sync` in `crates/engine/src/journal/writer.rs`) — are
+individually fsynced; appends that do not request sync are not individually
+fsynced and survive a process crash via the page cache (a host power loss may
+lose them — outside the guaranteed boundary). A crash-truncated tail is
 repaired under the journal lock on next open. Host power loss and
 storage-media failure are outside the guaranteed boundary.
 Directory-entry durability requires syncing file bytes and the naming

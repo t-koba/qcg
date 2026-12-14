@@ -5245,13 +5245,13 @@ applies this to run metadata (`state.json` atomic replace plus parent
 directory sync in `persist_serialized_atomic`), workspace atomic
 replacements and removals, idempotency records, fork journals and blobs, and
 large operation-result sidecars (file plus parent directory sync);
-journal line appends rely on terminal-only fsync plus repair (next table),
+journal line appends rely on sync-requesting fsync plus repair (next table),
 not on a per-append directory fsync. Host power loss and storage-media
 failure stay outside the guaranteed boundary as stated above, so no test
 fault-injects them: the table below pins the process-crash contract that
 native tests do cover.
 
-Journal fsync mapping (`crates/engine/src/journal/writer.rs`; `docs/operations.md` owns the full mapping):
+Journal sync-requesting mapping (summary mirror; `docs/operations.md` owns the full mapping, `crates/engine/src/journal/writer.rs` implements it):
 
 | path | what is fsynced | when |
 |---|---|---|

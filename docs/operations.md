@@ -963,8 +963,11 @@ unresolved commit: Pending remains, no successful response is returned, and an
 exact retry can sync the same Ready bytes before replay/retirement. These are
 internal primitives only: no API, CLI, continuation or reset caller selects a
 prepared plan, and they do not establish end-to-end continuation/reset safety.
-Other non-terminal appends are not individually fsynced; they rely on the next
-terminal sync or clean shutdown for media durability. A crash-truncated tail
+Appends that did not request sync are not individually fsynced; they rely on the next
+sync-requesting append (which may be a non-terminal such as `run_queued`,
+`llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`,
+`run_yielded`, or `elapsed_accounted`, a private-URL/private-answer sync, or a terminal)
+or clean shutdown for media durability. A crash-truncated tail
 without a trailing newline is repaired on the next open under the journal
 lock: complete JSON without its newline gains the newline; torn JSON or a
 partial fragment is truncated so prior newline-terminated events survive and
