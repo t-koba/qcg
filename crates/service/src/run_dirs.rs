@@ -497,6 +497,7 @@ fn unlock_advisory_file(file: &File, object: &Utf8Path) {
             diagnostic_code = "advisory_file_unlock_failed",
             operation = "advisory_unlock",
             object = %policy::sanitize_diagnostic_value(object.as_str()),
+            cause = %error,
             failure_kind = ?failure_kind,
             os_code = ?os_code,
             "failed to unlock advisory file lock"
@@ -1902,19 +1903,21 @@ fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static st
 /// static failure cause when the typed removal fails. `NotFound` is already
 /// clean: no warn, no diagnostic. All other failures warn locally with the
 /// stable diagnostic code plus actionable context (operation, site, sanitized
-/// host paths, safe OS cause) and return their fixed category for the
-/// bearer-protected diagnostics endpoint. No raw error display, secret,
-/// URL, or generator-controlled text ever reaches logs, journals, events,
+/// host paths, readable OS cause) and return their fixed category for the
+/// bearer-protected diagnostics endpoint. No secret, URL, or
+/// generator-controlled text ever reaches logs, journals, events,
 /// or responses: only the fixed code, operation/site labels, sanitized host
-/// paths, the safe `ErrorKind` label, and the numeric OS code.
+/// paths, the readable `cause` (OS error display, never a path), the safe
+/// `ErrorKind` label, and the numeric OS code.
 pub(crate) fn try_remove_empty_dir(
     path: &Utf8Path,
     is_meta: bool,
     run_dir: &Utf8Path,
 ) -> Option<api::RunDiagnosticCause> {
     // Local-operator context: fixed operation/site labels plus the sanitized
-    // affected host paths identify the wipe target; `failure_kind` + `os_code` carry
-    // the safe OS cause without the arbitrary error display. The stable
+    // affected host paths identify the wipe target; `cause` carries the readable
+    // OS error display (or "injected" for the test-only fault) while
+    // `failure_kind` + `os_code` carry the typed OS cause. The stable
     // `diagnostic_code` stays for alerting; journals, events, responses,
     // and the diagnostics endpoint carry only the typed cause.
     let site: &'static str = if is_meta { "meta" } else { "run" };
@@ -1928,6 +1931,7 @@ pub(crate) fn try_remove_empty_dir(
                 site = site,
                 path = %policy::sanitize_diagnostic_value(path.as_str()),
                 run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
+                cause = "injected",
                 failure_kind = ?kind,
                 os_code = ?os_code,
                 "incomplete wipe left an empty directory"
@@ -1949,6 +1953,7 @@ pub(crate) fn try_remove_empty_dir(
                     site = site,
                     path = %policy::sanitize_diagnostic_value(path.as_str()),
                     run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
+                    cause = %error,
                     failure_kind = ?kind,
                     os_code = ?os_code,
                     "incomplete wipe left an empty directory"
@@ -2574,6 +2579,7 @@ pub(crate) fn request_remote_cancel_with_id(
                     diagnostic_code = "cancel_control_staging_collision",
                     operation = "cancel_stage_temp",
                     object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    cause = %error,
                     failure_kind = ?failure_kind,
                     os_code = ?os_code,
                     "cancel staging collision; retrying with a fresh id"
@@ -2605,6 +2611,7 @@ pub(crate) fn request_remote_cancel_with_id(
                     diagnostic_code = "cancel_control_temp_cleanup_failed",
                     operation = "cancel_cleanup_unpublished_temp",
                     object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    cause = %cleanup,
                     failure_kind = ?failure_kind,
                     os_code = ?os_code,
                     "failed to clean unpublished cancel temp"
@@ -2620,6 +2627,7 @@ pub(crate) fn request_remote_cancel_with_id(
                     diagnostic_code = "cancel_control_temp_cleanup_failed",
                     operation = "cancel_cleanup_unpublished_temp",
                     object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+                    cause = %cleanup,
                     failure_kind = ?failure_kind,
                     os_code = ?os_code,
                     "failed to clean unpublished cancel temp"
@@ -2737,6 +2745,7 @@ pub(crate) fn request_remote_cancel_with_id(
             diagnostic_code = "cancel_control_directory_sync_failed",
             operation = "cancel_publish_directory_sync",
             object = %policy::sanitize_diagnostic_value(dir.as_str()),
+            cause = %error,
             failure_kind = ?failure_kind,
             os_code = ?os_code,
             "cancel control published but directory sync failed"
@@ -3294,6 +3303,7 @@ fn scan_pending_cancel_controls(
                     diagnostic_code = "cancel_control_scan_failed",
                     operation = "cancel_scan_directory",
                     object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    cause = %error,
                     failure_kind = ?failure_kind,
                     os_code = ?os_code,
                     "cancel control scan failed"
@@ -3310,6 +3320,7 @@ fn scan_pending_cancel_controls(
                 diagnostic_code = "cancel_control_unreadable",
                 operation = "cancel_scan_control",
                 object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                cause = %error,
                 failure_kind = ?failure_kind,
                 os_code = ?os_code,
                 "cancel control unreadable; failing scan"
@@ -3336,6 +3347,7 @@ fn scan_pending_cancel_controls(
                     diagnostic_code = "cancel_control_scan_failed",
                     operation = "cancel_scan_directory",
                     object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                    cause = %error,
                     failure_kind = ?failure_kind,
                     os_code = ?os_code,
                     "cancel control scan failed"
@@ -3357,6 +3369,7 @@ fn scan_pending_cancel_controls(
                         diagnostic_code = "cancel_control_scan_failed",
                         operation = "cancel_scan_entries",
                         object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                        cause = %error,
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "cancel control scan failed"
@@ -3464,6 +3477,7 @@ fn scan_pending_cancel_controls(
                                     diagnostic_code = "cancel_control_unreadable",
                                     operation = "cancel_open_control",
                                     object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+                                    cause = %error,
                                     failure_kind = ?failure_kind,
                                     os_code = ?os_code,
                                     "cancel control unreadable; failing scan"
@@ -3611,6 +3625,7 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
                 diagnostic_code = "cancel_control_consume_sync_failed",
                 operation = "cancel_consume_directory_sync",
                 object = %policy::sanitize_diagnostic_value(dir.as_str()),
+                cause = %error,
                 failure_kind = ?failure_kind,
                 os_code = ?os_code,
                 "consumed cancel control but directory sync failed"
@@ -3631,6 +3646,7 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
                         operation = "cancel_consume_control",
                         object = %policy::sanitize_diagnostic_value(dir.as_str()),
                         operation_id = %policy::sanitize_diagnostic_value(operation_id),
+                        cause = %io,
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "cancel control retained: consumption failed"
@@ -3665,6 +3681,7 @@ pub(crate) fn has_pending_cancel_control(run_dir: &Utf8Path) -> bool {
                         diagnostic_code = "cancel_control_scan_failed_assuming_pending",
                         operation = "cancel_scan_pending_check",
                         object = %policy::sanitize_diagnostic_value(control_dir(run_dir).as_str()),
+                        cause = %io,
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "cancel control scan failed; assuming pending"
@@ -4782,6 +4799,98 @@ mod tests {
             failures[0].contains(&expected_object),
             "the diagnostic must name the sanitized staging path: {failures:?}"
         );
+    }
+
+    #[test]
+    fn operator_warnings_carry_readable_cause() {
+        // Operator-facing warnings must name operation, cause, and affected
+        // object beside the stable diagnostic code. Covers the test-only
+        // injected wipe failure (explicit "injected" cause) and a real
+        // mailbox scan I/O failure (readable OS cause), while preserving the
+        // typed public responses.
+        let root = temp_root("operator-warn-cause");
+        let _temp_guard = TempGuard(root.clone());
+
+        // Injected wipe-site removal failure: no io::Error exists, so the
+        // warning carries the explicit safe cause derived from the fault.
+        let run_dir = root.join("run-1");
+        std::fs::create_dir_all(run_dir.as_std_path()).expect("run dir should be created");
+        inject_cleanup_remove_failure(&run_dir, false, std::io::ErrorKind::PermissionDenied);
+        let logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let cause = try_remove_empty_dir(&run_dir, false, &run_dir);
+        drop(_subscriber);
+        assert_eq!(
+            cause,
+            Some(api::RunDiagnosticCause::AdmissionRunCleanupDenied),
+            "injected removal must keep its typed public cause"
+        );
+        let events = logs.0.lock().unwrap();
+        let injected: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains("admission_run_cleanup_denied"))
+            .collect();
+        assert_eq!(
+            injected.len(),
+            1,
+            "exactly one injected wipe diagnostic is expected: {events:?}"
+        );
+        let expected_path = policy::sanitize_diagnostic_value(run_dir.as_str());
+        for field in [
+            "admission_cleanup_remove_empty_dir",
+            "cause=",
+            "injected",
+            "PermissionDenied",
+            expected_path.as_str(),
+        ] {
+            assert!(
+                injected[0].contains(field),
+                "injected warning must carry {field}: {injected:?}"
+            );
+        }
+
+        // Real scan I/O failure: a regular file at the control path makes
+        // `read_dir` fail with `NotADirectory`, so the warning must carry the
+        // readable OS cause alongside the typed fields.
+        let scan_run = root.join("run-scan");
+        let dir = control_dir(&scan_run);
+        std::fs::create_dir_all(dir.parent().unwrap().as_std_path())
+            .expect("meta parent should be created");
+        std::fs::write(dir.as_std_path(), b"not-a-dir").expect("control file should be planted");
+        let scan_logs = crate::tests::cancel_observation::ObservationDiagnostics::default();
+        let _scan_subscriber = tracing::subscriber::set_default(scan_logs.clone());
+        let error = list_pending_cancel_controls(&scan_run)
+            .expect_err("scan over a non-directory control path must fail");
+        drop(_scan_subscriber);
+        assert!(
+            matches!(
+                error,
+                ServiceError::Io(ref io) if io.kind() == std::io::ErrorKind::NotADirectory
+            ),
+            "scan must keep its typed I/O response: {error}"
+        );
+        let scan_events = scan_logs.0.lock().unwrap();
+        let failures: Vec<_> = scan_events
+            .iter()
+            .filter(|event| event.contains("cancel_control_scan_failed"))
+            .collect();
+        assert_eq!(
+            failures.len(),
+            1,
+            "exactly one scan diagnostic is expected: {scan_events:?}"
+        );
+        let expected_object = policy::sanitize_diagnostic_value(dir.as_str());
+        for field in [
+            "cancel_scan_directory",
+            "cause=",
+            "NotADirectory",
+            expected_object.as_str(),
+        ] {
+            assert!(
+                failures[0].contains(field),
+                "scan warning must carry {field}: {failures:?}"
+            );
+        }
     }
 
     #[test]
