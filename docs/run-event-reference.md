@@ -342,14 +342,14 @@ A provider that omits a cache split leaves its share inside the unattributed
 residual, which settles at the dearest configured candidate rate (the ordinary input rate
 or the omitted split's own rate), so the journaled charge stays conservative
 with respect to configured prices.
-Such a settlement sets `cost_estimated`: the total is exact-or-higher with respect to
-configured candidate prices, never an exact metering; when any candidate rate for an
-omitted share is unconfigured, the settlement stays estimated and may sit below the
-provider's actual charge.
-Each omitted share is estimated whenever its candidate rates differ from the ordinary input rate
-in either direction or any candidate rate for that share is unconfigured; shares whose configured
-candidates agree settle at the ordinary rate exactly, as do explicitly reported splits
-including explicit zeros. Failed-attempt charges (`llm_route_failed.cost_microusd`)
+Such a settlement sets `cost_estimated` exactly when the non-zero residual contains
+an omitted share and that share's candidate differs from the ordinary input rate
+in either direction or any candidate rate for that share is unconfigured under
+optional pricing (an inherited ordinary fallback counts as unconfigured, so the
+settlement may sit below the provider's actual charge); the journaled total is
+then exact-or-higher with respect to configured prices. Shares whose configured
+candidates agree settle at the ordinary rate exactly, as do explicitly reported
+splits including explicit zeros. Failed-attempt charges (`llm_route_failed.cost_microusd`)
 settle at the same per-attempt tier rates and carry the same marker.
 
 A known zero count contributes zero. For a positive count, the final term

@@ -453,9 +453,14 @@ Fields:
   No vendor prices or cache TTL tiers are built in. `require_pricing` requires
   ordinary input/output rates and checks resolved cache-read and cache-creation
   pricing in every reachable base/tier row before dispatch, even without a cost
-  cap. A configured Extended TTL may derive creation pricing from the selected
-  context tier's ordinary input rate only if every row has an input price.
-  Costs remain estimates, not invoices.
+  cap. A cost cap (`budget.max_cost_usd`) alone, even without `require_pricing`,
+  requires ordinary input/output (`Some`; explicit `0.0` counts) on every
+  selectable base/tier row or admission refuses pre-dispatch; uncapped optional
+  pricing dispatches without them. The cache-completeness check stays
+  `require_pricing`-only. Remedy for a capped refusal is to name ordinary
+  input/output on the base row and every tier row. A configured Extended TTL
+  may derive creation pricing from the selected context tier's ordinary input
+  rate only if every row has an input price. Costs remain estimates, not invoices.
 - `cost_tiers`: optional context tiers, the same shape the contract's
   `model.cost_tiers` uses. A tier names `threshold_tokens` and the rates that
   price a request whose whole prompt input reaches that threshold. A rate the
