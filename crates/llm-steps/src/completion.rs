@@ -12,6 +12,10 @@ use crate::routes::invocation_routes;
 pub(crate) struct TextCompletion {
     pub(crate) text: String,
     pub(crate) usage: llm::TokenUsage,
+    /// Failed-attempt usage the gateway settled into the run budget while
+    /// reaching this response. Local token ceilings count it alongside
+    /// `usage`.
+    pub(crate) failed_usage: llm::TokenUsage,
 }
 
 /// Pending prompt `skill_read` occurrences carried into `complete_llm`.
@@ -39,7 +43,7 @@ pub(crate) async fn complete_text_with_prompt(
         reads: pending,
         prompt: &prompt,
     };
-    let response = complete_llm(
+    let (response, failed_usage) = complete_llm(
         ctx,
         node,
         request,
@@ -51,6 +55,7 @@ pub(crate) async fn complete_text_with_prompt(
     Ok(TextCompletion {
         text,
         usage: response.usage,
+        failed_usage,
     })
 }
 pub(crate) fn validate_retry_budget(node: &NodeDef, params: &LlmParams) -> Result<(), StepError> {
@@ -110,7 +115,7 @@ pub(crate) async fn complete_llm<F>(
     request: ChatRequest,
     pending: PendingPromptReads<'_>,
     event_extra: F,
-) -> Result<llm::ChatResponse, StepError>
+) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
 where
     F: FnOnce(&llm::TokenUsage) -> Value,
 {
@@ -125,7 +130,7 @@ pub(crate) async fn complete_llm_with_policy<F>(
     route_override: Option<&[contract::ModelRef]>,
     pending: PendingPromptReads<'_>,
     event_extra: F,
-) -> Result<llm::ChatResponse, StepError>
+) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
 where
     F: FnOnce(&llm::TokenUsage) -> Value,
 {
@@ -160,7 +165,7 @@ where
             if !outcome.reused {
                 crate::prompting::emit_pending_skill_reads(ctx, node, reads)?;
             }
-            Ok(outcome.response)
+            Ok((outcome.response, outcome.failed_usage))
         }
         Err(failure) => {
             if failure.fresh_segment_received {

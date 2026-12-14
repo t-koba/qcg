@@ -86,7 +86,7 @@ impl StepExecutor for LlmChooseStep {
                 reads: pending_opt.take().unwrap_or_default(),
                 prompt: &prompt,
             };
-            let response = complete_llm(
+            let (response, failed_usage) = complete_llm(
                 ctx,
                 node,
                 request,
@@ -95,6 +95,10 @@ impl StepExecutor for LlmChooseStep {
             )
             .await?;
             tokens_total = checked_usage_total(node, tokens_total, &response.usage)?;
+            // Failed-attempt usage the gateway settled while reaching this
+            // response is provider spend too: count it before enforcing the
+            // ceiling so a fallback success cannot silently exceed it.
+            tokens_total = checked_usage_total(node, tokens_total, &failed_usage)?;
             if tokens_total > max_tokens_total {
                 return Err(local_exhaustion(
                     &node.id,

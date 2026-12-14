@@ -931,7 +931,7 @@ impl StepExecutor for LlmAgentStep {
                     reads: pending_opt.take().unwrap_or_default(),
                     prompt: &prompt_text,
                 };
-                let response = complete_llm(
+                let (response, failed_usage) = complete_llm(
                     ctx,
                     node,
                     request,
@@ -945,9 +945,14 @@ impl StepExecutor for LlmAgentStep {
                 )
                 .await?;
                 let usage = response.usage.clone();
+                // Failed-attempt usage the gateway settled while reaching
+                // this turn is provider spend too: count it before enforcing
+                // the ceiling so a fallback success cannot silently exceed it.
                 tokens_total = tokens_total
                     .saturating_add(usage.input)
-                    .saturating_add(usage.output);
+                    .saturating_add(usage.output)
+                    .saturating_add(failed_usage.input)
+                    .saturating_add(failed_usage.output);
 
                 let stop = response.stop;
                 let next_provider_state = response.provider_state;

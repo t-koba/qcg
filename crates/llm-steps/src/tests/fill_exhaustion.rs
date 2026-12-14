@@ -2,7 +2,8 @@ use super::*;
 use async_trait::async_trait;
 use engine::{Engine, NodeOutcome, Progress, RunOptions, RunState};
 use llm::{
-    Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage,
+    Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmErrorKind, LlmProvider,
+    TokenUsage,
 };
 use model::{BudgetExhaustion, FailureCode, NodePath};
 use std::sync::Mutex;
@@ -397,4 +398,168 @@ output_file = "out.json"
     assert!(retry.contains("schema path /properties/ok/type"), "{retry}");
     assert!(retry.contains("wrong type"), "{retry}");
     assert!(!retry.contains("SENTINEL_FILL_RESPONSE"), "{retry}");
+}
+
+/// The primary route streams provider-accounted input, then fails before any
+/// delta; the fallback route succeeds. The failure is retryable, so the
+/// gateway settles the failed usage and dispatches the fallback within the
+/// same completion.
+struct FallbackStreamProvider(AtomicUsize);
+
+#[async_trait]
+impl LlmProvider for FallbackStreamProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            ..Default::default()
+        }
+    }
+    async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
+        let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            return Err(LlmError {
+                kind: LlmErrorKind::TimedOut,
+                message: "primary route timed out after 95 billed input tokens".into(),
+                stream_usage: Some(Box::new(TokenUsage {
+                    input: 95,
+                    output: 0,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+        Ok(ChatResponse {
+            content: vec![ChatContent::Text("{\"ok\":true}".into())],
+            usage: TokenUsage {
+                input: 5,
+                output: 5,
+                ..Default::default()
+            },
+            stop: StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn fill_token_ceiling_counts_gateway_settled_fallback_usage() {
+    // No `[budget]` section: the run-wide engine budget is unconfigured, so
+    // the local `max_tokens_total` ceiling is the only guard. The fallback
+    // success reports 10 tokens, but the provider billed 95 + 10 = 105; the
+    // local ceiling must fail the node instead of accepting the choice.
+    let fixture = Fixture(
+        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+            "qcg-fill-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+        .unwrap(),
+    );
+    let root = &fixture.0;
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "fill-test"
+name = "Fill test"
+version = "0.1.0"
+[llm]
+model = { provider = "fake", model = "test" }
+max_tokens = 8
+[audit]
+level = "standard"
+[permissions]
+fs_write = ["workspace"]
+fs_read = ["workspace"]
+network = []
+commands = []
+containers = { enabled = false, images = [], on_missing = "error" }
+side_effects = "none"
+[[flow]]
+id = "fill"
+type = "llm.fill"
+[flow.params]
+prompt = "prompt.txt"
+max_iterations = 1
+max_tokens_total = 100
+output_file = "out.json"
+fallback_models = [{ provider = "fake", model = "test2" }]
+[flow.params.request]
+stream = true
+"#,
+    )
+    .unwrap();
+    let contract = Contract::load(root.clone()).unwrap();
+    let runtime = Arc::new(LlmRuntime::builtins());
+    let mut registry = StepRegistry::new();
+    registry.register(crate::generate::LlmFillStep { runtime });
+    let provider = Arc::new(FallbackStreamProvider(AtomicUsize::new(0)));
+    let options = RunOptions {
+        elapsed_budget_mode: Default::default(),
+        output_dir: root.join("workspace"),
+        json_events: false,
+        event_sender: None,
+        interactive: false,
+        answers: BTreeMap::new(),
+        confirmations: BTreeMap::new(),
+        max_total_steps: 100,
+        max_parallel_steps: 1,
+        parallel_compatibility: Default::default(),
+        llm_provider: Some(provider.clone()),
+        llm_seed_override: None,
+        run_refs: BTreeMap::new(),
+        reuse: None,
+        cancellation: Default::default(),
+        shutdown: None,
+        operation_completion_record_failed: std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ),
+        scheduler_yield: Default::default(),
+    };
+    let progress = Engine::new(registry)
+        .advance_with_id(
+            "fill-test".into(),
+            root.join("meta"),
+            contract,
+            BTreeMap::new(),
+            options,
+        )
+        .await;
+    // Both routes dispatched within a single loop iteration: the iterations
+    // ceiling is untouched, only the token ceiling fires.
+    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    let Progress::Failed(failure) = progress else {
+        panic!("fallback-settled usage must exhaust the local token ceiling");
+    };
+    assert_eq!(failure.code, FailureCode::ExecutionFailed);
+    assert_eq!(
+        failure.exhaustion,
+        Some(BudgetExhaustion {
+            resource: "tokens_total".into(),
+            used: 105,
+            allowed: 100,
+            used_subsec_nanoseconds: None,
+        })
+    );
+    assert_eq!(
+        failure.message,
+        "step `fill` failed: llm.fill token budget exceeded: 105 > 100"
+    );
+    assert!(!root.join("workspace/out.json").exists());
+    // The run budget folded both charges: 95 settled from the failed primary
+    // route plus 10 from the fallback success.
+    let state = RunState::fold_journal(&root.join("meta/journal.jsonl")).unwrap();
+    assert_eq!(state.budget.llm_calls, 2);
+    assert_eq!(state.budget.tokens_input, 100);
+    assert_eq!(state.budget.tokens_output, 5);
 }

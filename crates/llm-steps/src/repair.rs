@@ -131,7 +131,7 @@ impl LlmRepairStep {
             reads: rendered.pending,
             prompt: &rendered.text,
         };
-        let response =
+        let (response, _) =
             complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
 
@@ -196,7 +196,7 @@ impl LlmRepairStep {
             reads: rendered.pending,
             prompt: &rendered.text,
         };
-        let response =
+        let (response, _) =
             complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
         let text = response_text(response.content)?;
         let value = parse_llm_json(&text).map_err(|error| {

@@ -144,7 +144,7 @@ pub(crate) async fn execute_specialist_agent(
             },
         )?;
         let routes = invocation_routes(ctx, node, &request, model, Some(fallback_models))?;
-        let response = complete_llm_with_policy(
+        let (response, failed_usage) = complete_llm_with_policy(
             ctx,
             node,
             request,
@@ -166,9 +166,13 @@ pub(crate) async fn execute_specialist_agent(
             },
         )
         .await?;
+        // Failed-attempt usage the gateway settled while reaching this
+        // turn is provider spend too: count it before enforcing the ceiling.
         tokens_total = tokens_total
             .saturating_add(response.usage.input)
-            .saturating_add(response.usage.output);
+            .saturating_add(response.usage.output)
+            .saturating_add(failed_usage.input)
+            .saturating_add(failed_usage.output);
         let stop = response.stop;
         let provider_state = response.provider_state;
         let mut text_parts = Vec::new();

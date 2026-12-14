@@ -143,6 +143,10 @@ impl StepExecutor for LlmFillStep {
             )
             .await?;
             tokens_total = checked_usage_total(node, tokens_total, &completion.usage)?;
+            // Failed-attempt usage the gateway settled while reaching this
+            // response is provider spend too: count it before enforcing the
+            // ceiling so a fallback success cannot silently exceed it.
+            tokens_total = checked_usage_total(node, tokens_total, &completion.failed_usage)?;
             if tokens_total > max_tokens_total {
                 return Err(local_exhaustion(
                     &node.id,

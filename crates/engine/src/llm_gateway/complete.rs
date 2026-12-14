@@ -241,6 +241,12 @@ fn checked_budget_add(resource: &str, left: u64, right: u64) -> Result<u64, Step
 pub struct CompletionOutcome {
     pub response: ChatResponse,
     pub reused: bool,
+    /// Failed-attempt usage settled into the run budget while reaching the
+    /// successful response (stream usage from superseded fallback routes).
+    /// Local per-node token ceilings must count this alongside
+    /// `response.usage`: the provider spent it even though the terminal
+    /// attempt succeeded.
+    pub failed_usage: TokenUsage,
 }
 
 /// A failed gateway completion plus whether fresh provider exposure
@@ -465,6 +471,7 @@ impl<'a> LlmGateway<'a> {
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
         let mut reused_all = true;
+        let mut failed_usage = TokenUsage::default();
         let mut fresh_segment_received = false;
         let mut request = request;
         let mut pinned_route = None;
@@ -510,10 +517,18 @@ impl<'a> LlmGateway<'a> {
                 .await;
             // Preserve partial stream output and pre-settlement receipt on error.
             fresh_segment_received |= received;
-            let (next, reused) = segment_result.map_err(|error| CompletionFailure {
-                error,
-                fresh_segment_received,
-            })?;
+            let (next, reused, segment_failed) =
+                segment_result.map_err(|error| CompletionFailure {
+                    error,
+                    fresh_segment_received,
+                })?;
+            failed_usage =
+                failed_usage
+                    .checked_add(&segment_failed)
+                    .map_err(|_| CompletionFailure {
+                        error: StepError::failed(&node.id, "LLM token accounting overflowed"),
+                        fresh_segment_received,
+                    })?;
             // A memo hit replays an already-recorded exposure without
             // dispatching, so only a fresh segment marks exposure. `received`
             // above already covers the fresh-segment case, including
@@ -569,12 +584,14 @@ impl<'a> LlmGateway<'a> {
                 return Ok(CompletionOutcome {
                     response: next,
                     reused: reused_all,
+                    failed_usage,
                 });
             }
             if !paused {
                 return Ok(CompletionOutcome {
                     response: accumulated.expect("turn has a completed segment"),
                     reused: reused_all,
+                    failed_usage,
                 });
             }
         }
@@ -588,7 +605,7 @@ impl<'a> LlmGateway<'a> {
         continuation: bool,
         event_extra: F,
         received: &mut bool,
-    ) -> Result<(ChatResponse, bool), StepError>
+    ) -> Result<(ChatResponse, bool, TokenUsage), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
     {
@@ -600,7 +617,7 @@ impl<'a> LlmGateway<'a> {
         if let Some(digest) = &digest
             && let Some(response) = self.reuse_response(node, digest)?
         {
-            return Ok((response, true));
+            return Ok((response, true, TokenUsage::default()));
         }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
@@ -620,7 +637,7 @@ impl<'a> LlmGateway<'a> {
             )
             .await;
         self.release_reservation(reservation);
-        if let (Some(digest), Ok(response)) = (&digest, &complete_result) {
+        if let (Some(digest), Ok((response, _))) = (&digest, &complete_result) {
             let continuation = continuation
                 || response.stop == llm::StopReason::PauseTurn
                 || (request.provider_web_search.is_some()
@@ -650,7 +667,7 @@ impl<'a> LlmGateway<'a> {
                 );
             }
         }
-        complete_result.map(|response| (response, false))
+        complete_result.map(|(response, failed_usage)| (response, false, failed_usage))
     }
 
     /// Estimated admission for one call: prompt bytes/4 input tokens plus
@@ -964,7 +981,7 @@ impl<'a> LlmGateway<'a> {
         event_extra: F,
         received: &mut bool,
         held: &mut Option<PendingReservation>,
-    ) -> Result<ChatResponse, StepError>
+    ) -> Result<(ChatResponse, TokenUsage), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
     {
@@ -980,6 +997,7 @@ impl<'a> LlmGateway<'a> {
             ));
         }
         let mut response = None;
+        let mut failed_usage = TokenUsage::default();
         for (attempt, route) in routes.iter().enumerate() {
             let provider = &route.provider;
             let model = &route.model;
@@ -1052,6 +1070,11 @@ impl<'a> LlmGateway<'a> {
                         request.cache_retention,
                         &attempt_usages,
                     )?;
+                    if let Some(usage) = error.stream_usage.as_deref() {
+                        failed_usage = failed_usage.checked_add(usage).map_err(|_| {
+                            StepError::failed(&node.id, "LLM token accounting overflowed")
+                        })?;
+                    }
                     if canceled {
                         return Err(StepError::Cancelled);
                     }
@@ -1198,7 +1221,7 @@ impl<'a> LlmGateway<'a> {
                 node: node.id.clone(),
             });
         }
-        Ok(response)
+        Ok((response, failed_usage))
     }
 
     fn write_unrepresentable_liability_event(

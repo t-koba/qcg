@@ -997,7 +997,12 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 `llm.fill`
 : Produce JSON and validate it against `schema`. On success, optionally write
   the validated JSON value to `output_file`. Invalid JSON/schema responses
-  retry up to `max_iterations` attempts. Close object schemas with
+  retry up to `max_iterations` attempts. `max_tokens_total` caps cumulative
+  input and output tokens across these attempts, including failed-attempt
+  usage the gateway already settled into the run budget (a superseded
+  fallback route's streamed tokens); equality is allowed. Exceeding it fails
+  before accepting a value or writing output, with canonical `tokens_total`
+  exhaustion details and code `execution_failed`. Close object schemas with
   `additionalProperties: false`: an open schema accepts undeclared extra
   fields, so a passing validation proves field values only, not the absence
   of extras.
@@ -1005,7 +1010,9 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 `llm.choose`
 : Choose from the closed `options` list. Out-of-set responses retry up to
   `max_iterations` attempts. `max_tokens_total` caps cumulative input and output
-  tokens across these attempts (equality is allowed). Exceeding it fails before
+  tokens across these attempts, including failed-attempt usage the gateway
+  already settled into the run budget (a superseded fallback route's streamed
+  tokens); equality is allowed. Exceeding it fails before
   accepting a choice or writing output; canonical failure details retain exact
   `exhaustion: {resource: "tokens_total", used, allowed}` with code
   `execution_failed`, not the distinct run-wide `budget_exceeded` token limit.
