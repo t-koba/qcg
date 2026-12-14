@@ -1736,7 +1736,7 @@ mode, filtered pages (state, generator, or since) reuse a current complete
 ordered index when one exists and fall back to the capped directory census
 when it cannot supply a valid page (stale or unreadable membership
 generation, a missing or replaced candidate, a changed journal stamp on a run
-the page did not examine, detected when the page concludes, or an empty first
+the page did not examine, detected at the start of a walk (cursor-free page), or an empty first
 filtered page). A budget-dropped secondary (generator) order does not by
 itself fall back to a census: the warm global order is scanned and filtered
 in memory instead, raising key-scan work rather than directory I/O (an empty

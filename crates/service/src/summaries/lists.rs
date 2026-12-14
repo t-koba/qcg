@@ -193,6 +193,42 @@ fn indexed_filtered_page(
     page: &RunPage,
     scope: IndexScope,
 ) -> Result<Option<api::RunListResponse>, ServiceError> {
+    // A replaced journal keeps its run ID, so serving candidates from the
+    // generator bucket alone can miss a run whose stale fact names another
+    // generator. Stamp-sweep the complete facts for this scope once per walk,
+    // at its first (cursor-free) page, before planning/serving: any moved
+    // stamp (or never-known stamp) outside the queried generator falls back
+    // to the census. Facts inside the queried generator are freshly validated
+    // row by row below, which already discovers their replacements (and
+    // state-only appends) without a census. Continuation pages rely on that
+    // per-row fresh validation plus the walk-start sweep; a replacement
+    // landing mid-walk follows normal concurrent-change paging semantics
+    // (it may appear or be missed until a fresh walk, census, or rescan).
+    // Metadata stats only; unchanged runs cost no journal reads. The snapshot
+    // is taken under the cache lock and the stats run after it is released;
+    // an incomplete index skips the sweep and keeps the existing flow.
+    if page.cursor.is_none()
+        && let Some((_, snapshot)) = store.complete_facts(scope)
+    {
+        let stale = snapshot
+            .iter()
+            .filter(|(_, (_, generator, _))| {
+                page.generator_id
+                    .as_deref()
+                    .is_none_or(|want| generator != want)
+            })
+            .any(|(name, (_, _, stamp))| match stamp {
+                None => true,
+                Some(old) => {
+                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"))
+                        .as_ref()
+                        != Some(old)
+                }
+            });
+        if stale {
+            return Ok(None);
+        }
+    }
     // Bound work under the mutex, even for sparse filters; start by planning
     // no more than one page and its lookahead.
     const BATCH_SIZE: usize = 64;
@@ -200,7 +236,6 @@ fn indexed_filtered_page(
     let revision = store.index_revision();
     let mut cursor = page.cursor.clone();
     let mut items = Vec::new();
-    let mut concluded = false;
     'batches: loop {
         let Some(candidates) = store.filtered_candidates(page, scope, revision, &mut cursor, count)
         else {
@@ -227,43 +262,9 @@ fn indexed_filtered_page(
             }
         }
         if cursor.is_none() {
-            concluded = true;
             break;
         }
         count = BATCH_SIZE;
-    }
-    // A replaced journal keeps its run ID, so serving candidates from the
-    // generator bucket alone can miss a run whose stale fact names another
-    // generator. Stamp-sweep the complete facts for this scope only when the
-    // batch walk exhausted the index (no continuation): any moved stamp (or
-    // never-known stamp) outside the queried generator falls back to the
-    // census. Facts inside the queried generator are freshly validated row
-    // by row above, which already discovers their replacements (and
-    // state-only appends) without a census; mid-walk pages that filled
-    // `limit + 1` rows keep that page-proportional fast path and skip the
-    // sweep. Metadata stats only; unchanged runs cost no journal reads. The
-    // snapshot is taken under the cache lock and the stats run after it is
-    // released; an incomplete index skips the sweep and keeps the existing
-    // flow.
-    if concluded && let Some((_, snapshot)) = store.complete_facts(scope) {
-        let stale = snapshot
-            .iter()
-            .filter(|(_, (_, generator, _))| {
-                page.generator_id
-                    .as_deref()
-                    .is_none_or(|want| generator != want)
-            })
-            .any(|(name, (_, _, stamp))| match stamp {
-                None => true,
-                Some(old) => {
-                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"))
-                        .as_ref()
-                        != Some(old)
-                }
-            });
-        if stale {
-            return Ok(None);
-        }
     }
     // An empty first page under a generator filter can hide a same-ID
     // replacement whose stale fact names another generator (notably when the

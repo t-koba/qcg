@@ -576,6 +576,41 @@ async fn populated_bucket_replacement_found_without_state_filter() {
 }
 
 #[tokio::test]
+async fn populated_bucket_limit_one_first_page_finds_newer_replacement() {
+    let root = temp_run_dir("run-page-populated-bucket-limit-one");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "A", Some("success"));
+    write_run(&root, "b", "2026-01-02T00:00:00Z", "B", Some("success"));
+    write_run(&root, "c", "2026-01-03T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |limit| RunPage {
+        generator_id: Some("B".into()),
+        descending: true,
+        ..page(limit)
+    };
+    // Warm the complete shared index: the `B` bucket holds `b` and `c`
+    // while `old` still names `A`.
+    assert_eq!(ids(&reader, target(10)).await, ["c", "b"]);
+    // Replace `old` in place with the newest `B` journal; membership is
+    // untouched, so the cached facts still point at `A`.
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+    write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
+    // With limit=1 the stale `B` bucket alone would serve `c` with a
+    // continuation past the replacement; the walk-start sweep must fall back
+    // to the census so the first page finds `old` with `b` and `c` after it.
+    let first = reader.list_run_page(target(1)).await.unwrap();
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["old"]
+    );
+    assert!(first.next_cursor.is_some());
+}
+
+#[tokio::test]
 async fn populated_bucket_replacement_found_with_state_filter() {
     let root = temp_run_dir("run-page-populated-bucket-state");
     let _guard = TempGuard(root.clone());
