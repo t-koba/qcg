@@ -79,6 +79,39 @@ fn finish_unresolved_cost_write(run_id: &str, tracked: bool, durable: bool) {
     }
 }
 
+/// Test probe: records whether the transient unresolved-cost gate was active
+/// immediately before the first durable write of an unrepresentable failed
+/// charge. Keyed by run id so concurrent tests never observe each other.
+/// Production builds compile this away entirely.
+#[cfg(test)]
+static UNREPRESENTABLE_GATE_PROBE: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
+
+#[cfg(test)]
+fn unrepresentable_gate_probe() -> &'static Mutex<BTreeMap<String, bool>> {
+    UNREPRESENTABLE_GATE_PROBE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+fn record_unrepresentable_gate_probe_for_test(run_id: &str) {
+    let active = reservations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(run_id)
+        .is_some_and(|entry| entry.unresolved_cost_writes > 0 || entry.unresolved_cost_poisoned);
+    unrepresentable_gate_probe()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(run_id.to_owned(), active);
+}
+
+#[cfg(test)]
+pub(super) fn take_unrepresentable_gate_probe_for_test(run_id: &str) -> Option<bool> {
+    unrepresentable_gate_probe()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(run_id)
+}
+
 pub(super) fn release_terminal_reservations(journal: &JournalWriter) {
     let state = journal.state();
     if state.terminal.is_some()
@@ -1161,17 +1194,14 @@ impl<'a> LlmGateway<'a> {
         Ok(response)
     }
 
-    fn record_unrepresentable_liability(
+    fn write_unrepresentable_liability_event(
         &self,
         node: &NodeDef,
         provider: &str,
         model: &str,
         usage: &TokenUsage,
     ) -> Result<(), StepError> {
-        let run_id = run_id_of(self.journal);
-        let tracked = begin_unresolved_cost_write(&run_id);
-        let write_result = self
-            .journal
+        self.journal
             .event(
                 "llm_cost_unresolved",
                 json!({
@@ -1182,7 +1212,19 @@ impl<'a> LlmGateway<'a> {
                     "liability": "actual_cost_unrepresentable"
                 }),
             )
-            .step_err(&node.id);
+            .step_err(&node.id)
+    }
+
+    fn record_unrepresentable_liability(
+        &self,
+        node: &NodeDef,
+        provider: &str,
+        model: &str,
+        usage: &TokenUsage,
+    ) -> Result<(), StepError> {
+        let run_id = run_id_of(self.journal);
+        let tracked = begin_unresolved_cost_write(&run_id);
+        let write_result = self.write_unrepresentable_liability_event(node, provider, model, usage);
         finish_unresolved_cost_write(&run_id, tracked, write_result.is_ok());
         if let Err(error) = write_result {
             return Err(StepError::failed(
@@ -1332,22 +1374,57 @@ impl<'a> LlmGateway<'a> {
         if unknown_search {
             event["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
+        // Crash/concurrent ordering (seq913): an unrepresentable failed charge
+        // journals the success-path liability FIRST, then its audit record.
+        // The transient gate is established before the first durable write
+        // and held across both appends, so concurrent admission cannot slip
+        // in during either write. Every durable prefix is replay-safe: the
+        // liability alone already sets `unresolved_llm_cost` (spend refused)
+        // and settles the tokens, and the token-less audit record that
+        // follows folds to no budget state, so tokens settle exactly once.
+        // This mirrors the success path, which journals only the liability
+        // for an unrepresentable charge and never a call record before it.
+        if let Some(aggregate) = unrepresentable_tokens {
+            let run_id = run_id_of(self.journal);
+            let tracked = begin_unresolved_cost_write(&run_id);
+            #[cfg(test)]
+            record_unrepresentable_gate_probe_for_test(&run_id);
+            let liability_result = self.write_unrepresentable_liability_event(
+                node,
+                &route.provider,
+                &route.model,
+                &aggregate,
+            );
+            let liability_durable = liability_result.is_ok();
+            if let Err(error) = liability_result {
+                finish_unresolved_cost_write(&run_id, tracked, false);
+                return Err(StepError::failed(
+                    &node.id,
+                    format!(
+                        "reported LLM usage has an unrepresentable actual charge; unable to durably record unknown-cost liability: {error}"
+                    ),
+                ));
+            }
+            let route_result = self
+                .journal
+                .durable_event("llm_route_failed", event)
+                .step_err(&node.id);
+            // The gate clears once the liability is durable: the folded
+            // `unresolved_llm_cost` flag then refuses spend on its own. A
+            // failed audit append still surfaces, but cannot re-admit spend.
+            finish_unresolved_cost_write(&run_id, tracked, liability_durable);
+            route_result?;
+            return Ok(());
+        }
         // Ordinary failures remain optional audit records; a usage-bearing
         // failure or search liability settles into the run budget and must
-        // survive audit filtering and replay. An unrepresentable charge keeps
-        // its audit record durable even though its tokens settle once via the
-        // liability event below rather than here, preserving exactly-once
-        // token settlement while reusing the success-path liability.
-        let unrepresentable = unrepresentable_tokens.clone();
-        if unknown_search || event.get("tokens").is_some() || unrepresentable.is_some() {
+        // survive audit filtering and replay.
+        if unknown_search || event.get("tokens").is_some() {
             self.journal.durable_event("llm_route_failed", event)
         } else {
             self.journal.event("llm_route_failed", event)
         }
         .step_err(&node.id)?;
-        if let Some(aggregate) = unrepresentable {
-            self.record_unrepresentable_liability(node, &route.provider, &route.model, &aggregate)?;
-        }
         Ok(())
     }
 

@@ -906,12 +906,19 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
         .expect("released transfer reservation must not leak into the next call");
 }
 
-#[tokio::test]
-async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
-    // Defect 1 (seq907): a priced failed usage whose charge overflows u64
-    // must journal the success-path liability, set the unresolved flag, and
-    // block the fallback. Classification mirrors the success path: only
-    // Unrepresentable (not Invalid/unpriced) takes this branch.
+/// Shared seq907/seq913 fixture: the primary streams a priced usage whose
+/// charge overflows u64, so settlement must journal the success-path
+/// liability and refuse the fallback without dispatching it.
+struct UnrepresentableFailedFixture {
+    dir: Utf8PathBuf,
+    run_id: String,
+    journal: JournalWriter,
+    primary: Arc<TransportProvider>,
+    fallback: Arc<TransportProvider>,
+    secrets: SecretStore,
+}
+
+async fn run_unrepresentable_failed_charge(dir_label: &str) -> UnrepresentableFailedFixture {
     let next_route_on_sent = serde_json::from_value(json!({"rules": [{
         "kind": "network", "phase": "response", "dispatch": "sent",
         "action": "next_route", "on_exhausted": "next_route"
@@ -925,8 +932,9 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     })];
     let primary = Arc::new(first);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
-    let dir = test_dir("failed-unrepresentable-liability");
-    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let dir = test_dir(dir_label);
+    let journal = test_journal(&dir, &run_id);
     let secrets = SecretStore::default();
     let mut routes = test_routes(&[("primary", "test"), ("fallback", "safe")]);
     for route in &mut routes {
@@ -963,18 +971,63 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
         0,
         "fallback must not dispatch after an unrepresentable failed charge"
     );
-    let recorded: Vec<serde_json::Value> = events(&dir);
-    let failed_idx = recorded
-        .iter()
-        .position(|event| event["t"] == "llm_route_failed")
-        .expect("route failure must still be journaled first");
+    drop(gateway);
+    UnrepresentableFailedFixture {
+        dir,
+        run_id,
+        journal,
+        primary,
+        fallback,
+        secrets,
+    }
+}
+
+fn journal_events(dir: &Utf8PathBuf) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("journal.jsonl"))
+        .expect("journal should be readable")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
+        .collect()
+}
+
+#[tokio::test]
+async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
+    // Defect 1 (seq907): a priced failed usage whose charge overflows u64
+    // must journal the success-path liability, set the unresolved flag, and
+    // block the fallback. Classification mirrors the success path: only
+    // Unrepresentable (not Invalid/unpriced) takes this branch.
+    let UnrepresentableFailedFixture {
+        dir,
+        run_id,
+        journal,
+        primary,
+        fallback,
+        secrets,
+    } = run_unrepresentable_failed_charge("failed-unrepresentable-liability").await;
+    // seq913: the transient gate must be active before the first durable
+    // write covering this liability, so concurrent admission cannot slip in
+    // during either append.
+    assert_eq!(
+        super::super::complete::take_unrepresentable_gate_probe_for_test(&run_id),
+        Some(true),
+        "unresolved-cost gate must be active before the first durable write"
+    );
+    let recorded: Vec<serde_json::Value> = journal_events(&dir);
     let liability_idx = recorded
         .iter()
         .position(|event| event["t"] == "llm_cost_unresolved")
         .expect("unrepresentable failed charge must journal llm_cost_unresolved");
+    let failed_idx = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_route_failed")
+        .expect("route failure must still be journaled");
     assert!(
-        failed_idx < liability_idx,
-        "route failure must precede the liability record"
+        liability_idx < failed_idx,
+        "liability must precede the route-failure audit record"
+    );
+    assert!(
+        recorded[failed_idx].get("tokens").is_none(),
+        "audit record must not re-settle tokens already settled by the liability"
     );
     let liability = &recorded[liability_idx];
     assert_eq!(liability["liability"], "actual_cost_unrepresentable");
@@ -988,7 +1041,6 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     assert_eq!(budget.cost_microusd, 0);
     assert_eq!(budget.llm_calls, 1);
     // The durable flag survives reopen and still refuses further spend.
-    drop(gateway);
     let replay = test_gateway(
         router(primary.clone(), fallback.clone()),
         &secrets,
@@ -1011,5 +1063,97 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
             .to_string()
             .contains("unresolved LLM cost liability"),
         "got {refused}"
+    );
+}
+
+#[tokio::test]
+async fn unrepresentable_failed_write_prefixes_all_refuse_spend() {
+    // seq913 replay-prefix argument: a crash after any prefix of the fixed
+    // write sequence must leave replay with `unresolved_llm_cost` set, so a
+    // resumed run refuses spend. Truncate the journal after each of the new
+    // writes ([liability], then [liability, route_failed]), reopen each
+    // prefix as a crashed run, and assert the flag, exact token totals, and
+    // admission refusal through the real gateway path.
+    let UnrepresentableFailedFixture {
+        dir,
+        run_id,
+        journal: _,
+        primary,
+        fallback,
+        secrets,
+    } = run_unrepresentable_failed_charge("failed-unrepresentable-prefix").await;
+    let lines: Vec<String> = std::fs::read_to_string(dir.join("journal.jsonl"))
+        .expect("journal should be readable")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let parsed: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
+        .collect();
+    let liability_idx = parsed
+        .iter()
+        .position(|event| event["t"] == "llm_cost_unresolved")
+        .expect("fixture must journal llm_cost_unresolved");
+    let failed_idx = parsed
+        .iter()
+        .position(|event| event["t"] == "llm_route_failed")
+        .expect("fixture must journal llm_route_failed");
+    assert!(
+        liability_idx < failed_idx,
+        "liability must precede the route-failure audit record"
+    );
+    for (n, boundary) in [liability_idx, failed_idx].into_iter().enumerate() {
+        let prefix_dir = dir.join(format!("prefix-{n}"));
+        std::fs::create_dir_all(&prefix_dir).expect("prefix dir should be creatable");
+        std::fs::write(
+            prefix_dir.join("journal.jsonl"),
+            lines[..=boundary].join("\n") + "\n",
+        )
+        .expect("prefix journal should be writable");
+        let replay_journal =
+            crate::JournalWriter::create(&prefix_dir.join("journal.jsonl"), &run_id, false, None)
+                .expect("truncated prefix should reopen");
+        // Every prefix containing any part of this liability's recording
+        // replays spend-refusing with exact token totals: the token-less
+        // audit record adds no budget state, so the full sequence settles
+        // tokens exactly once.
+        let budget = replay_journal.state().budget;
+        assert!(
+            budget.unresolved_llm_cost,
+            "prefix ending at event {boundary} must replay spend-refusing"
+        );
+        assert_eq!(budget.tokens_input, 3_000_000_000);
+        assert_eq!(budget.tokens_output, 0);
+        assert_eq!(budget.cost_microusd, 0);
+        assert_eq!(budget.llm_calls, 1);
+        let replay = test_gateway(
+            router(primary.clone(), fallback.clone()),
+            &secrets,
+            &replay_journal,
+        );
+        let mut retry = test_request();
+        retry.provider = "fallback".into();
+        retry.stream = false;
+        let refused = replay
+            .complete(
+                &test_node(),
+                retry,
+                &test_routes(&[("fallback", "safe")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("truncated prefix must still refuse spend");
+        assert!(
+            refused
+                .to_string()
+                .contains("unresolved LLM cost liability"),
+            "prefix ending at event {boundary}: got {refused}"
+        );
+    }
+    assert_eq!(
+        fallback.calls.load(Ordering::SeqCst),
+        0,
+        "no prefix replay may dispatch the fallback"
     );
 }
