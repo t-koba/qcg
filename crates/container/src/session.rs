@@ -1083,6 +1083,10 @@ enum ReapChild {
     TestPending {
         pid: Option<u32>,
     },
+    #[cfg(test)]
+    TestReaped {
+        pid: Option<u32>,
+    },
 }
 
 impl ReapChild {
@@ -1097,6 +1101,8 @@ impl ReapChild {
             }),
             #[cfg(test)]
             Self::TestPending { .. } => Ok(None),
+            #[cfg(test)]
+            Self::TestReaped { .. } => Ok(Some(test_reaped_status())),
         }
     }
 
@@ -1108,7 +1114,29 @@ impl ReapChild {
             Self::TestFailing { pid, .. } => *pid,
             #[cfg(test)]
             Self::TestPending { pid } => *pid,
+            #[cfg(test)]
+            Self::TestReaped { pid } => *pid,
         }
+    }
+}
+
+/// Deterministic exited status for the reaped test mock. Production paths
+/// never construct this; only `ReapChild::TestReaped` uses it.
+#[cfg(test)]
+fn test_reaped_status() -> ExitStatus {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::ExitStatusExt::from_raw(0)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::process::ExitStatusExt::from_raw(0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::process::Command::new("true")
+            .status()
+            .expect("trivial child must exit for the reaped test mock")
     }
 }
 
@@ -1179,8 +1207,11 @@ fn retain_for_reaping(child: ReapChild) {
     });
 }
 
-fn reap_pending_children() -> usize {
-    let mut pending = PENDING_REAPS.lock().unwrap();
+/// Polls one pending-reap vector: reaped entries drop, pending stays
+/// silent, a first (or changed) wait failure logs once. The shutdown join
+/// passes the global registry; tests pass a local vector so concurrent
+/// joins can neither observe nor consume the entries under test.
+fn reap_poll(pending: &mut Vec<PendingReap>) -> usize {
     pending.retain_mut(|entry| {
         let pid = entry.child.pid();
         match entry.child.try_wait() {
@@ -1216,6 +1247,10 @@ fn reap_pending_children() -> usize {
         }
     });
     pending.len()
+}
+
+fn reap_pending_children() -> usize {
+    reap_poll(&mut PENDING_REAPS.lock().unwrap())
 }
 
 #[cfg(test)]
@@ -1887,35 +1922,50 @@ mod tests {
     }
 
     #[test]
-    fn reap_pending_children_logs_wait_failure_once_per_error() {
+    fn reap_poll_logs_wait_failure_once_per_error() {
         // Failing polls stay retained but surface one
         // `container_child_wait_failed` diagnostic per distinct error;
-        // still-running polls stay silent.
+        // still-running polls stay silent and reaped polls drop. A local
+        // vector keeps this hermetic: concurrent shutdown joins can
+        // neither consume these entries nor trip the dedupe, and this
+        // poll never touches the global registry.
         const FAIL_PID: u32 = 0xC4A1_F41E;
         const PENDING_PID: u32 = 0xC4A1_9E55;
-        {
-            let mut pending = PENDING_REAPS.lock().unwrap();
-            pending.push(PendingReap {
+        const REAPED_PID: u32 = 0xC4A1_BEAD;
+        let mut pending = vec![
+            PendingReap {
                 child: ReapChild::TestFailing {
                     pid: Some(FAIL_PID),
                     kind: io::ErrorKind::Other,
                     os_error: None,
                 },
                 last_wait_error: None,
-            });
-            pending.push(PendingReap {
+            },
+            PendingReap {
                 child: ReapChild::TestPending {
                     pid: Some(PENDING_PID),
                 },
                 last_wait_error: None,
-            });
-        }
+            },
+            PendingReap {
+                child: ReapChild::TestReaped {
+                    pid: Some(REAPED_PID),
+                },
+                last_wait_error: None,
+            },
+        ];
+        let mut remaining = 0;
         let logs = capture_warns(|| {
-            reap_pending_children();
+            remaining = reap_poll(&mut pending);
         });
-        assert!(
-            logs.contains("container_child_wait_failed"),
-            "wait failure must surface, got: {logs}"
+        assert_eq!(
+            remaining, 2,
+            "failing and pending entries stay retained while the reaped entry drops"
+        );
+        assert_eq!(
+            logs.matches("container_child_wait_failed").count(),
+            1,
+            "wait failure must surface exactly once, got: {logs}"
         );
         assert!(
             logs.contains("reap_pending_children"),
@@ -1941,37 +1991,37 @@ mod tests {
             !logs.contains(&PENDING_PID.to_string()),
             "still-running polls must stay silent, got: {logs}"
         );
-        // Both entries stay retained: failures are bounded-conservative,
-        // pending is still running.
-        {
-            let pending = PENDING_REAPS.lock().unwrap();
-            assert!(
-                pending.iter().any(|e| e.child.pid() == Some(FAIL_PID)),
-                "failed wait must stay retained"
-            );
-            assert!(
-                pending.iter().any(|e| e.child.pid() == Some(PENDING_PID)),
-                "pending wait must stay retained"
-            );
-        }
+        assert!(
+            !logs.contains(&REAPED_PID.to_string()),
+            "reaped polls must drop silently, got: {logs}"
+        );
+        // Failures are bounded-conservative and pending is still running,
+        // so both stay retained while the reaped entry drops.
+        assert!(
+            pending.iter().any(|e| e.child.pid() == Some(FAIL_PID)),
+            "failed wait must stay retained"
+        );
+        assert!(
+            pending.iter().any(|e| e.child.pid() == Some(PENDING_PID)),
+            "pending wait must stay retained"
+        );
+        assert!(
+            !pending.iter().any(|e| e.child.pid() == Some(REAPED_PID)),
+            "reaped wait must drop"
+        );
         // A repeat poll with the same error stays silent (dedupe).
+        let mut repeat_remaining = 0;
         let repeat = capture_warns(|| {
-            reap_pending_children();
+            repeat_remaining = reap_poll(&mut pending);
         });
         assert!(
-            !repeat.contains(&FAIL_PID.to_string()),
+            repeat.is_empty(),
             "repeated identical failure must not log again, got: {repeat}"
         );
-        assert!(
-            !repeat.contains("container_child_wait_failed")
-                || !repeat.contains(&FAIL_PID.to_string()),
-            "repeat must not re-emit the failure diagnostic, got: {repeat}"
+        assert_eq!(
+            repeat_remaining, 2,
+            "repeat poll retains the failing and pending entries"
         );
-        {
-            let mut pending = PENDING_REAPS.lock().unwrap();
-            pending
-                .retain(|e| e.child.pid() != Some(FAIL_PID) && e.child.pid() != Some(PENDING_PID));
-        }
     }
 }
 
