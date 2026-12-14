@@ -711,6 +711,7 @@ impl FsGateway {
                                 path = %policy::sanitize_diagnostic_value(canonical.as_str()),
                                 failure_kind = crate::engine::io_failure_kind(error.kind()),
                                 os_code = ?error.raw_os_error(),
+                                cause = %error,
                                 "failed to reclaim a directory created inside a rejected location"
                             );
                         }

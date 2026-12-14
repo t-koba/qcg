@@ -940,6 +940,7 @@ fn warn_staging_unlink(staging: &str, operation: &'static str, error: std::io::E
         staging = %policy::sanitize_diagnostic_value(staging),
         failure_kind = crate::engine::io_failure_kind(error.kind()),
         os_code = ?error.raw_os_error(),
+        cause = %error,
         "staging reclaim failed; startup sweep will retry"
     );
 }
@@ -979,6 +980,7 @@ pub(crate) fn remove_named_staging(workspace: &Utf8Path, resolved: &Utf8Path, st
             path = %policy::sanitize_diagnostic_value(resolved.as_str()),
             failure_kind = crate::engine::io_failure_kind(error.kind()),
             os_code = ?error.raw_os_error(),
+            cause = %error,
             "staging reclaim skipped: parent identity changed or could not be verified"
         );
         close(parent);

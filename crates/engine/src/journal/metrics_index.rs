@@ -284,6 +284,7 @@ impl Drop for Lease {
                 runs_dir = %policy::sanitize_diagnostic_value(self.1.as_str()),
                 failure_kind = crate::engine::io_failure_kind(error.kind()),
                 os_code = ?error.raw_os_error(),
+                cause = %error,
                 "could not explicitly release OTLP metrics store lock"
             );
         }
@@ -640,6 +641,7 @@ fn report_failure(
             object = %policy::sanitize_diagnostic_value(context.path.as_str()),
             failure_kind = ?io.kind(),
             os_code = ?context.source.raw_os_error(),
+            cause = %context.source,
             "OTLP metrics indexing failed; journal append continues"
         );
     } else {

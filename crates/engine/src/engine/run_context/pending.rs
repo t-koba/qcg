@@ -118,6 +118,7 @@ impl RunContext {
                 path = %policy::sanitize_diagnostic_value(path.as_str()),
                 failure_kind = crate::engine::io_failure_kind(error.kind()),
                 os_code = ?error.raw_os_error(),
+                cause = %error,
                 "pending payload cleanup failed"
             );
         }
@@ -146,6 +147,7 @@ pub(crate) fn prune_pending_payloads(metadata: &camino::Utf8Path) {
             path = %policy::sanitize_diagnostic_value(dir.as_str()),
             failure_kind = crate::engine::io_failure_kind(error.kind()),
             os_code = ?error.raw_os_error(),
+            cause = %error,
             "pending payload cleanup failed"
         ),
     }

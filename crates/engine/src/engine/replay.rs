@@ -325,8 +325,9 @@ fn quarantine_workspace_file(
     path: &camino::Utf8Path,
     candidate: &camino::Utf8Path,
 ) {
-    // Keep the stable code; local logs add operation, sanitized host paths, and the
-    // typed OS cause. Never log file bytes, error displays, or generator text.
+    // Keep the stable code; local logs add operation, sanitized host paths, the
+    // typed OS cause, and the OS error display as `cause`. Never log file bytes
+    // or generator text.
     let quarantine = metadata.join("quarantine").join(path);
     if let Some(parent) = quarantine.parent()
         && let Err(error) = std::fs::create_dir_all(parent.as_std_path())
@@ -339,6 +340,7 @@ fn quarantine_workspace_file(
             metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
             failure_kind = io_failure_kind(error.kind()),
             os_code = ?error.raw_os_error(),
+            cause = %error,
             "workspace quarantine parent creation failed; the mismatched file was left in place"
         );
         return;
@@ -382,6 +384,7 @@ fn quarantine_workspace_file(
                     metadata = %policy::sanitize_diagnostic_value(metadata.as_str()),
                     failure_kind = io_failure_kind(error.kind()),
                     os_code = ?error.raw_os_error(),
+                    cause = %error,
                     "workspace quarantine failed; the mismatched file was left in place"
                 );
             }
@@ -1329,6 +1332,7 @@ mod tests {
             "workspace_quarantine",
             "failure_kind",
             "os_code",
+            "cause",
             "operation",
             "candidate",
             "quarantine",
@@ -1376,7 +1380,13 @@ mod tests {
             logs_b.contains("workspace_quarantine_failed"),
             "static category must stay: {logs_b}"
         );
-        for needle in ["workspace_quarantine", "failure_kind", "os_code", &tag_b] {
+        for needle in [
+            "workspace_quarantine",
+            "failure_kind",
+            "os_code",
+            "cause",
+            &tag_b,
+        ] {
             assert!(logs_b.contains(needle), "log must carry {needle}: {logs_b}");
         }
         assert!(
@@ -1495,6 +1505,7 @@ mod tests {
             "workspace_quarantine",
             "failure_kind",
             "os_code",
+            "cause",
             "operation",
             "candidate",
             "quarantine",
@@ -1546,6 +1557,7 @@ mod tests {
             "workspace_quarantine",
             "failure_kind",
             "os_code",
+            "cause",
             "operation",
             "candidate",
             &safe_tag,
@@ -1606,6 +1618,7 @@ mod tests {
             "workspace_quarantine",
             "failure_kind",
             "os_code",
+            "cause",
             "operation",
             "candidate",
             &safe_tag,
