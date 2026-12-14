@@ -15,6 +15,7 @@ const TERMINAL: &str = ".otlp-metrics-terminal";
 const STAGED: &str = ".staged";
 
 pub const RECOVERY: &str = ".otlp-metrics-recovery";
+const RECOVERY_STAGE: &str = ".otlp-metrics-recovery.staged";
 const LOCK: &str = ".otlp-metrics.lock";
 
 fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
@@ -33,16 +34,28 @@ fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
 // inode already raised: even a failed first lock or interrupted initialization
 // must not leave an empty (idle) signal. Never replace a concurrent creator.
 fn initialize_recovery(root: &Utf8Path, path: &Utf8Path) -> io::Result<()> {
-    let staged = root.join(format!("{RECOVERY}.{}", uuid::Uuid::now_v7()));
-    let file = File::create_new(&staged)?;
-    let result = file
-        .set_len(1)
-        .and_then(|()| match fs::hard_link(&staged, path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            other => other,
-        });
-    fs::remove_file(staged)?;
-    result
+    // A separate stable lock serializes reclaim through publication. Locking
+    // the replaceable slot itself would let a stale linker publish a new,
+    // still-empty slot. The exporter already holds the store lock.
+    let guard = open_lease_file(&root.join(".otlp-metrics-recovery.lock"))?;
+    guard.lock()?;
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let staged = root.join(RECOVERY_STAGE);
+    discard_stage(&staged)?;
+    File::create_new(&staged)?.set_len(1)?;
+    match fs::hard_link(staged, path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
+fn discard_stage(path: &Utf8Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 fn recovery_lock(root: &Utf8Path) -> io::Result<File> {
@@ -56,6 +69,12 @@ fn recovery_lock(root: &Utf8Path) -> io::Result<File> {
     };
     if !meta.is_file() {
         return Err(io::Error::other("invalid metrics recovery signal"));
+    }
+    // Publication is permanent: no initializer needs the slot now, even
+    // if the publisher died immediately after linking it.
+    let staged = root.join(RECOVERY_STAGE);
+    if staged.try_exists()? {
+        discard_stage(&staged)?;
     }
     let file = OpenOptions::new().read(true).write(true).open(path)?;
     file.lock()?;
@@ -514,4 +533,30 @@ impl Drop for WriteGuard<'_> {
             let _ = file.unlock();
         }
     }
+}
+
+#[test]
+fn concurrent_metrics_initializers_publish_one_raised_signal() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("qcg-init-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&root).unwrap();
+    let signal = root.join(RECOVERY);
+    let staged = root.join(RECOVERY_STAGE);
+    File::create_new(&staged).unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                initialize_recovery(&root, &signal).unwrap();
+            });
+        }
+    });
+    // Both stopped after publication, before cleanup.
+    assert_eq!(fs::read(&signal).unwrap(), [0]);
+    assert!(staged.exists());
+    assert!(RecoverySweep::begin(&root).unwrap().is_some());
+    assert!(!staged.exists());
+    fs::remove_dir_all(root).unwrap();
 }

@@ -817,6 +817,8 @@ mod tests {
             let page = || scan_index(&root, MetricsPendingRuns::default(), vec![]);
             assert!(matches!(page(), Err(At("check_metrics_recovery", _, _))));
             fs::remove_dir(&signal).unwrap();
+            let staged = root.join(format!("{}.staged", index::RECOVERY));
+            fs::write(&staged, []).unwrap(); // Interrupted before raising the slot.
             if legacy {
                 assert_eq!(page().ok().unwrap().1, ["run"]);
                 fs::remove_file(fallback).unwrap();
@@ -824,6 +826,7 @@ mod tests {
             }
             assert!(page().ok().unwrap().1.is_empty());
             assert_eq!(LAST_PROBE.take().as_deref(), Some("run"));
+            assert!(!staged.exists());
             assert_eq!(fs::metadata(signal).unwrap().len(), 0);
             for _ in 0..3 {
                 assert!(page().is_ok());
