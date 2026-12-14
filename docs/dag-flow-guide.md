@@ -87,7 +87,7 @@ downstream nodes see deterministic `steps.*` values. Parallel `patch` nodes
 must target disjoint files: overlapping patches stay caller-exclusive and the
 second writer fails with a base or anchor mismatch instead of overwriting
 silently. The direct `command`, `check.command`, and `check.container` step
-types, along with HTTP, `ask_user`, `foreach`, `llm.decide` and `llm.catalog`,
+types, along with HTTP, `ask_user`, `foreach`, and `llm.catalog`,
 stay on the single-node path. The other LLM step types run in parallel waves. `check.tool` is a parallel-safe validator step even when its selected
 tool backend uses command or container execution; existing fallback
 confirmation behavior still applies.
