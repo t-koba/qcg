@@ -840,7 +840,15 @@ impl RunState {
                 api::JOURNAL_SCHEMA_VERSION
             )));
         }
-        if matches!(kind, "llm_call" | "llm_route_failed") {
+        // seq916: the first durable record of a combined failure is the
+        // `llm_cost_unresolved` liability carrying the hosted-search marker,
+        // so it folds the search flag exactly like a call or audit record.
+        // The flag is a boolean OR: the later audit record re-asserts it
+        // without double-counting anything.
+        if matches!(
+            kind,
+            "llm_call" | "llm_route_failed" | "llm_cost_unresolved"
+        ) {
             self.budget.unresolved_search_cost |= event
                 .get("web_search")
                 .filter(|search| search.is_object())

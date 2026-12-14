@@ -1200,18 +1200,25 @@ impl<'a> LlmGateway<'a> {
         provider: &str,
         model: &str,
         usage: &TokenUsage,
+        unknown_search: bool,
     ) -> Result<(), StepError> {
+        let mut payload = json!({
+            "node": node.id,
+            "provider": provider,
+            "model": model,
+            "tokens": usage,
+            "liability": "actual_cost_unrepresentable"
+        });
+        // A combined failure carries both liabilities in the first durable
+        // record: the token charge plus the hosted-search marker, mirroring
+        // the `llm_route_failed` representation (`null` units, `null`
+        // charge). The success path never requests search, so its marker
+        // stays absent.
+        if unknown_search {
+            payload["web_search"] = json!({"calls": null, "cost_microusd": null});
+        }
         self.journal
-            .event(
-                "llm_cost_unresolved",
-                json!({
-                    "node": node.id,
-                    "provider": provider,
-                    "model": model,
-                    "tokens": usage,
-                    "liability": "actual_cost_unrepresentable"
-                }),
-            )
+            .event("llm_cost_unresolved", payload)
             .step_err(&node.id)
     }
 
@@ -1224,7 +1231,8 @@ impl<'a> LlmGateway<'a> {
     ) -> Result<(), StepError> {
         let run_id = run_id_of(self.journal);
         let tracked = begin_unresolved_cost_write(&run_id);
-        let write_result = self.write_unrepresentable_liability_event(node, provider, model, usage);
+        let write_result =
+            self.write_unrepresentable_liability_event(node, provider, model, usage, false);
         finish_unresolved_cost_write(&run_id, tracked, write_result.is_ok());
         if let Err(error) = write_result {
             return Err(StepError::failed(
@@ -1374,16 +1382,19 @@ impl<'a> LlmGateway<'a> {
         if unknown_search {
             event["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
-        // Crash/concurrent ordering (seq913): an unrepresentable failed charge
-        // journals the success-path liability FIRST, then its audit record.
-        // The transient gate is established before the first durable write
-        // and held across both appends, so concurrent admission cannot slip
-        // in during either write. Every durable prefix is replay-safe: the
-        // liability alone already sets `unresolved_llm_cost` (spend refused)
-        // and settles the tokens, and the token-less audit record that
-        // follows folds to no budget state, so tokens settle exactly once.
-        // This mirrors the success path, which journals only the liability
-        // for an unrepresentable charge and never a call record before it.
+        // Crash/concurrent ordering (seq913, seq916): an unrepresentable failed
+        // charge journals the success-path liability FIRST, then its audit
+        // record. The transient gate is established before the first durable
+        // write and held across both appends, so concurrent admission cannot
+        // slip in during either write. Every durable prefix is replay-safe:
+        // the liability alone already sets `unresolved_llm_cost` (spend
+        // refused) and settles the tokens, and carries the hosted-search
+        // marker when the failure also leaves search unmetered (so the first
+        // prefix already sets `unresolved_search_cost` too). The token-less
+        // audit record that follows folds to no budget state beyond the
+        // idempotent search flag, so tokens settle exactly once. This mirrors
+        // the success path, which journals only the liability for an
+        // unrepresentable charge and never a call record before it.
         if let Some(aggregate) = unrepresentable_tokens {
             let run_id = run_id_of(self.journal);
             let tracked = begin_unresolved_cost_write(&run_id);
@@ -1394,6 +1405,7 @@ impl<'a> LlmGateway<'a> {
                 &route.provider,
                 &route.model,
                 &aggregate,
+                unknown_search,
             );
             let liability_durable = liability_result.is_ok();
             if let Err(error) = liability_result {

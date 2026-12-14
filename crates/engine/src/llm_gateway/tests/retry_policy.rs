@@ -12,6 +12,10 @@ struct TransportProvider {
     capabilities: Capabilities,
     emit: bool,
     stream_usage: Vec<Option<TokenUsage>>,
+    /// When true, a failed stream also reports unmetered hosted search, so
+    /// the failure carries both the unrepresentable-usage and the
+    /// unknown-search liabilities at once (seq916 combined failure).
+    unresolved_search: bool,
     backoff: Duration,
     failed: Notify,
 }
@@ -24,6 +28,7 @@ impl TransportProvider {
             calls: AtomicUsize::new(0),
             emit: false,
             stream_usage: Vec::new(),
+            unresolved_search: false,
             capabilities: Capabilities {
                 seed: true,
                 streaming: true,
@@ -114,6 +119,7 @@ impl LlmProvider for TransportProvider {
                 };
                 error.stream_usage = usage.clone().map(Box::new);
             }
+            error.unresolved_hosted_search |= self.unresolved_search;
             error
         })?;
         tx.send(llm::ChatStreamEvent::Completed {
@@ -919,6 +925,16 @@ struct UnrepresentableFailedFixture {
 }
 
 async fn run_unrepresentable_failed_charge(dir_label: &str) -> UnrepresentableFailedFixture {
+    run_unrepresentable_failed_charge_with_search(dir_label, false).await
+}
+
+/// seq916: when `unknown_search` is true the failed stream additionally
+/// reports unmetered hosted search, so the single failure carries both the
+/// unrepresentable-usage and the unknown-search liabilities at once.
+async fn run_unrepresentable_failed_charge_with_search(
+    dir_label: &str,
+    unknown_search: bool,
+) -> UnrepresentableFailedFixture {
     let next_route_on_sent = serde_json::from_value(json!({"rules": [{
         "kind": "network", "phase": "response", "dispatch": "sent",
         "action": "next_route", "on_exhausted": "next_route"
@@ -930,6 +946,7 @@ async fn run_unrepresentable_failed_charge(dir_label: &str) -> UnrepresentableFa
         input: 3_000_000_000,
         ..Default::default()
     })];
+    first.unresolved_search = unknown_search;
     let primary = Arc::new(first);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
     let run_id = uuid::Uuid::now_v7().to_string();
@@ -961,10 +978,21 @@ async fn run_unrepresentable_failed_charge(dir_label: &str) -> UnrepresentableFa
         .complete(&test_node(), request, &routes, |_| json!({}))
         .await
         .expect_err("unrepresentable failed charge must block the fallback");
-    assert!(
-        error.to_string().contains("unresolved LLM cost liability"),
-        "unresolved gate must block fallback, got {error}"
-    );
+    if unknown_search {
+        // The search guard makes the router fail fast (never retry hosted
+        // search), so the raw transport error surfaces instead of the
+        // fallback-admission gate: the journal still carries both
+        // liabilities liability-first, and replay still refuses spend.
+        assert!(
+            error.to_string().contains("transport unavailable"),
+            "search-guarded failure must fail fast, got {error}"
+        );
+    } else {
+        assert!(
+            error.to_string().contains("unresolved LLM cost liability"),
+            "unresolved gate must block fallback, got {error}"
+        );
+    }
     assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         fallback.calls.load(Ordering::SeqCst),
@@ -1032,10 +1060,20 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     let liability = &recorded[liability_idx];
     assert_eq!(liability["liability"], "actual_cost_unrepresentable");
     assert_eq!(liability["tokens"]["input"], 3_000_000_000_u64);
+    // A failure without hosted search leaves the success-path liability
+    // shape untouched: no search marker rides with it.
+    assert!(
+        liability.get("web_search").is_none(),
+        "search-free liability must not carry a web_search marker"
+    );
     // Exactly-once token settlement: tokens settle once via the liability,
     // not twice via route_failed + liability.
     let budget = journal.state().budget;
     assert!(budget.unresolved_llm_cost);
+    assert!(
+        !budget.unresolved_search_cost,
+        "a search-free failure must not mark unresolved search cost"
+    );
     assert_eq!(budget.tokens_input, 3_000_000_000);
     assert_eq!(budget.tokens_output, 0);
     assert_eq!(budget.cost_microusd, 0);
@@ -1155,5 +1193,132 @@ async fn unrepresentable_failed_write_prefixes_all_refuse_spend() {
         fallback.calls.load(Ordering::SeqCst),
         0,
         "no prefix replay may dispatch the fallback"
+    );
+}
+#[tokio::test]
+async fn combined_unrepresentable_and_unknown_search_first_prefix_carries_both_liabilities() {
+    // seq916: when the failed stream reports unrepresentable usage AND
+    // unmetered hosted search, the FIRST durable record must carry both
+    // liabilities. A crash after that first append replays with
+    // `unresolved_llm_cost` and `unresolved_search_cost` both set, so the
+    // search pricing-coverage signal (`run_cost_metrics.priced`) stays
+    // degraded on every durable prefix. The token-less audit record that
+    // follows re-asserts only the idempotent search flag: tokens and calls
+    // settle exactly once.
+    let UnrepresentableFailedFixture {
+        dir,
+        run_id,
+        journal,
+        primary,
+        fallback,
+        secrets,
+    } = run_unrepresentable_failed_charge_with_search("failed-combined-liabilities", true).await;
+    let recorded: Vec<serde_json::Value> = journal_events(&dir);
+    let liability_idx = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_cost_unresolved")
+        .expect("combined failure must journal llm_cost_unresolved");
+    let failed_idx = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_route_failed")
+        .expect("route failure must still be journaled");
+    assert!(
+        liability_idx < failed_idx,
+        "liability must precede the route-failure audit record"
+    );
+    let liability = &recorded[liability_idx];
+    assert_eq!(liability["liability"], "actual_cost_unrepresentable");
+    assert_eq!(liability["tokens"]["input"], 3_000_000_000_u64);
+    // The first record mirrors the `llm_route_failed` search shape: unknown
+    // (`null`) units with an unmetered (`null`) charge. Dropping this marker
+    // must fail this test via the first-prefix search-flag assertion below.
+    assert_eq!(liability["web_search"]["calls"], serde_json::Value::Null);
+    assert_eq!(
+        liability["web_search"]["cost_microusd"],
+        serde_json::Value::Null
+    );
+    assert!(
+        recorded[failed_idx].get("tokens").is_none(),
+        "audit record must not re-settle tokens already settled by the liability"
+    );
+    assert_eq!(
+        recorded[failed_idx]["web_search"]["calls"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        recorded[failed_idx]["web_search"]["cost_microusd"],
+        serde_json::Value::Null
+    );
+    // Full journal: both flags set, tokens settled exactly once.
+    let budget = journal.state().budget;
+    assert!(budget.unresolved_llm_cost);
+    assert!(
+        budget.unresolved_search_cost,
+        "combined failure must mark unresolved search cost"
+    );
+    assert_eq!(budget.tokens_input, 3_000_000_000);
+    assert_eq!(budget.tokens_output, 0);
+    assert_eq!(budget.cost_microusd, 0);
+    assert_eq!(budget.llm_calls, 1);
+    // Every durable prefix replays with both flags and exact totals; the
+    // pricing-coverage signal degrades from the first record on, which is
+    // what keeps `run_cost_metrics.priced` false for a crashed run.
+    let lines: Vec<String> = std::fs::read_to_string(dir.join("journal.jsonl"))
+        .expect("journal should be readable")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for (n, boundary) in [liability_idx, failed_idx].into_iter().enumerate() {
+        let prefix_dir = dir.join(format!("combined-prefix-{n}"));
+        std::fs::create_dir_all(&prefix_dir).expect("prefix dir should be creatable");
+        std::fs::write(
+            prefix_dir.join("journal.jsonl"),
+            lines[..=boundary].join("\n") + "\n",
+        )
+        .expect("prefix journal should be writable");
+        let replay_journal =
+            crate::JournalWriter::create(&prefix_dir.join("journal.jsonl"), &run_id, false, None)
+                .expect("truncated prefix should reopen");
+        let budget = replay_journal.state().budget;
+        assert!(
+            budget.unresolved_llm_cost,
+            "combined prefix ending at event {boundary} must replay spend-refusing"
+        );
+        assert!(
+            budget.unresolved_search_cost,
+            "combined first prefix ending at event {boundary} must keep the search pricing signal"
+        );
+        assert_eq!(budget.tokens_input, 3_000_000_000);
+        assert_eq!(budget.tokens_output, 0);
+        assert_eq!(budget.cost_microusd, 0);
+        assert_eq!(budget.llm_calls, 1);
+        let replay = test_gateway(
+            router(primary.clone(), fallback.clone()),
+            &secrets,
+            &replay_journal,
+        );
+        let mut retry = test_request();
+        retry.provider = "fallback".into();
+        retry.stream = false;
+        let refused = replay
+            .complete(
+                &test_node(),
+                retry,
+                &test_routes(&[("fallback", "safe")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("truncated combined prefix must still refuse spend");
+        assert!(
+            refused
+                .to_string()
+                .contains("unresolved LLM cost liability"),
+            "combined prefix ending at event {boundary}: got {refused}"
+        );
+    }
+    assert_eq!(
+        fallback.calls.load(Ordering::SeqCst),
+        0,
+        "no combined-prefix replay may dispatch the fallback"
     );
 }
