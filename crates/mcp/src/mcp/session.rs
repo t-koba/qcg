@@ -65,6 +65,29 @@ pub(crate) mod close_probe {
         FAIL_CLOSE.get()
     }
 
+    thread_local! {
+        static FAIL_SESSION_CLOSE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Makes an owned session's close fail for as long as this guard is
+    /// alive, so the best-effort cancel path observes a genuine close error.
+    pub struct FailSessionClose;
+
+    pub fn fail_session_close() -> FailSessionClose {
+        FAIL_SESSION_CLOSE.set(true);
+        FailSessionClose
+    }
+
+    pub(crate) fn should_fail_session_close() -> bool {
+        FAIL_SESSION_CLOSE.get()
+    }
+
+    impl Drop for FailSessionClose {
+        fn drop(&mut self) {
+            FAIL_SESSION_CLOSE.set(false);
+        }
+    }
+
     impl Drop for FailClose {
         fn drop(&mut self) {
             FAIL_CLOSE.set(false);
@@ -99,6 +122,8 @@ pub(crate) mod close_probe {
 pub use close_probe::fail_close;
 #[cfg(all(unix, feature = "test-probe"))]
 pub use close_probe::fail_group_signal;
+#[cfg(feature = "test-probe")]
+pub use close_probe::fail_session_close;
 
 pub(crate) const TASK_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1080,12 +1105,21 @@ impl McpSession {
         }))
     }
 
-    pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) {
+    /// Best-effort remote cleanup of a paused task. A live session without
+    /// task support has nothing to cancel and stays silent; a failed cancel
+    /// request is returned so the caller can report it without changing this
+    /// best-effort contract (no retry, no effect on the primary outcome).
+    pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) -> Result<(), McpError> {
         if self.supports_tasks() == Some(true)
             && let Some(client) = self.client.as_ref()
         {
-            send_task_cancel(client.peer(), handle).await;
+            send_task_cancel(client.peer(), handle)
+                .await
+                .map_err(|error| {
+                    sanitize_task_error(McpError::Transport(error.to_string()), handle.task_id())
+                })?;
         }
+        Ok(())
     }
 
     fn cancel_transport(&self) {
@@ -1095,6 +1129,12 @@ impl McpSession {
     }
 
     pub async fn close(mut self) -> Result<(), McpError> {
+        #[cfg(feature = "test-probe")]
+        if close_probe::should_fail_session_close() {
+            return Err(McpError::Transport(
+                "injected MCP session close failure".into(),
+            ));
+        }
         if let Some(listener) = &mut self.tool_list_listener {
             listener.abort();
             // Dropping the SDK subscription unregisters it and requests cancellation.
@@ -1201,15 +1241,26 @@ impl Drop for CancelAbandonedRequest<'_> {
     }
 }
 
-async fn send_task_cancel(peer: &Peer<RoleClient>, handle: &McpTaskHandle) {
-    // The receipt or error can reflect the private handle. Keep neither.
-    let _ = send_private_request(
+async fn send_task_cancel(
+    peer: &Peer<RoleClient>,
+    handle: &McpTaskHandle,
+) -> Result<(), ServiceError> {
+    // The receipt or error can reflect the private handle. Keep neither here:
+    // callers report only a static failure kind, never this value.
+    match send_private_request(
         peer,
         CancelTaskRequest::new(CancelTaskParams::new(handle.task_id())).into(),
         handle.session_pin(),
         None,
     )
-    .await;
+    .await
+    {
+        // A paused-cancel send that completed reports "reply not inspected"
+        // by design; the reply is discarded without being read, so that
+        // outcome reads as delivered, not as a failure.
+        Err(error) if crate::bounded_http::paused_cancel_reply_discarded(&error) => Ok(()),
+        result => result.map(|_| ()),
+    }
 }
 
 fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Result<(), McpError> {

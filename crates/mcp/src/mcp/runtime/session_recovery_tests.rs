@@ -145,7 +145,7 @@ async fn check_session_recovery(auth: McpAuth) {
             Err(McpError::TaskUnrecoverable)
         ));
         // A stale handle must also not be sent by cleanup.
-        session.cancel_paused_task(old_handle).await;
+        let _ = session.cancel_paused_task(old_handle).await;
     }
     let mut expected = vec![("initialize", None)];
     if oauth {
@@ -396,10 +396,10 @@ async fn oauth_update_and_cancel_404s_are_not_retried() {
         .unwrap();
     assert!(cancel_session.list_tools().await.unwrap().is_empty());
     let handle = start_task(&cancel_session).await;
-    cancel_session.cancel_paused_task(&handle).await;
+    let _ = cancel_session.cancel_paused_task(&handle).await;
     // The first 404 invalidates the session pin before another cancel can
     // reach the receiver.
-    cancel_session.cancel_paused_task(&handle).await;
+    let _ = cancel_session.cancel_paused_task(&handle).await;
     cancel_session.close().await.unwrap();
 
     assert_eq!(

@@ -78,6 +78,26 @@ fn oauth_callback_state(callback_url: &str) -> Result<String, McpError> {
         .ok_or_else(|| McpError::Authorization("OAuth callback omitted state".into()))
 }
 
+/// Static failure class for a best-effort paused-task cancel diagnostic.
+/// Only the class is reported, never the error message: messages can reflect
+/// the private task handle, credentials, or endpoint details.
+fn cancel_failure_kind(error: &McpError) -> &'static str {
+    match error {
+        McpError::Configuration(_) => "configuration",
+        McpError::AuthorizationRequired { .. } => "authorization_required",
+        McpError::Authorization(_) => "authorization",
+        McpError::Transport(_) => "transport",
+        McpError::RemoteError { .. } => "remote",
+        McpError::ProtocolIncompatible { .. } => "protocol",
+        McpError::ToolFailed { .. } => "tool",
+        McpError::ToolListChanged => "tool_list_changed",
+        McpError::TaskFailed => "task",
+        McpError::TaskUnrecoverable => "task_unrecoverable",
+        McpError::TimedOut { .. } => "timeout",
+        McpError::Canceled => "canceled",
+    }
+}
+
 pub(super) fn signal_tool_list_changed(changes: &watch::Sender<Option<u64>>) {
     changes.send_modify(|revision| *revision = revision.map(|value| value.wrapping_add(1)));
 }
@@ -917,6 +937,8 @@ impl McpRuntime {
     /// One best-effort attempt through a fresh HTTP session. The bound covers
     /// connection, the request, and close, independently of the run token
     /// (which is already canceled) and the configured profile deadline.
+    /// Every genuine failure is reported once with the sanitized server
+    /// identity; the attempt itself stays best effort and never fails.
     pub async fn cancel_paused_task(
         &self,
         server_id: &str,
@@ -928,16 +950,52 @@ impl McpRuntime {
         }
         let token = CancellationToken::new();
         let _cancel_on_drop = token.clone().drop_guard();
-        let _ = tokio::time::timeout(TASK_CANCEL_TIMEOUT, async {
-            if let Ok(session) = self
+        let outcome = tokio::time::timeout(TASK_CANCEL_TIMEOUT, async {
+            let session = match self
                 .connect_inner(server_id, access, token, Some(handle))
                 .await
             {
-                session.cancel_paused_task(handle).await;
-                let _ = session.close().await;
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::warn!(
+                        diagnostic_code = "mcp_cancel_paused_task_connect_failed",
+                        operation = "cancel_paused_task",
+                        server_id = %policy::sanitize_diagnostic_value(server_id),
+                        failure_kind = cancel_failure_kind(&error),
+                        "MCP paused task cancel skipped: reconnect failed"
+                    );
+                    return;
+                }
+            };
+            if let Err(error) = session.cancel_paused_task(handle).await {
+                tracing::warn!(
+                    diagnostic_code = "mcp_cancel_paused_task_cancel_failed",
+                    operation = "cancel_paused_task",
+                    server_id = %policy::sanitize_diagnostic_value(server_id),
+                    failure_kind = cancel_failure_kind(&error),
+                    "MCP paused task cancel request failed"
+                );
+            }
+            if let Err(error) = session.close().await {
+                tracing::warn!(
+                    diagnostic_code = "mcp_cancel_paused_task_close_failed",
+                    operation = "cancel_paused_task",
+                    server_id = %policy::sanitize_diagnostic_value(server_id),
+                    failure_kind = cancel_failure_kind(&error),
+                    "MCP paused task cancel session close failed"
+                );
             }
         })
         .await;
+        if outcome.is_err() {
+            tracing::warn!(
+                diagnostic_code = "mcp_cancel_paused_task_timed_out",
+                operation = "cancel_paused_task",
+                server_id = %policy::sanitize_diagnostic_value(server_id),
+                failure_kind = "timeout",
+                "MCP paused task cancel timed out; the run-token guard still cancels the attempt"
+            );
+        }
     }
 
     async fn connect_inner(
@@ -2213,5 +2271,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod cancel_diagnostic_tests;
 #[cfg(all(test, feature = "mcp-oauth"))]
 mod session_recovery_tests;

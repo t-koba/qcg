@@ -398,7 +398,13 @@ impl BoundedChildTransport {
             return;
         };
         // Best effort across every backend family. Timeouts are short
-        // because this also runs on Drop. The container layer logs failures.
+        // because this also runs on Drop. A failed teardown is already
+        // reported exactly once by the container layer (`teardown_sync`
+        // logs `container_teardown_failed`, operation `teardown_sync`, with
+        // the sanitized instance; a step-0 stop failure additionally logs
+        // `container_stop_failed` and continues to delete). Logging the
+        // returned error here as well would duplicate every failure, so this
+        // discard keeps best-effort semantics, never the outcome.
         let _ = container::teardown_sync(&session);
     }
 }
@@ -417,8 +423,20 @@ fn apply_host_scope(
 
 impl Drop for BoundedChildTransport {
     fn drop(&mut self) {
-        // Drop stays best effort: no receipt can be settled here.
-        let _ = self.terminate_process_group();
+        // Drop stays best effort: no receipt can be settled here. A failed
+        // group signal is still reported once: benign failures already return
+        // Ok inside `terminate_process_group`, so any Err here is a genuine
+        // leftover whose process group needs operator attention.
+        if let Err(error) = self.terminate_process_group() {
+            tracing::warn!(
+                diagnostic_code = "mcp_stdio_drop_terminate_failed",
+                operation = "drop_transport",
+                pid = self.child.id(),
+                error_kind = ?error.kind(),
+                os_error = error.raw_os_error(),
+                "owned MCP stdio transport drop could not signal its process group"
+            );
+        }
         self.kill_container_blocking();
     }
 }
@@ -1479,6 +1497,105 @@ mod tests {
         // Keep the fallback EOF alive until after the assertion so it cannot
         // make a leaking close implementation appear to pass.
         drop(lifeline);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failing_container_teardown_from_close_is_reported_exactly_once() {
+        // The MCP close path is best effort and stays `Ok`, but a failing
+        // container teardown must still surface exactly once through the
+        // container layer's own `container_teardown_failed` diagnostic
+        // (operation `teardown_sync`). Disabling that warn must fail this
+        // test; adding a second warn here would duplicate every failure.
+        let logs = crate::log_capture::CapturedLogs::default();
+        let _guard = logs.install();
+        let session = container::Session {
+            timeouts: policy::ContainerTimeouts::default(),
+            backend: container::Backend::Docker {
+                binary: "definitely-not-a-binary".into(),
+                runtime_flag: None,
+            },
+            name: "qcg-mcp-close-canary".into(),
+            ledger: None,
+        };
+        let mut transport = shell_transport("exit 0").with_container_cleanup(session);
+        transport
+            .close()
+            .await
+            .expect("container teardown stays best effort");
+        assert!(transport.close_receipt().confirmed());
+        let failures = logs.with_code("container_teardown_failed");
+        assert_eq!(
+            failures.len(),
+            1,
+            "one exactly-once teardown diagnostic, got: {failures:?}"
+        );
+        let failure = &failures[0];
+        assert_eq!(failure.field("operation"), Some("teardown_sync"));
+        assert!(
+            failure
+                .field("instance")
+                .is_some_and(|instance| instance.contains("qcg-mcp-close-canary")),
+            "failure must identify the instance, got: {failure:?}"
+        );
+    }
+
+    #[cfg(all(unix, feature = "test-probe"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn drop_after_a_failed_group_signal_warns_once() {
+        // Dropping a transport whose group signal fails is best effort, but
+        // the genuine leftover must be reported once with a static message
+        // and a structured cause. Disabling the Drop warn must fail this
+        // test; benign failures return Ok inside and stay silent.
+        let logs = crate::log_capture::CapturedLogs::default();
+        {
+            let _guard = logs.install();
+            let _fail_group_signal = crate::mcp::session::close_probe::fail_group_signal();
+            drop(shell_transport("cat >/dev/null; exit 0"));
+        }
+        let failures = logs.with_code("mcp_stdio_drop_terminate_failed");
+        assert_eq!(
+            failures.len(),
+            1,
+            "one exactly-once drop diagnostic, got: {failures:?}"
+        );
+        let failure = &failures[0];
+        assert_eq!(failure.field("operation"), Some("drop_transport"));
+        assert_eq!(
+            failure.message,
+            "owned MCP stdio transport drop could not signal its process group"
+        );
+        assert!(
+            failure.field("error_kind").is_some(),
+            "cause must carry the error kind, got: {failure:?}"
+        );
+        assert!(
+            failure
+                .field("pid")
+                .is_some_and(|pid| pid.parse::<u32>().is_ok()),
+            "the owned child pid must identify the group, got: {failure:?}"
+        );
+
+        // A real errno failure additionally preserves the OS code.
+        let logs = crate::log_capture::CapturedLogs::default();
+        {
+            let _guard = logs.install();
+            let mut transport = shell_transport("cat >/dev/null; exit 0");
+            transport.inject_group_signal_errno = Some(libc::EINVAL);
+            drop(transport);
+        }
+        let failures = logs.with_code("mcp_stdio_drop_terminate_failed");
+        assert_eq!(
+            failures.len(),
+            1,
+            "one exactly-once drop diagnostic, got: {failures:?}"
+        );
+        assert_eq!(
+            failures[0].field("os_error"),
+            Some(libc::EINVAL.to_string()).as_deref(),
+            "cause must carry the OS error code, got: {:?}",
+            failures[0]
+        );
     }
 }
 

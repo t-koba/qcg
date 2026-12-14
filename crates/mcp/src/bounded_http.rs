@@ -28,6 +28,32 @@ pub(crate) fn stale_task_session() -> StreamableHttpError<reqwest::Error> {
     ))
 }
 
+/// A paused-cancel send completed: the reply is discarded by design, so this
+/// marker reads as delivered, never as a failure.
+const PAUSED_CANCEL_REPLY_NOT_INSPECTED: &str = "paused task cancellation reply not inspected";
+/// A paused-cancel send never left the client: the request was not delivered.
+const PAUSED_CANCEL_SEND_FAILED: &str = "paused task cancellation send failed";
+
+/// Whether a `tasks/cancel` outcome on a paused-cancel connection means the
+/// request was delivered. Both markers stay `UnexpectedServerResponse` so SDK
+/// handling (in particular, no retry and no reply inspection) is identical;
+/// only the marker tells a delivered send from a failed one.
+pub(crate) fn paused_cancel_reply_discarded(error: &rmcp::service::ServiceError) -> bool {
+    let rmcp::service::ServiceError::TransportSend(transport) = error else {
+        return false;
+    };
+    transport
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+        .is_some_and(|error| {
+            matches!(
+                error,
+                StreamableHttpError::UnexpectedServerResponse(marker)
+                    if marker.as_ref() == PAUSED_CANCEL_REPLY_NOT_INSPECTED
+            )
+        })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BoundedHttpClient {
     inner: reqwest::Client,
@@ -217,10 +243,15 @@ impl StreamableHttpClient for BoundedHttpClient {
             // Send once and discard the entire reply (also on HTTP error).
             // It may echo the private handle in a body or header that the
             // SDK would otherwise include in diagnostics. An ACK is not
-            // evidence of termination, and this result must not be retried.
-            let _ = request.send().await;
+            // evidence of termination, and this result must not be retried:
+            // both markers below stay `UnexpectedServerResponse`.
+            if request.send().await.is_err() {
+                return Err(StreamableHttpError::UnexpectedServerResponse(
+                    Cow::Borrowed(PAUSED_CANCEL_SEND_FAILED),
+                ));
+            }
             return Err(StreamableHttpError::UnexpectedServerResponse(
-                Cow::Borrowed("paused task cancellation reply not inspected"),
+                Cow::Borrowed(PAUSED_CANCEL_REPLY_NOT_INSPECTED),
             ));
         }
         // OAuth token acquisition or refresh can await after the wrapper's check.
