@@ -1395,29 +1395,34 @@ terminal sequence ranges in `.otlp-metrics-pending/`. Use index-aware qcg
 writers on every peer. The index contains no event payloads. The exporter
 reads bounded batches of changed journals, independent of the run directory
 scan limit. Each interval checks up to 32 index entries, prunes cursors for
-deleted active runs and checks one store-wide `.otlp-metrics-recovery` signal.
-A missing signal is initialized via a hard link in the store and triggers
-one initial discovery sweep for records left by older writers. After that,
-idle discovery does not probe retained runs; every peer must raise the
-signal for new run-local failures.
+deleted active runs and checks the store-wide `.otlp-metrics-recovery` and
+`.otlp-metrics-recovery-retry` signals. A missing primary signal is initialized
+via a hard link in the store and triggers one initial discovery sweep for
+records left by older writers. After that, idle discovery does not probe
+retained runs; peers raise a signal only when a run-local fallback needs
+recovery. If the primary signal cannot be raised, the writer raises the retry
+signal before creating the fallback record and holds its lock through creation.
 
 Index failures never veto a journal append. After a marker update fails
 (`otlp_metrics_marker_update_failed`), the writer tries a `.failed` record.
 If that also fails (`otlp_metrics_failure_record_failed`), or the writer
 cannot acquire the index guard (`otlp_metrics_acquire_failed`), it records
-the first missed sequence in the run's `meta/.otlp-metrics-failed`. Repair
-the index promptly. The live exporter can recover a retained run even if no
-further events arrive. If raising the signal (`otlp_metrics_recovery_signal_failed`)
-or creating the record (`otlp_metrics_fallback_record_failed`) fails,
-observations may go undiscovered despite a successful journal append.
+the first missed sequence in the run's `meta/.otlp-metrics-failed`. If raising
+the primary signal (`otlp_metrics_recovery_signal_failed`) also fails, the
+writer raises `.otlp-metrics-recovery-retry` under its own lock before saving
+the run-local fallback. The retry token makes the fallback discoverable on
+the next scheduled read without scanning the store on ordinary idle intervals.
+If both signals or the fallback record cannot be written, observations may
+go undiscovered despite a successful journal append; repair the store before
+relying on optional metrics export.
 
-The writer raises the signal under a file lock before creating the record,
-then releases the lock. A nonempty signal triggers a sweep of up to 32 store
-entries per interval. Under the same lock the exporter stamps the signal with
-a unique token at sweep start and clears it only after a full pass finds no
-records and the token still matches. A concurrent write invalidates the token;
-a restart or interrupted sweep leaves the signal raised. Fresh publication
-waits for discovery to complete. Do not replace or remove the signal file.
+A nonempty primary or retry signal triggers a sweep of up to 32 store entries
+per interval. Under their stable locks, the exporter stamps the primary signal
+and snapshots the retry generation at sweep start; it clears both only after
+a complete pass finds no records and both tokens still match. A concurrent
+write invalidates its signal token, and a restart or interrupted sweep leaves
+the request raised. Fresh publication waits for discovery to complete. Do not
+replace or remove either signal file.
 
 Before reading, the exporter merges recovery records into the pending range,
 using the last terminal checkpoint or journal start for torn records.

@@ -3,7 +3,7 @@ use super::types::{JournalError, JournalIo, WriterResult};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     ops::RangeInclusive,
 };
 
@@ -15,6 +15,7 @@ const TERMINAL: &str = ".otlp-metrics-terminal";
 const STAGED: &str = ".staged";
 
 pub const RECOVERY: &str = ".otlp-metrics-recovery";
+pub const RECOVERY_RETRY: &str = ".otlp-metrics-recovery-retry";
 const RECOVERY_STAGE: &str = ".otlp-metrics-recovery.staged";
 const LOCK: &str = ".otlp-metrics.lock";
 
@@ -81,36 +82,148 @@ fn recovery_lock(root: &Utf8Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub struct RecoverySweep(uuid::Uuid);
+pub struct RecoverySweep {
+    token: uuid::Uuid,
+    retry_token: Option<Vec<u8>>,
+}
 
 impl RecoverySweep {
     pub fn begin(root: &Utf8Path) -> io::Result<Option<Self>> {
         let mut file = recovery_lock(root)?;
-        if file.metadata()?.len() == 0 {
+        let mut retry = recovery_retry_lock(root, false)?;
+        let retry_token = retry.as_mut().map(read_retry_token).transpose()?.flatten();
+        if file.metadata()?.len() == 0 && retry_token.is_none() {
             return Ok(None);
         }
         let token = uuid::Uuid::now_v7();
-        file.set_len(1)?;
-        file.write_all(token.as_bytes())?;
-        Ok(Some(Self(token)))
+        write_token(&mut file, &token)?;
+        Ok(Some(Self { token, retry_token }))
     }
 
     /// Only a complete, empty sweep can clear its own request. A concurrent
-    /// writer invalidates the token even if its run was already visited.
+    /// writer invalidates either token even if its run was already visited.
     pub fn finish(self, root: &Utf8Path, found: bool) -> io::Result<bool> {
         let mut file = recovery_lock(root)?;
+        let mut retry = recovery_retry_lock(root, false)?;
         let mut token = [0; 16];
         if file.metadata()?.len() != token.len() as u64 {
             return Ok(false);
         }
         file.read_exact(&mut token)?;
-        if token != *self.0.as_bytes() {
+        let retry_token = retry.as_mut().map(read_retry_token).transpose()?.flatten();
+        if token != *self.token.as_bytes() || retry_token != self.retry_token {
             return Ok(false);
         }
         if !found {
             file.set_len(0)?;
+            if let Some(retry) = &mut retry {
+                retry.set_len(0)?;
+            }
         }
         Ok(true)
+    }
+}
+
+fn write_token(file: &mut File, token: &uuid::Uuid) -> io::Result<()> {
+    file.set_len(token.as_bytes().len() as u64)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(token.as_bytes())
+}
+
+fn read_retry_token(file: &mut File) -> io::Result<Option<Vec<u8>>> {
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid metrics recovery retry token",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut token = vec![0; length as usize];
+    file.read_exact(&mut token)?;
+    Ok(Some(token))
+}
+
+/// The retry slot is stable once created. Its lock and generation let a
+/// fallback writer invalidate a sweep that already passed its run directory.
+fn recovery_retry_lock(root: &Utf8Path, create: bool) -> io::Result<Option<File>> {
+    let path = root.join(RECOVERY_RETRY);
+    let file = match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other("invalid metrics recovery retry signal"));
+        }
+        Ok(_) => open_lease_file(&path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&path)?;
+                    if !meta.is_file() {
+                        return Err(io::Error::other("invalid metrics recovery retry signal"));
+                    }
+                    open_lease_file(&path)?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    file.lock()?;
+    Ok(Some(file))
+}
+
+fn raise_recovery_retry(root: &Utf8Path) -> Result<File, JournalError> {
+    let object = Utf8Path::new(RECOVERY_RETRY);
+    let mut file = recovery_retry_lock(root, true)
+        .at("lock_metrics_recovery_retry", object)?
+        .ok_or_else(|| io::Error::other("metrics recovery retry slot was not created"))
+        .at("open_metrics_recovery_retry", object)?;
+    let token = uuid::Uuid::now_v7();
+    file.set_len(token.as_bytes().len() as u64)
+        .at("raise_metrics_recovery_retry", object)?;
+    file.seek(SeekFrom::Start(0))
+        .at("write_metrics_recovery_retry", object)?;
+    file.write_all(token.as_bytes())
+        .at("write_metrics_recovery_retry", object)?;
+    Ok(file)
+}
+
+fn raise_recovery(root: &Utf8Path) -> Result<File, JournalError> {
+    let object = Utf8Path::new(RECOVERY);
+    #[cfg(feature = "test-probe")]
+    if test_probe::take_recovery_raise_failure() {
+        return Err(io::Error::other("injected recovery signal failure"))
+            .at("raise_metrics_recovery", object);
+    }
+    let file = recovery_lock(root).at("open_metrics_recovery", object)?;
+    file.set_len(1).at("raise_metrics_recovery", object)?;
+    Ok(file)
+}
+
+#[cfg(feature = "test-probe")]
+pub mod test_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_NEXT_RECOVERY_RAISE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fail the next writer attempt to raise the primary recovery signal.
+    pub fn fail_next_recovery_raise() {
+        FAIL_NEXT_RECOVERY_RAISE.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn take_recovery_raise_failure() -> bool {
+        FAIL_NEXT_RECOVERY_RAISE.with(|fail| fail.replace(false))
     }
 }
 
@@ -470,12 +583,7 @@ impl<'a> WriteGuard<'a> {
         }
         // Hold the signal lock through slot
         // creation so no sweep can start between the wakeup and the record.
-        let signal = recovery_lock(root)
-            .and_then(|file| {
-                file.set_len(1)?;
-                Ok(file)
-            })
-            .at("raise_metrics_recovery", Utf8Path::new(RECOVERY));
+        let signal = raise_recovery(root);
         if let Err(error) = &signal {
             report_failure(
                 "otlp_metrics_recovery_signal_failed",
@@ -484,6 +592,25 @@ impl<'a> WriteGuard<'a> {
                 error,
             );
         }
+        // If the primary signal is temporarily unavailable, publish a second
+        // generation before the run-local fallback. Holding its lock through
+        // the record prevents an in-flight sweep from clearing this request.
+        let retry = if signal.is_err() {
+            match raise_recovery_retry(root) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    report_failure(
+                        "otlp_metrics_recovery_retry_signal_failed",
+                        "raise_metrics_recovery_retry",
+                        Utf8Path::new(RECOVERY_RETRY),
+                        &error,
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let path = meta.join(FALLBACK);
         if let Err(error) = Marker::record_failure(&path, seq) {
             report_failure(
@@ -493,6 +620,7 @@ impl<'a> WriteGuard<'a> {
                 &error,
             );
         }
+        drop(retry);
         drop(signal);
     }
 }
@@ -558,5 +686,26 @@ fn concurrent_metrics_initializers_publish_one_raised_signal() {
     assert!(staged.exists());
     assert!(RecoverySweep::begin(&root).unwrap().is_some());
     assert!(!staged.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_retry_generation_invalidates_and_then_clears_sweeps() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("qcg-retry-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join(RECOVERY), []).unwrap();
+
+    drop(raise_recovery_retry(&root).unwrap());
+    let sweep = RecoverySweep::begin(&root).unwrap().unwrap();
+    drop(raise_recovery_retry(&root).unwrap());
+    assert!(!sweep.finish(&root, false).unwrap());
+
+    let sweep = RecoverySweep::begin(&root).unwrap().unwrap();
+    assert!(sweep.finish(&root, false).unwrap());
+    assert!(RecoverySweep::begin(&root).unwrap().is_none());
+    assert_eq!(fs::metadata(root.join(RECOVERY)).unwrap().len(), 0);
+    assert_eq!(fs::metadata(root.join(RECOVERY_RETRY)).unwrap().len(), 0);
     fs::remove_dir_all(root).unwrap();
 }

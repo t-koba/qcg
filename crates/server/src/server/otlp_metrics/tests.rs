@@ -727,6 +727,67 @@ async fn legacy_fallback_without_signal_is_ingested_once() {
 }
 
 #[tokio::test]
+async fn transient_recovery_signal_failure_discovers_saved_fallback() {
+    let store = Store::new();
+    fs::create_dir_all(store.runs()).unwrap();
+    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let mut metrics = Metrics::new(0, 32);
+    let writer = store.writer("run");
+    let staged = store.index().join("run.staged");
+    let failed = store.index().join("run.failed");
+    fs::create_dir(&staged).unwrap();
+    fs::create_dir(&failed).unwrap();
+    let signal = store.runs().join(engine::metrics_index::RECOVERY);
+    fs::write(&signal, []).unwrap();
+
+    // The index and primary signal fail independently, but the journal append
+    // and run-local fallback remain successful and do not depend on the reader.
+    engine::metrics_index::test_probe::fail_next_recovery_raise();
+    writer.event("llm_call", route(2)).unwrap();
+    let fallback = store
+        .runs()
+        .join("run/meta")
+        .join(engine::metrics_index::FALLBACK);
+    let retry = store.runs().join(engine::metrics_index::RECOVERY_RETRY);
+    assert!(fallback.is_file());
+    assert_eq!(fs::metadata(&signal).unwrap().len(), 0);
+    assert_eq!(fs::metadata(&retry).unwrap().len(), 16);
+
+    // Repair the transient index fault before the next scheduled read; no
+    // further event arrives to re-raise the primary signal.
+    fs::remove_dir(staged).unwrap();
+    fs::remove_dir(failed).unwrap();
+    metrics.read_store(&service, &lease).await.unwrap();
+    assert_eq!(counts(&metrics), (1, 1));
+    assert_eq!(metrics.journal_reads, 1);
+    assert!(!fallback.exists());
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let (endpoint, collector) = serve_collector_once(200, b"{}");
+    metrics
+        .export(&client, &endpoint, time(THIRD))
+        .await
+        .unwrap();
+    let instruments = instruments(&collector.join().unwrap()[0]);
+    let usage = &instruments["gen_ai.client.inference.usage.input_tokens"]["sum"]["dataPoints"][0];
+    assert_eq!(usage["asInt"], "1");
+
+    // Once recovery drains, both tokens clear and later idle reads do not
+    // revisit the retained journal.
+    for _ in 0..2 {
+        metrics.read_store(&service, &lease).await.unwrap();
+    }
+    assert_eq!(metrics.journal_reads, 1);
+    assert_eq!(fs::metadata(&signal).unwrap().len(), 0);
+    assert_eq!(fs::metadata(&retry).unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
     let store = Store::new();
     let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());

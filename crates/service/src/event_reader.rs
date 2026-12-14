@@ -837,6 +837,43 @@ mod tests {
     }
 
     #[test]
+    fn metrics_retry_sweep_clears_then_returns_to_idle() {
+        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-retry-page-{}", uuid::Uuid::now_v7()));
+        for i in 0..2 * METRICS_PENDING_BATCH {
+            fs::create_dir_all(run_meta_dir(&root.join(i.to_string()))).unwrap();
+        }
+        let _lease = index::Lease::acquire(&root).unwrap();
+        fs::write(root.join(index::RECOVERY), []).unwrap();
+        fs::write(root.join(index::RECOVERY_RETRY), [1; 16]).unwrap();
+        LAST_PROBE.take();
+
+        let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
+        let (mut state, _, _) = page(MetricsPendingRuns::default());
+        assert!(state.recovery_incomplete());
+        assert!(LAST_PROBE.take().is_some());
+        while state.runs.is_some() {
+            let (next, _, _) = page(state);
+            state = next;
+            LAST_PROBE.take();
+        }
+        assert!(!state.recovery_incomplete());
+        assert_eq!(fs::metadata(root.join(index::RECOVERY)).unwrap().len(), 0);
+        assert_eq!(
+            fs::metadata(root.join(index::RECOVERY_RETRY))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let (idle, _, _) = page(state);
+        assert!(LAST_PROBE.take().is_none());
+        assert!(!idle.recovery_incomplete());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn metrics_fallback_sweep_is_idle_until_signalled_and_rechecks_concurrent_writes() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()

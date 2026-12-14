@@ -48,3 +48,5 @@ toml.workspace = true
 # Never enabled in production builds; only downstream dev-dependencies opt
 # in so integration-style tests can drive real gateways without mocks.
 test-support = []
+# Narrow fault injection used only by downstream recovery tests.
+test-probe = []
