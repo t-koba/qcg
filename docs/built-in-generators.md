@@ -83,10 +83,10 @@ Run the authoring flow directly:
 
 ```bash
 qcg run generators/generator \
-  --answer 'ask_purpose={"description":"Makes a small file"}' \
-  --answer ask_design_mode=manual \
-  --answer 'ask_manual_form={"package":{"manifest":{"generator":{"id":"my-generator","name":"My Generator","version":"0.1.0","description":"Makes a small file","authors":[]},"inputs":{"stages":[{"id":"main","fields":[{"id":"request","type":"natural_language","required":true}]}]},"flow":[{"id":"emit","type":"render","artifact":{"label":"Generated README","preview":"text","required":true},"params":{"template":"templates/readme.j2","output_file":"README.md"}}]},"sources":{"templates/readme.j2":{"encoding":"utf8","content":"# My Generator\\n{{ inputs.request }}"}}}}' \
-  --answer 'ask_authority={"permissions":{"fs_read":[],"fs_write":["workspace"],"network":[],"commands":[],"containers":{"enabled":false,"images":[],"on_missing":"error"},"side_effects":"none"},"secrets":{}}' \
+  --answer 'ask_purpose:ask_user:d334a65de4f45a9aa0ef33a23d19020d6f579dfd647c1180018c5cc9225e4527={"description":"Makes a small file"}' \
+  --answer ask_design_mode:ask_user:c56e2588ba87dccdb2a232dbd3a3536e6bdca3fba6bbf2ee3a8ad5c5767de5cc=manual \
+  --answer 'ask_manual_form:ask_user:cfb35af7507ce1c535b14dc0a5b605073cf27e420192ef2b6c4d074c510e3eb6={"package":{"manifest":{"generator":{"id":"my-generator","name":"My Generator","version":"0.1.0","description":"Makes a small file","authors":[]},"inputs":{"stages":[{"id":"main","fields":[{"id":"request","type":"natural_language","required":true}]}]},"flow":[{"id":"emit","type":"render","artifact":{"label":"Generated README","preview":"text","required":true},"params":{"template":"templates/readme.j2","output_file":"README.md"}}]},"sources":{"templates/readme.j2":{"encoding":"utf8","content":"# My Generator\\n{{ inputs.request }}"}}}}' \
+  --answer 'ask_authority:ask_user:85bcc546274c9fde9ed86f57701f8d9afac56baf0c630e430a5fc85ec1258da6={"permissions":{"fs_read":[],"fs_write":["workspace"],"network":[],"commands":[],"containers":{"enabled":false,"images":[],"on_missing":"error"},"side_effects":"none","side_effects_scope":"invocation"},"secrets":{}}' \
   --output out \
   --yes
 ```
