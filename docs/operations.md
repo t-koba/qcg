@@ -881,8 +881,8 @@ Journal synchronization mapping (`crates/engine/src/journal/writer.rs`):
 
 | path | what is fsynced | when |
 |---|---|---|
-| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when the event is terminal or operation-driven (`operation_started` / `operation_finished` set `needs_sync`; see `JournalWriter::event` in `writer.rs`) |
-| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when the batch contains a terminal or operation event (`needs_sync`) |
+| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted` (see `writer.rs`) |
+| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix (`sync_parent_dir` is a non-Unix no-op) | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`) |
 | torn-tail repair `truncate_to` / newline commit | `sync_data()` after truncate or newline commit | every repair |
 | `state.json` persist | synced staged file + atomic replace; parent-directory sync on Unix only | every append (state always follows the journal) |
 | private dependency trace capture | outcome journal `sync_data()`, then private trace file and parent-directory sync on Unix | terminal node/iteration outcomes with runtime read recorders; evidence failures are nonfatal |
