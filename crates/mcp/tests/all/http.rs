@@ -570,6 +570,15 @@ async fn reachable_missing_tools_method_remains_typed_and_private() {
     server.abort();
 }
 
+fn transport_message(error: &McpError) -> Option<&str> {
+    match error {
+        McpError::Transport(message) | McpError::TransportDiagnostic { message, .. } => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn refused_loopback_connection_stays_a_transport_error() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -594,7 +603,8 @@ async fn refused_loopback_connection_stays_a_transport_error() {
         Ok(_) => panic!("no listener should be unavailable"),
         Err(error) => error,
     };
-    assert!(matches!(error, McpError::Transport(_)));
+    assert!(transport_message(&error).is_some());
+    assert!(error.to_string().starts_with("MCP transport failed: "));
 }
 
 #[tokio::test]
@@ -650,10 +660,10 @@ async fn streamable_http_bounds_raw_json_before_deserialization() {
         .call_tool("large", json!({}))
         .await
         .expect_err("raw JSON response must be bounded before deserialization");
-    assert!(matches!(
-        error,
-        McpError::Transport(message) if message.contains("HTTP response exceeded 65536 bytes")
-    ));
+    assert!(
+        transport_message(&error)
+            .is_some_and(|message| message.contains("HTTP response exceeded 65536 bytes"))
+    );
 
     cancellation.cancel();
     server.await.expect("server task should stop");
