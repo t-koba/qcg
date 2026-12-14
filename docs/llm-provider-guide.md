@@ -1131,8 +1131,8 @@ The allowed values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
 and `max`. They are not universally supported: keep each registry row's
 `capabilities.reasoning_effort` list aligned with the actual model or Azure
 deployment behind that row. qcg rejects a value outside that list before the
-request. `temperature` and `seed` must be omitted whenever reasoning effort is
-set.
+request. `temperature`, `top_p`, and `seed` must be omitted whenever reasoning
+effort is set.
 
 For Chat Completions qcg sends top-level `reasoning_effort`; for Responses it
 sends `reasoning.effort`. Chat rows that advertise reasoning must select
