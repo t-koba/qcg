@@ -97,7 +97,9 @@ Journaled HTTP bodies and `fs.write` contents are hash placeholders
 held in memory, while a redacted resume returns cached success or fails
 closed instead of sending the placeholder (E09). Response headers with a
 credential-like name (APIKEY, APITOKEN, AUTH, AUTHORIZATION, BEARER, COOKIE,
-CREDENTIAL(S), KEY, PASSWORD, PASSWD, SECRET, TOKEN token match) plus
+CREDENTIAL(S), KEY, PASSWORD, PASSWD, SECRET, TOKEN token match; a token
+equal to a listed word or a listed word followed only by digits, such as
+`x-token2`, also matches) plus
 `set-cookie` are redacted to `[REDACTED]` before the step output is returned,
 so later steps cannot read those values or carry them forward in-flow;
 declared secrets do not capture issued tokens either (they
