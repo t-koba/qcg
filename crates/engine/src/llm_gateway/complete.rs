@@ -708,7 +708,7 @@ impl<'a> LlmGateway<'a> {
     /// rate prices the estimate; input bytes/4 is not a worst-case bound:
     /// token-dense input can exceed it, a pricier fallback route can exceed
     /// the initial-route price, and retries can incur unreported usage.
-    /// Required cache pricing is checked before dispatch; unknown pricing
+    /// Required row pricing is checked before dispatch; unknown pricing
     /// with a cost cap also fails closed. Reservations cannot guarantee
     /// upstream spend; caps remain post-hoc.
     fn estimate_reservation(
@@ -764,6 +764,13 @@ impl<'a> LlmGateway<'a> {
                     if !input.is_finite() || input < 0.0 || !(input * multiplier).is_finite() {
                         return Err(StepError::failed(&node.id, "invalid model pricing"));
                     }
+                }
+                // Every selectable row needs its own ordinary rates: the
+                // token count is unknown pre-dispatch, so any row may price
+                // the request, and a tier maximum cannot supply a price
+                // missing from another row. Explicit zeroes stay configured.
+                if self.budget.require_pricing && (row.input.is_none() || row.output.is_none()) {
+                    return Err(unpriced("lacks pricing in a base or tier row"));
                 }
             }
             let mut rates = policy::max_cost_rates(&base, &route.cost_tiers);
