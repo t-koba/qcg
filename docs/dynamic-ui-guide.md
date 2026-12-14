@@ -23,8 +23,9 @@ generator root and the requested target and rejects symlink escapes.
 ## Same-origin application model
 
 A custom UI is a first-party application, not an iframe protocol. It calls
-root-absolute `/api/...` routes and subscribes to run events with a plain
-`EventSource`. The generator detail supplies input stages, fields, and opaque
+root-absolute `/api/...` routes and subscribes to run events with
+fetch-based SSE (a plain `EventSource` cannot send the `Authorization`
+header authenticated deployments require). The generator detail supplies input stages, fields, and opaque
 asset metadata. The frontend build generates the ignored expression WASM
 package, which evaluates stage `when` conditions with the same semantics as
 Rust. Until that package is generated, the development loader fails closed and
@@ -42,7 +43,7 @@ from `GET /api/runs`.
 Asset responses use:
 
 ```text
-default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'
+default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; frame-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'
 ```
 
 Keep scripts, styles, WASM, images, and API calls on the same origin. The
