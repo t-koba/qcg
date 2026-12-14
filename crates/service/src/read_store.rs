@@ -29,8 +29,24 @@ use std::{
 };
 
 const READ_CONCURRENCY: usize = 8;
-pub(crate) type RunFacts = BTreeMap<String, (String, String)>;
+pub(crate) type RunFacts = BTreeMap<String, (String, String, Option<JournalStamp>)>;
 type RunKey = (String, String);
+/// Identity of a run journal file: length plus modification time.
+/// `None` means the metadata was unavailable and must be treated as changed.
+pub(crate) type JournalStamp = (u64, u128);
+
+/// Best-effort stamp of the journal at `path`. Any metadata or clock
+/// failure yields `None` so the caller re-reads instead of trusting
+/// a cached fact.
+pub(crate) fn journal_stamp(path: &Utf8Path) -> Option<JournalStamp> {
+    let meta = std::fs::metadata(path.as_std_path()).ok()?;
+    let modified = meta.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), nanos))
+}
 
 // Upper-bound accounting includes collection storage and string capacities,
 // rather than assuming a fixed multiple of the serialized JSON length.
@@ -350,8 +366,11 @@ impl ReadStore {
         if let Some(want) = &page.generator_id {
             if let Some(by_generator) = cache.order_by_generator.as_ref() {
                 let Some(order) = by_generator.get(want) else {
-                    *cursor = None;
-                    return Some(Vec::new());
+                    // No bucket for this generator: fall back to the census
+                    // path, which stamp-checks cached facts before concluding
+                    // the page is empty. An authoritative empty answer here
+                    // would miss a journal replaced at the same run ID.
+                    return None;
                 };
                 let candidates: Vec<_> =
                     Cache::ordered_keys(order, cursor.as_ref(), page.descending)
@@ -419,9 +438,14 @@ impl ReadStore {
             .map(|(key, _)| key.clone());
         Some(candidates)
     }
-    fn retain_fact(&self, cache: &mut Cache, name: String, fact: (String, String)) -> bool {
+    fn retain_fact(
+        &self,
+        cache: &mut Cache,
+        name: String,
+        fact: (String, String, Option<JournalStamp>),
+    ) -> bool {
         let tracks_generators = cache.order_by_generator.is_some();
-        if let Some((old_name, (started, generator))) = cache.facts.remove_entry(&name) {
+        if let Some((old_name, (started, generator, _))) = cache.facts.remove_entry(&name) {
             cache.index_bytes = cache
                 .index_bytes
                 .saturating_sub(Self::base_bytes(&old_name, &started, &generator));
@@ -782,10 +806,11 @@ impl MembershipWrite {
         match self.0.list_item(directory) {
             Ok(item) => {
                 let mut cache = self.0.lock();
+                let stamp = journal_stamp(&run_meta_dir(directory).join("journal.jsonl"));
                 self.0.retain_fact(
                     &mut cache,
                     item.run_id,
-                    (item.started_at, item.generator_id),
+                    (item.started_at, item.generator_id, stamp),
                 );
                 self.1 = true;
             }

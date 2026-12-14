@@ -481,6 +481,118 @@ async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
     }
 }
 
+#[tokio::test]
+async fn shared_new_generator_first_finds_replaced_journal() {
+    let root = temp_run_dir("run-page-new-generator-first");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
+    let reader = service(&root);
+    // Warm the complete shared index under the old generator: only `demo`
+    // has a secondary-order bucket afterwards.
+    let demo = || RunPage {
+        generator_id: Some("demo".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, demo()).await, ["a"]);
+    // Replace the journal at the same run ID with a different generator.
+    // Membership is untouched, so the cached facts still point at `demo`.
+    std::fs::remove_dir_all(root.join("a")).unwrap();
+    write_run(&root, "a", "2026-01-02T00:00:00Z", "other", Some("success"));
+    // The new generator has no bucket yet: querying it first must still find
+    // the replaced run via the census stamp-check fallback, not an
+    // authoritative empty page.
+    let other = || RunPage {
+        generator_id: Some("other".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, other()).await, ["a"]);
+    // The old generator no longer matches, and the unfiltered page sees the
+    // replacement's fresh identity.
+    assert!(ids(&reader, demo()).await.is_empty());
+    assert_eq!(ids(&reader, page(10)).await, ["a"]);
+}
+
+#[tokio::test]
+async fn shared_absent_generator_returns_empty_without_journal_reads() {
+    let root = temp_run_dir("run-page-absent-generator");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
+    write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
+    let reader = service(&root);
+    let store = &reader.inner.read_store;
+    assert_eq!(ids(&reader, page(10)).await, ["a", "b"]);
+    let missing = || RunPage {
+        generator_id: Some("nobody".into()),
+        ..page(10)
+    };
+    for _ in 0..2 {
+        let (reads, bytes, applied) = (
+            store.list_reads.load(Ordering::Relaxed),
+            store.bytes_read.load(Ordering::Relaxed),
+            store.applied.load(Ordering::Relaxed),
+        );
+        let response = reader.list_run_page(missing()).await.unwrap();
+        assert!(response.items.is_empty());
+        assert!(response.next_cursor.is_none());
+        // An unchanged store concludes empty from metadata stats and map
+        // filtering only: no journal is read or folded.
+        assert_eq!(store.list_reads.load(Ordering::Relaxed), reads);
+        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
+        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
+    }
+}
+
+#[tokio::test]
+async fn budget_dropped_new_generator_first_finds_replaced_journal() {
+    let root = temp_run_dir("run-page-budget-new-generator-first");
+    let _guard = TempGuard(root.clone());
+    for index in 0..6 {
+        write_run(
+            &root,
+            &format!("r{index}"),
+            &format!("2026-01-{:02}T00:00:00Z", index + 1),
+            "demo",
+            Some("success"),
+        );
+    }
+    // Same tight budget as the secondary-overflow test: global order warm,
+    // generator order dropped, so filtered queries scan global facts.
+    let reader = LocalService::with_generator_roots_policy_and_store_mode(
+        vec![],
+        root.clone(),
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        policy::DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::SharedFilesystem,
+        ServiceDeploymentPolicy {
+            read_cache_max_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids(&reader, page(10)).await.len(), 6);
+    assert!(
+        !reader.inner.read_store.has_generator_order(),
+        "secondary order must be dropped for this scenario"
+    );
+    // Replace r0 at the same ID with a never-censused generator, membership
+    // unchanged; query it FIRST. The global scan sees only the stale fact,
+    // so the empty first page must route to the stamp-checking census.
+    std::fs::remove_dir_all(root.join("r0")).unwrap();
+    write_run(
+        &root,
+        "r0",
+        "2026-01-07T00:00:00Z",
+        "newgen",
+        Some("success"),
+    );
+    let newgen = RunPage {
+        generator_id: Some("newgen".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, newgen).await, ["r0"]);
+}
+
 /// The previous implementation: filter, order and cut a full census.
 fn reference(mut items: Vec<RunListItem>, page: &RunPage) -> api::RunListResponse {
     items.retain(|item| {
@@ -903,6 +1015,7 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
             _ => 6,
         };
         let before = store.enumerated.load(Ordering::Relaxed);
+        let absent_filtered = query.generator_id.as_deref() == Some("absent");
         let items = service.list_run_page(query).await.unwrap().items;
         assert_eq!(items.len(), want);
         if demo_filtered {
@@ -911,9 +1024,14 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
                 "fallback scan must return the correct generator rows"
             );
         }
+        // Warm queries never re-enumerate — except a first-page generator
+        // filter with no matches, which routes to the census once so a
+        // same-ID replacement hiding behind stale facts is stamp-checked
+        // before the page concludes empty.
+        let want_enumerated = if absent_filtered { 6 } else { 0 };
         assert_eq!(
             store.enumerated.load(Ordering::Relaxed) - before,
-            0,
+            want_enumerated,
             "warm global order must not re-enumerate the directory"
         );
         if generator_filtered {
