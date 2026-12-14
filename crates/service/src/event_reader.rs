@@ -270,6 +270,15 @@ impl EventCursor {
 pub struct MetricsPendingRuns {
     index: Option<ReadDir>,
     runs: Option<ReadDir>,
+    sweep: Option<index::RecoverySweep>,
+    found: bool,
+    incomplete: bool,
+}
+
+impl MetricsPendingRuns {
+    pub fn recovery_incomplete(&self) -> bool {
+        self.incomplete
+    }
 }
 
 const METRICS_PENDING_BATCH: usize = 32;
@@ -383,33 +392,52 @@ fn scan_index(
         pending.insert(id.to_owned());
         Ok(())
     })?;
-    // Probe only metadata. The journal-locked read rechecks the slot and
-    // handles concurrent consolidation or deletion exactly like an index hit.
-    scan_page(root, ".", &mut prior.runs, |entry| {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().filter(|id| {
-            !crate::run_dirs::is_store_coordination_name(id) && policy::is_safe_path_component(id)
-        }) else {
-            return Ok(());
-        };
-        let meta = run_meta_dir(&root.join(id));
-        let probe = || -> std::io::Result<bool> {
-            if !entry.file_type()?.is_dir() || !fs::symlink_metadata(&meta)?.is_dir() {
-                return Ok(false);
+    let signal_error =
+        |e: std::io::Error| At("check_metrics_recovery", index::RECOVERY.into(), e.into());
+    if prior.sweep.is_none() {
+        prior.sweep = index::RecoverySweep::begin(root).map_err(signal_error)?;
+        prior.found = false;
+    }
+    prior.incomplete = false;
+    if let Some(sweep) = prior.sweep.take() {
+        // Probe only metadata. The journal-locked read rechecks the slot and
+        // handles concurrent consolidation or deletion exactly like an index hit.
+        scan_page(root, ".", &mut prior.runs, |entry| {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| {
+                !crate::run_dirs::is_store_coordination_name(id)
+                    && policy::is_safe_path_component(id)
+            }) else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            tests::LAST_PROBE.set(Some(id.to_owned()));
+            let meta = run_meta_dir(&root.join(id));
+            let probe = || -> std::io::Result<bool> {
+                if !entry.file_type()?.is_dir() || !fs::symlink_metadata(&meta)?.is_dir() {
+                    return Ok(false);
+                }
+                fs::symlink_metadata(meta.join(index::FALLBACK))?;
+                Ok(true)
+            };
+            match probe() {
+                Ok(true) => {
+                    prior.found = true;
+                    pending.insert(id.to_owned());
+                }
+                Ok(false) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(At("probe_fallback", id.into(), e.into())),
             }
-            fs::symlink_metadata(meta.join(index::FALLBACK))?;
-            Ok(true)
-        };
-        match probe() {
-            Ok(true) => {
-                pending.insert(id.to_owned());
-            }
-            Ok(false) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(At("probe_fallback", id.into(), e.into())),
+            Ok(())
+        })?;
+        if prior.runs.is_some() {
+            prior.sweep = Some(sweep);
+            prior.incomplete = true;
+        } else {
+            prior.incomplete = !sweep.finish(root, prior.found).map_err(signal_error)?;
         }
-        Ok(())
-    })?;
+    }
     let mut deleted = Vec::new();
     for id in active {
         if !policy::is_safe_path_component(&id) {
@@ -762,6 +790,7 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     thread_local! {
+        pub(super) static LAST_PROBE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
         static CAPTURE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     }
     pub(super) fn between_boundary_captures() {
@@ -771,27 +800,65 @@ mod tests {
     }
 
     #[test]
-    fn metrics_fallback_scan_resumes_after_one_page() {
+    fn metrics_fallback_sweep_is_idle_until_signalled_and_rechecks_concurrent_writes() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("qcg-page-{}", uuid::Uuid::now_v7()));
-        fs::create_dir_all(root.join(index::DIRECTORY)).unwrap();
-        for i in 0..=METRICS_PENDING_BATCH {
-            let meta = run_meta_dir(&root.join(i.to_string()));
-            fs::create_dir_all(&meta).unwrap();
-            fs::write(meta.join(index::FALLBACK), "").unwrap();
+        for i in 0..4 * METRICS_PENDING_BATCH {
+            fs::create_dir_all(run_meta_dir(&root.join(i.to_string()))).unwrap();
         }
-        let (next, mut ids, _) = scan_index(&root, MetricsPendingRuns::default(), vec![])
-            .ok()
+        let _lease = index::Lease::acquire(&root).unwrap();
+        let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
+        let (state, _, _) = page(MetricsPendingRuns::default());
+        assert_eq!(LAST_PROBE.take(), None);
+
+        // Start an empty sweep, then degrade the index for an append to a
+        // run already passed. The old sweep must not clear this wakeup.
+        let signal = root.join(index::RECOVERY);
+        fs::write(&signal, [1]).unwrap();
+        let (mut state, _, _) = page(state);
+        assert!(state.recovery_incomplete());
+        let id = LAST_PROBE.take().unwrap();
+        let meta = run_meta_dir(&root.join(&id));
+        let writer =
+            engine::JournalWriter::create(&meta.join("journal.jsonl"), &id, false, None).unwrap();
+        fs::remove_dir(root.join(index::DIRECTORY)).unwrap();
+        writer
+            .event(
+                "run_interrupted",
+                serde_json::json!({"reason":{"code":"interrupted","message":"test"}}),
+            )
             .unwrap();
+        fs::create_dir(root.join(index::DIRECTORY)).unwrap();
+        for _ in 0..4 {
+            let (next, ids, _) = page(state);
+            assert!(ids.is_empty());
+            assert!(next.recovery_incomplete());
+            state = next;
+        }
+        assert!(state.runs.is_none());
+        // Restart mid-recovery. The request survives losing the cursor.
+        let (next, _, _) = page(state);
         assert!(next.runs.is_some());
-        assert!(ids.len() <= METRICS_PENDING_BATCH);
-        let (next, more, _) = scan_index(&root, next, vec![]).ok().unwrap();
-        assert!(next.runs.is_none());
-        ids.extend(more);
-        ids.sort();
-        ids.dedup();
-        assert_eq!(ids.len(), METRICS_PENDING_BATCH + 1);
+        drop(next);
+        state = MetricsPendingRuns::default();
+        let mut discovered = vec![];
+        for _ in 0..10 {
+            let (next, ids, _) = page(state);
+            if !ids.is_empty() {
+                fs::remove_file(meta.join(index::FALLBACK)).unwrap();
+                discovered.extend(ids);
+            }
+            state = next;
+        }
+        assert_eq!(discovered, [id]);
+        assert!(!state.recovery_incomplete());
+        assert_eq!(fs::metadata(signal).unwrap().len(), 0);
+        LAST_PROBE.take();
+        for _ in 0..3 {
+            state = page(state).0;
+            assert_eq!(LAST_PROBE.take(), None);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

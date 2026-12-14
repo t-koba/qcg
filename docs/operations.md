@@ -1394,10 +1394,9 @@ While the exporter holds the lease, journal writers record pending route and
 terminal sequence ranges in `.otlp-metrics-pending/`. Use index-aware qcg
 writers on every peer. The index contains no event payloads. The exporter
 reads bounded batches of changed journals, independent of the run directory
-scan limit. Each interval checks up to 32 index entries and probes up to 32
-run-store entries for recovery metadata, resuming each scan independently.
-It also prunes cursors for deleted active runs. Discovery can take multiple
-intervals; idle scans do not read historical journals.
+scan limit. Each interval checks up to 32 index entries, prunes cursors for
+deleted active runs and checks one store-wide `.otlp-metrics-recovery` signal.
+Idle discovery does not probe retained runs.
 
 Index failures never veto a journal append. After a marker update fails
 (`otlp_metrics_marker_update_failed`), the writer tries a `.failed` record.
@@ -1405,9 +1404,17 @@ If that also fails (`otlp_metrics_failure_record_failed`), or the writer
 cannot acquire the index guard (`otlp_metrics_acquire_failed`), it records
 the first missed sequence in the run's `meta/.otlp-metrics-failed`. Repair
 the index promptly. The live exporter can recover a retained run even if no
-further events arrive. If the run-local record also cannot be created
-(`otlp_metrics_fallback_record_failed`), observations may go undiscovered
-despite a successful journal append.
+further events arrive. If raising the signal (`otlp_metrics_recovery_signal_failed`)
+or creating the record (`otlp_metrics_fallback_record_failed`) fails,
+observations may go undiscovered despite a successful journal append.
+
+The writer raises the signal under a file lock before creating the record,
+then releases the lock. A nonempty signal triggers a sweep of up to 32 store
+entries per interval. Under the same lock the exporter stamps the signal with
+a unique token at sweep start and clears it only after a full pass finds no
+records and the token still matches. A concurrent write invalidates the token;
+a restart or interrupted sweep leaves the signal raised. Fresh publication
+waits for discovery to complete. Do not replace or remove the signal file.
 
 Before reading, the exporter merges recovery records into the pending range,
 using the last terminal checkpoint or journal start for torn records.

@@ -2325,12 +2325,16 @@ mod tests {
             "metrics-replaced-lock",
             "metrics-directory",
             "metrics-slots",
+            "metrics-signal",
         ] {
             let (dir, standalone) = marker_fail_dir(case);
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
             start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
             let lease = (case != "metrics-lock").then(|| Lease::acquire(root).unwrap());
+            if case == "metrics-signal" {
+                fs::create_dir(root.join(super::metrics_index::RECOVERY)).unwrap();
+            }
             if case == "metrics-directory" {
                 fs::remove_dir(root.join(DIRECTORY)).unwrap();
             } else if case == "metrics-slots" {

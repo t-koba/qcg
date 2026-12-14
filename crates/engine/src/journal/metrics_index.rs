@@ -14,6 +14,7 @@ pub const FALLBACK: &str = ".otlp-metrics-failed";
 const TERMINAL: &str = ".otlp-metrics-terminal";
 const STAGED: &str = ".staged";
 
+pub const RECOVERY: &str = ".otlp-metrics-recovery";
 const LOCK: &str = ".otlp-metrics.lock";
 
 fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
@@ -23,6 +24,57 @@ fn open_lease_file(path: &Utf8Path) -> io::Result<File> {
         .read(true)
         .write(true)
         .open(path)
+}
+
+// Stable inode: never unlink or replace it. Empty means idle, one byte
+// requests discovery, and a sweep token is itself a durable request on
+// cancellation or restart. Never take a journal lock while holding this lock.
+fn recovery_lock(root: &Utf8Path) -> io::Result<File> {
+    let path = root.join(RECOVERY);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Err(io::Error::other("invalid metrics recovery signal")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let file = open_lease_file(&path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub struct RecoverySweep(uuid::Uuid);
+
+impl RecoverySweep {
+    pub fn begin(root: &Utf8Path) -> io::Result<Option<Self>> {
+        match fs::symlink_metadata(root.join(RECOVERY)) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            _ => (),
+        }
+        let mut file = recovery_lock(root)?;
+        let token = uuid::Uuid::now_v7();
+        file.set_len(1)?;
+        file.write_all(token.as_bytes())?;
+        Ok(Some(Self(token)))
+    }
+
+    /// Only a complete, empty sweep can clear its own request. A concurrent
+    /// writer invalidates the token even if its run was already visited.
+    pub fn finish(self, root: &Utf8Path, found: bool) -> io::Result<bool> {
+        let mut file = recovery_lock(root)?;
+        let mut token = [0; 16];
+        if file.metadata()?.len() != token.len() as u64 {
+            return Ok(false);
+        }
+        file.read_exact(&mut token)?;
+        if token != *self.0.as_bytes() {
+            return Ok(false);
+        }
+        if !found {
+            file.set_len(0)?;
+        }
+        Ok(true)
+    }
 }
 
 /// The exclusive lock stays alive until the last in-flight index read ends,
@@ -305,7 +357,7 @@ impl Marker {
 pub(super) enum WriteGuard<'a> {
     Unindexed,
     Shared(File),
-    Indexed(Option<Marker>, &'a Utf8Path),
+    Indexed(Option<Marker>, &'a Utf8Path, &'a Utf8Path),
 }
 
 impl<'a> WriteGuard<'a> {
@@ -331,11 +383,11 @@ impl<'a> WriteGuard<'a> {
                 Utf8Path::new(LOCK),
                 &error,
             );
-            Self::Indexed(None, meta)
+            Self::Indexed(None, root, meta)
         })
     }
 
-    fn try_acquire(root: &Utf8Path, id: &str, meta: &'a Utf8Path) -> Result<Self, JournalError> {
+    fn try_acquire(root: &'a Utf8Path, id: &str, meta: &'a Utf8Path) -> Result<Self, JournalError> {
         // Diagnostic objects are store-relative; never log the store root.
         let lock = Utf8Path::new(LOCK);
         let file = open_lease_file(&root.join(lock)).at("open_metrics_lock", lock)?;
@@ -346,6 +398,7 @@ impl<'a> WriteGuard<'a> {
                     Marker::new(root, id)
                         .at("check_metrics_directory", Utf8Path::new(DIRECTORY))?,
                 ),
+                root,
                 meta,
             )),
             Err(TryLockError::Error(error)) => Err(error).at("lock_metrics_store", lock),
@@ -355,7 +408,7 @@ impl<'a> WriteGuard<'a> {
     /// Keep a create-only run-local slot when the store index is unavailable.
     /// No indexing failure may veto the authoritative journal append.
     pub(super) fn before_append(&self, seq: u64) {
-        let Self::Indexed(marker, meta) = self else {
+        let Self::Indexed(marker, root, meta) = self else {
             return;
         };
         if let Some(marker) = marker {
@@ -378,6 +431,22 @@ impl<'a> WriteGuard<'a> {
                 &error,
             );
         }
+        // Hold the signal lock through slot
+        // creation so no sweep can start between the wakeup and the record.
+        let signal = recovery_lock(root)
+            .and_then(|file| {
+                file.set_len(1)?;
+                Ok(file)
+            })
+            .at("raise_metrics_recovery", Utf8Path::new(RECOVERY));
+        if let Err(error) = &signal {
+            report_failure(
+                "otlp_metrics_recovery_signal_failed",
+                "raise_metrics_recovery",
+                Utf8Path::new(RECOVERY),
+                error,
+            );
+        }
         let path = meta.join(FALLBACK);
         if let Err(error) = Marker::record_failure(&path, seq) {
             report_failure(
@@ -387,6 +456,7 @@ impl<'a> WriteGuard<'a> {
                 &error,
             );
         }
+        drop(signal);
     }
 }
 

@@ -259,6 +259,9 @@ impl Metrics {
             );
         }
         if self.unresolved.is_empty() {
+            if self.pending_runs.recovery_incomplete() {
+                return Err(());
+            }
             Ok(())
         } else {
             tracing::warn!(

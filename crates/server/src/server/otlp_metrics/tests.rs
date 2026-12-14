@@ -738,6 +738,7 @@ async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
         )
         .unwrap();
     fs::remove_file(store.marker("run")).unwrap();
+    fs::write(store.runs().join(engine::metrics_index::RECOVERY), [1]).unwrap();
     fs::write(
         store
             .runs()
@@ -1040,6 +1041,7 @@ async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
     // whose missing journal lock prevents consolidation.
     let orphan = store.runs().join("no-lock/meta");
     fs::create_dir_all(&orphan).unwrap();
+    fs::write(store.runs().join(engine::metrics_index::RECOVERY), [1]).unwrap();
     fs::write(orphan.join(engine::metrics_index::FALLBACK), "").unwrap();
     store.journal("z-good", std::slice::from_ref(&event));
     fs::write(store.marker("z-good"), "1 1\n").unwrap();
