@@ -372,40 +372,118 @@ async fn complete_tiered_pricing_still_admits_and_settles() {
 }
 
 #[tokio::test]
-async fn optional_pricing_without_output_still_dispatches() {
-    for cap in [None, Some(10_000_000)] {
-        let dir = test_dir("tier-optional-missing-output");
-        let journal = test_journal(&dir, &format!("tier-{}", uuid::Uuid::now_v7()));
-        let secrets = SecretStore::default();
-        let provider = Arc::new(CountingTierProvider {
-            calls: Default::default(),
-            usage: usage(100, 0, 0),
-        });
-        let gateway = LlmGateway::new(
-            provider.clone(),
-            &secrets,
-            &journal,
-            CancellationToken::new(),
-            LlmCostBudget {
-                max_tokens: None,
-                max_cost_microusd: cap,
-                require_pricing: false,
-            },
-            vec![],
-        );
-        let mut request = test_request();
-        request.provider = "tier".into();
-        gateway
-            .complete(
-                &test_node(),
-                request,
-                &[tier_without_base_output_pricing()],
-                |_| json!({}),
-            )
-            .await
-            .expect("optional pricing keeps the tier-maximum admission");
-        assert_eq!(tier_call_count(&provider), 1);
-        assert_eq!(journal.state().budget.llm_calls, 1);
-        let _ = std::fs::remove_dir_all(dir);
-    }
+async fn optional_pricing_without_output_still_dispatches_when_uncapped() {
+    let dir = test_dir("tier-optional-missing-output");
+    let journal = test_journal(&dir, &format!("tier-{}", uuid::Uuid::now_v7()));
+    let secrets = SecretStore::default();
+    let provider = Arc::new(CountingTierProvider {
+        calls: Default::default(),
+        usage: usage(100, 0, 0),
+    });
+    let gateway = LlmGateway::new(
+        provider.clone(),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    let mut request = test_request();
+    request.provider = "tier".into();
+    gateway
+        .complete(
+            &test_node(),
+            request,
+            &[tier_without_base_output_pricing()],
+            |_| json!({}),
+        )
+        .await
+        .expect("uncapped optional pricing keeps the tier-maximum admission");
+    assert_eq!(tier_call_count(&provider), 1);
+    assert_eq!(journal.state().budget.llm_calls, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A cost cap restores the fail-closed guarantee even when pricing is
+/// optional: the reservation prices at the tier maximum, so a below-
+/// threshold request would settle without a base output rate after
+/// dispatch. Refuse before dispatch instead.
+#[tokio::test]
+async fn capped_optional_pricing_without_output_is_refused_before_dispatch() {
+    let dir = test_dir("tier-capped-optional-missing-output");
+    let journal = test_journal(&dir, &format!("tier-{}", uuid::Uuid::now_v7()));
+    let secrets = SecretStore::default();
+    let provider = Arc::new(CountingTierProvider {
+        calls: Default::default(),
+        usage: usage(100, 0, 0),
+    });
+    let gateway = LlmGateway::new(
+        provider.clone(),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: Some(10_000_000),
+            require_pricing: false,
+        },
+        vec![],
+    );
+    let mut request = test_request();
+    request.provider = "tier".into();
+    let error = gateway
+        .complete(
+            &test_node(),
+            request,
+            &[tier_without_base_output_pricing()],
+            |_| json!({}),
+        )
+        .await
+        .expect_err("a capped row without output pricing must not dispatch");
+    assert!(
+        error.to_string().contains("lacks pricing"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(tier_call_count(&provider), 0);
+    assert_eq!(journal.state().budget.llm_calls, 0);
+    assert!(!journal_has_llm_call(&dir));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn capped_optional_pricing_with_complete_rows_still_dispatches() {
+    let dir = test_dir("tier-capped-optional-complete");
+    let journal = test_journal(&dir, &format!("tier-{}", uuid::Uuid::now_v7()));
+    let secrets = SecretStore::default();
+    let provider = Arc::new(CountingTierProvider {
+        calls: Default::default(),
+        usage: usage(100, 0, 0),
+    });
+    let gateway = LlmGateway::new(
+        provider.clone(),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: Some(10_000_000),
+            require_pricing: false,
+        },
+        vec![],
+    );
+    let mut request = test_request();
+    request.provider = "tier".into();
+    gateway
+        .complete(&test_node(), request, &[tier_pricing()], |_| json!({}))
+        .await
+        .expect("complete base and tier rows must admit under a cap");
+    assert_eq!(tier_call_count(&provider), 1);
+    // Below the threshold the base row prices the request at 2/3.
+    assert_eq!(journal.state().budget.cost_microusd, 100 * 2 + 10 * 3);
+    assert!(journal_has_llm_call(&dir));
+    let _ = std::fs::remove_dir_all(dir);
 }

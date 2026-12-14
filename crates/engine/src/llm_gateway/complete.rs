@@ -765,11 +765,14 @@ impl<'a> LlmGateway<'a> {
                         return Err(StepError::failed(&node.id, "invalid model pricing"));
                     }
                 }
-                // Every selectable row needs its own ordinary rates: the
-                // token count is unknown pre-dispatch, so any row may price
-                // the request, and a tier maximum cannot supply a price
-                // missing from another row. Explicit zeroes stay configured.
-                if self.budget.require_pricing && (row.input.is_none() || row.output.is_none()) {
+                // Every selectable row needs its own ordinary rates under
+                // required pricing or a cost cap: the token count is unknown
+                // pre-dispatch, so any row may price the request, and a tier
+                // maximum cannot supply a price missing from another row.
+                // Explicit zeroes stay configured.
+                if (self.budget.require_pricing || self.budget.max_cost_microusd.is_some())
+                    && (row.input.is_none() || row.output.is_none())
+                {
                     return Err(unpriced("lacks pricing in a base or tier row"));
                 }
             }

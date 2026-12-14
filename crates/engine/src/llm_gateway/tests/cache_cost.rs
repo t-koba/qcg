@@ -708,6 +708,12 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
             let result = gateway
                 .complete(&test_node(), request, &[route], |_| json!({}))
                 .await;
+            // A cost cap fails closed on any incomplete selectable row even
+            // with optional pricing. The base row here names no ordinary
+            // input rate, so the tier maximum cannot cover it: the capped
+            // refusal below comes from the ordinary-row gate, not the cache
+            // gate (which stays required-pricing-only).
+            let admitted = !require_pricing && cap.is_none();
             if require_pricing {
                 assert!(
                     result
@@ -715,23 +721,28 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
                         .to_string()
                         .contains("lacks cache input pricing")
                 );
+            } else if cap.is_some() {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("lacks pricing in a base or tier row")
+                );
             } else {
-                result.expect("optional pricing preserves admission using the tier maximum");
+                result
+                    .expect("uncapped optional pricing preserves admission using the tier maximum");
             }
             assert_eq!(
                 provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-                usize::from(!require_pricing)
+                usize::from(admitted)
             );
-            assert_eq!(
-                journal.state().budget.llm_calls,
-                u64::from(!require_pricing)
-            );
+            assert_eq!(journal.state().budget.llm_calls, u64::from(admitted));
             let events = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
             assert_eq!(
                 events.lines().any(|line| {
                     serde_json::from_str::<serde_json::Value>(line).unwrap()["t"] == "llm_call"
                 }),
-                !require_pricing
+                admitted
             );
             let _ = std::fs::remove_dir_all(dir);
         }
