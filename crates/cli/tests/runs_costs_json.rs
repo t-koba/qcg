@@ -251,3 +251,145 @@ fn unmetered_search_is_flagged_in_both_modes() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+fn write_failed_charge_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    // Usage-bearing failure settles durably, exactly like the gateway now
+    // journals it: known tokens with the tier-priced charge.
+    journal
+        .durable_event(
+            "llm_route_failed",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "attempt": 1, "fallback_index": 0, "routes_total": 2,
+                "kind": "network", "retry_decisions": [], "fallback_taken": true,
+                "tokens": {"input": 10, "output": 5, "cached_input": 0},
+                "cost_microusd": 8_u64}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+fn write_unresolved_failed_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": "demo",
+                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    // Known usage without a journaled charge stays unpriced, never silently
+    // dropped: tokens join the breakdown while the run is flagged.
+    journal
+        .durable_event(
+            "llm_route_failed",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "attempt": 1, "fallback_index": 0, "routes_total": 2,
+                "kind": "network", "retry_decisions": [], "fallback_taken": true,
+                "tokens": {"input": 10, "output": 5, "cached_input": 0}}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+#[test]
+fn failed_attempt_charge_joins_totals_and_breakdown_exactly_once() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-failed-{}", uuid::Uuid::now_v7()));
+    let runs = write_failed_charge_run(&root, "failed-run");
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 50);
+    assert_eq!(value["runs"][0]["cost_microusd"], 50);
+    assert_eq!(value["runs"][0]["tokens_input"], 110);
+    assert_eq!(value["runs"][0]["tokens_output"], 25);
+    assert_eq!(value["runs"][0]["unpriced"], false);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["llm_calls"], 2);
+    assert_eq!(models[0]["tokens_input"], 110);
+    assert_eq!(models[0]["tokens_output"], 25);
+    assert_eq!(models[0]["cost_microusd"], 50);
+    assert_eq!(models[0]["unpriced_calls"], 0);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "costs", "--runs-dir"])
+        .arg(&runs)
+        .arg("--by-model")
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("50 microUSD"),
+        "totals must include the failed charge: {stdout}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_attempt_without_charge_is_flagged_unpriced_not_dropped() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-unresolved-{}", uuid::Uuid::now_v7()));
+    let runs = write_unresolved_failed_run(&root, "unresolved-run");
+
+    let value = costs(&runs, true);
+    assert_eq!(value["total_cost_microusd"], 42);
+    assert_eq!(value["runs"][0]["unpriced"], true);
+    let models = value["models"].as_array().unwrap();
+    assert_eq!(models[0]["tokens_input"], 110);
+    assert_eq!(models[0]["cost_microusd"], 42);
+    assert_eq!(models[0]["unpriced_calls"], 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}

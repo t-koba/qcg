@@ -247,6 +247,11 @@ pub struct LlmRouteFailedEventData {
     /// Known provider token usage from failed streaming attempts on this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<TokenUsageEventData>,
+    /// Settled charge for the failed attempt's known usage, priced with the
+    /// same tier rates as `llm_call` charges. Absent when the charge could
+    /// not be established from journaled pricing (unpriced, never free).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_microusd: Option<u64>,
     pub attempt: usize,
     pub kind: LlmRouteFailureKind,
     #[serde(default)]

@@ -1265,10 +1265,63 @@ pub(crate) fn show_costs(
         let contract = load_run_contract(&run_dir).ok();
         let mut unpriced = false;
         for event in read_run_events(&run_dir)? {
-            let api::RunEventData::LlmCall(data) = &event.data else {
-                if let api::RunEventData::LlmRouteFailed(data) = &event.data {
-                    unpriced |= data.web_search.is_some();
+            // Failed attempts settle exactly once via their journaled charge:
+            // usage-bearing `llm_route_failed` rows join the same
+            // provider/model aggregates as settled calls, while
+            // `failed_retry_tokens` on the later `llm_call` stays
+            // telemetry-only and is never added here.
+            if let api::RunEventData::LlmRouteFailed(data) = &event.data {
+                unpriced |= data.web_search.is_some();
+                let Some(tokens) = data.tokens.as_ref() else {
+                    continue;
+                };
+                let cost = data.cost_microusd.unwrap_or(0);
+                let billed = tokens.input.saturating_add(tokens.output) > 0;
+                let pricing = contract
+                    .as_ref()
+                    .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
+                // A missing journaled charge for known usage is unpriced
+                // (unknown, never free), not silently dropped.
+                let unpriced_call = (billed && data.cost_microusd.is_none())
+                    || (billed && cost == 0 && pricing.is_none());
+                unpriced |= unpriced_call;
+                if !by_model {
+                    continue;
                 }
+                let entry = models
+                    .entry((data.provider.clone(), data.model.clone()))
+                    .or_insert_with(|| ModelAggregate {
+                        provider: data.provider.clone(),
+                        model: data.model.clone(),
+                        ..Default::default()
+                    });
+                entry.calls = entry.calls.saturating_add(1);
+                entry.tokens_input = entry.tokens_input.saturating_add(tokens.input);
+                entry.tokens_output = entry.tokens_output.saturating_add(tokens.output);
+                entry.tokens_cached_input = entry
+                    .tokens_cached_input
+                    .saturating_add(tokens.cached_input);
+                entry.tokens_cache_creation_input = entry
+                    .tokens_cache_creation_input
+                    .saturating_add(tokens.cache_creation_input);
+                entry.cost_microusd = entry.cost_microusd.saturating_add(cost);
+                entry.unpriced_calls = entry
+                    .unpriced_calls
+                    .saturating_add(u64::from(unpriced_call));
+                match pricing {
+                    Some(rates) => {
+                        entry.base_rates = match entry.base_rates {
+                            None => Some(Some(rates)),
+                            Some(Some(previous)) if previous == rates => Some(Some(rates)),
+                            _ => Some(None),
+                        };
+                    }
+                    None if billed => entry.base_rates = Some(None),
+                    None => {}
+                }
+                continue;
+            }
+            let api::RunEventData::LlmCall(data) = &event.data else {
                 continue;
             };
             let billed = data.tokens.input.saturating_add(data.tokens.output) > 0;

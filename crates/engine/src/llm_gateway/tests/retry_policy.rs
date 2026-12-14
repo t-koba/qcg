@@ -397,7 +397,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
 }
 
 #[tokio::test]
-async fn failed_stream_route_aggregates_known_usage_without_settling_budget() {
+async fn failed_stream_route_settles_known_usage_exactly_once() {
     for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
         let mut primary = TransportProvider::new("primary", 3, "retry");
         primary.policy = retry_sent_response();
@@ -449,9 +449,112 @@ async fn failed_stream_route_aggregates_known_usage_without_settling_budget() {
             expected.map(|n| (n, 0, 5))
         );
         assert!(failures[1].get("tokens").is_none());
-        assert_eq!(journal.state().budget.tokens_input, 0);
-        assert_eq!(journal.state().budget.tokens_output, 0);
+        // Failed usage settles into the budget exactly once: known tokens
+        // join the run totals with their journaled charge (zero here, since
+        // the fixture carries no pricing and stays unpriced, never free).
+        // Overflowed aggregates stay absent and settle nothing.
+        if expected.is_some() {
+            assert_eq!(failures[0]["cost_microusd"], 0);
+            assert_eq!(journal.state().budget.tokens_input, 20);
+            assert_eq!(journal.state().budget.tokens_output, 0);
+            assert_eq!(journal.state().budget.tokens_cached_input, 5);
+            assert_eq!(journal.state().budget.cost_microusd, 0);
+            assert_eq!(journal.state().budget.llm_calls, 1);
+        } else {
+            assert!(failures[0].get("tokens").is_none());
+            assert!(failures[0].get("cost_microusd").is_none());
+            assert_eq!(journal.state().budget.tokens_input, 0);
+            assert_eq!(journal.state().budget.tokens_output, 0);
+            assert_eq!(journal.state().budget.cost_microusd, 0);
+        }
     }
+}
+
+#[tokio::test]
+async fn failed_route_then_success_settles_both_charges_exactly_once() {
+    // A usage-bearing primary route that exhausts its retries settles its
+    // aggregated charge on `llm_route_failed`; the fallback success settles
+    // its own `llm_call` charge. The sum lands in the budget once, with no
+    // double-count against the success charge or `failed_retry_tokens`.
+    let mut primary = TransportProvider::new("primary", 3, "retry");
+    primary.policy = retry_sent_response();
+    primary.stream_usage = vec![
+        Some(TokenUsage {
+            input: 13,
+            cached_input: 2,
+            ..Default::default()
+        }),
+        Some(TokenUsage {
+            input: 7,
+            cached_input: 3,
+            ..Default::default()
+        }),
+        None,
+    ];
+    let primary = Arc::new(primary);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("failed-then-success-settles");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let mut routes = test_routes(&[("primary", "test"), ("fallback", "safe")]);
+    for route in &mut routes {
+        route.input_cost_per_million_usd = Some(1.0);
+        route.output_cost_per_million_usd = Some(2.0);
+    }
+    let gateway = LlmGateway::new(
+        router(primary.clone(), fallback),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(1_000_000),
+            max_cost_microusd: Some(1_000_000),
+            require_pricing: true,
+        },
+        routes.clone(),
+    );
+    let mut request = test_request();
+    request.provider = "primary".into();
+    request.stream = true;
+    let response = gateway
+        .complete(&test_node(), request, &routes, |_| json!({}))
+        .await
+        .expect("fallback must succeed");
+    assert_eq!((response.usage.input, response.usage.output), (3, 2));
+
+    let recorded = events(&dir);
+    let failures = route_failure_events(&dir);
+    assert_eq!(failures.len(), 1);
+    let failed = api::RunEvent::from_flat(&failures[0]).unwrap();
+    let api::RunEventData::LlmRouteFailed(failed_data) = failed.data else {
+        panic!("route failure expected");
+    };
+    assert_eq!(
+        failed_data
+            .tokens
+            .as_ref()
+            .map(|t| (t.input, t.output, t.cached_input)),
+        Some((20, 0, 5))
+    );
+    // 20 input tokens at 1 USD/M = 20 microUSD; success is 3 in + 2 out = 7.
+    assert_eq!(failed_data.cost_microusd, Some(20));
+    let call = recorded
+        .iter()
+        .find(|event| event["t"] == "llm_call")
+        .expect("success must journal a call");
+    assert_eq!(call["cost_microusd"], 7);
+    assert!(call.get("failed_retry_tokens").is_none());
+    let budget = journal.state().budget;
+    assert_eq!(
+        (
+            budget.tokens_input,
+            budget.tokens_output,
+            budget.tokens_cached_input,
+            budget.cost_microusd,
+            budget.llm_calls,
+        ),
+        (23, 2, 5, 27, 2)
+    );
 }
 
 #[tokio::test]

@@ -285,7 +285,10 @@ JSON event output go to stdout.
   base row lacks input or output pricing, or its calls resolved to different
   base rows), and the journaled charge; `--json` carries the same rows under
   `models` when the flag is set. Tier and extended-TTL calls are billed from
-  other rows, so the base prices need not multiply the cost. Every run is
+  other rows, so the base prices need not multiply the cost. Failed-attempt
+  token charges with journaled usage are included in totals and breakdowns
+  exactly once, while known usage without a journaled charge is flagged as
+  unpriced rather than dropped. Every run is
   checked for unpriced billed calls and unmetered hosted-search charges and
   flagged, since its total may understate spend. The metrics endpoint is
   stricter: it also reports `priced: false` when the run's pricing contract

@@ -332,7 +332,7 @@ impl<'a> LlmGateway<'a> {
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
-                self.record_route_failure(node, routes, 0, &error, false, inference)?;
+                self.record_route_failure(node, routes, 0, &error, false, inference, None)?;
                 if error.kind == LlmErrorKind::Canceled {
                     return Err(StepError::Cancelled);
                 }
@@ -875,6 +875,7 @@ impl<'a> LlmGateway<'a> {
                         &error,
                         unknown_search,
                         inference,
+                        request.cache_retention,
                     )?;
                     if canceled {
                         return Err(StepError::Cancelled);
@@ -1061,6 +1062,7 @@ impl<'a> LlmGateway<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_route_failure(
         &self,
         node: &NodeDef,
@@ -1069,6 +1071,7 @@ impl<'a> LlmGateway<'a> {
         error: &LlmError,
         unknown_search: bool,
         inference: Option<LlmInferenceEventData>,
+        retention: Option<llm::CacheRetention>,
     ) -> Result<(), StepError> {
         let route = &routes[index];
         let attempt = index + 1;
@@ -1089,13 +1092,33 @@ impl<'a> LlmGateway<'a> {
         }
         if let Some(tokens) = &error.stream_usage {
             event["tokens"] = json!(tokens);
+            // Settle the failed attempt's known usage with the same tier
+            // pricing as successful calls. A missing or invalid price stays
+            // absent so `runs costs` can flag it as unpriced instead of
+            // silently dropping real spend; the original route error keeps
+            // precedence over a pricing failure.
+            if let Ok(cost) = self.cost_microusd(
+                node,
+                routes,
+                &route.provider,
+                &route.model,
+                tokens,
+                retention,
+                None,
+            ) {
+                event["cost_microusd"] = json!(cost);
+            }
+            if retention == Some(llm::CacheRetention::Extended) {
+                event["cache_retention"] = json!("extended");
+            }
         }
         if unknown_search {
             event["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
-        // Ordinary failures remain optional audit records; a search liability
-        // changes the run budget and must survive audit filtering and replay.
-        if unknown_search {
+        // Ordinary failures remain optional audit records; a usage-bearing
+        // failure or search liability settles into the run budget and must
+        // survive audit filtering and replay.
+        if unknown_search || event.get("tokens").is_some() {
             self.journal.durable_event("llm_route_failed", event)
         } else {
             self.journal.event("llm_route_failed", event)

@@ -952,11 +952,7 @@ impl JournalWriter {
     }
 
     /// State-bearing forms of otherwise observational events must bypass audit filtering.
-    pub(crate) fn durable_event(
-        &self,
-        kind: &str,
-        payload: impl Serialize,
-    ) -> Result<(), JournalError> {
+    pub fn durable_event(&self, kind: &str, payload: impl Serialize) -> Result<(), JournalError> {
         self.durable_event_with_private_url(kind, payload, None)
     }
 

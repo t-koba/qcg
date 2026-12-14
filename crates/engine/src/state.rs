@@ -1142,6 +1142,40 @@ impl RunState {
                         crate::JournalError::InvalidEvent("cost counter overflowed".into())
                     })?;
             }
+            "llm_route_failed" => {
+                // Settle usage-bearing failed attempts exactly once: their
+                // tokens and journaled charge join the run budget alongside
+                // successful calls. Token-less failures stay budget-neutral,
+                // and a missing charge stays unpriced (flagged by `runs
+                // costs`) rather than failing the original route error.
+                // `failed_retry_tokens` on the later `llm_call` stays
+                // telemetry-only and is never folded here.
+                if event.get("tokens").is_some() {
+                    let calls_before = self.budget.llm_calls;
+                    self.fold_llm_usage(event, false).map_err(|error| {
+                        // Attribute token-shape failures to the failed route so
+                        // a corrupt `llm_route_failed` cannot masquerade as a
+                        // corrupt `llm_call` in diagnostics.
+                        crate::JournalError::InvalidEvent(
+                            error.to_string().replace("llm_call", "llm_route_failed"),
+                        )
+                    })?;
+                    // `fold_llm_usage` counted this usage-bearing failure as a
+                    // call; keep that accounting (it proves provider billing).
+                    debug_assert_eq!(self.budget.llm_calls, calls_before.saturating_add(1));
+                    if let Some(cost) = event.get("cost_microusd") {
+                        let cost = cost.as_u64().ok_or_else(|| {
+                            crate::JournalError::InvalidEvent(
+                                "invalid cost counter in llm_route_failed".into(),
+                            )
+                        })?;
+                        self.budget.cost_microusd =
+                            self.budget.cost_microusd.checked_add(cost).ok_or_else(|| {
+                                crate::JournalError::InvalidEvent("cost counter overflowed".into())
+                            })?;
+                    }
+                }
+            }
             "llm_cost_unresolved" => {
                 for field in ["node", "provider", "model"] {
                     if event
