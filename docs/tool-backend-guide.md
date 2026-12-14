@@ -44,6 +44,6 @@ All backends share the same safety contract:
 - a cleared command environment
 - timeout and output-size limits
 - exact host/bundled binary or container-image identity
-- side-effect confirmation and journal records
+- fallback confirmation and journal records
 
 The supported backend families are `host`, `bundled`, and `container`.
