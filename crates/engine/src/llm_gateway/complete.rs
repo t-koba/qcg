@@ -332,7 +332,7 @@ impl<'a> LlmGateway<'a> {
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
-                self.record_route_failure(node, routes, 0, &error, false, inference, None)?;
+                self.record_route_failure(node, routes, 0, &error, false, inference, None, &[])?;
                 if error.kind == LlmErrorKind::Canceled {
                     return Err(StepError::Cancelled);
                 }
@@ -868,6 +868,7 @@ impl<'a> LlmGateway<'a> {
                     let mut error = acc.rejection.unwrap_or(error);
                     error.stream_usage = usage;
                     let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
+                    let attempt_usages = trace.attempt_usages();
                     self.record_route_failure(
                         node,
                         routes,
@@ -876,12 +877,36 @@ impl<'a> LlmGateway<'a> {
                         unknown_search,
                         inference,
                         request.cache_retention,
+                        &attempt_usages,
                     )?;
                     if canceled {
                         return Err(StepError::Cancelled);
                     }
                     if !error.allows_next_route() || attempt + 1 == routes.len() {
                         return Err(error).step_err(&node.id);
+                    }
+                    // Settled failed usage joins the run budget; a fallback must
+                    // not dispatch past an exhausted budget. Probe the next
+                    // route with the same pre-dispatch admission (estimate plus
+                    // reservation check) used for successful-call paths. The
+                    // estimate alone is not admission. The failed charge stays
+                    // settled exactly once; a shortfall surfaces the budget
+                    // error instead of dispatching further.
+                    if error.stream_usage.is_some() {
+                        self.check_budget()?;
+                        let next = &routes[attempt + 1];
+                        let mut next_request = request.clone();
+                        next_request.provider.clone_from(&next.provider);
+                        next_request.model.clone_from(&next.model);
+                        self.scan_request(node, &next_request)?;
+                        if let Some(reservation) =
+                            self.estimate_reservation(node, &next_request, routes)?
+                        {
+                            let probe = reservation.clone();
+                            let admitted = self.try_reserve(Some(reservation));
+                            self.release_reservation(Some(probe));
+                            admitted?;
+                        }
                     }
                 }
             }
@@ -1072,6 +1097,7 @@ impl<'a> LlmGateway<'a> {
         unknown_search: bool,
         inference: Option<LlmInferenceEventData>,
         retention: Option<llm::CacheRetention>,
+        attempt_usages: &[llm::TokenUsage],
     ) -> Result<(), StepError> {
         let route = &routes[index];
         let attempt = index + 1;
@@ -1092,20 +1118,57 @@ impl<'a> LlmGateway<'a> {
         }
         if let Some(tokens) = &error.stream_usage {
             event["tokens"] = json!(tokens);
-            // Settle the failed attempt's known usage with the same tier
-            // pricing as successful calls. A missing or invalid price stays
-            // absent so `runs costs` can flag it as unpriced instead of
-            // silently dropping real spend; the original route error keeps
-            // precedence over a pricing failure.
-            if let Ok(cost) = self.cost_microusd(
-                node,
-                routes,
-                &route.provider,
-                &route.model,
-                tokens,
-                retention,
-                None,
-            ) {
+            // Settle the failed attempts' known usage with the same tier
+            // pricing as successful calls: each observed attempt prices at
+            // its own prompt-input tier (tiers and rounding are per-request),
+            // then sums into the journaled charge. The journaled `tokens`
+            // stay the aggregate. A missing or invalid price on any attempt
+            // leaves the charge absent so `runs costs` can flag it as
+            // unpriced instead of silently dropping real spend; the original
+            // route error keeps precedence over a pricing failure. Direct
+            // providers that bypass the retry observer carry no per-attempt
+            // breakdown and price the aggregate once.
+            let priced = if attempt_usages.is_empty() {
+                self.cost_microusd(
+                    node,
+                    routes,
+                    &route.provider,
+                    &route.model,
+                    tokens,
+                    retention,
+                    None,
+                )
+                .ok()
+            } else {
+                let mut total = 0u64;
+                let mut priced = true;
+                for usage in attempt_usages {
+                    match self.cost_microusd(
+                        node,
+                        routes,
+                        &route.provider,
+                        &route.model,
+                        usage,
+                        retention,
+                        None,
+                    ) {
+                        Ok(cost) => {
+                            if let Some(sum) = total.checked_add(cost) {
+                                total = sum;
+                            } else {
+                                priced = false;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            priced = false;
+                            break;
+                        }
+                    }
+                }
+                priced.then_some(total)
+            };
+            if let Some(cost) = priced {
                 event["cost_microusd"] = json!(cost);
             }
             if retention == Some(llm::CacheRetention::Extended) {

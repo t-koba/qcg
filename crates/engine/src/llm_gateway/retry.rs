@@ -9,6 +9,7 @@ pub(super) struct RetryTrace(Arc<Mutex<Observations>>);
 struct Observations {
     decisions: Vec<RetryDecision>,
     failed_retry_tokens: Result<Option<TokenUsage>, ()>,
+    attempt_usages: Vec<TokenUsage>,
 }
 
 impl Default for Observations {
@@ -16,6 +17,7 @@ impl Default for Observations {
         Self {
             decisions: Vec::new(),
             failed_retry_tokens: Ok(None),
+            attempt_usages: Vec::new(),
         }
     }
 }
@@ -28,6 +30,12 @@ impl RetryTrace {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             trace.decisions.push(decision.clone());
+            // Per-attempt usage for failed-route pricing: every observed
+            // attempt (including the terminal one) prices at its own tier,
+            // while the aggregate stays journaled as `tokens`.
+            if let Some(usage) = usage {
+                trace.attempt_usages.push(usage.clone());
+            }
             // A terminal failure can leave a buffered completion for the gateway
             // to settle. Only attempts that the router retried precede that completion.
             if decision.action == RetryAction::Retry
@@ -47,6 +55,14 @@ impl RetryTrace {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .decisions
+            .clone()
+    }
+
+    pub fn attempt_usages(&self) -> Vec<TokenUsage> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attempt_usages
             .clone()
     }
 

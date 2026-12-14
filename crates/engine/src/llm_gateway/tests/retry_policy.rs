@@ -680,3 +680,139 @@ async fn decision_retry_success_is_journaled_and_accounted_once() {
     assert_eq!(journal.state().budget.tokens_output, 2);
     api::RunEvent::from_flat(call).unwrap();
 }
+
+#[tokio::test]
+async fn failed_stream_retries_price_each_attempt_at_its_own_tier() {
+    // Defect 1 (seq906): two failed attempts of 60 input tokens each must
+    // price at the base rate twice, not once at the aggregate 120-token tier.
+    // Tier threshold 100: base 1 USD/M input, tier 10 USD/M input.
+    let usage_60 = |input| {
+        Some(TokenUsage {
+            input,
+            ..Default::default()
+        })
+    };
+    let mut primary = TransportProvider::new("primary", 3, "retry");
+    primary.policy = retry_sent_response();
+    primary.stream_usage = vec![usage_60(60), usage_60(60), None];
+    let primary = Arc::new(primary);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("failed-tier-per-attempt");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let mut routes = test_routes(&[("primary", "test")]);
+    routes[0].input_cost_per_million_usd = Some(1.0);
+    routes[0].output_cost_per_million_usd = Some(2.0);
+    routes[0].cost_tiers = vec![policy::CostTier {
+        threshold_tokens: 100,
+        input_cost_per_million_usd: Some(10.0),
+        cache_read_input_cost_per_million_usd: None,
+        cache_creation_input_cost_per_million_usd: None,
+        output_cost_per_million_usd: Some(20.0),
+    }];
+    let gateway = LlmGateway::new(
+        router(primary.clone(), fallback),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(1_000_000),
+            max_cost_microusd: Some(1_000_000),
+            require_pricing: true,
+        },
+        routes.clone(),
+    );
+    let mut request = test_request();
+    request.provider = "primary".into();
+    request.stream = true;
+    assert!(
+        gateway
+            .complete(&test_node(), request, &routes, |_| json!({}))
+            .await
+            .is_err()
+    );
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
+    let failures = route_failure_events(&dir);
+    assert_eq!(failures.len(), 1);
+    // Aggregate tokens stay summed; the charge must be per-attempt.
+    assert_eq!(failures[0]["tokens"]["input"], 120);
+    // Per-attempt base price: 60 input tokens at 1 USD/M = 60 microUSD each.
+    let per_attempt = 60u64;
+    let expected = per_attempt * 2;
+    assert_eq!(failures[0]["cost_microusd"], expected);
+    // The aggregate-tier price would be 120 at 10 USD/M = 1200 microUSD.
+    assert_ne!(failures[0]["cost_microusd"], 120u64 * 10);
+    let event = api::RunEvent::from_flat(&failures[0]).unwrap();
+    let api::RunEventData::LlmRouteFailed(data) = event.data else {
+        panic!("route failure expected");
+    };
+    assert_eq!(data.cost_microusd, Some(expected));
+    let budget = journal.state().budget;
+    assert_eq!((budget.tokens_input, budget.cost_microusd), (120, expected));
+}
+
+#[tokio::test]
+async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
+    // Defect 2 (seq905): after the primary settles 100 input tokens against
+    // a 100-token limit, the fallback must not dispatch. The failed charge
+    // stays settled exactly once.
+    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
+        "kind": "network", "phase": "response", "dispatch": "sent",
+        "action": "next_route", "on_exhausted": "next_route"
+    }]}))
+    .unwrap();
+    let mut first = TransportProvider::new("primary", 10, "next_route");
+    first.policy = next_route_on_sent;
+    first.stream_usage = vec![Some(TokenUsage {
+        input: 100,
+        ..Default::default()
+    })];
+    let primary = Arc::new(first);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("failed-budget-gate");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let routes = test_routes(&[("primary", "test"), ("fallback", "safe")]);
+    let gateway = LlmGateway::new(
+        router(primary.clone(), fallback.clone()),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(100),
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        routes.clone(),
+    );
+    let mut request = test_request();
+    request.provider = "primary".into();
+    request.stream = true;
+    // Admission estimates prompt bytes/4 plus max output: keep the estimate
+    // at the 100-token limit so the primary dispatches but any further
+    // spend exceeds it.
+    request.max_tokens = 1;
+    let error = gateway
+        .complete(&test_node(), request, &routes, |_| json!({}))
+        .await
+        .expect_err("exhausted budget must stop the fallback");
+    assert!(
+        matches!(error, StepError::BudgetExceeded { resource: "tokens", used, limit: 100 } if used > 100),
+        "expected tokens BudgetExceeded, got {error}"
+    );
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fallback.calls.load(Ordering::SeqCst),
+        0,
+        "fallback must not dispatch past an exhausted budget"
+    );
+    let failures = route_failure_events(&dir);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["tokens"]["input"], 100);
+    let budget = journal.state().budget;
+    assert_eq!(
+        (budget.tokens_input, budget.tokens_output, budget.llm_calls),
+        (100, 0, 1),
+        "failed charge settles exactly once"
+    );
+}
