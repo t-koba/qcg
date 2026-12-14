@@ -317,8 +317,11 @@ rather than fabricated accounting.
 `llm_call.tokens` reports total `input`, `output`, `reasoning` (included in
 `output`), `cached_input` (cache reads), and `cache_creation_input` (cache writes).
 The two cache buckets are disjoint subsets of `input`, not extra tokens to add
-to it. Missing optional cache counters are zero; malformed counts, overlapping
-subsets, and arithmetic overflow fail closed. OpenAI Chat/Responses already
+to it. Missing optional cache counters decode as zero, but a missing cache split
+is not a reported zero: it carries an omitted-split marker (`cached_input_omitted`,
+`cache_creation_input_omitted`) recording that the zero is unattributed residual
+inside `input`. Malformed counts, overlapping subsets, and arithmetic overflow
+fail closed. OpenAI Chat/Responses already
 report inclusive input totals; Anthropic's ordinary input, cache reads, and
 cache creation counts are summed to obtain total input, including in streams.
 
@@ -333,6 +336,16 @@ microUSD = ordinary_input * input_cost_per_million_usd
          + output * output_cost_per_million_usd
          + web_search.calls * web_search_call_cost_usd * 1_000_000
 ```
+
+A provider that omits a cache split leaves its share inside the unattributed
+residual, which settles at the dearest candidate rate (the ordinary input rate
+or the omitted split's own rate), so the journaled charge stays conservative.
+Such a settlement sets `cost_estimated`: the total is exact-or-higher, never an
+exact metering. Each omitted share is estimated whenever its candidate rates
+differ from the ordinary input rate in either direction; shares whose candidates
+agree settle at the ordinary rate exactly, as do explicitly reported splits
+including explicit zeros. Failed-attempt charges (`llm_route_failed.cost_microusd`)
+settle at the same per-attempt tier rates and carry the same marker.
 
 A known zero count contributes zero. For a positive count, the final term
 applies when its per-unit price is known. When pricing is optional, an unknown
