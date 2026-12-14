@@ -1227,6 +1227,58 @@ pub(crate) fn show_costs(
         unpriced: bool,
     }
 
+    /// One shared per-model aggregation for every priced-or-liability LLM
+    /// row: model lookup, call/token counters, settled-charge merge, and
+    /// the base-rate merge from the run contract. Callers keep their own
+    /// run-level `unpriced` accounting and their own audit-only skips
+    /// (token-less `llm_route_failed` never reaches this operation);
+    /// `charge_microusd: None` settles zero cost (unresolved liability).
+    fn record_model_call(
+        models: &mut BTreeMap<(String, String), ModelAggregate>,
+        contract: Option<&Contract>,
+        provider: &str,
+        model: &str,
+        tokens: &api::TokenUsageEventData,
+        charge_microusd: Option<u64>,
+        unpriced_call: bool,
+    ) {
+        let billed = tokens.input.saturating_add(tokens.output) > 0;
+        let pricing = contract.and_then(|contract| find_pricing(contract, provider, model));
+        let entry = models
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_insert_with(|| ModelAggregate {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                ..Default::default()
+            });
+        entry.calls = entry.calls.saturating_add(1);
+        entry.tokens_input = entry.tokens_input.saturating_add(tokens.input);
+        entry.tokens_output = entry.tokens_output.saturating_add(tokens.output);
+        entry.tokens_cached_input = entry
+            .tokens_cached_input
+            .saturating_add(tokens.cached_input);
+        entry.tokens_cache_creation_input = entry
+            .tokens_cache_creation_input
+            .saturating_add(tokens.cache_creation_input);
+        entry.cost_microusd = entry
+            .cost_microusd
+            .saturating_add(charge_microusd.unwrap_or(0));
+        entry.unpriced_calls = entry
+            .unpriced_calls
+            .saturating_add(u64::from(unpriced_call));
+        match pricing {
+            Some(rates) => {
+                entry.base_rates = match entry.base_rates {
+                    None => Some(Some(rates)),
+                    Some(Some(previous)) if previous == rates => Some(Some(rates)),
+                    _ => Some(None),
+                };
+            }
+            None if billed => entry.base_rates = Some(None),
+            None => {}
+        }
+    }
+
     let mut runs: Vec<RunCost> = Vec::new();
     let mut models: BTreeMap<(String, String), ModelAggregate> = BTreeMap::new();
     let max_scan_entries = directory_scan_limit()?;
@@ -1280,38 +1332,15 @@ pub(crate) fn show_costs(
                 if !by_model {
                     continue;
                 }
-                let billed = data.tokens.input.saturating_add(data.tokens.output) > 0;
-                let pricing = contract
-                    .as_ref()
-                    .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
-                let entry = models
-                    .entry((data.provider.clone(), data.model.clone()))
-                    .or_insert_with(|| ModelAggregate {
-                        provider: data.provider.clone(),
-                        model: data.model.clone(),
-                        ..Default::default()
-                    });
-                entry.calls = entry.calls.saturating_add(1);
-                entry.tokens_input = entry.tokens_input.saturating_add(data.tokens.input);
-                entry.tokens_output = entry.tokens_output.saturating_add(data.tokens.output);
-                entry.tokens_cached_input = entry
-                    .tokens_cached_input
-                    .saturating_add(data.tokens.cached_input);
-                entry.tokens_cache_creation_input = entry
-                    .tokens_cache_creation_input
-                    .saturating_add(data.tokens.cache_creation_input);
-                entry.unpriced_calls = entry.unpriced_calls.saturating_add(1);
-                match pricing {
-                    Some(rates) => {
-                        entry.base_rates = match entry.base_rates {
-                            None => Some(Some(rates)),
-                            Some(Some(previous)) if previous == rates => Some(Some(rates)),
-                            _ => Some(None),
-                        };
-                    }
-                    None if billed => entry.base_rates = Some(None),
-                    None => {}
-                }
+                record_model_call(
+                    &mut models,
+                    contract.as_ref(),
+                    &data.provider,
+                    &data.model,
+                    &data.tokens,
+                    None,
+                    true,
+                );
                 continue;
             }
             // Failed attempts settle exactly once via their journaled charge:
@@ -1341,37 +1370,15 @@ pub(crate) fn show_costs(
                 if !by_model {
                     continue;
                 }
-                let entry = models
-                    .entry((data.provider.clone(), data.model.clone()))
-                    .or_insert_with(|| ModelAggregate {
-                        provider: data.provider.clone(),
-                        model: data.model.clone(),
-                        ..Default::default()
-                    });
-                entry.calls = entry.calls.saturating_add(1);
-                entry.tokens_input = entry.tokens_input.saturating_add(tokens.input);
-                entry.tokens_output = entry.tokens_output.saturating_add(tokens.output);
-                entry.tokens_cached_input = entry
-                    .tokens_cached_input
-                    .saturating_add(tokens.cached_input);
-                entry.tokens_cache_creation_input = entry
-                    .tokens_cache_creation_input
-                    .saturating_add(tokens.cache_creation_input);
-                entry.cost_microusd = entry.cost_microusd.saturating_add(cost);
-                entry.unpriced_calls = entry
-                    .unpriced_calls
-                    .saturating_add(u64::from(unpriced_call));
-                match pricing {
-                    Some(rates) => {
-                        entry.base_rates = match entry.base_rates {
-                            None => Some(Some(rates)),
-                            Some(Some(previous)) if previous == rates => Some(Some(rates)),
-                            _ => Some(None),
-                        };
-                    }
-                    None if billed => entry.base_rates = Some(None),
-                    None => {}
-                }
+                record_model_call(
+                    &mut models,
+                    contract.as_ref(),
+                    &data.provider,
+                    &data.model,
+                    tokens,
+                    data.cost_microusd,
+                    unpriced_call,
+                );
                 continue;
             }
             let api::RunEventData::LlmCall(data) = &event.data else {
@@ -1391,37 +1398,15 @@ pub(crate) fn show_costs(
             if !by_model {
                 continue;
             }
-            let entry = models
-                .entry((data.provider.clone(), data.model.clone()))
-                .or_insert_with(|| ModelAggregate {
-                    provider: data.provider.clone(),
-                    model: data.model.clone(),
-                    ..Default::default()
-                });
-            entry.calls = entry.calls.saturating_add(1);
-            entry.tokens_input = entry.tokens_input.saturating_add(data.tokens.input);
-            entry.tokens_output = entry.tokens_output.saturating_add(data.tokens.output);
-            entry.tokens_cached_input = entry
-                .tokens_cached_input
-                .saturating_add(data.tokens.cached_input);
-            entry.tokens_cache_creation_input = entry
-                .tokens_cache_creation_input
-                .saturating_add(data.tokens.cache_creation_input);
-            entry.cost_microusd = entry.cost_microusd.saturating_add(data.cost_microusd);
-            entry.unpriced_calls = entry
-                .unpriced_calls
-                .saturating_add(u64::from(unpriced_call));
-            match pricing {
-                Some(rates) => {
-                    entry.base_rates = match entry.base_rates {
-                        None => Some(Some(rates)),
-                        Some(Some(previous)) if previous == rates => Some(Some(rates)),
-                        _ => Some(None),
-                    };
-                }
-                None if billed => entry.base_rates = Some(None),
-                None => {}
-            }
+            record_model_call(
+                &mut models,
+                contract.as_ref(),
+                &data.provider,
+                &data.model,
+                &data.tokens,
+                Some(data.cost_microusd),
+                unpriced_call,
+            );
         }
         runs.push(RunCost {
             run_id: summary.run_id,
