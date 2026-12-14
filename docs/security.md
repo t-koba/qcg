@@ -297,8 +297,8 @@ sync plus repair; events matching `event_requires_journal_sync` in
 parent-directory sync on Unix (`JournalWriter::event` fast path and
 `append_events_if` batch path); the single-event path also syncs when it
 writes or retires a private MCP URL, and a private answer forces the batch
-path's sync as well. Non-terminal appends rely on
-the next terminal sync or clean shutdown, and a crash-truncated tail without
+path's sync as well. Appends that did not request sync rely on
+the next sync-requesting append or clean shutdown, and a crash-truncated tail without
 a trailing newline is repaired on the next open under the journal lock. Repair
 marker: a terminal event writes `.clean_shutdown` next to the journal; any
 later non-terminal append clears it. A truncated tail WITH the marker refuses

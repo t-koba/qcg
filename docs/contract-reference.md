@@ -5222,18 +5222,19 @@ failure stay outside the guaranteed boundary as stated above, so no test
 fault-injects them: the table below pins the process-crash contract that
 native tests do cover.
 
-Terminal-only fsync mapping (`crates/engine/src/journal/writer.rs`):
+Journal fsync mapping (`crates/engine/src/journal/writer.rs`; `docs/operations.md` owns the full mapping):
 
 | path | what is fsynced | when |
 |---|---|---|
-| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent directory sync | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted`; or when the event writes or retires a private MCP URL (`changes_private_url`) (see `writer.rs`) |
-| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent directory sync | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`), or writes a private MCP answer |
+| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted`; or when the event writes or retires a private MCP URL (`changes_private_url`) (see `writer.rs`) |
+| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`), or writes a private MCP answer |
 | torn-tail repair | `sync_data()` after truncate or newline commit | every repair |
 | `state.json` persist | atomic write + replace plus parent directory sync | every append |
+| private dependency trace capture | outcome journal `sync_data()`, then private trace file and parent-directory sync on Unix | terminal node/iteration outcomes with runtime read recorders; evidence failures are nonfatal |
 | `.clean_shutdown` marker | plain write / remove, no fsync | best-effort only, failures propagate (a failed terminal marker fails the operation) |
 
-Non-terminal appends are not individually fsynced; they rely on the next
-terminal sync or clean shutdown. A crash-truncated tail without a trailing
+Appends that did not request sync are not individually fsynced; they rely
+on the next sync-requesting append or clean shutdown. A crash-truncated tail without a trailing
 newline is repaired on the next open under the journal lock. Repair marker
 semantics (tamper vs crash): a terminal event writes `.clean_shutdown` next
 to the journal; any later non-terminal append clears it. A truncated tail
