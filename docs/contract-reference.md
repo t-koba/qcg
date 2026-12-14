@@ -5226,8 +5226,8 @@ Terminal-only fsync mapping (`crates/engine/src/journal/writer.rs`):
 
 | path | what is fsynced | when |
 |---|---|---|
-| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent directory sync | only `operation_started` / `operation_finished` and terminal kinds (operation-driven `needs_sync`) |
-| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent directory sync | only when the batch contains a terminal or operation event (`needs_sync`) |
+| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent directory sync | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted` (see `writer.rs`) |
+| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent directory sync | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`) |
 | torn-tail repair | `sync_data()` after truncate or newline commit | every repair |
 | `state.json` persist | atomic write + replace plus parent directory sync | every append |
 | `.clean_shutdown` marker | plain write / remove, no fsync | best-effort only, failures propagate (a failed terminal marker fails the operation) |
