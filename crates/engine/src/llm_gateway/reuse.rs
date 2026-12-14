@@ -4,7 +4,8 @@ use super::types::LlmGateway;
 use crate::StepError;
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::NodeDef;
-use llm::{ChatRequest, ChatResponse};
+use llm::{ChatRequest, ChatResponse, TokenUsage};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -14,6 +15,30 @@ use std::sync::{Arc, Mutex};
 type Calls = BTreeMap<(String, String), VecDeque<(u64, String, bool)>>;
 
 const MEMO_DIR: &str = "llm-memo";
+
+/// Memo sidecar record: the recorded segment response plus the
+/// failed-attempt usage the gateway settled into the run budget while
+/// reaching it.
+///
+/// `failed_usage` is additive and optional: memos written before the
+/// gateway reported failed usage carry no such field and load as zero.
+/// That preserves those memos' original local-ceiling accounting — the
+/// writing gateway settled failed usage into the source run's budget via
+/// `llm_route_failed` but never reported it to its caller, so local
+/// ceilings of that era counted terminal usage only. Replaying zero
+/// reproduces the recorded per-completion decision instead of inventing
+/// a charge the writer never reported; the run-budget side stays with
+/// the journal, never the memo. Recomputing the missing charge from
+/// `llm_route_failed` events is rejected: retries, multi-segment turns
+/// and continuation markers make per-segment attribution unreliable.
+/// Memos written with this field replay exactly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MemoRecord {
+    #[serde(flatten)]
+    response: ChatResponse,
+    #[serde(default)]
+    failed_usage: TokenUsage,
+}
 
 /// Recorded responses of a source run, by node and request digest, consumed
 /// once each in journal order.
@@ -99,11 +124,15 @@ impl LlmGateway<'_> {
 
     /// A missing normal memo can be regenerated. A recorded Anthropic segment
     /// must verify, or continuing could repeat a billed search.
+    ///
+    /// The restored failed-attempt usage travels with the response so the
+    /// caller's local ceilings count the same spend as the recorded
+    /// execution.
     pub(crate) fn reuse_response(
         &self,
         node: &NodeDef,
         digest: &str,
-    ) -> Result<Option<ChatResponse>, StepError> {
+    ) -> Result<Option<(ChatResponse, TokenUsage)>, StepError> {
         let Some(source) = self.reuse.as_ref().and_then(|reuse| reuse.source.as_ref()) else {
             return Ok(None);
         };
@@ -115,16 +144,18 @@ impl LlmGateway<'_> {
             return Ok(None);
         };
         let restored = (|| {
-            let response = serde_json::from_value(read_model_state(&source.metadata, &name)?)?;
-            self.scan_response(node, &response)?;
+            let record: MemoRecord =
+                serde_json::from_value(read_model_state(&source.metadata, &name)?)?;
+            self.scan_response(node, &record.response)?;
             self.record_response(
                 node,
                 digest,
-                &response,
+                &record.response,
+                &record.failed_usage,
                 Some((&source.run_id, seq)),
                 continuation,
             )?;
-            Ok(response)
+            Ok((record.response, record.failed_usage))
         })();
         if continuation {
             restored.map(Some)
@@ -134,18 +165,25 @@ impl LlmGateway<'_> {
     }
 
     /// Persists a response beside the journal and records its digest.
+    /// The settled failed-attempt usage is stored alongside the response
+    /// so a memo hit replays the same local-ceiling accounting.
     pub(crate) fn record_response(
         &self,
         node: &NodeDef,
         digest: &str,
         response: &ChatResponse,
+        failed_usage: &TokenUsage,
         reused_from: Option<(&str, u64)>,
         continuation: bool,
     ) -> Result<(), StepError> {
         let Some(reuse) = &self.reuse else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(response)?;
+        let record = MemoRecord {
+            response: response.clone(),
+            failed_usage: failed_usage.clone(),
+        };
+        let bytes = serde_json::to_vec(&record)?;
         if bytes.len() > policy::DEFAULT_MAX_STATE_BYTES && !continuation {
             return Ok(());
         }

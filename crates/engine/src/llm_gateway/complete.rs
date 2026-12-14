@@ -615,9 +615,9 @@ impl<'a> LlmGateway<'a> {
         self.scan_request(node, request)?;
         let digest = self.reuse_digest(node, request)?;
         if let Some(digest) = &digest
-            && let Some(response) = self.reuse_response(node, digest)?
+            && let Some((response, failed_usage)) = self.reuse_response(node, digest)?
         {
-            return Ok((response, true, TokenUsage::default()));
+            return Ok((response, true, failed_usage));
         }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
@@ -637,7 +637,7 @@ impl<'a> LlmGateway<'a> {
             )
             .await;
         self.release_reservation(reservation);
-        if let (Some(digest), Ok((response, _))) = (&digest, &complete_result) {
+        if let (Some(digest), Ok((response, failed_usage))) = (&digest, &complete_result) {
             let continuation = continuation
                 || response.stop == llm::StopReason::PauseTurn
                 || (request.provider_web_search.is_some()
@@ -645,7 +645,9 @@ impl<'a> LlmGateway<'a> {
                         .provider
                         .hosted_search_dispatch_guard(&request.provider)
                     && response.stop == llm::StopReason::ToolUse);
-            if let Err(error) = self.record_response(node, digest, response, None, continuation) {
+            if let Err(error) =
+                self.record_response(node, digest, response, failed_usage, None, continuation)
+            {
                 if continuation {
                     return Err(error);
                 }

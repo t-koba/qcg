@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use engine::{Engine, NodeOutcome, Progress, RunOptions, RunState};
+use engine::{Engine, NodeOutcome, Progress, ReuseSource, RunOptions, RunState};
 use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmErrorKind, LlmProvider,
     TokenUsage,
@@ -562,4 +562,181 @@ stream = true
     assert_eq!(state.budget.llm_calls, 2);
     assert_eq!(state.budget.tokens_input, 100);
     assert_eq!(state.budget.tokens_output, 5);
+}
+
+/// A memo hit must replay the gateway-settled fallback usage, not a zero:
+/// the first execution exhausts the local token ceiling at 95 + 10 = 105,
+/// and re-executing the same node/request from the recorded memo — with
+/// no provider dispatch — must exhaust identically instead of accepting
+/// the 10-token fallback success.
+#[tokio::test]
+async fn fill_memo_replay_preserves_failed_usage_exhaustion() {
+    let fixture = Fixture(
+        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+            "qcg-fill-memo-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+        .unwrap(),
+    );
+    let root = &fixture.0;
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::create_dir_all(root.join("workspace")).unwrap();
+    std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "fill-test"
+name = "Fill test"
+version = "0.1.0"
+[llm]
+model = { provider = "fake", model = "test" }
+max_tokens = 8
+[audit]
+level = "standard"
+[permissions]
+fs_write = ["workspace"]
+fs_read = ["workspace"]
+network = []
+commands = []
+containers = { enabled = false, images = [], on_missing = "error" }
+side_effects = "none"
+[[flow]]
+id = "fill"
+type = "llm.fill"
+[flow.params]
+prompt = "prompt.txt"
+max_iterations = 1
+max_tokens_total = 100
+output_file = "out.json"
+fallback_models = [{ provider = "fake", model = "test2" }]
+[flow.params.request]
+stream = true
+"#,
+    )
+    .unwrap();
+    let contract = Contract::load(root.clone()).unwrap();
+    let runtime = Arc::new(LlmRuntime::builtins());
+    let provider = Arc::new(FallbackStreamProvider(AtomicUsize::new(0)));
+    let run = |tag: &str, reuse: Option<Arc<ReuseSource>>| {
+        let runtime = runtime.clone();
+        let provider = provider.clone();
+        let contract = contract.clone();
+        let meta_dir = root.join(format!("{tag}/meta"));
+        let output_dir = root.join(format!("{tag}/workspace"));
+        async move {
+            let registry = {
+                let mut registry = StepRegistry::new();
+                registry.register(crate::generate::LlmFillStep { runtime });
+                registry
+            };
+            let options = RunOptions {
+                elapsed_budget_mode: Default::default(),
+                output_dir,
+                json_events: false,
+                event_sender: None,
+                interactive: false,
+                answers: BTreeMap::new(),
+                confirmations: BTreeMap::new(),
+                max_total_steps: 100,
+                max_parallel_steps: 1,
+                parallel_compatibility: Default::default(),
+                llm_provider: Some(provider.clone()),
+                llm_seed_override: None,
+                run_refs: BTreeMap::new(),
+                reuse,
+                cancellation: Default::default(),
+                shutdown: None,
+                operation_completion_record_failed: std::sync::Arc::new(
+                    std::sync::atomic::AtomicBool::new(false),
+                ),
+                scheduler_yield: Default::default(),
+            };
+            Engine::new(registry)
+                .advance_with_id(
+                    "fill-test".into(),
+                    meta_dir,
+                    contract,
+                    BTreeMap::new(),
+                    options,
+                )
+                .await
+        }
+    };
+
+    // The first execution records its memo while exhausting: the fallback
+    // success reports 10 tokens but the provider billed 95 + 10 = 105.
+    // Fill records memos whenever the executor reuses (the default), even
+    // without a continuation source.
+    let progress = run("first", None).await;
+    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    let Progress::Failed(failure) = progress else {
+        panic!("fallback-settled usage must exhaust the local token ceiling");
+    };
+    assert_eq!(
+        failure.exhaustion,
+        Some(BudgetExhaustion {
+            resource: "tokens_total".into(),
+            used: 105,
+            allowed: 100,
+            used_subsec_nanoseconds: None,
+        })
+    );
+    assert!(!root.join("first/workspace/out.json").exists());
+
+    // Index the recorded memo as a reuse source: the memo event plus a
+    // synthetic success marker for this node, mirroring a finished source
+    // run whose response may be replayed.
+    let mut source_events: Vec<Value> =
+        std::fs::read_to_string(root.join("first/meta/journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert!(
+        source_events
+            .iter()
+            .any(|event| event["t"] == "llm_memo" && event["node"] == "fill"),
+        "the first execution must record a memo: {source_events:?}"
+    );
+    source_events
+        .push(serde_json::json!({"t": "step_finished", "node": "fill", "status": "success"}));
+    let source = Arc::new(ReuseSource::from_events(
+        "first",
+        &root.join("first/meta"),
+        &source_events,
+    ));
+
+    // Re-executing from the memo must not reach the provider, yet must
+    // still exhaust: the replayed 95 settled tokens join the 10 reported
+    // ones before the ceiling check.
+    provider.0.store(0, Ordering::SeqCst);
+    let progress = run("second", Some(source)).await;
+    assert_eq!(
+        provider.0.load(Ordering::SeqCst),
+        0,
+        "the memo hit must replay without provider dispatch"
+    );
+    let Progress::Failed(failure) = progress else {
+        panic!("memo replay must still exhaust the local token ceiling");
+    };
+    assert_eq!(failure.code, FailureCode::ExecutionFailed);
+    assert_eq!(
+        failure.exhaustion,
+        Some(BudgetExhaustion {
+            resource: "tokens_total".into(),
+            used: 105,
+            allowed: 100,
+            used_subsec_nanoseconds: None,
+        })
+    );
+    assert_eq!(
+        failure.message,
+        "step `fill` failed: llm.fill token budget exceeded: 105 > 100"
+    );
+    assert!(!root.join("second/workspace/out.json").exists());
 }

@@ -23,6 +23,8 @@ mod tests {
     mod cache_retention_cost;
     #[path = "context_exhaustion.rs"]
     mod context_exhaustion;
+    #[path = "memo_failed_usage.rs"]
+    mod memo_failed_usage;
     #[path = "omitted_cache_cost.rs"]
     mod omitted_cache_cost;
     #[path = "retry_policy.rs"]
