@@ -1735,9 +1735,13 @@ Server `GET /api/runs` paging depends on store mode. In shared-filesystem
 mode, filtered pages (state, generator, or since) reuse a current complete
 ordered index when one exists and fall back to the capped directory census
 when it cannot supply a valid page (stale or unreadable membership
-generation, a missing or replaced candidate, a changed journal stamp on a run
-the page did not examine, detected at the start of a walk (cursor-free page), or an empty first
-filtered page). A budget-dropped secondary (generator) order does not by
+generation, a missing or replaced candidate, or an empty first
+filtered page). Out-of-band same-ID replacements outside the examined rows
+are detected by the background shared rescan, which stamp-validates cached
+facts once per rescan interval (5 seconds by default) and invalidates the
+index when a stamp moved; until the next rescan a shared filtered page may
+miss such a replacement (same staleness bound as shared membership between
+rescans). A budget-dropped secondary (generator) order does not by
 itself fall back to a census: the warm global order is scanned and filtered
 in memory instead, raising key-scan work rather than directory I/O (an empty
 first page in that state still falls back, above). In exclusive mode, filtered pages

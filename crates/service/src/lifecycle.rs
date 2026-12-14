@@ -767,6 +767,21 @@ impl LocalService {
                 runs.entry(run_id).or_insert(record);
             }
         }
+        // Stamp-validate cached ordering facts once per rescan: an out-of-band
+        // same-ID replacement moves the journal stamp, so drop the complete
+        // index here (stats only) instead of sweeping on every cursor-free
+        // page. The next filtered page then censuses. Silent when nothing
+        // moved; a busy worker simply retries on the next rescan.
+        {
+            let store = self.inner.read_store.clone();
+            let runs_dir = self.inner.runs_dir.clone();
+            let _ = self
+                .blocking_work(move || {
+                    store.invalidate_moved_fact_stamps(&runs_dir);
+                    Ok::<_, ServiceError>(())
+                })
+                .await;
+        }
         // Merge journal/HITL state and remote cancels, including finished and
         // peer records; live owners settle terminals. Keep I/O outside map locks
         // and bound staleness to two passes plus the configured interval.

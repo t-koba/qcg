@@ -195,40 +195,17 @@ fn indexed_filtered_page(
 ) -> Result<Option<api::RunListResponse>, ServiceError> {
     // A replaced journal keeps its run ID, so serving candidates from the
     // generator bucket alone can miss a run whose stale fact names another
-    // generator. Stamp-sweep the complete facts for this scope once per walk,
-    // at its first (cursor-free) page, before planning/serving: any moved
-    // stamp (or never-known stamp) outside the queried generator falls back
-    // to the census. Facts inside the queried generator are freshly validated
+    // generator. Facts inside the queried generator are freshly validated
     // row by row below, which already discovers their replacements (and
-    // state-only appends) without a census. Continuation pages rely on that
-    // per-row fresh validation plus the walk-start sweep; a replacement
-    // landing mid-walk follows normal concurrent-change paging semantics
-    // (it may appear or be missed until a fresh walk, census, or rescan).
-    // Metadata stats only; unchanged runs cost no journal reads. The snapshot
-    // is taken under the cache lock and the stats run after it is released;
-    // an incomplete index skips the sweep and keeps the existing flow.
-    if page.cursor.is_none()
-        && let Some((_, snapshot)) = store.complete_facts(scope)
-    {
-        let stale = snapshot
-            .iter()
-            .filter(|(_, (_, generator, _))| {
-                page.generator_id
-                    .as_deref()
-                    .is_none_or(|want| generator != want)
-            })
-            .any(|(name, (_, _, stamp))| match stamp {
-                None => true,
-                Some(old) => {
-                    journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl"))
-                        .as_ref()
-                        != Some(old)
-                }
-            });
-        if stale {
-            return Ok(None);
-        }
-    }
+    // state-only appends) without a census; replacements outside the queried
+    // generator are detected by the background shared rescan, which
+    // stamp-validates cached facts and invalidates the index when a stamp
+    // moved. Until the next rescan, a shared filtered page may miss an
+    // out-of-band same-ID replacement (same staleness bound as shared
+    // membership between rescans). A replacement landing mid-walk follows
+    // normal concurrent-change paging semantics (it may appear or be missed
+    // until a fresh walk, census, or rescan). Per-request work stays
+    // page-proportional: no per-request stamp sweep runs here.
     // Bound work under the mutex, even for sparse filters; start by planning
     // no more than one page and its lookahead.
     const BATCH_SIZE: usize = 64;

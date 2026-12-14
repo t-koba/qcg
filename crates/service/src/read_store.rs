@@ -279,6 +279,36 @@ impl ReadStore {
         cache.clear_index();
         cache.revision = cache.revision.wrapping_add(1);
     }
+    /// Stamp-validate cached ordering facts against the journals on disk.
+    /// Returns true when a stamp moved (or was never known) and the complete
+    /// index was invalidated. Metadata stats only; unchanged runs cost no
+    /// journal reads. The snapshot is taken under the cache lock, the stats
+    /// run after it is released, and invalidation reuses
+    /// [`Self::invalidate_index`] semantics under the lock. A missing
+    /// complete index or active writers skips cheaply without changing
+    /// anything.
+    pub(crate) fn invalidate_moved_fact_stamps(&self, runs_dir: &Utf8Path) -> bool {
+        let snapshot = {
+            let cache = self.lock();
+            if cache.complete.is_none() || cache.writers != 0 {
+                return false;
+            }
+            cache.facts.clone()
+        };
+        let stale = snapshot.iter().any(|(name, (_, _, stamp))| match stamp {
+            None => true,
+            Some(old) => {
+                journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl")).as_ref()
+                    != Some(old)
+            }
+        });
+        if stale {
+            self.invalidate_index();
+            true
+        } else {
+            false
+        }
+    }
     /// Untracked writers may outlive their caller; only a restart re-enables
     /// membership after rebuilding from authoritative journals.
     pub fn disable_index(&self) {

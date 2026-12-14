@@ -532,6 +532,18 @@ async fn populated_bucket_replacement_found_without_state_filter() {
     };
     // Warm the complete shared index: both generator buckets exist.
     assert_eq!(ids(&reader, target(10)).await, ["b"]);
+    // A warm cursor-free page stays page-proportional: no census
+    // re-enumeration on an unchanged store, including across a background
+    // rescan that finds no moved stamps.
+    {
+        let store = &reader.inner.read_store;
+        let enumerated = store.enumerated.load(Ordering::Relaxed);
+        assert_eq!(ids(&reader, target(10)).await, ["b"]);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+        reader.refresh_shared_runs().await.unwrap();
+        assert_eq!(ids(&reader, target(10)).await, ["b"]);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+    }
     // Replace `a` in place with a newer `target` journal; membership is
     // untouched, so the cached facts still point at `old`.
     std::fs::remove_dir_all(root.join("a")).unwrap();
@@ -542,8 +554,10 @@ async fn populated_bucket_replacement_found_without_state_filter() {
         "target",
         Some("success"),
     );
-    // The populated `target` bucket alone would serve only `b`; the stamp
-    // sweep must fall back to the census and find both runs.
+    // The background shared rescan stamp-validates cached facts and
+    // invalidates the index when the replacement moved the stamp; the next
+    // filtered page then censuses and finds both runs.
+    reader.refresh_shared_runs().await.unwrap();
     let response = reader.list_run_page(target(10)).await.unwrap();
     let got: Vec<_> = response
         .items
@@ -591,13 +605,27 @@ async fn populated_bucket_limit_one_first_page_finds_newer_replacement() {
     // Warm the complete shared index: the `B` bucket holds `b` and `c`
     // while `old` still names `A`.
     assert_eq!(ids(&reader, target(10)).await, ["c", "b"]);
+    // A warm cursor-free page stays page-proportional: no census
+    // re-enumeration on an unchanged store, including across a background
+    // rescan that finds no moved stamps.
+    {
+        let store = &reader.inner.read_store;
+        let enumerated = store.enumerated.load(Ordering::Relaxed);
+        assert_eq!(ids(&reader, target(1)).await, ["c"]);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+        reader.refresh_shared_runs().await.unwrap();
+        assert_eq!(ids(&reader, target(1)).await, ["c"]);
+        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+    }
     // Replace `old` in place with the newest `B` journal; membership is
     // untouched, so the cached facts still point at `A`.
     std::fs::remove_dir_all(root.join("old")).unwrap();
     write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
     // With limit=1 the stale `B` bucket alone would serve `c` with a
-    // continuation past the replacement; the walk-start sweep must fall back
-    // to the census so the first page finds `old` with `b` and `c` after it.
+    // continuation past the replacement; the background shared rescan
+    // stamp-validates and invalidates, so the next census finds `old` first
+    // with `b` and `c` after it.
+    reader.refresh_shared_runs().await.unwrap();
     let first = reader.list_run_page(target(1)).await.unwrap();
     assert_eq!(
         first
@@ -634,8 +662,9 @@ async fn populated_bucket_replacement_found_with_state_filter() {
     // is untouched, so the cached facts still point at `old`/succeeded.
     std::fs::remove_dir_all(root.join("a")).unwrap();
     write_run(&root, "a", "2026-01-03T00:00:00Z", "target", Some("failed"));
-    // Only a stamp-checked refresh finds the replaced failed run; the stale
-    // probe would conclude empty because `b` still matches.
+    // Only the background rescan's stamp check finds the replaced failed
+    // run; the stale probe would conclude empty because `b` still matches.
+    reader.refresh_shared_runs().await.unwrap();
     let failed = reader
         .list_run_page(RunPage {
             state: Some(RunStatus::Failed),
@@ -689,8 +718,9 @@ async fn populated_bucket_replacement_found_with_since_filter() {
     std::fs::remove_dir_all(root.join("old")).unwrap();
     write_run(&root, "old", "2026-01-03T00:00:00Z", "B", Some("success"));
     // `guard` falls below the since bound, so the stale `B` bucket alone
-    // would serve an empty first page. The concluding sweep must fall back
-    // to the census and find the replacement.
+    // would serve an empty first page. The background shared rescan
+    // invalidates the moved stamp so the next census finds the replacement.
+    reader.refresh_shared_runs().await.unwrap();
     let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
     let response = reader.list_run_page(target(Some(since))).await.unwrap();
     let got: Vec<_> = response

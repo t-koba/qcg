@@ -155,27 +155,27 @@ generator-filtered result
 (`shared_new_generator_first_finds_replaced_journal`). Facts whose revision stamp moved
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
-(`shared_absent_generator_returns_empty_without_journal_reads`). Filtered
-pages additionally stamp-sweep the complete cached facts at the start of a
-walk (a cursor-free filtered page) over cached facts outside the queried
-generator, stats only, before serving from the index, so a replacement into a
-generator that already has a bucket is found on the walk's first page instead
-of hiding behind the populated bucket
+(`shared_absent_generator_returns_empty_without_journal_reads`). The background shared rescan stamp-validates the cached facts (stats
+only, once per rescan interval, 5 seconds by default) and invalidates the
+index when a stamp moved, so a replacement into a generator that already has
+a bucket is found by the next filtered page through the census instead of
+hiding behind the populated bucket
 (`populated_bucket_replacement_found_without_state_filter`,
 `populated_bucket_limit_one_first_page_finds_newer_replacement`), as is a
 replacement that changes state while another run still matches the stale
 probe (`populated_bucket_replacement_found_with_state_filter`), or a
 replacement newer than the since bound while the bucket's older rows are
 skipped (`populated_bucket_replacement_found_with_since_filter`).
-Continuation pages skip the sweep and rely on per-row fresh validation plus
-the walk-start sweep. Fresh per-row validation discovers replacements only on
+Fresh per-row validation discovers replacements only on
 rows the page actually examines (`a_replaced_journal_reorders_the_page_it_is_listed_on`)
-and reorders through the census repair path. Boundary: a fresh walk reflects
-replacements as of its first page; a replacement landing during a walk
-follows normal concurrent-change semantics (it may appear or be missed until
-a fresh walk, census, or shared rescan). The sparse
-gain is preserved: the walk-start sweep and the census probe are stats-only for
-unchanged runs, with no journal reads or parses. No warm query in either sample
+and reorders through the census repair path. Boundary: until the next rescan,
+a shared filtered page may miss an out-of-band same-ID replacement (same
+staleness bound as shared membership between rescans); a replacement landing
+during a walk follows normal concurrent-change semantics (it may appear or
+be missed until a fresh walk, census, or shared rescan). The sparse
+gain is preserved: the background rescan and the census probe are stats-only for
+unchanged runs, with no journal reads or parses. Per-request work remains
+page-proportional, and exclusive pages census directly. No warm query in either sample
 enumerated directory entries except the deliberately empty generator probe
 described above, which is outside both samples.
 
