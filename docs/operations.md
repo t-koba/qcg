@@ -1425,11 +1425,14 @@ the request raised. Fresh publication waits for discovery to complete. Do not
 replace or remove either signal file.
 
 Before reading, the exporter merges recovery records into the pending range,
-using the last terminal checkpoint or journal start for torn records.
-While a discovered recovery record or an index or journal read failure
-remains unresolved, even across backlog pages, no fresh export is published.
-Other runs keep ingesting. Publication resumes once recovery drains or the
-run is deleted, with each recovered observation counted exactly once.
+using the last terminal checkpoint or journal start for torn records. A
+per-run journal read failure leaves that run unresolved and retried; healthy
+runs in the same page continue ingesting, but fresh export waits for the failed
+run to recover or be deleted. A store-wide pending-index or recovery-signal
+discovery failure returns before any journal is opened, so no runs are ingested
+and export is skipped for that interval. Journal append durability is
+independent of these optional reads, and each recovered observation is counted
+exactly once.
 Deleting a run reclaims its marker slots, so a stopped exporter does not
 strand them. Do not alter the pending directory or its entries while the
 exporter is active.
