@@ -1681,8 +1681,8 @@ observes identical FIFO order. Position merges live and on-disk queued runs
 under one FIFO; the on-disk half stops at the configured directory-scan cap
 (`MAX_DIRECTORY_SCAN_ENTRIES`, default 100,000) and the position degrades to
 `Estimated` instead of failing the snapshot, so the scan stays bounded as
-run count grows. The on-disk half is served from a 1 s process-wide cache
-shared across subscribers: only
+run count grows. The on-disk half is served from a 1 s per-service cache
+shared across that service's subscribers: only
 disk-only peer runs can lag a queue move by at most the TTL, which delays
 position display without misordering execution (the scheduler never consults
 this cache). A lagging position still serves the exact-body validator for

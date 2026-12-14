@@ -699,8 +699,9 @@ impl LocalService {
     /// ignore disk-queued runs ahead of them and pin a stale 304 (E16).
     /// The target's priority and FIFO key come from the caller's single
     /// journal read, never a second scan.
-    /// The disk half is served from a 1 s process-wide cache shared across
-    /// subscribers (E12): one store scan per second, not one per snapshot.
+    /// The disk half is served from a 1 s per-service cache shared across
+    /// that service's subscribers (E12): one store scan per second per
+    /// service instance, not one per snapshot.
     /// Memory-tracked runs (every local admission) are always merged fresh,
     /// so local subscribers never observe stale self-positions; only
     /// disk-only peer runs can lag by at most the TTL, which delays
