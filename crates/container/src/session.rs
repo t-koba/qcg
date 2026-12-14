@@ -83,6 +83,7 @@ impl Session {
                 operation = "close_effect",
                 instance = %safe(&self.name),
                 outcome,
+                cause = %error,
                 error_kind = ?error.kind(),
                 os_error = error.raw_os_error(),
                 "effect closure was not journaled"
@@ -251,6 +252,7 @@ fn remove_container_config(session: &Session, path: &std::path::Path) {
             instance = %safe(&session.name),
             client = %safe(binary),
             path = %safe(&path.display().to_string()),
+            cause = %error,
             error_kind = ?error.kind(),
             os_error = error.raw_os_error(),
             "container config file removal failed"
@@ -1769,6 +1771,23 @@ mod tests {
             "warn must name the removal operation, got: {logs}"
         );
         assert!(
+            logs.contains("cause=")
+                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            "warn must carry the readable OS cause, got: {logs}"
+        );
+        assert!(
+            logs.contains("error_kind"),
+            "warn must keep the typed error kind, got: {logs}"
+        );
+        assert!(
+            logs.contains("os_error"),
+            "warn must keep the OS error code, got: {logs}"
+        );
+        assert!(
+            logs.contains("obstructed.json"),
+            "warn must carry the sanitized config path, got: {logs}"
+        );
+        assert!(
             obstructed.is_dir(),
             "a failed removal must leave the obstructed path untouched"
         );
@@ -1812,6 +1831,101 @@ mod tests {
         assert!(
             logs.contains("container_config_remove_failed"),
             "stranded config must warn, got: {logs}"
+        );
+        assert!(
+            logs.contains("cause=")
+                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            "stranded config warn must carry the readable OS cause, got: {logs}"
+        );
+        assert!(
+            obstructed.is_dir(),
+            "a failed removal must leave the obstructed path untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effect_close_failure_warns_with_readable_cause() {
+        #[derive(Debug)]
+        struct FailingLedger;
+        impl EffectLedger for FailingLedger {
+            fn labels(&self, _: &str) -> Vec<(String, String)> {
+                Vec::new()
+            }
+            fn open(&self, _: &Backend, _: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn close(&self, _: &str, _: &str) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+        }
+        let session = Session {
+            timeouts: policy::ContainerTimeouts::default(),
+            backend: Backend::Docker {
+                binary: "definitely-not-a-binary".into(),
+                runtime_flag: None,
+            },
+            name: "qcg-deadbeef".into(),
+            ledger: Some(Arc::new(FailingLedger)),
+        };
+        let logs = capture_warns(|| session.close("test-outcome"));
+        assert!(
+            logs.contains("container_effect_close_failed"),
+            "failed close must warn, got: {logs}"
+        );
+        assert!(
+            logs.contains("close_effect"),
+            "warn must name the close operation, got: {logs}"
+        );
+        assert!(
+            logs.contains("cause=") && logs.contains("Input/output error"),
+            "warn must carry the readable OS cause, got: {logs}"
+        );
+        assert!(
+            logs.contains("error_kind"),
+            "warn must keep the typed error kind, got: {logs}"
+        );
+        assert!(
+            logs.contains("os_error"),
+            "warn must keep the OS error code, got: {logs}"
+        );
+        assert!(
+            logs.contains("qcg-deadbeef"),
+            "warn must identify the instance, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn config_removal_failure_warn_sanitizes_credential_path() {
+        let root = config_test_root("secret-path");
+        let session = bogus_docker_session();
+        let tag = uuid::Uuid::now_v7().as_simple().to_string();
+        let secret = format!("SENTINEL_SECRET_{tag}");
+        let parent = root.join(format!("credential-{secret}"));
+        std::fs::create_dir(&parent).expect("credential parent should be creatable");
+        let obstructed = parent.join("obstructed.json");
+        std::fs::create_dir(&obstructed).expect("obstruction directory should be creatable");
+        let logs = capture_warns(|| remove_container_config(&session, &obstructed));
+        assert!(
+            logs.contains("container_config_remove_failed"),
+            "stranded config must warn, got: {logs}"
+        );
+        assert!(
+            logs.contains("cause=")
+                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            "warn must carry the readable OS cause, got: {logs}"
+        );
+        assert!(
+            logs.contains("[REDACTED]"),
+            "warn must sanitize the credential path component, got: {logs}"
+        );
+        assert!(
+            logs.contains("obstructed.json"),
+            "warn must keep the safe trailing path context, got: {logs}"
+        );
+        assert!(
+            !logs.contains(&secret) && !logs.contains("SENTINEL_SECRET"),
+            "credential path value must never reach the log, got: {logs}"
         );
         assert!(
             obstructed.is_dir(),
