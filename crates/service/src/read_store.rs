@@ -336,6 +336,13 @@ impl ReadStore {
     /// [`Self::invalidate_index`] semantics under the lock. A missing
     /// complete index or active writers skips cheaply without changing
     /// anything.
+    /// Cheap rescan gate: validation only matters with a complete index
+    /// and no active writers, the same conditions the validator checks.
+    pub(crate) fn stamp_validation_pending(&self) -> bool {
+        let cache = self.lock();
+        cache.complete.is_some() && cache.writers == 0
+    }
+
     pub(crate) fn invalidate_moved_fact_stamps(&self, runs_dir: &Utf8Path) -> bool {
         let snapshot = {
             let cache = self.lock();

@@ -772,7 +772,7 @@ impl LocalService {
         // index here (stats only) instead of sweeping on every cursor-free
         // page. The next filtered page then censuses. Silent when nothing
         // moved; a busy worker simply retries on the next rescan.
-        {
+        if self.inner.read_store.stamp_validation_pending() {
             let store = self.inner.read_store.clone();
             let runs_dir = self.inner.runs_dir.clone();
             let _ = self
