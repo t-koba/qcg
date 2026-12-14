@@ -22,6 +22,38 @@ use policy::{IDEMPOTENCY_HEADER, IDEMPOTENCY_MAX_ENTRIES};
 /// values.
 pub(crate) const TEST_LIVENESS_GUARD: Duration = Duration::from_secs(60);
 
+// Windows test threads reserve about 1 MiB, but these handler-driven tests
+// poll deeper: the ready-post test needs between 1.5 and 2.0 MiB of debug
+// frames on Linux (measured by shrinking the test thread with RUST_MIN_STACK
+// until the same overflow reproduces), and the sibling post/mutation tests
+// overflow a 1 MiB thread the same way. Shrinking the test future alone
+// (about 94 KiB) cannot close that gap, so run these tests on a bounded
+// auxiliary thread with a current-thread Tokio runtime instead of raising
+// the suite-wide stack. Failures resume on the harness thread so assertion
+// messages and locations read exactly as with `#[tokio::test]`.
+const BOUNDED_TEST_STACK: usize = 8 * 1024 * 1024;
+
+pub(crate) fn run_with_bounded_stack<Fut>(make_future: impl FnOnce() -> Fut + Send + 'static)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    match std::thread::Builder::new()
+        .stack_size(BOUNDED_TEST_STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime should build")
+                .block_on(make_future());
+        }) {
+        Ok(handle) => match handle.join() {
+            Ok(()) => {}
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+        Err(error) => panic!("test thread should spawn: {error}"),
+    }
+}
+
 /// Binds an ephemeral loopback port for a test server, failing the test
 /// on any refusal. `TEST_SKIP_IF_NO_LOOPBACK=1` is the explicit
 /// opt-in for environments that cannot bind loopback at all; it reports

@@ -5,38 +5,6 @@ use sha2::{Digest, Sha256};
 
 const CAP: u64 = 1024 * 1024;
 
-// Windows test threads reserve about 1 MiB, but these handler-driven tests
-// poll deeper: the ready-post test needs between 1.5 and 2.0 MiB of debug
-// frames on Linux (measured by shrinking the test thread with RUST_MIN_STACK
-// until the same overflow reproduces), and the sibling post/mutation tests
-// overflow a 1 MiB thread the same way. Shrinking the test future alone
-// (about 94 KiB) cannot close that gap, so run these tests on a bounded
-// auxiliary thread with a current-thread Tokio runtime instead of raising
-// the suite-wide stack. Failures resume on the harness thread so assertion
-// messages and locations read exactly as with `#[tokio::test]`.
-const BOUNDED_TEST_STACK: usize = 8 * 1024 * 1024;
-
-fn run_with_bounded_stack<Fut>(make_future: impl FnOnce() -> Fut + Send + 'static)
-where
-    Fut: std::future::Future<Output = ()>,
-{
-    match std::thread::Builder::new()
-        .stack_size(BOUNDED_TEST_STACK)
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("test runtime should build")
-                .block_on(make_future());
-        }) {
-        Ok(handle) => match handle.join() {
-            Ok(()) => {}
-            Err(payload) => std::panic::resume_unwind(payload),
-        },
-        Err(error) => panic!("test thread should spawn: {error}"),
-    }
-}
-
 async fn open_state(generators: &Utf8PathBuf, runs: &Utf8PathBuf) -> Arc<AppState> {
     // Dropped service workers may briefly retain the exclusive store lock.
     tokio::time::timeout(TEST_LIVENESS_GUARD, async {

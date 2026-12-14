@@ -1904,14 +1904,16 @@ mod tests {
         (output, buffer.lock().expect("log buffer").clone())
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn orphan_settlement_release_failure_warns_and_preserves_storage_error() {
-        for (key, digest) in [
-            ("run-abc123", "7dfbd8a7dbf135ff"),
-            ("orphan-release-warn-token", "1859c87beed5e0fe"),
-        ] {
-            assert_orphan_release_warning(key, digest).await;
-        }
+    #[test]
+    fn orphan_settlement_release_failure_warns_and_preserves_storage_error() {
+        crate::tests::run_with_bounded_stack(|| async {
+            for (key, digest) in [
+                ("run-abc123", "7dfbd8a7dbf135ff"),
+                ("orphan-release-warn-token", "1859c87beed5e0fe"),
+            ] {
+                assert_orphan_release_warning(key, digest).await;
+            }
+        });
     }
 
     async fn assert_orphan_release_warning(key: &'static str, key_digest: &str) {
