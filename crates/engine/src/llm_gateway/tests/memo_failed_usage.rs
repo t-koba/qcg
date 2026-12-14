@@ -45,7 +45,7 @@ async fn memo_round_trip_preserves_failed_usage() {
         ..Default::default()
     };
     gateway
-        .record_response(&node, &digest, &response, &failed_usage, None, false)
+        .record_response(&node, &digest, &response, Some(&failed_usage), None, false)
         .expect("memo should record");
 
     // The sidecar carries the settled charge beside the response payload.
@@ -100,6 +100,7 @@ async fn memo_round_trip_preserves_failed_usage() {
         serde_json::to_value(&response).expect("response should serialize"),
         "the replayed response must match the recorded one"
     );
+    let replayed_failed = replayed_failed.expect("present-field memos carry a known charge");
     assert_eq!(
         (replayed_failed.input, replayed_failed.output),
         (failed_usage.input, failed_usage.output),
@@ -126,6 +127,7 @@ async fn memo_round_trip_preserves_failed_usage() {
         .reuse_response(&node, &digest)
         .expect("memo lookup should not fail")
         .expect("re-recorded memo should replay");
+    let resume_failed = resume_failed.expect("re-recorded known charges stay known");
     assert_eq!(
         (resume_failed.input, resume_failed.output),
         (failed_usage.input, failed_usage.output),
@@ -138,11 +140,13 @@ async fn memo_round_trip_preserves_failed_usage() {
     let _ = std::fs::remove_dir_all(&resume_dir);
 }
 
-/// Memos written before the gateway reported failed usage carry no such
-/// field and load as zero, preserving their original local-ceiling
-/// accounting.
+/// Memos written before the gateway persisted failed usage carry no such
+/// field and load as unknown (`None`): local ceilings must fail closed
+/// instead of counting zero. Both eras (pre-082bd721 with no settlement
+/// and cb19ece8 with unsettled persistence) share the same absent shape,
+/// so no replay may invent a zero.
 #[tokio::test]
-async fn absent_failed_usage_field_loads_as_zero() {
+async fn absent_failed_usage_field_loads_as_unknown() {
     let source_dir = test_dir("memo-absent-failed-usage");
     let response = memo_response();
     // A pre-change sidecar: the raw response with no `failed_usage` key.
@@ -186,13 +190,55 @@ async fn absent_failed_usage_field_loads_as_zero() {
         serde_json::to_value(&response).expect("response should serialize"),
         "the legacy response must replay intact"
     );
-    assert_eq!(
-        (replayed_failed.input, replayed_failed.output),
-        (0, 0),
-        "a memo without the additive field replays the original zero accounting"
+    assert!(
+        replayed_failed.is_none(),
+        "a memo without the field must stay unknown, never zero"
     );
 
-    drop(replay_journal);
+    // The replay re-records the memo for its own run: the re-recorded
+    // sidecar must still omit the field so a replay-of-replay stays
+    // unknown instead of inventing `Some(zero)`.
+    let mut resume_events = journal_events(&replay_dir);
+    resume_events.push(json!({"t": "step_finished", "node": "llm", "status": "success"}));
+    let resume_source = Arc::new(ReuseSource::from_events(
+        "memo-absent-failed-usage-replay",
+        &replay_dir,
+        &resume_events,
+    ));
+    let resume_dir = test_dir("memo-absent-failed-usage-resume");
+    let resume_journal = test_journal(&resume_dir, "memo-absent-failed-usage-resume");
+    let resume = test_gateway(Arc::new(LeakingProvider), &secrets, &resume_journal).with_reuse(
+        true,
+        Some(resume_source),
+        &resume_dir,
+    );
+    let (_, resume_failed) = resume
+        .reuse_response(&node, &digest)
+        .expect("memo lookup should not fail")
+        .expect("re-recorded unknown memo should still replay");
+    assert!(
+        resume_failed.is_none(),
+        "a replay-of-replay of an absent field must stay unknown"
+    );
+    let resume_memo_ref = journal_events(&resume_dir)
+        .iter()
+        .find(|event| event["t"] == "llm_memo")
+        .expect("re-recorded memo should journal an event")["memo_ref"]
+        .as_str()
+        .expect("memo event should carry its sidecar reference")
+        .to_string();
+    let resume_sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(resume_dir.join(format!("llm-memo/{resume_memo_ref}.json")))
+            .expect("re-recorded sidecar should be readable"),
+    )
+    .expect("re-recorded sidecar should be JSON");
+    assert!(
+        resume_sidecar.get("failed_usage").is_none(),
+        "re-recording unknown must omit the field, never write zero"
+    );
+
+    drop((replay_journal, resume_journal));
     let _ = std::fs::remove_dir_all(&source_dir);
     let _ = std::fs::remove_dir_all(&replay_dir);
+    let _ = std::fs::remove_dir_all(&resume_dir);
 }

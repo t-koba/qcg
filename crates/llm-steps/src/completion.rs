@@ -14,8 +14,11 @@ pub(crate) struct TextCompletion {
     pub(crate) usage: llm::TokenUsage,
     /// Failed-attempt usage the gateway settled into the run budget while
     /// reaching this response. Local token ceilings count it alongside
-    /// `usage`.
-    pub(crate) failed_usage: llm::TokenUsage,
+    /// `usage`. `None` means a replayed memo predates the field and its
+    /// charge is unknown: callers must fail closed (local exhaustion,
+    /// without provider dispatch and without journal double-settle),
+    /// never count zero.
+    pub(crate) failed_usage: Option<llm::TokenUsage>,
 }
 
 /// Pending prompt `skill_read` occurrences carried into `complete_llm`.
@@ -105,6 +108,28 @@ pub(crate) fn checked_usage_total(
         .ok_or_else(|| StepError::failed(&node.id, "LLM token accounting overflowed"))
 }
 
+/// Fail-closed local exhaustion for a replayed memo whose failed-attempt
+/// charge is unknown (`None`): the ceiling cannot sum what it cannot see,
+/// so it refuses without dispatching the provider and without settling
+/// anything into the journal. `used` carries no invented charge — it
+/// reports just past the ceiling so the exhaustion shape stays
+/// (`tokens_total`, `allowed + 1`, `allowed`).
+pub(crate) fn unknown_failed_usage_exhaustion(
+    node: &NodeDef,
+    max_tokens_total: u64,
+    prefix: &str,
+) -> StepError {
+    local_exhaustion(
+        &node.id,
+        prefix,
+        (
+            "tokens_total",
+            max_tokens_total.saturating_add(1),
+            max_tokens_total,
+        ),
+    )
+}
+
 /// Remap pending prompt reads against the final request after compaction.
 /// Journal them on fresh success or when the gateway confirms a fresh
 /// response or stream delta before failure. Refusals, memo hits and
@@ -115,7 +140,7 @@ pub(crate) async fn complete_llm<F>(
     request: ChatRequest,
     pending: PendingPromptReads<'_>,
     event_extra: F,
-) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
+) -> Result<(llm::ChatResponse, Option<llm::TokenUsage>), StepError>
 where
     F: FnOnce(&llm::TokenUsage) -> Value,
 {
@@ -130,7 +155,7 @@ pub(crate) async fn complete_llm_with_policy<F>(
     route_override: Option<&[contract::ModelRef]>,
     pending: PendingPromptReads<'_>,
     event_extra: F,
-) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
+) -> Result<(llm::ChatResponse, Option<llm::TokenUsage>), StepError>
 where
     F: FnOnce(&llm::TokenUsage) -> Value,
 {

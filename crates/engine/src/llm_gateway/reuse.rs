@@ -20,24 +20,35 @@ const MEMO_DIR: &str = "llm-memo";
 /// failed-attempt usage the gateway settled into the run budget while
 /// reaching it.
 ///
-/// `failed_usage` is additive and optional: memos written before the
-/// gateway reported failed usage carry no such field and load as zero.
-/// That preserves those memos' original local-ceiling accounting — the
-/// writing gateway settled failed usage into the source run's budget via
-/// `llm_route_failed` but never reported it to its caller, so local
-/// ceilings of that era counted terminal usage only. Replaying zero
-/// reproduces the recorded per-completion decision instead of inventing
-/// a charge the writer never reported; the run-budget side stays with
-/// the journal, never the memo. Recomputing the missing charge from
-/// `llm_route_failed` events is rejected: retries, multi-segment turns
-/// and continuation markers make per-segment attribution unreliable.
-/// Memos written with this field replay exactly.
+/// `failed_usage` is `None` when the sidecar carries no such field: the
+/// charge is unknown, never zero. A missing field covers every pre-change
+/// memo — both the pre-082bd721 era (the gateway settled nothing and the
+/// fresh path counted nothing, so the journal may hold a token-less
+/// `llm_route_failed` or none at all) and the cb19ece8 era (the gateway
+/// did settle and report failed usage to its caller, but the memo never
+/// persisted it). The sidecar alone cannot distinguish those eras, and
+/// journal-derived attribution at memo-hit time is rejected: `llm_route_failed`
+/// carries the node but no request digest or segment identity, so two
+/// sequential same-node completions (fill retries, agent turns) or two
+/// concurrent nodes leave the same-node window ambiguous — e.g. node `a`
+/// failing 95 tokens for digest A then node `b` failing 50 tokens interleave
+/// as `route_failed(a)`, `route_failed(b)`, `llm_call(a)`, `memo(a)`: a
+/// node-filtered window still cannot tell which failure belongs to which
+/// digest once retries, multi-segment turns and continuation markers are
+/// involved, and token-less failures plus `llm_cost_unresolved` liabilities
+/// need separate handling per era. Recomputing is therefore refused and
+/// `None` fails closed at local ceilings (exhaustion, no provider dispatch,
+/// no journal double-settle: the run-budget side stays with the journal,
+/// never the memo). `Some` — including `Some(zero)` for a genuinely
+/// failure-free segment — replays exactly. Continuation re-records preserve
+/// `None` (the re-recorded sidecar omits the field) and never invent
+/// `Some(zero)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MemoRecord {
     #[serde(flatten)]
     response: ChatResponse,
-    #[serde(default)]
-    failed_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_usage: Option<TokenUsage>,
 }
 
 /// Recorded responses of a source run, by node and request digest, consumed
@@ -127,12 +138,13 @@ impl LlmGateway<'_> {
     ///
     /// The restored failed-attempt usage travels with the response so the
     /// caller's local ceilings count the same spend as the recorded
-    /// execution.
+    /// execution; `None` means the sidecar predates the field and local
+    /// ceilings must fail closed rather than count zero.
     pub(crate) fn reuse_response(
         &self,
         node: &NodeDef,
         digest: &str,
-    ) -> Result<Option<(ChatResponse, TokenUsage)>, StepError> {
+    ) -> Result<Option<(ChatResponse, Option<TokenUsage>)>, StepError> {
         let Some(source) = self.reuse.as_ref().and_then(|reuse| reuse.source.as_ref()) else {
             return Ok(None);
         };
@@ -151,7 +163,7 @@ impl LlmGateway<'_> {
                 node,
                 digest,
                 &record.response,
-                &record.failed_usage,
+                record.failed_usage.as_ref(),
                 Some((&source.run_id, seq)),
                 continuation,
             )?;
@@ -165,14 +177,16 @@ impl LlmGateway<'_> {
     }
 
     /// Persists a response beside the journal and records its digest.
-    /// The settled failed-attempt usage is stored alongside the response
-    /// so a memo hit replays the same local-ceiling accounting.
+    /// The settled failed-attempt usage (`Some`, including `Some(zero)`)
+    /// is stored alongside the response so a memo hit replays the same
+    /// local-ceiling accounting; `None` omits the field so a later replay
+    /// still fails closed instead of inventing zero.
     pub(crate) fn record_response(
         &self,
         node: &NodeDef,
         digest: &str,
         response: &ChatResponse,
-        failed_usage: &TokenUsage,
+        failed_usage: Option<&TokenUsage>,
         reused_from: Option<(&str, u64)>,
         continuation: bool,
     ) -> Result<(), StepError> {
@@ -181,7 +195,7 @@ impl LlmGateway<'_> {
         };
         let record = MemoRecord {
             response: response.clone(),
-            failed_usage: failed_usage.clone(),
+            failed_usage: failed_usage.cloned(),
         };
         let bytes = serde_json::to_vec(&record)?;
         if bytes.len() > policy::DEFAULT_MAX_STATE_BYTES && !continuation {

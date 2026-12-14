@@ -168,6 +168,15 @@ pub(crate) async fn execute_specialist_agent(
         .await?;
         // Failed-attempt usage the gateway settled while reaching this
         // turn is provider spend too: count it before enforcing the ceiling.
+        // `None` means a replayed memo predates the field: fail closed
+        // without inventing zero.
+        let Some(failed_usage) = failed_usage.as_ref() else {
+            return Err(crate::completion::unknown_failed_usage_exhaustion(
+                node,
+                max_tokens_total,
+                "specialist token budget exceeded: replayed memo lacks failed-attempt usage",
+            ));
+        };
         tokens_total = tokens_total
             .saturating_add(response.usage.input)
             .saturating_add(response.usage.output)
