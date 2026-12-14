@@ -142,8 +142,15 @@ filters whose first two candidates matched stayed in the sub-millisecond range
 dense-query speedup or regression. State remains the limiting case: its value
 is obtained from each freshly validated row, so the one failed tail match still
 requires 10,000 `list_item` validations per page; skipping those validations
-would weaken freshness. No warm query enumerated directory entries in either
-sample.
+would weaken freshness. Two shortcuts were considered and rejected. A
+per-state secondary order built at census would miss runs that transitioned
+afterwards, because state is mutable, facts refresh only at rebuild/admission,
+and journal appends have no service-side choke point. Skipping rows whose
+census-time state is absorbing-terminal (`succeeded`/`failed`/`canceled`)
+would hide a journal replaced at the same run ID — fresh validation is what
+discovers replacements (`a_replaced_journal_reorders_the_page_it_is_listed_on`)
+and reorders through the census repair path. No warm query enumerated
+directory entries in either sample.
 
 The secondary generator order is included in the shared index's
 conservative byte accounting alongside the base global charge. Invalidation
