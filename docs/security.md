@@ -95,21 +95,25 @@ the gateway so canary redaction covers the request and its final URL.
 Journaled HTTP bodies and `fs.write` contents are hash placeholders
 (`[REDACTED:sha256:<hex>]`), never plaintext: execution uses the raw bytes
 held in memory, while a redacted resume returns cached success or fails
-closed instead of sending the placeholder (E09). Authorization-like response
-headers (plus `set-cookie`) are redacted in step outputs while all other
-response headers pass through, and the redaction happens before the output
-is returned, so later steps cannot read those header values or carry them
-forward in-flow; declared secrets do not capture issued tokens either (they
+closed instead of sending the placeholder (E09). Response headers with a
+credential-like name (APIKEY, APITOKEN, AUTH, AUTHORIZATION, BEARER, COOKIE,
+CREDENTIAL(S), KEY, PASSWORD, PASSWD, SECRET, TOKEN token match) plus
+`set-cookie` are redacted to `[REDACTED]` before the step output is returned,
+so later steps cannot read those values or carry them forward in-flow;
+declared secrets do not capture issued tokens either (they
 are pre-provisioned from the operator's environment or secret files at run
-start, never populated from a step output). A login token is therefore only
-reusable in-flow when the login returns it in a response body field the flow
-can map: response bodies pass through into the step output (and the journaled
-`step_finished` output) up to the configured byte limits, unlike request
-bodies, which are journaled as hash placeholders. A header-issued token that
-arrives only in `set-cookie` or an authorization-like header otherwise stays
-unavailable to later steps unless the operator provisions it as a declared
-secret outside the flow; request-side credential hygiene (declared secrets,
-canary checks) is where leaks are stopped. The content digests are
+start, never populated from a step output). Response headers outside that
+name set and response-body fields pass through into the step output (and the
+journaled `step_finished` output) up to the configured byte limits, unlike
+request bodies, which are journaled as hash placeholders, so a login token is
+reusable in-flow when the login returns it in a body field or a
+non-credential-like header (for example `x-session-id`) the flow can map,
+while a token that arrives only in `set-cookie` or a credential-like header
+stays unavailable to later steps unless the operator provisions it as a
+declared secret outside the flow. The redactor judges by header name, so it
+does not hide a credential-substance value carried under an ordinary name;
+request-side credential hygiene (declared secrets, canary checks) is where
+leaks are stopped. The content digests are
 domain-separated `SHA256` bindings salted with the per-operation id, so identical secrets in
 different operations yield different journaled digests and reuse cannot be correlated across
 runs. The salt is journaled in plaintext alongside, so this is unlinkability, not secrecy
