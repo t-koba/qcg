@@ -216,16 +216,20 @@ pub async fn await_outstanding_cleanups(timeout: Duration) -> CleanupWaitOutcome
             };
         }
         if std::time::Instant::now() >= deadline {
+            let failed = CLEANUP_FAILURES.load(Ordering::Acquire);
             tracing::warn!(
                 diagnostic_code = "container_cleanup_deadline_exceeded",
                 operation = "await_outstanding_cleanups",
+                cause = "shutdown_deadline_exceeded",
+                object = "container_cleanups",
                 timeout_ms = timeout.as_millis(),
                 remaining,
+                failed,
                 "container cleanups still outstanding past shutdown deadline"
             );
             return CleanupWaitOutcome {
                 outstanding: remaining,
-                failed: CLEANUP_FAILURES.load(Ordering::Acquire),
+                failed,
             };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1088,6 +1092,8 @@ fn retain_for_reaping(child: ReapChild) {
     tracing::warn!(
         diagnostic_code = "container_child_reap_pending",
         operation = "reap_cli_child",
+        cause = "child_not_yet_reaped",
+        object = "cli_child",
         pid,
         "CLI child not reaped before cleanup ended; retaining for shutdown join"
     );
