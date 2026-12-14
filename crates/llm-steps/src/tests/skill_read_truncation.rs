@@ -1871,3 +1871,129 @@ async fn failed_transport_reads(stream: bool, send_delta: bool) -> Vec<Value> {
     let _ = std::fs::remove_dir_all(&root);
     events
 }
+
+/// HTTP decoder regression for the gateway usage-exposure rule: a streaming
+/// call that receives validated positive input usage but no delta or
+/// completion and then ends abnormally must still journal its pending skill
+/// read and surface the original completion failure. The gateway-only test
+/// covers this with a substituted provider; this exercises the real HTTP SSE
+/// decoder path end to end.
+#[tokio::test]
+async fn http_usage_only_disconnect_still_records_skill_exposure() {
+    use std::io::{Read, Write};
+    // Bind first so the loopback provider address is known before the
+    // registry, fixture, and gateway are built.
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("listener address should resolve");
+    // Valid positive input usage, no content delta, no terminal chunk: the
+    // server closes the stream abnormally right after the usage event.
+    let usage_chunk =
+        serde_json::json!({"usage": {"prompt_tokens": 7, "completion_tokens": 0}}).to_string();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("LLM request should connect");
+        let mut buffer = [0_u8; 8192];
+        let _ = stream.read(&mut buffer);
+        let body = format!("data: {usage_chunk}\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("usage-only SSE should write");
+        // Drop the socket without `[DONE]` or a finish chunk: abnormal end.
+    });
+    let base_url = format!("http://{address}");
+    // Real HTTP transport through the provider registry: the router owns the
+    // loopback `HttpProvider`, so both validation (`LlmRuntime`) and dispatch
+    // (`LlmGateway`) traverse the same production path as a live call.
+    let runtime = llm::LlmRouter::parse_text(&format!(
+        "\n[[provider]]\nid = \"loopback\"\napi = \"chat_completions\"\nbase_url = \"{base_url}\"\nretry_attempts = 1\ntimeout_seconds = 30\ncapabilities = {{ streaming = true }}\n",
+    ))
+    .expect("loopback registry should parse")
+    .into_runtime();
+    let (root, contract, mut node) = skill_boundary_fixture("http-usage-disconnect");
+    node.params.insert(
+        "request".into(),
+        serde_json::from_value(json!({"stream": true})).unwrap(),
+    );
+    node.params.insert(
+        "model".into(),
+        serde_json::from_value(json!({"provider": "loopback", "model": "loopback-model"})).unwrap(),
+    );
+    let run_id = format!(
+        "skill-read-http-usage-disconnect-{}-{}",
+        std::process::id(),
+        uuid_suffix()
+    );
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("test context should build");
+    let journal_path = root.join("meta/journal.jsonl");
+    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
+        .expect("journal should open");
+    let gateway = engine::LlmGateway::new(
+        runtime.provider.clone(),
+        &run.secrets,
+        &journal,
+        run.cancellation.clone(),
+        policy::LlmCostBudget {
+            max_tokens: None,
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        vec![],
+    );
+    {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: Some(gateway),
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        assert_eq!(
+            rendered.pending.len(),
+            1,
+            "the fixture must produce one pending skill read"
+        );
+        let result = crate::completion::complete_text_with_prompt(
+            &mut ctx,
+            &node,
+            &runtime,
+            None,
+            rendered.text,
+            rendered.pending,
+            0,
+        )
+        .await;
+        let error = result.err().expect("usage-only disconnect must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("did not include text or tool calls"),
+            "the original HTTP completion failure must surface, got: {error}"
+        );
+    }
+    drop(journal);
+    server.join().expect("usage-only SSE server should finish");
+    let events = read_skill_read_events(&journal_path);
+    assert_eq!(
+        events.len(),
+        1,
+        "the usage-evidenced disconnect must journal one skill_read: {events:?}"
+    );
+    assert_eq!(events[0]["exposure"], "complete");
+    assert_eq!(events[0]["resource"], "demo");
+    assert_eq!(events[0]["skill"], "demo-skill");
+    let _ = std::fs::remove_dir_all(&root);
+}
