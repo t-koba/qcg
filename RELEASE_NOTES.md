@@ -1,0 +1,24 @@
+# Release notes
+
+## Costs now include failed attempts, and estimates are marked
+
+`runs costs` totals now include the token charges of failed model
+attempts — retries and routes that failed after the provider reported
+usage — priced per attempt at that route's rates, the same as
+successful calls. A failed attempt whose usage is known but could not
+be priced is shown as unpriced rather than free, and a charge that
+cannot be represented blocks further spending on the run instead of
+settling silently.
+
+When a provider reports total input tokens but omits the cache
+read/write split, the unknown share is settled at the highest
+configured candidate rate, so a required budget never settles it below
+its possible configured charge. Such totals are marked estimated
+(`cost_estimated` in run events, the unpriced/estimated indicators in
+`runs costs`): whenever the candidate prices differ — including when a
+candidate price is not configured at all — the figure is an estimate,
+not an exact total. Providers that report the split, or configurations
+where the candidate prices are equal, settle exactly as before.
+
+Cost per success and the other `runs costs` figures use these totals:
+the numerator covers every settled attempt, successful or not.
