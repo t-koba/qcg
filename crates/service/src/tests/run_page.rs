@@ -768,6 +768,51 @@ async fn same_bucket_replacement_found_after_rescan_with_since_filter() {
 }
 
 #[tokio::test]
+async fn skipped_validation_rescan_drops_completeness_for_since_filtered_page() {
+    let root = temp_run_dir("run-page-skipped-validation-rescan");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "B", Some("success"));
+    write_run(&root, "guard", "2026-01-03T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |since: Option<chrono::DateTime<chrono::FixedOffset>>| RunPage {
+        generator_id: Some("B".into()),
+        since,
+        descending: true,
+        ..page(10)
+    };
+    // Warm the complete shared index: both runs already share the `B` bucket,
+    // with `old` below the since bound and `guard` above it.
+    assert_eq!(ids(&reader, target(None)).await, ["guard", "old"]);
+    // Replace `old` out of band with a newer `B` journal above the since
+    // bound. Same run ID and generator, so the stale fact still names `B`
+    // with the old started_at; only the stamp moved.
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+    write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
+    // Hold an unrelated membership writer across the rescan. The writers
+    // counter alone orders the overlap on this thread: no sleeps, no
+    // channels. Stamp validation is skipped, so the pass must drop
+    // completeness instead of leaving the stale `B` bucket authoritative;
+    // the admitted writer retains only its own `other`-generator fact.
+    let mut writer = reader.inner.read_store.membership_write();
+    write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
+    reader.refresh_shared_runs().await.unwrap();
+    writer.admitted(&root.join("c"));
+    drop(writer);
+    // The stale bucket would serve only `guard` here (`old` still sorts
+    // below the bound on its stale fact). The census after the invalidated
+    // rescan finds the replacement first.
+    let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
+    let response = reader.list_run_page(target(Some(since))).await.unwrap();
+    let got: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| item.run_id.as_str())
+        .collect();
+    assert_eq!(got, ["old", "guard"]);
+    assert_eq!(response.next_cursor, None);
+}
+
+#[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
     let root = temp_run_dir("run-page-absent-generator");
     let _guard = TempGuard(root.clone());

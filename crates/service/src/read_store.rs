@@ -365,6 +365,25 @@ impl ReadStore {
             false
         }
     }
+    /// Drop a complete index whose stamps could not be validated because
+    /// membership writers were active. A rescan pass that skips validation
+    /// must not leave completeness intact as if validated: the stale facts
+    /// could hide an out-of-band same-ID replacement until the next
+    /// successful validation, while an overlapping admission only retains
+    /// its own fact. The next filtered page censuses instead. No-op without
+    /// a complete index or without writers, so idle rescans stay cheap and
+    /// revision-stable. The revision bump fences in-flight censuses exactly
+    /// like [`Self::invalidate_index`].
+    pub(crate) fn invalidate_unvalidated_complete(&self) -> bool {
+        let mut cache = self.lock();
+        if cache.complete.is_some() && cache.writers != 0 {
+            cache.clear_index();
+            cache.revision = cache.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
     /// Untracked writers may outlive their caller; only a restart re-enables
     /// membership after rebuilding from authoritative journals.
     pub fn disable_index(&self) {

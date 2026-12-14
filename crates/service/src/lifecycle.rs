@@ -771,7 +771,13 @@ impl LocalService {
         // same-ID replacement moves the journal stamp, so drop the complete
         // index here (stats only) instead of sweeping on every cursor-free
         // page. The next filtered page then censuses. Silent when nothing
-        // moved; a busy worker simply retries on the next rescan.
+        // moved. A pass that cannot validate because membership writers are
+        // active must not leave completeness intact as if validated: the
+        // stale facts would hide a replacement that an overlapping
+        // admission's own retained fact does not repair, so drop the index
+        // and let the next filtered page census once writers drain. The
+        // no-index gate stays: without a complete index there is no
+        // blocking-work hop and no revision churn.
         if self.inner.read_store.stamp_validation_pending() {
             let store = self.inner.read_store.clone();
             let runs_dir = self.inner.runs_dir.clone();
@@ -781,6 +787,8 @@ impl LocalService {
                     Ok::<_, ServiceError>(())
                 })
                 .await;
+        } else {
+            self.inner.read_store.invalidate_unvalidated_complete();
         }
         // Merge journal/HITL state and remote cancels, including finished and
         // peer records; live owners settle terminals. Keep I/O outside map locks
