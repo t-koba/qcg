@@ -573,10 +573,17 @@ impl<'a> LlmGateway<'a> {
         // exceed the budget. Post-hoc enforcement alone lets N parallel
         // calls each pass and overspend N-fold; the estimate itself is not
         // a bound on real spend.
-        let reservation = self.estimate_reservation(node, request, routes)?;
+        let mut reservation = self.estimate_reservation(node, request, routes)?;
         self.try_reserve(reservation.clone())?;
         let complete_result = self
-            .complete_inner(node, request, routes, event_extra, received)
+            .complete_inner(
+                node,
+                request,
+                routes,
+                event_extra,
+                received,
+                &mut reservation,
+            )
             .await;
         self.release_reservation(reservation);
         if let (Some(digest), Ok(response)) = (&digest, &complete_result) {
@@ -777,6 +784,137 @@ impl<'a> LlmGateway<'a> {
         Ok(())
     }
 
+    /// Fallback admission with transfer semantics: the segment-held estimate
+    /// covers the next route instead of adding to it. The held amount is
+    /// excluded from the projection and replaced by the fallback estimate
+    /// atomically, so settled + next (not settled + held + next) is checked.
+    /// Both admitted and rejected outcomes leave exact accounting: admitted
+    /// swaps held for next, rejected leaves held untouched.
+    fn transfer_reservation(
+        &self,
+        held: &mut Option<PendingReservation>,
+        next: Option<PendingReservation>,
+    ) -> Result<(), StepError> {
+        let run_id = run_id_of(self.journal);
+        let mut map = reservations()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = map.get(&run_id).cloned().unwrap_or_default();
+        if current.unresolved_cost_writes > 0 || current.unresolved_cost_poisoned {
+            return Err(StepError::failed(
+                "budget",
+                "run has unresolved LLM cost liability; refusing further spend",
+            ));
+        }
+        // Read the fold while holding the reservation lock: a marker can be
+        // durably appended and its transient poison cleared between an
+        // earlier state read and admission otherwise.
+        let state = self.journal.state();
+        if state.terminal.is_some() {
+            return Err(StepError::failed(
+                "budget",
+                "run is terminal; refusing further LLM spend",
+            ));
+        }
+        if state.budget.unresolved_llm_cost {
+            return Err(StepError::failed(
+                "budget",
+                "run has unresolved LLM cost liability; refusing further spend",
+            ));
+        }
+        if self.budget.require_pricing && state.budget.unresolved_search_cost {
+            return Err(StepError::failed(
+                "budget",
+                "run has unresolved hosted search cost; refusing blind spend",
+            ));
+        }
+        let (held_snapshot, next_snapshot) = (held.clone(), next.clone());
+        match (held_snapshot, next_snapshot) {
+            (None, None) => Ok(()),
+            (None, Some(next_reservation)) => {
+                let spent_tokens = checked_budget_add(
+                    "settled token usage",
+                    state.budget.tokens_input,
+                    state.budget.tokens_output,
+                )?;
+                let spent_cost = state.budget.cost_microusd;
+                let next_tokens = checked_budget_add(
+                    "pending token reservations",
+                    current.tokens,
+                    next_reservation.tokens,
+                )?;
+                let next_cost = checked_budget_add(
+                    "pending cost reservations",
+                    current.cost_microusd,
+                    next_reservation.cost_microusd,
+                )?;
+                let projected_tokens =
+                    checked_budget_add("projected token usage", spent_tokens, next_tokens)?;
+                let projected_cost =
+                    checked_budget_add("projected cost usage", spent_cost, next_cost)?;
+                self.check_budget_values(projected_tokens, projected_cost)?;
+                if next_tokens == 0 && next_cost == 0 {
+                    map.remove(&run_id);
+                } else {
+                    map.insert(
+                        run_id,
+                        PendingReservation {
+                            tokens: next_tokens,
+                            cost_microusd: next_cost,
+                            unresolved_cost_writes: 0,
+                            unresolved_cost_poisoned: false,
+                        },
+                    );
+                }
+                *held = next;
+                Ok(())
+            }
+            (Some(_), None) => Ok(()),
+            (Some(held_reservation), Some(next_reservation)) => {
+                let other_tokens = current.tokens.saturating_sub(held_reservation.tokens);
+                let other_cost = current
+                    .cost_microusd
+                    .saturating_sub(held_reservation.cost_microusd);
+                let new_tokens = checked_budget_add(
+                    "pending token reservations",
+                    other_tokens,
+                    next_reservation.tokens,
+                )?;
+                let new_cost = checked_budget_add(
+                    "pending cost reservations",
+                    other_cost,
+                    next_reservation.cost_microusd,
+                )?;
+                let spent_tokens = checked_budget_add(
+                    "settled token usage",
+                    state.budget.tokens_input,
+                    state.budget.tokens_output,
+                )?;
+                let spent_cost = state.budget.cost_microusd;
+                let projected_tokens =
+                    checked_budget_add("projected token usage", spent_tokens, new_tokens)?;
+                let projected_cost =
+                    checked_budget_add("projected cost usage", spent_cost, new_cost)?;
+                self.check_budget_values(projected_tokens, projected_cost)?;
+                if new_tokens == 0 && new_cost == 0 {
+                    map.remove(&run_id);
+                } else {
+                    map.insert(
+                        run_id,
+                        PendingReservation {
+                            tokens: new_tokens,
+                            cost_microusd: new_cost,
+                            unresolved_cost_writes: 0,
+                            unresolved_cost_poisoned: false,
+                        },
+                    );
+                }
+                *held = next;
+                Ok(())
+            }
+        }
+    }
+
     fn release_reservation(&self, reservation: Option<PendingReservation>) {
         let Some(reservation) = reservation else {
             return;
@@ -791,6 +929,7 @@ impl<'a> LlmGateway<'a> {
         routes: &[ModelRef],
         event_extra: F,
         received: &mut bool,
+        held: &mut Option<PendingReservation>,
     ) -> Result<ChatResponse, StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
@@ -886,12 +1025,14 @@ impl<'a> LlmGateway<'a> {
                         return Err(error).step_err(&node.id);
                     }
                     // Settled failed usage joins the run budget; a fallback must
-                    // not dispatch past an exhausted budget. Probe the next
-                    // route with the same pre-dispatch admission (estimate plus
-                    // reservation check) used for successful-call paths. The
-                    // estimate alone is not admission. The failed charge stays
-                    // settled exactly once; a shortfall surfaces the budget
-                    // error instead of dispatching further.
+                    // not dispatch past an exhausted budget. Admit the next
+                    // route with transfer semantics: the segment-held estimate
+                    // covers the fallback instead of adding to it, so the
+                    // projection is settled + next, not settled + held + next.
+                    // The failed charge stays settled exactly once; a shortfall
+                    // surfaces the budget error instead of dispatching further.
+                    // An unresolved cost liability also blocks here via the
+                    // same gate that blocks fresh spend.
                     if error.stream_usage.is_some() {
                         self.check_budget()?;
                         let next = &routes[attempt + 1];
@@ -899,14 +1040,9 @@ impl<'a> LlmGateway<'a> {
                         next_request.provider.clone_from(&next.provider);
                         next_request.model.clone_from(&next.model);
                         self.scan_request(node, &next_request)?;
-                        if let Some(reservation) =
-                            self.estimate_reservation(node, &next_request, routes)?
-                        {
-                            let probe = reservation.clone();
-                            let admitted = self.try_reserve(Some(reservation));
-                            self.release_reservation(Some(probe));
-                            admitted?;
-                        }
+                        let next_reservation =
+                            self.estimate_reservation(node, &next_request, routes)?;
+                        self.transfer_reservation(held, next_reservation)?;
                     }
                 }
             }
@@ -1116,20 +1252,19 @@ impl<'a> LlmGateway<'a> {
         if let Some(inference) = inference {
             event["inference"] = json!(inference);
         }
+        // Pricing classification mirrors the success path: `Invalid` (missing,
+        // incomplete or malformed pricing, or malformed usage) leaves the
+        // charge absent so `runs costs` flags it as unpriced; only
+        // `Unrepresentable` (a well-priced charge that does not fit in u64
+        // microUSD, including a per-attempt overflow or a summation overflow)
+        // is an unknown-cost liability that must block further budgeted spend.
+        // Honestly-unpriceable usage (no pricing and no required pricing) still
+        // prices to zero via `cost_microusd` and journals that zero charge.
+        let mut unrepresentable_tokens: Option<TokenUsage> = None;
         if let Some(tokens) = &error.stream_usage {
-            event["tokens"] = json!(tokens);
-            // Settle the failed attempts' known usage with the same tier
-            // pricing as successful calls: each observed attempt prices at
-            // its own prompt-input tier (tiers and rounding are per-request),
-            // then sums into the journaled charge. The journaled `tokens`
-            // stay the aggregate. A missing or invalid price on any attempt
-            // leaves the charge absent so `runs costs` can flag it as
-            // unpriced instead of silently dropping real spend; the original
-            // route error keeps precedence over a pricing failure. Direct
-            // providers that bypass the retry observer carry no per-attempt
-            // breakdown and price the aggregate once.
-            let priced = if attempt_usages.is_empty() {
-                self.cost_microusd(
+            let aggregate: TokenUsage = (**tokens).clone();
+            let priced: Option<u64> = if attempt_usages.is_empty() {
+                match self.cost_microusd(
                     node,
                     routes,
                     &route.provider,
@@ -1137,11 +1272,18 @@ impl<'a> LlmGateway<'a> {
                     tokens,
                     retention,
                     None,
-                )
-                .ok()
+                ) {
+                    Ok(cost) => Some(cost),
+                    Err(super::cost::CostError::Unrepresentable(_)) => {
+                        unrepresentable_tokens = Some(aggregate.clone());
+                        None
+                    }
+                    Err(super::cost::CostError::Invalid(_)) => None,
+                }
             } else {
                 let mut total = 0u64;
                 let mut priced = true;
+                let mut unrepresentable = false;
                 for usage in attempt_usages {
                     match self.cost_microusd(
                         node,
@@ -1156,23 +1298,35 @@ impl<'a> LlmGateway<'a> {
                             if let Some(sum) = total.checked_add(cost) {
                                 total = sum;
                             } else {
-                                priced = false;
+                                unrepresentable = true;
                                 break;
                             }
                         }
-                        Err(_) => {
+                        Err(super::cost::CostError::Unrepresentable(_)) => {
+                            unrepresentable = true;
+                            break;
+                        }
+                        Err(super::cost::CostError::Invalid(_)) => {
                             priced = false;
                             break;
                         }
                     }
                 }
-                priced.then_some(total)
+                if unrepresentable {
+                    unrepresentable_tokens = Some(aggregate.clone());
+                    None
+                } else {
+                    priced.then_some(total)
+                }
             };
-            if let Some(cost) = priced {
-                event["cost_microusd"] = json!(cost);
-            }
-            if retention == Some(llm::CacheRetention::Extended) {
-                event["cache_retention"] = json!("extended");
+            if unrepresentable_tokens.is_none() {
+                event["tokens"] = json!(tokens);
+                if let Some(cost) = priced {
+                    event["cost_microusd"] = json!(cost);
+                }
+                if retention == Some(llm::CacheRetention::Extended) {
+                    event["cache_retention"] = json!("extended");
+                }
             }
         }
         if unknown_search {
@@ -1180,13 +1334,21 @@ impl<'a> LlmGateway<'a> {
         }
         // Ordinary failures remain optional audit records; a usage-bearing
         // failure or search liability settles into the run budget and must
-        // survive audit filtering and replay.
-        if unknown_search || event.get("tokens").is_some() {
+        // survive audit filtering and replay. An unrepresentable charge keeps
+        // its audit record durable even though its tokens settle once via the
+        // liability event below rather than here, preserving exactly-once
+        // token settlement while reusing the success-path liability.
+        let unrepresentable = unrepresentable_tokens.clone();
+        if unknown_search || event.get("tokens").is_some() || unrepresentable.is_some() {
             self.journal.durable_event("llm_route_failed", event)
         } else {
             self.journal.event("llm_route_failed", event)
         }
-        .step_err(&node.id)
+        .step_err(&node.id)?;
+        if let Some(aggregate) = unrepresentable {
+            self.record_unrepresentable_liability(node, &route.provider, &route.model, &aggregate)?;
+        }
+        Ok(())
     }
 
     async fn complete_route(

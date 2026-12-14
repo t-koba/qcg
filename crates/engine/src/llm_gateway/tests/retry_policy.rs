@@ -816,3 +816,200 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
         "failed charge settles exactly once"
     );
 }
+
+#[tokio::test]
+async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
+    // Defect 2 (seq910): the segment-held estimate covers the fallback
+    // instead of adding to it. Settled 20 + fallback 100 fits in 150, while
+    // the old settled + held + fallback (20 + 100 + 100) would reject.
+    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
+        "kind": "network", "phase": "response", "dispatch": "sent",
+        "action": "next_route", "on_exhausted": "next_route"
+    }]}))
+    .unwrap();
+    let mut first = TransportProvider::new("primary", 10, "next_route");
+    first.policy = next_route_on_sent;
+    first.stream_usage = vec![Some(TokenUsage {
+        input: 20,
+        ..Default::default()
+    })];
+    let primary = Arc::new(first);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("affordable-fallback-transfer");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let routes = test_routes(&[("primary", "test"), ("fallback", "safe")]);
+    let gateway = LlmGateway::new(
+        router(primary.clone(), fallback.clone()),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(150),
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        routes.clone(),
+    );
+    let mut request = test_request();
+    request.provider = "primary".into();
+    request.stream = true;
+    request.max_tokens = 1;
+    // Serialized request is ~394 bytes: estimate is 100 tokens for both the
+    // segment reservation and the fallback probe.
+    let response = gateway
+        .complete(&test_node(), request, &routes, |_| json!({}))
+        .await
+        .expect("affordable fallback must dispatch with transfer semantics");
+    assert_eq!((response.usage.input, response.usage.output), (3, 2));
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+    let failures = route_failure_events(&dir);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["tokens"]["input"], 20);
+    // Failed 20 + success 3 in, 2 out: no double count, no leak in the fold.
+    let budget = journal.state().budget;
+    assert_eq!(
+        (
+            budget.tokens_input,
+            budget.tokens_output,
+            budget.cost_microusd,
+            budget.llm_calls
+        ),
+        (23, 2, 0, 2),
+        "failed and success charges settle exactly once"
+    );
+    // No reservation leak: a second segment still admits (spent 23
+    // + held 100 fits in 150; a leaked 100 would project 223 and reject).
+    // Dispatch a success-only call on the fallback route directly.
+    let mut direct = test_request();
+    direct.provider = "fallback".into();
+    direct.model = "safe".into();
+    direct.stream = false;
+    direct.max_tokens = 1;
+    let direct_routes = test_routes(&[("fallback", "safe")]);
+    let direct_gateway = LlmGateway::new(
+        router(primary.clone(), fallback.clone()),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(150),
+            max_cost_microusd: None,
+            require_pricing: false,
+        },
+        direct_routes.clone(),
+    );
+    direct_gateway
+        .complete(&test_node(), direct, &direct_routes, |_| json!({}))
+        .await
+        .expect("released transfer reservation must not leak into the next call");
+}
+
+#[tokio::test]
+async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
+    // Defect 1 (seq907): a priced failed usage whose charge overflows u64
+    // must journal the success-path liability, set the unresolved flag, and
+    // block the fallback. Classification mirrors the success path: only
+    // Unrepresentable (not Invalid/unpriced) takes this branch.
+    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
+        "kind": "network", "phase": "response", "dispatch": "sent",
+        "action": "next_route", "on_exhausted": "next_route"
+    }]}))
+    .unwrap();
+    let mut first = TransportProvider::new("primary", 10, "next_route");
+    first.policy = next_route_on_sent;
+    first.stream_usage = vec![Some(TokenUsage {
+        input: 3_000_000_000,
+        ..Default::default()
+    })];
+    let primary = Arc::new(first);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("failed-unrepresentable-liability");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let mut routes = test_routes(&[("primary", "test"), ("fallback", "safe")]);
+    for route in &mut routes {
+        route.input_cost_per_million_usd = Some(10_000_000_000.0);
+        route.output_cost_per_million_usd = Some(0.0);
+    }
+    let gateway = LlmGateway::new(
+        router(primary.clone(), fallback.clone()),
+        &secrets,
+        &journal,
+        CancellationToken::new(),
+        LlmCostBudget {
+            max_tokens: Some(10_000_000_000),
+            max_cost_microusd: Some(u64::MAX),
+            require_pricing: true,
+        },
+        routes.clone(),
+    );
+    let mut request = test_request();
+    request.provider = "primary".into();
+    request.stream = true;
+    request.max_tokens = 1;
+    let error = gateway
+        .complete(&test_node(), request, &routes, |_| json!({}))
+        .await
+        .expect_err("unrepresentable failed charge must block the fallback");
+    assert!(
+        error.to_string().contains("unresolved LLM cost liability"),
+        "unresolved gate must block fallback, got {error}"
+    );
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fallback.calls.load(Ordering::SeqCst),
+        0,
+        "fallback must not dispatch after an unrepresentable failed charge"
+    );
+    let recorded: Vec<serde_json::Value> = events(&dir);
+    let failed_idx = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_route_failed")
+        .expect("route failure must still be journaled first");
+    let liability_idx = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_cost_unresolved")
+        .expect("unrepresentable failed charge must journal llm_cost_unresolved");
+    assert!(
+        failed_idx < liability_idx,
+        "route failure must precede the liability record"
+    );
+    let liability = &recorded[liability_idx];
+    assert_eq!(liability["liability"], "actual_cost_unrepresentable");
+    assert_eq!(liability["tokens"]["input"], 3_000_000_000_u64);
+    // Exactly-once token settlement: tokens settle once via the liability,
+    // not twice via route_failed + liability.
+    let budget = journal.state().budget;
+    assert!(budget.unresolved_llm_cost);
+    assert_eq!(budget.tokens_input, 3_000_000_000);
+    assert_eq!(budget.tokens_output, 0);
+    assert_eq!(budget.cost_microusd, 0);
+    assert_eq!(budget.llm_calls, 1);
+    // The durable flag survives reopen and still refuses further spend.
+    drop(gateway);
+    let replay = test_gateway(
+        router(primary.clone(), fallback.clone()),
+        &secrets,
+        &journal,
+    );
+    let mut retry = test_request();
+    retry.provider = "fallback".into();
+    retry.stream = false;
+    let refused = replay
+        .complete(
+            &test_node(),
+            retry,
+            &test_routes(&[("fallback", "safe")]),
+            |_| json!({}),
+        )
+        .await
+        .expect_err("replayed unresolved liability must refuse admission");
+    assert!(
+        refused
+            .to_string()
+            .contains("unresolved LLM cost liability"),
+        "got {refused}"
+    );
+}
