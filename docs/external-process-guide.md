@@ -72,7 +72,7 @@ sha256 = "<sha256 of the packaged binary>"
 ```
 
 The tool must declare `kind = "command"`, a bundled backend, `workspace =
-"none"`, `network = "none"`, and `result = "structured"`. qcg expands
+"none"`, and `result = "structured"` (`network` stays `none`, the only value). qcg expands
 `{os}`/`{arch}`, verifies the packaged bytes against the declared sha256
 before spawn, journals `tool_backend_resolved`, and then applies the same
 structured stdin/stdout protocol and schema validation as an argv command.
@@ -146,7 +146,7 @@ command steps. `on_error = "fail"` propagates evaluation errors;
 
 ## Permission and limit requirements
 
-Every external process must have an exact `permissions.commands` declaration.
+Every external process except a package-verified bundled tool must have an exact `permissions.commands` declaration.
 Choose explicit isolation, command timeout, input/output limits, filesystem
 permissions, network hosts, and side-effect policy for the work it performs.
 These controls are part of the generator contract rather than an implicit
