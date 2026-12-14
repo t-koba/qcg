@@ -1403,15 +1403,18 @@ pub(crate) fn show_costs(
             )
         })
         .collect();
-    let (total_microusd, succeeded_runs, _) = cost_totals(&flagged);
+    let (total_microusd, succeeded_runs, per_succeeded_usd) = cost_totals(&flagged);
     println!(
         "total\t\t\t\t\t\t{}\t{total_microusd} microUSD",
         format_usd(total_microusd),
     );
-    match total_microusd.checked_div(succeeded_runs) {
-        Some(per_run) => println!(
+    // Format from the same f64 value JSON carries, rounded to microUSD:
+    // integer division would truncate fractional averages (1 microUSD over
+    // 2 succeeded runs must not display as $0.000000).
+    match per_succeeded_usd {
+        Some(per_usd) => println!(
             "per succeeded run\t{succeeded_runs}\t{}",
-            format_usd(per_run),
+            format_usd((per_usd * 1_000_000.0).round() as u64),
         ),
         None => {
             println!("per succeeded run\t{succeeded_runs}\tn/a (no succeeded runs in scope)");
@@ -1499,7 +1502,24 @@ mod cost_totals_tests {
             serde_json::to_value(per_success).unwrap(),
             serde_json::Value::from(3.0)
         );
-        assert_eq!(format_usd(total / succeeded), "$3.000000");
+        assert_eq!(
+            format_usd((per_success.unwrap() * 1_000_000.0).round() as u64),
+            "$3.000000"
+        );
+    }
+
+    #[test]
+    fn non_divisible_total_rounds_like_json() {
+        // 1 microUSD over 2 succeeded runs: JSON reports 0.0000005 USD and
+        // the text figure must round to $0.000001, never truncate to zero.
+        let (total, succeeded, per_success) = cost_totals(&[(true, 1), (true, 0)]);
+        assert_eq!((total, succeeded), (1, 2));
+        let per_usd = per_success.unwrap();
+        assert_eq!(per_usd, 0.0000005);
+        assert_eq!(
+            format_usd((per_usd * 1_000_000.0).round() as u64),
+            "$0.000001"
+        );
     }
 
     #[test]
