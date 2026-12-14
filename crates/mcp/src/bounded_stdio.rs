@@ -1596,6 +1596,25 @@ mod tests {
             "cause must carry the OS error code, got: {:?}",
             failures[0]
         );
+
+        // Benign classifier outcomes return Ok inside
+        // `terminate_process_group`, so Drop stays silent for them: a
+        // vanished group (ESRCH) and a proven zombie-only group (EPERM).
+        for (errno, live_member) in [(libc::ESRCH, None), (libc::EPERM, Some(Ok(false)))] {
+            let logs = crate::log_capture::CapturedLogs::default();
+            {
+                let _guard = logs.install();
+                let mut transport = shell_transport("cat >/dev/null; exit 0");
+                transport.inject_group_signal_errno = Some(errno);
+                transport.inject_group_live_member = live_member;
+                drop(transport);
+            }
+            assert!(
+                logs.with_code("mcp_stdio_drop_terminate_failed").is_empty(),
+                "benign errno {errno} must not warn on drop, got: {:?}",
+                logs.events()
+            );
+        }
     }
 }
 
