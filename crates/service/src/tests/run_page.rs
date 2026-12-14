@@ -813,6 +813,102 @@ async fn skipped_validation_rescan_drops_completeness_for_since_filtered_page() 
 }
 
 #[tokio::test]
+async fn rescan_snapshot_drop_covers_writer_released_mid_pass() {
+    // Boundary (A): the snapshot observes active writers and drops the
+    // complete index under the same lock, so a writer admitted and dropped
+    // between the old gate and its separate invalidating lock can no longer
+    // leave completeness stale. The hook drops the held writer after the
+    // snapshot decision but before the fenced completion.
+    let root = temp_run_dir("run-page-rescan-mid-pass-release");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "B", Some("success"));
+    write_run(&root, "guard", "2026-01-03T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |since: Option<chrono::DateTime<chrono::FixedOffset>>| RunPage {
+        generator_id: Some("B".into()),
+        since,
+        descending: true,
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, target(None)).await, ["guard", "old"]);
+    // Same out-of-band replacement as the held-writer test: only the stamp
+    // moved, so stale facts still sort `old` below the since bound.
+    std::fs::remove_dir_all(root.join("old")).unwrap();
+    write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
+    write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
+    let writer = reader.inner.read_store.membership_write();
+    let hook_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(writer)));
+    let hook_root = root.clone();
+    reader
+        .inner
+        .read_store
+        .set_rescan_race_hook(Some(crate::read_store::RescanRaceHook::new(move || {
+            let mut slot = hook_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut writer) = slot.take() {
+                writer.admitted(&hook_root.join("c"));
+            }
+        })));
+    reader.refresh_shared_runs().await.unwrap();
+    reader.inner.read_store.set_rescan_race_hook(None);
+    assert!(
+        !reader.inner.read_store.has_any_complete_index(),
+        "snapshot drop under one lock must survive the mid-pass release"
+    );
+    let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap();
+    let response = reader.list_run_page(target(Some(since))).await.unwrap();
+    let got: Vec<_> = response
+        .items
+        .iter()
+        .map(|item| item.run_id.as_str())
+        .collect();
+    assert_eq!(got, ["old", "guard"]);
+    assert_eq!(response.next_cursor, None);
+}
+
+#[tokio::test]
+async fn rescan_completion_fences_writer_admitted_in_stats_window() {
+    // Boundary (B): no writer at the snapshot, then one admits and drops
+    // inside the stats window. The completing lock fences on the cache
+    // revision (bumped by the membership begin and drop bracketing the
+    // admission), so completeness is dropped even though no writer is active
+    // at completion and no stamp moved. Deterministic: no sleeps, the hook
+    // orders the overlap on this thread.
+    let root = temp_run_dir("run-page-rescan-stats-window-admit");
+    let _guard = TempGuard(root.clone());
+    write_run(&root, "old", "2026-01-01T00:00:00Z", "B", Some("success"));
+    write_run(&root, "guard", "2026-01-03T00:00:00Z", "B", Some("success"));
+    let reader = service(&root);
+    let target = |since: Option<chrono::DateTime<chrono::FixedOffset>>| RunPage {
+        generator_id: Some("B".into()),
+        since,
+        descending: true,
+        ..page(10)
+    };
+    assert_eq!(ids(&reader, target(None)).await, ["guard", "old"]);
+    // The admitted writer's own run exists before the rescan so the hook's
+    // admission reads a complete journal.
+    write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
+    let store = reader.inner.read_store.clone();
+    let hook_root = root.clone();
+    let hook_store = store.clone();
+    store.set_rescan_race_hook(Some(crate::read_store::RescanRaceHook::new(move || {
+        let mut writer = hook_store.membership_write();
+        writer.admitted(&hook_root.join("c"));
+    })));
+    reader.refresh_shared_runs().await.unwrap();
+    reader.inner.read_store.set_rescan_race_hook(None);
+    assert!(
+        !reader.inner.read_store.has_any_complete_index(),
+        "admit-and-drop inside the stats window must drop completeness"
+    );
+    // Nothing moved, so the next census serves the same rows; completeness
+    // was rebuilt by that census rather than retained unvalidated.
+    assert_eq!(ids(&reader, target(None)).await, ["guard", "old"]);
+}
+
+#[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
     let root = temp_run_dir("run-page-absent-generator");
     let _guard = TempGuard(root.clone());

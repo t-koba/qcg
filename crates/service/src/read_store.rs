@@ -72,6 +72,33 @@ fn fire_stamp_race_hook(directory: &Utf8Path) {
     }
 }
 
+/// Test-only hook fired in the rescan path between the stamp snapshot
+/// ([`ReadStore::begin_stamp_validation`]) and its fenced completion
+/// ([`ReadStore::finish_stamp_validation`]). It lets a regression test
+/// admit or drop a membership writer inside the window a racy gate/action
+/// pair would miss. The hook runs with no cache lock held, so admitting or
+/// dropping a writer from it is safe; it must not start another rescan.
+#[cfg(test)]
+pub(crate) struct RescanRaceHook(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl RescanRaceHook {
+    pub(crate) fn new(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Box::new(hook))
+    }
+
+    fn fire(&self) {
+        (self.0)();
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for RescanRaceHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RescanRaceHook(..)")
+    }
+}
+
 // Upper-bound accounting includes collection storage and string capacities,
 // rather than assuming a fixed multiple of the serialized JSON length.
 fn value_memory(value: &Value) -> usize {
@@ -271,7 +298,30 @@ pub(crate) struct ReadStore {
     pub list_reads: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub filtered_keys_scanned: std::sync::atomic::AtomicU64,
+    /// Test-only rescan seam fired between the stamp snapshot and its
+    /// fenced completion. Per instance so parallel tests cannot trip over
+    /// each other's hooks. Consumed on fire: at most one rescan observes it.
+    #[cfg(test)]
+    rescan_hook: std::sync::Mutex<Option<RescanRaceHook>>,
 }
+
+/// Outcome of [`ReadStore::begin_stamp_validation`]: the rescan either has
+/// nothing to validate, already fenced the index, or must finish the
+/// fenced check.
+pub(crate) enum StampValidation {
+    /// No complete index: the rescan skips validation with no
+    /// blocking-work hop and no revision churn.
+    NoIndex,
+    /// Writers were active at the snapshot, so the complete index was
+    /// dropped under the same lock that observed them: no validation
+    /// to finish.
+    Dropped,
+    /// No writers at the snapshot: validate `facts` off-lock, then
+    /// complete exactly one fence in
+    /// [`ReadStore::finish_stamp_validation`].
+    Pending { facts: RunFacts, revision: u64 },
+}
+
 impl ReadStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.entries
@@ -295,6 +345,8 @@ impl ReadStore {
             list_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             filtered_keys_scanned: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            rescan_hook: std::sync::Mutex::new(None),
         }
     }
     pub fn read(&self, directory: &Utf8Path) -> Result<Arc<RunReadView>, ServiceError> {
@@ -328,29 +380,46 @@ impl ReadStore {
         cache.clear_index();
         cache.revision = cache.revision.wrapping_add(1);
     }
-    /// Stamp-validate cached ordering facts against the journals on disk.
-    /// Returns true when a stamp moved (or was never known) and the complete
-    /// index was invalidated. Metadata stats only; unchanged runs cost no
-    /// journal reads. The snapshot is taken under the cache lock, the stats
-    /// run after it is released, and invalidation reuses
-    /// [`Self::invalidate_index`] semantics under the lock. A missing
-    /// complete index or active writers skips cheaply without changing
-    /// anything.
-    /// Cheap rescan gate: validation only matters with a complete index
-    /// and no active writers, the same conditions the validator checks.
-    pub(crate) fn stamp_validation_pending(&self) -> bool {
-        let cache = self.lock();
-        cache.complete.is_some() && cache.writers == 0
+    /// Snapshot the fenced stamp validation under one cache lock. A missing
+    /// complete index stays cheap (`NoIndex`); active writers drop the index
+    /// under the same lock that observed them (`Dropped`), closing the
+    /// gate/action race where a writer admitted and dropped between the gate
+    /// and a separate invalidating lock. Otherwise the caller validates the
+    /// cloned facts off-lock and finishes the fence in
+    /// [`Self::finish_stamp_validation`].
+    pub(crate) fn begin_stamp_validation(&self) -> StampValidation {
+        let mut cache = self.lock();
+        if cache.complete.is_none() {
+            return StampValidation::NoIndex;
+        }
+        if cache.writers != 0 {
+            cache.clear_index();
+            cache.revision = cache.revision.wrapping_add(1);
+            return StampValidation::Dropped;
+        }
+        StampValidation::Pending {
+            facts: cache.facts.clone(),
+            revision: cache.revision,
+        }
     }
 
-    pub(crate) fn invalidate_moved_fact_stamps(&self, runs_dir: &Utf8Path) -> bool {
-        let snapshot = {
-            let cache = self.lock();
-            if cache.complete.is_none() || cache.writers != 0 {
-                return false;
-            }
-            cache.facts.clone()
-        };
+    /// Complete the fenced stamp validation under one cache lock. Stats run
+    /// on the snapshot before the lock is taken, so unchanged runs still
+    /// cost no journal reads. The index is dropped when a stamp moved (or
+    /// was never known), when a writer is active, or when the cache revision
+    /// moved since the snapshot: every membership writer brackets its
+    /// admission with a revision bump on begin and on drop, so any writer
+    /// that overlapped the stats window changes the completion decision even
+    /// when it already admitted and dropped. A begin without a later admit
+    /// changes no index facts but still invalidates conservatively. No-op
+    /// without a complete index, so a concurrent invalidation is never
+    /// resurrected and idle rescans stay revision-stable.
+    pub(crate) fn finish_stamp_validation(
+        &self,
+        snapshot: RunFacts,
+        revision: u64,
+        runs_dir: &Utf8Path,
+    ) -> bool {
         let stale = snapshot.iter().any(|(name, (_, _, stamp))| match stamp {
             None => true,
             Some(old) => {
@@ -358,31 +427,49 @@ impl ReadStore {
                     != Some(old)
             }
         });
-        if stale {
-            self.invalidate_index();
-            true
-        } else {
-            false
-        }
-    }
-    /// Drop a complete index whose stamps could not be validated because
-    /// membership writers were active. A rescan pass that skips validation
-    /// must not leave completeness intact as if validated: the stale facts
-    /// could hide an out-of-band same-ID replacement until the next
-    /// successful validation, while an overlapping admission only retains
-    /// its own fact. The next filtered page censuses instead. No-op without
-    /// a complete index or without writers, so idle rescans stay cheap and
-    /// revision-stable. The revision bump fences in-flight censuses exactly
-    /// like [`Self::invalidate_index`].
-    pub(crate) fn invalidate_unvalidated_complete(&self) -> bool {
         let mut cache = self.lock();
-        if cache.complete.is_some() && cache.writers != 0 {
+        if cache.complete.is_none() {
+            return false;
+        }
+        if stale || cache.writers != 0 || cache.revision != revision {
             cache.clear_index();
             cache.revision = cache.revision.wrapping_add(1);
             true
         } else {
             false
         }
+    }
+
+    /// Arm the rescan race seam for the next fenced validation only.
+    /// Consumed (cleared) when the rescan fires it, so a set hook cannot
+    /// leak into a later rescan even if the test forgets to clear it.
+    #[cfg(test)]
+    pub(crate) fn set_rescan_race_hook(&self, hook: Option<RescanRaceHook>) {
+        *self
+            .rescan_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Fire the armed rescan hook, if any, with no cache lock held.
+    /// Called between [`Self::begin_stamp_validation`] and
+    /// [`Self::finish_stamp_validation`].
+    #[cfg(test)]
+    pub(crate) fn fire_rescan_race_hook(&self) {
+        let hook = self
+            .rescan_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook.as_ref() {
+            hook.fire();
+        }
+    }
+
+    /// Whether any complete index is currently cached, regardless of scope.
+    #[cfg(test)]
+    pub(crate) fn has_any_complete_index(&self) -> bool {
+        self.lock().complete.is_some()
     }
     /// Untracked writers may outlive their caller; only a restart re-enables
     /// membership after rebuilding from authoritative journals.

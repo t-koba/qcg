@@ -776,19 +776,34 @@ impl LocalService {
         // stale facts would hide a replacement that an overlapping
         // admission's own retained fact does not repair, so drop the index
         // and let the next filtered page census once writers drain. The
-        // no-index gate stays: without a complete index there is no
-        // blocking-work hop and no revision churn.
-        if self.inner.read_store.stamp_validation_pending() {
-            let store = self.inner.read_store.clone();
-            let runs_dir = self.inner.runs_dir.clone();
-            let _ = self
-                .blocking_work(move || {
-                    store.invalidate_moved_fact_stamps(&runs_dir);
-                    Ok::<_, ServiceError>(())
-                })
-                .await;
-        } else {
-            self.inner.read_store.invalidate_unvalidated_complete();
+        // snapshot and the drop share one lock, and the stats window is
+        // closed by one completing lock that also fences on the cache
+        // revision (bumped by every membership begin and drop), so a writer
+        // admitted and dropped anywhere inside the window still drops
+        // completeness. The no-index case stays: without a complete index
+        // there is no blocking-work hop and no revision churn.
+        let validation = self.inner.read_store.begin_stamp_validation();
+        // Test seam only: admit or drop a membership writer inside the
+        // window the old gate/action pair left open. Fires on every pass
+        // that had validation due, after the snapshot decision (and its
+        // atomic drop) but before the fenced completion.
+        #[cfg(test)]
+        if !matches!(validation, crate::read_store::StampValidation::NoIndex) {
+            self.inner.read_store.fire_rescan_race_hook();
+        }
+        match validation {
+            crate::read_store::StampValidation::NoIndex
+            | crate::read_store::StampValidation::Dropped => {}
+            crate::read_store::StampValidation::Pending { facts, revision } => {
+                let store = self.inner.read_store.clone();
+                let runs_dir = self.inner.runs_dir.clone();
+                let _ = self
+                    .blocking_work(move || {
+                        store.finish_stamp_validation(facts, revision, &runs_dir);
+                        Ok::<_, ServiceError>(())
+                    })
+                    .await;
+            }
         }
         // Merge journal/HITL state and remote cancels, including finished and
         // peer records; live owners settle terminals. Keep I/O outside map locks
