@@ -1031,7 +1031,7 @@ async fn wait_ready(
 // extra thread is needed, even under thread exhaustion.
 const POST_KILL_REAP_TIMEOUT: Duration = Duration::from_millis(100);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(5);
-static PENDING_REAPS: Mutex<Vec<ReapChild>> = Mutex::new(Vec::new());
+static PENDING_REAPS: Mutex<Vec<PendingReap>> = Mutex::new(Vec::new());
 
 /// Owns a direct CLI child across every await, including any bounded
 /// post-kill wait. Tokio's kill-on-drop alone can leave reaping dependent on
@@ -1073,6 +1073,16 @@ impl Drop for AsyncChild {
 enum ReapChild {
     Async(Box<tokio::process::Child>),
     Sync(std::process::Child),
+    #[cfg(test)]
+    TestFailing {
+        pid: Option<u32>,
+        kind: io::ErrorKind,
+        os_error: Option<i32>,
+    },
+    #[cfg(test)]
+    TestPending {
+        pid: Option<u32>,
+    },
 }
 
 impl ReapChild {
@@ -1080,15 +1090,81 @@ impl ReapChild {
         match self {
             Self::Async(child) => child.try_wait(),
             Self::Sync(child) => child.try_wait(),
+            #[cfg(test)]
+            Self::TestFailing { kind, os_error, .. } => Err(match os_error {
+                Some(code) => io::Error::from_raw_os_error(*code),
+                None => io::Error::new(*kind, "injected child wait failure"),
+            }),
+            #[cfg(test)]
+            Self::TestPending { .. } => Ok(None),
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Async(child) => child.id(),
+            Self::Sync(child) => Some(child.id()),
+            #[cfg(test)]
+            Self::TestFailing { pid, .. } => *pid,
+            #[cfg(test)]
+            Self::TestPending { pid } => *pid,
         }
     }
 }
 
+/// Distinct wait-failure identity for dedupe: kind plus OS code when present.
+type WaitErrorSignature = (io::ErrorKind, Option<i32>);
+
+fn wait_error_signature(error: &io::Error) -> WaitErrorSignature {
+    (error.kind(), error.raw_os_error())
+}
+
+/// Observed state of one `try_wait` poll, without the OS handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitSnapshot {
+    Reaped,
+    Pending,
+    Failed {
+        kind: io::ErrorKind,
+        os_error: Option<i32>,
+    },
+}
+
+/// Dedupe decision for one poll: reaped entries drop, pending stays silent,
+/// a first (or changed) wait failure logs once, repeats stay silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapDecision {
+    Reaped,
+    Pending,
+    WaitFailedNew,
+    WaitFailedRepeat,
+}
+
+fn decide_reap_poll(
+    snapshot: WaitSnapshot,
+    last_logged: Option<WaitErrorSignature>,
+) -> (ReapDecision, Option<WaitErrorSignature>) {
+    match snapshot {
+        WaitSnapshot::Reaped => (ReapDecision::Reaped, last_logged),
+        WaitSnapshot::Pending => (ReapDecision::Pending, last_logged),
+        WaitSnapshot::Failed { kind, os_error } => {
+            let signature = (kind, os_error);
+            if last_logged == Some(signature) {
+                (ReapDecision::WaitFailedRepeat, last_logged)
+            } else {
+                (ReapDecision::WaitFailedNew, Some(signature))
+            }
+        }
+    }
+}
+
+struct PendingReap {
+    child: ReapChild,
+    last_wait_error: Option<WaitErrorSignature>,
+}
+
 fn retain_for_reaping(child: ReapChild) {
-    let pid = match &child {
-        ReapChild::Async(child) => child.id(),
-        ReapChild::Sync(child) => Some(child.id()),
-    };
+    let pid = child.pid();
     tracing::warn!(
         diagnostic_code = "container_child_reap_pending",
         operation = "reap_cli_child",
@@ -1097,12 +1173,48 @@ fn retain_for_reaping(child: ReapChild) {
         pid,
         "CLI child not reaped before cleanup ended; retaining for shutdown join"
     );
-    PENDING_REAPS.lock().unwrap().push(child);
+    PENDING_REAPS.lock().unwrap().push(PendingReap {
+        child,
+        last_wait_error: None,
+    });
 }
 
 fn reap_pending_children() -> usize {
     let mut pending = PENDING_REAPS.lock().unwrap();
-    pending.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+    pending.retain_mut(|entry| {
+        let pid = entry.child.pid();
+        match entry.child.try_wait() {
+            Ok(Some(_)) => {
+                let _ = decide_reap_poll(WaitSnapshot::Reaped, entry.last_wait_error);
+                false
+            }
+            Ok(None) => {
+                let _ = decide_reap_poll(WaitSnapshot::Pending, entry.last_wait_error);
+                true
+            }
+            Err(error) => {
+                let (kind, os_error) = wait_error_signature(&error);
+                let snapshot = WaitSnapshot::Failed { kind, os_error };
+                let (decision, next) = decide_reap_poll(snapshot, entry.last_wait_error);
+                if decision == ReapDecision::WaitFailedNew {
+                    entry.last_wait_error = next;
+                    tracing::warn!(
+                        diagnostic_code = "container_child_wait_failed",
+                        operation = "reap_pending_children",
+                        cause = "child_wait_failed",
+                        object = "cli_child",
+                        pid,
+                        failure_kind = ?error.kind(),
+                        error_kind = ?error.kind(),
+                        os_error = ?error.raw_os_error(),
+                        error = %local_io(&error),
+                        "CLI child wait failed; retaining for shutdown join"
+                    );
+                }
+                true
+            }
+        }
+    });
     pending.len()
 }
 
@@ -1234,9 +1346,36 @@ fn run_sync_without_stderr(
                     );
                 }
                 let reap_deadline = std::time::Instant::now() + POST_KILL_REAP_TIMEOUT;
+                let mut last_wait_error: Option<WaitErrorSignature> = None;
                 loop {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        break;
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            let _ = decide_reap_poll(WaitSnapshot::Reaped, last_wait_error);
+                            break;
+                        }
+                        Ok(None) => {
+                            let _ = decide_reap_poll(WaitSnapshot::Pending, last_wait_error);
+                        }
+                        Err(error) => {
+                            let (kind, os_error) = wait_error_signature(&error);
+                            let snapshot = WaitSnapshot::Failed { kind, os_error };
+                            let (decision, next) = decide_reap_poll(snapshot, last_wait_error);
+                            if decision == ReapDecision::WaitFailedNew {
+                                last_wait_error = next;
+                                tracing::warn!(
+                                    diagnostic_code = "container_child_wait_failed",
+                                    operation = "run_sync_without_stderr",
+                                    cause = "child_wait_failed",
+                                    object = "cli_child",
+                                    pid = Some(child.id()),
+                                    failure_kind = ?error.kind(),
+                                    error_kind = ?error.kind(),
+                                    os_error = ?error.raw_os_error(),
+                                    error = %local_io(&error),
+                                    "sync teardown child wait failed; retaining for shutdown join"
+                                );
+                            }
+                        }
                     }
                     if std::time::Instant::now() >= reap_deadline {
                         retain_for_reaping(ReapChild::Sync(child));
@@ -1666,6 +1805,173 @@ mod tests {
             after.failed > before.failed,
             "failed backstop cleanup must aggregate for shutdown reporting"
         );
+    }
+
+    #[test]
+    fn reap_poll_decision_distinguishes_pending_reaped_and_dedupes_failures() {
+        // Pure classification: pending stays silent, reaped drops, the first
+        // (or changed) wait failure logs once, repeats stay silent.
+        assert_eq!(
+            decide_reap_poll(WaitSnapshot::Pending, None),
+            (ReapDecision::Pending, None)
+        );
+        assert_eq!(
+            decide_reap_poll(WaitSnapshot::Reaped, None),
+            (ReapDecision::Reaped, None)
+        );
+        let first = WaitSnapshot::Failed {
+            kind: io::ErrorKind::Other,
+            os_error: None,
+        };
+        assert_eq!(
+            decide_reap_poll(first, None),
+            (
+                ReapDecision::WaitFailedNew,
+                Some((io::ErrorKind::Other, None))
+            )
+        );
+        // Same signature repeats silently; the stored signature is kept.
+        assert_eq!(
+            decide_reap_poll(first, Some((io::ErrorKind::Other, None))),
+            (
+                ReapDecision::WaitFailedRepeat,
+                Some((io::ErrorKind::Other, None))
+            )
+        );
+        // A changed kind is a distinct error and logs again.
+        let changed_kind = WaitSnapshot::Failed {
+            kind: io::ErrorKind::Interrupted,
+            os_error: None,
+        };
+        assert_eq!(
+            decide_reap_poll(changed_kind, Some((io::ErrorKind::Other, None))),
+            (
+                ReapDecision::WaitFailedNew,
+                Some((io::ErrorKind::Interrupted, None))
+            )
+        );
+        // A changed OS code is distinct even with the same kind.
+        let with_code = WaitSnapshot::Failed {
+            kind: io::ErrorKind::Other,
+            os_error: Some(5),
+        };
+        assert_eq!(
+            decide_reap_poll(with_code, Some((io::ErrorKind::Other, None))),
+            (
+                ReapDecision::WaitFailedNew,
+                Some((io::ErrorKind::Other, Some(5)))
+            )
+        );
+        assert_eq!(
+            decide_reap_poll(with_code, Some((io::ErrorKind::Other, Some(5)))),
+            (
+                ReapDecision::WaitFailedRepeat,
+                Some((io::ErrorKind::Other, Some(5)))
+            )
+        );
+        // Pending and reaped never disturb the remembered failure.
+        let remembered = Some((io::ErrorKind::Other, Some(5)));
+        assert_eq!(
+            decide_reap_poll(WaitSnapshot::Pending, remembered),
+            (ReapDecision::Pending, remembered)
+        );
+        assert_eq!(
+            decide_reap_poll(WaitSnapshot::Reaped, remembered),
+            (ReapDecision::Reaped, remembered)
+        );
+        // The signature helper preserves kind and OS code for dedupe.
+        let coded = io::Error::from_raw_os_error(5);
+        assert_eq!(wait_error_signature(&coded), (coded.kind(), Some(5)));
+        let plain = io::Error::other("injected");
+        assert_eq!(wait_error_signature(&plain), (io::ErrorKind::Other, None));
+    }
+
+    #[test]
+    fn reap_pending_children_logs_wait_failure_once_per_error() {
+        // Failing polls stay retained but surface one
+        // `container_child_wait_failed` diagnostic per distinct error;
+        // still-running polls stay silent.
+        const FAIL_PID: u32 = 0xC4A1_F41E;
+        const PENDING_PID: u32 = 0xC4A1_9E55;
+        {
+            let mut pending = PENDING_REAPS.lock().unwrap();
+            pending.push(PendingReap {
+                child: ReapChild::TestFailing {
+                    pid: Some(FAIL_PID),
+                    kind: io::ErrorKind::Other,
+                    os_error: None,
+                },
+                last_wait_error: None,
+            });
+            pending.push(PendingReap {
+                child: ReapChild::TestPending {
+                    pid: Some(PENDING_PID),
+                },
+                last_wait_error: None,
+            });
+        }
+        let logs = capture_warns(|| {
+            reap_pending_children();
+        });
+        assert!(
+            logs.contains("container_child_wait_failed"),
+            "wait failure must surface, got: {logs}"
+        );
+        assert!(
+            logs.contains("reap_pending_children"),
+            "wait failure must name the reaping site, got: {logs}"
+        );
+        assert!(
+            logs.contains("child_wait_failed"),
+            "wait failure must carry the typed cause, got: {logs}"
+        );
+        assert!(
+            logs.contains(&FAIL_PID.to_string()),
+            "wait failure must identify the pid, got: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind") || logs.contains("error_kind"),
+            "wait failure must carry the typed kind, got: {logs}"
+        );
+        assert!(
+            logs.contains("os_error"),
+            "wait failure must carry the OS code field, got: {logs}"
+        );
+        assert!(
+            !logs.contains(&PENDING_PID.to_string()),
+            "still-running polls must stay silent, got: {logs}"
+        );
+        // Both entries stay retained: failures are bounded-conservative,
+        // pending is still running.
+        {
+            let pending = PENDING_REAPS.lock().unwrap();
+            assert!(
+                pending.iter().any(|e| e.child.pid() == Some(FAIL_PID)),
+                "failed wait must stay retained"
+            );
+            assert!(
+                pending.iter().any(|e| e.child.pid() == Some(PENDING_PID)),
+                "pending wait must stay retained"
+            );
+        }
+        // A repeat poll with the same error stays silent (dedupe).
+        let repeat = capture_warns(|| {
+            reap_pending_children();
+        });
+        assert!(
+            !repeat.contains(&FAIL_PID.to_string()),
+            "repeated identical failure must not log again, got: {repeat}"
+        );
+        assert!(
+            !repeat.contains("container_child_wait_failed")
+                || !repeat.contains(&FAIL_PID.to_string()),
+            "repeat must not re-emit the failure diagnostic, got: {repeat}"
+        );
+        {
+            let mut pending = PENDING_REAPS.lock().unwrap();
+            pending
+                .retain(|e| e.child.pid() != Some(FAIL_PID) && e.child.pid() != Some(PENDING_PID));
+        }
     }
 }
 

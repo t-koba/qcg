@@ -467,9 +467,11 @@ fn sync_timeout_reaps_live_direct_child_before_runtime_is_destroyed() {
                 // being lost, and the production reaper must collect it.
                 let retained = {
                     let pending = PENDING_REAPS.lock().unwrap();
-                    pending.iter().any(|entry| match entry {
+                    pending.iter().any(|entry| match &entry.child {
                         ReapChild::Async(child) => child.id() == Some(pid),
                         ReapChild::Sync(child) => child.id() == pid,
+                        #[cfg(test)]
+                        _ => false,
                     })
                 };
                 assert!(
@@ -641,7 +643,7 @@ fn canceled_admin_retains_reaping_ownership_after_runtime_destruction() {
         let pending = PENDING_REAPS.lock().unwrap();
         assert_eq!(OUTSTANDING_CLEANUPS.load(Ordering::Acquire), 0);
         assert_eq!(pending.len(), 1, "canceled child must remain outstanding");
-        let ReapChild::Async(child) = &pending[0] else {
+        let ReapChild::Async(child) = &pending[0].child else {
             panic!("canceled admin must transfer its async child");
         };
         assert_eq!(child.id(), Some(pid));
@@ -750,7 +752,7 @@ fn check_async_child_handoff(probe: bool) {
                 1,
                 "{end}: child must retain an explicit owner"
             );
-            let ReapChild::Async(child) = &pending[0] else {
+            let ReapChild::Async(child) = &pending[0].child else {
                 panic!("{end}: expected an async direct CLI child");
             };
             assert_eq!(child.id(), Some(pid));
