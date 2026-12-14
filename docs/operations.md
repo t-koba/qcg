@@ -1731,16 +1731,21 @@ bounded by their byte charge instead. Journal views share an indexed LRU;
 oversized views are returned without retention. The budget excludes transient
 request/parser buffers and is not a total process RSS limit.
 
-Server `GET /api/runs` pages use a directory census under
-`MAX_DIRECTORY_SCAN_ENTRIES` for any state, generator or since filter and
-whenever the ordered index cannot be used. Ordering facts are learned from
-journals; every run examined to fill a page (including the lookahead row) is
-refreshed, including its invalidation sidecar. Unchanged journals reuse
-revision-bound projections; changed compact views are rebuilt from the opened
-journal. Parse failures never
-serve stale selected results.
+Server `GET /api/runs` paging depends on store mode. In shared-filesystem
+mode, filtered pages (state, generator, or since) reuse a current complete
+ordered index when one exists and fall back to the capped directory census
+when it cannot supply a valid page (stale or unreadable membership
+generation, a missing or replaced candidate, a budget-dropped secondary
+order, or an empty first filtered page). In exclusive mode, filtered pages
+use the capped census directly. Enumeration and freshness are separate
+costs: a census enumerates directory entries under
+`MAX_DIRECTORY_SCAN_ENTRIES`, while every run examined to fill a page
+(including the lookahead row) has its journal refreshed on either path,
+including its invalidation sidecar. Unchanged journals reuse revision-bound
+projections; changed compact views are rebuilt from the opened journal.
+Parse failures never serve stale selected results.
 
-Unfiltered pages can instead seek `(started_at, run_id)` in
+Unfiltered pages can likewise seek `(started_at, run_id)` in
 a bounded, rebuildable ordered index, selecting only `limit + 1` keys. Every
 candidate is still refreshed and its key checked. Missing or replaced candidates
 invalidate the index and fall back to the capped census. In shared-filesystem
