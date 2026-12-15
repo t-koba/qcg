@@ -198,6 +198,10 @@ impl CachedView {
 #[derive(Debug)]
 struct Entry {
     revision: Revision,
+    /// Fingerprint of the sidecar bytes the cached fold resolved its limits
+    /// from. A hit requires this to match the current sidecar, so a removed,
+    /// corrupt, or replaced record misses and re-runs limit resolution.
+    identity: Option<[u8; 32]>,
     prefix_digest: Option<[u8; 32]>,
     view: CachedView,
     bytes: usize,
@@ -776,6 +780,20 @@ impl ReadStore {
     /// event before installing this build. A run without a valid record is
     /// the pre-sidecar form and is refused by name. A valid record whose
     /// contract no longer resolves keeps the default limits, as before.
+    /// Fingerprint of the current sidecar bytes for cache validity. The read
+    /// is bounded and nofollow with the same 1MiB bound as
+    /// [`JournalIdentity::require`]; any missing, unreadable, or oversized
+    /// record yields `None`, which never matches a stored fold fingerprint,
+    /// so the miss path re-runs limit resolution and refuses by name.
+    fn identity_fingerprint(run_dir: &Utf8Path) -> Option<[u8; 32]> {
+        use sha2::Digest as _;
+        let bytes = files::read_nofollow_bounded(
+            &run_meta_dir(run_dir).join(engine::JOURNAL_IDENTITY_FILE),
+            Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
+        )
+        .ok()?;
+        Some(sha2::Sha256::digest(bytes).into())
+    }
     fn resolve_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
         let identity = JournalIdentity::require(run_dir)?;
         let contract = match identity.package_sha256.as_deref() {
@@ -805,11 +823,13 @@ impl ReadStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = File::open(&path)?;
         let revision = Revision::of(&file)?;
+        let identity_fp = Self::identity_fingerprint(directory);
         let prior = {
             let mut entries = self.lock();
             if let Some(entry) = entries.views.get(&path)
                 && revision.identity.is_some()
                 && entry.revision == revision
+                && entry.identity == identity_fp
                 && (list || matches!(entry.view, CachedView::Full(_)))
             {
                 if list && matches!(entry.view, CachedView::Full(_)) {
@@ -854,6 +874,7 @@ impl ReadStore {
             && let CachedView::Full(prior_view) = entry.view
             && cfg!(unix)
             && entry.revision.identity == revision.identity
+            && entry.identity == identity_fp
             && revision.len > entry.revision.len
             && let Some(expected_digest) = entry.prefix_digest.as_ref()
         {
@@ -1041,6 +1062,7 @@ impl ReadStore {
                 path,
                 Entry {
                     revision: revision.clone(),
+                    identity: identity_fp,
                     prefix_digest: (!list).then(|| prefix_hash.finalize().into()),
                     view: view.clone(),
                     bytes,
@@ -1855,6 +1877,107 @@ mod tests {
                 .expect_err("oversized record must refuse limit resolution"),
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A sidecar removed after a warm read must refuse by name on the next
+    /// read instead of serving the cached view: the entry is only valid
+    /// while the sidecar fingerprint matches.
+    #[test]
+    fn read_cache_refuses_when_identity_removed_after_hit() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        store.read(&directory).expect("valid run must read");
+        // Unchanged sidecar: the repeat read is still a cache hit.
+        let applied = store.applied.load(Ordering::Relaxed);
+        let bytes = store.bytes_read.load(Ordering::Relaxed);
+        store
+            .read(&directory)
+            .expect("unchanged sidecar must stay cached");
+        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
+        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
+        std::fs::remove_file(run_meta_dir(&directory).join("journal-identity.json")).unwrap();
+        let error = store
+            .read(&directory)
+            .expect_err("removed record must refuse, not serve the warm view");
+        assert_presidecar_refusal(&error);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A sidecar corrupted in place after a warm read must refuse by name on
+    /// the next read: the journal is unchanged, so only the fingerprint
+    /// mismatch forces the miss that re-runs limit resolution.
+    #[test]
+    fn read_cache_refuses_when_identity_corrupted_after_hit() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let record = run_meta_dir(&directory).join("journal-identity.json");
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        store.read(&directory).expect("valid run must read");
+        std::fs::write(&record, b"{").unwrap();
+        let error = store
+            .read(&directory)
+            .expect_err("corrupt record must refuse, not serve the warm view");
+        assert_presidecar_refusal(&error);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A replaced sidecar re-resolves limits instead of serving the stale
+    /// cached view: a journal readable only under its raised contract
+    /// refuses once the record points at a default-limits contract.
+    #[test]
+    fn read_cache_re_resolves_when_identity_replaced_after_hit() {
+        let root = crate::tests::support::temp_run_dir("read-cache-identity-replaced");
+        let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
+        let contract = contract::Contract::load(&package).unwrap();
+        let directory = root.join("big");
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        let raised = engine::JournalLimits::from(&contract.manifest.runtime);
+        let writer =
+            engine::JournalWriter::create_with_limits(&path, "big", false, None, raised).unwrap();
+        // Over the default event budget but under its total: one padded
+        // identity event proves over-event readability through the raised
+        // record without a 64MiB total fixture.
+        writer
+            .event(
+                "run_started",
+                serde_json::json!({
+                    "generator": "test", "generator_path": package,
+                    "contract_sha256": contract.sha256,
+                    "inputs": {}, "resource_hashes": [], "schema_version": 1,
+                    "effective_policy_origin": "v".repeat(8 * 1024 * 1024 + 64 * 1024)
+                }),
+            )
+            .unwrap();
+        drop(writer);
+        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        assert_eq!(store.read(&directory).unwrap().state.last_seq, 1);
+        // Unchanged sidecar: the repeat read is still a cache hit.
+        let applied = store.applied.load(Ordering::Relaxed);
+        let bytes = store.bytes_read.load(Ordering::Relaxed);
+        assert_eq!(store.read(&directory).unwrap().state.last_seq, 1);
+        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
+        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
+        // Swap in a valid record resolving to the default limits: a small
+        // run's engine record has no pinned package, so its contract load
+        // fails and limits fall back to the default.
+        let (other, other_writer) = journal();
+        drop(other_writer);
+        std::fs::copy(
+            run_meta_dir(&other).join("journal-identity.json"),
+            run_meta_dir(&directory).join("journal-identity.json"),
+        )
+        .unwrap();
+        let error = store
+            .read(&directory)
+            .expect_err("replaced record must re-resolve, not serve the warm view");
+        let message = match &error {
+            ServiceError::Invalid(message) => message,
+            other => panic!("expected limit refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("exceeds byte limit"),
+            "replaced record must refuse the over-default event, got: {message}"
+        );
+        std::fs::remove_dir_all(other).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// The engine-record path (generator path without a pinned package)
     /// resolves raised limits below the default total with a real fold, and
