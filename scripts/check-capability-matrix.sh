@@ -6,5 +6,6 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 listing="$(mktemp "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
 trap 'rm -f "$listing"' EXIT
 cd "$repo_root"
-cargo test --workspace -- --list >"$listing"
+# Cargo prints Running headers on stderr; keep them in order with test names.
+cargo test --workspace -- --list >"$listing" 2>&1
 node scripts/check-capabilities.mjs docs/capability-matrix.md "$listing"

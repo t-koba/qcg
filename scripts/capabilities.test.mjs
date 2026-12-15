@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -499,9 +500,9 @@ test("capability rows must use the qualified identity, never a basename", () => 
   );
 });
 
-test("target-qualified form disambiguates a path listed under two binaries", () => {
+test("target-qualified form disambiguates identical target and test paths in two packages", () => {
   const listing = [
-    "Running unittests src/lib.rs (target/debug/deps/app-aaa)",
+    "Running tests/integration.rs (target/debug/deps/integration-aaa)",
     "suite::shared_case: test",
     "Running tests/integration.rs (target/debug/deps/integration-bbb)",
     "suite::shared_case: test",
@@ -519,9 +520,27 @@ test("target-qualified form disambiguates a path listed under two binaries", () 
   );
   assert.equal(
     verify(
-      "| A | guarantee | `unittests src/lib.rs::suite::shared_case` |",
+      "| A | guarantee | `tests/integration.rs (target/debug/deps/integration-aaa)::suite::shared_case` |",
       listing,
     ),
     1,
   );
+});
+
+test("matrix wrapper preserves real Cargo binary labels", () => {
+  // Exercise the wrapper's redirection, narrowing Cargo to one library and
+  // returning the captured listing instead of checking the entire matrix.
+  const wrapper = "scripts/check-capability-matrix.sh";
+  const result = spawnSync("bash", ["-c", `
+    cargo() { command cargo test -p policy --lib -- --list; }
+    node() { cat "$3"; }
+    source "$0"
+  `, wrapper], {
+    cwd: new URL("../", import.meta.url),
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const { registered } = parseTestListing(result.stdout);
+  assert.ok([...registered].some((id) => /^unittests .+ \(.+\)::/.test(id)));
 });

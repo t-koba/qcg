@@ -371,10 +371,9 @@ function verifyScriptReferences(matrix, rootDir) {
 // satisfy a row intending `intended_module::same_name`. Registration verifies
 // identity — that a test exists under that path in this build — not the
 // substance of its assertions.
-// A `Running <target>` header (cargo's per-test-binary section label, e.g.
-// `unittests src/lib.rs`) prefixes a second registered form
-// `<target>::<path>`; a bare path listed under more than one target is
-// ambiguous and must use its target-qualified form.
+// Register `<label>::<path>` using the full Cargo `Running <label>` header:
+// the binary path in parentheses distinguishes identical targets in different
+// packages. Bare paths listed under multiple labels are ambiguous.
 export function parseTestListing(listing) {
   const registered = new Set();
   const pathTargets = new Map();
@@ -382,7 +381,7 @@ export function parseTestListing(listing) {
   for (const rawLine of listing.split("\n")) {
     const line = rawLine.trim();
     if (line.startsWith("Running ")) {
-      binary = line.slice("Running ".length).split(" (")[0].trim() || null;
+      binary = line.slice("Running ".length).trim() || null;
       continue;
     }
     const match = /^(.+): test$/.exec(line);
