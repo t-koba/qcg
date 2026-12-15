@@ -198,10 +198,12 @@ impl CachedView {
 #[derive(Debug)]
 struct Entry {
     revision: Revision,
-    /// Fingerprint of the sidecar bytes the cached fold resolved its limits
-    /// from. A hit requires this to match the current sidecar, so a removed,
-    /// corrupt, or replaced record misses and re-runs limit resolution.
-    identity: Option<[u8; 32]>,
+    /// Fingerprint of the single sidecar read the cached fold resolved its
+    /// limits from. A hit requires a present current fingerprint equal to
+    /// the stored one; an absent or unreadable sidecar has no fingerprint,
+    /// so it never hits and the miss path re-resolves (and refuses by name)
+    /// from those same bytes.
+    identity: [u8; 32],
     prefix_digest: Option<[u8; 32]>,
     view: CachedView,
     bytes: usize,
@@ -780,22 +782,32 @@ impl ReadStore {
     /// event before installing this build. A run without a valid record is
     /// the pre-sidecar form and is refused by name. A valid record whose
     /// contract no longer resolves keeps the default limits, as before.
-    /// Fingerprint of the current sidecar bytes for cache validity. The read
-    /// is bounded and nofollow with the same 1MiB bound as
-    /// [`JournalIdentity::require`]; any missing, unreadable, or oversized
-    /// record yields `None`, which never matches a stored fold fingerprint,
-    /// so the miss path re-runs limit resolution and refuses by name.
-    fn identity_fingerprint(run_dir: &Utf8Path) -> Option<[u8; 32]> {
-        use sha2::Digest as _;
-        let bytes = files::read_nofollow_bounded(
+    /// One bounded nofollow read of the sidecar per cached read feeds both
+    /// the cache fingerprint and limit resolution, so the two can never
+    /// observe different sidecar states. The read uses the same 1MiB bound
+    /// as the writer; a missing, unreadable, or oversized record yields no
+    /// bytes, which has no fingerprint and refuses by name on the miss path.
+    fn read_identity_bytes(run_dir: &Utf8Path) -> Option<Vec<u8>> {
+        files::read_nofollow_bounded(
             &run_meta_dir(run_dir).join(engine::JOURNAL_IDENTITY_FILE),
             Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
         )
-        .ok()?;
-        Some(sha2::Sha256::digest(bytes).into())
+        .ok()
     }
-    fn resolve_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
-        let identity = JournalIdentity::require(run_dir)?;
+    fn identity_fingerprint(bytes: &[u8]) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes).into()
+    }
+    fn resolve_journal_limits_from_bytes(
+        run_dir: &Utf8Path,
+        bytes: Option<&[u8]>,
+    ) -> Result<engine::JournalLimits, ServiceError> {
+        let Some(bytes) = bytes else {
+            return Err(ServiceError::Invalid(
+                crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into(),
+            ));
+        };
+        let identity = JournalIdentity::parse(bytes)?;
         let contract = match identity.package_sha256.as_deref() {
             Some(package) => crate::run_package::load_identity(
                 run_dir,
@@ -808,6 +820,11 @@ impl ReadStore {
         Ok(contract
             .map(|contract| engine::JournalLimits::from(&contract.manifest.runtime))
             .unwrap_or_default())
+    }
+    #[cfg(test)]
+    fn resolve_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
+        let bytes = Self::read_identity_bytes(run_dir);
+        Self::resolve_journal_limits_from_bytes(run_dir, bytes.as_deref())
     }
     fn read_cached_inner(
         &self,
@@ -823,13 +840,18 @@ impl ReadStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = File::open(&path)?;
         let revision = Revision::of(&file)?;
-        let identity_fp = Self::identity_fingerprint(directory);
+        // The single sidecar read for this cached read: the same bytes feed
+        // the cache fingerprint and, on a miss, limit resolution.
+        let sidecar = Self::read_identity_bytes(directory);
+        let identity_fp: Option<[u8; 32]> = sidecar
+            .as_ref()
+            .map(|bytes| Self::identity_fingerprint(bytes));
         let prior = {
             let mut entries = self.lock();
             if let Some(entry) = entries.views.get(&path)
                 && revision.identity.is_some()
                 && entry.revision == revision
-                && entry.identity == identity_fp
+                && Some(entry.identity) == identity_fp
                 && (list || matches!(entry.view, CachedView::Full(_)))
             {
                 if list && matches!(entry.view, CachedView::Full(_)) {
@@ -859,7 +881,12 @@ impl ReadStore {
             }
             entries.remove(&path)
         };
-        let limits = Self::resolve_journal_limits(directory)?;
+        let limits = Self::resolve_journal_limits_from_bytes(directory, sidecar.as_deref())?;
+        // Limit resolution succeeded, so the single sidecar read above hit:
+        // a stored entry always carries a fingerprint, and only `Some`
+        // equals `Some` on the hit path above.
+        let stored_fp =
+            identity_fp.expect("successful limit resolution implies a readable sidecar read");
         if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
             return Err(ServiceError::Invalid(
                 "run journal exceeds byte limit".into(),
@@ -874,7 +901,7 @@ impl ReadStore {
             && let CachedView::Full(prior_view) = entry.view
             && cfg!(unix)
             && entry.revision.identity == revision.identity
-            && entry.identity == identity_fp
+            && Some(entry.identity) == identity_fp
             && revision.len > entry.revision.len
             && let Some(expected_digest) = entry.prefix_digest.as_ref()
         {
@@ -1062,7 +1089,7 @@ impl ReadStore {
                 path,
                 Entry {
                     revision: revision.clone(),
-                    identity: identity_fp,
+                    identity: stored_fp,
                     prefix_digest: (!list).then(|| prefix_hash.finalize().into()),
                     view: view.clone(),
                     bytes,
@@ -1978,6 +2005,51 @@ mod tests {
         );
         std::fs::remove_dir_all(other).unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Fingerprint and limit resolution share one sidecar read: the pair is
+    /// consistent for the same bytes, absent bytes have no fingerprint and
+    /// refuse by name, and `None` never equals a stored fingerprint (the
+    /// `Option` equality that made a torn fingerprint/identity pair validate
+    /// a stale fold can no longer occur: there is only one read).
+    #[test]
+    fn identity_single_read_feeds_fingerprint_and_limits_together() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let bytes = ReadStore::read_identity_bytes(&directory).expect("record must read");
+        let fingerprint = ReadStore::identity_fingerprint(&bytes);
+        let identity = JournalIdentity::parse(&bytes).expect("record bytes must parse");
+        assert!(!identity.generator_path.is_empty());
+        assert_eq!(
+            ReadStore::resolve_journal_limits_from_bytes(&directory, Some(bytes.as_slice()))
+                .expect("same bytes must resolve"),
+            ReadStore::resolve_journal_limits(&directory).expect("single-read wrapper must agree"),
+        );
+        assert_eq!(ReadStore::identity_fingerprint(&bytes), fingerprint);
+        let corrupt: &[u8] = b"{";
+        assert_ne!(
+            ReadStore::identity_fingerprint(corrupt),
+            fingerprint,
+            "corrupt bytes must fingerprint differently"
+        );
+        assert_presidecar_refusal(
+            &ReadStore::resolve_journal_limits_from_bytes(&directory, Some(corrupt))
+                .expect_err("corrupt bytes must refuse"),
+        );
+        let absent: Option<Vec<u8>> = None;
+        let absent_fp: Option<[u8; 32]> = absent
+            .as_ref()
+            .map(|present| ReadStore::identity_fingerprint(present));
+        assert_eq!(absent_fp, None);
+        assert_ne!(
+            absent_fp,
+            Some(fingerprint),
+            "an absent sidecar must never equal a stored fingerprint"
+        );
+        assert_presidecar_refusal(
+            &ReadStore::resolve_journal_limits_from_bytes(&directory, None)
+                .expect_err("absent bytes must refuse"),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
     /// The engine-record path (generator path without a pinned package)
     /// resolves raised limits below the default total with a real fold, and

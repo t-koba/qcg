@@ -101,17 +101,15 @@ pub(crate) struct JournalIdentity {
 pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or unreadable: expected journal-identity.json beside journal.jsonl (fields generator_path/package_sha256/contract_sha256, written by the journal writer before the first append); a run without it is the pre-sidecar form, which this build does not read; add the record from the journal's first run_queued/run_started event (generator_path, package_sha256, contract_sha256) before installing this build";
 
 impl JournalIdentity {
-    /// Require the sidecar record. A missing, unreadable, oversized (>1MiB
-    /// bounded read), or unparseable record is the pre-sidecar form and is
-    /// refused by name.
-    pub(crate) fn require(run_dir: &Utf8Path) -> Result<Self, ServiceError> {
+    /// Parse already-read sidecar bytes. Unparseable bytes are the
+    /// pre-sidecar form and are refused by name. Callers share the single
+    /// bounded sidecar read between fingerprinting and limit resolution, so
+    /// both observe the same bytes; I/O failures (missing, unreadable,
+    /// oversized) never reach this function and are refused by the caller
+    /// from those same bytes.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, ServiceError> {
         let refused = || ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into());
-        let bytes = files::read_nofollow_bounded(
-            &run_meta_dir(run_dir).join(engine::JOURNAL_IDENTITY_FILE),
-            Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
-        )
-        .map_err(|_| refused())?;
-        serde_json::from_slice::<Self>(&bytes)
+        serde_json::from_slice::<Self>(bytes)
             .ok()
             .and_then(Self::nonempty)
             .ok_or_else(refused)
