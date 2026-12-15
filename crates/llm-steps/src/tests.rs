@@ -622,11 +622,19 @@ reasoning_effort = ["low"]
 }
 
 fn uuid_suffix() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
+    // Clock ticks are coarse on some platforms (Windows): parallel tests
+    // sharing a pid and fixture tag could otherwise mint the same suffix
+    // and collide on one temp root. The per-process sequence keeps every
+    // call in this process unique regardless of clock resolution.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) as u128;
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
-        .as_nanos()
+        .as_nanos();
+    nanos * 1_000_000 + sequence
 }
 
 #[test]
