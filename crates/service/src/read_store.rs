@@ -14,6 +14,7 @@ pub async fn with_acceptance_guard<T>(
 use crate::file_info::FileIdentity;
 #[cfg(not(windows))]
 use crate::file_info::file_identity;
+use crate::run_dirs::JournalIdentity;
 use crate::summaries::{run_identity_event, status_from_journal, status_name_from_state};
 use crate::{LocalService, ServiceError, run_meta_dir};
 use api::{ApiError, RunEvent};
@@ -322,158 +323,37 @@ pub(crate) enum StampValidation {
     Pending { facts: RunFacts, revision: u64 },
 }
 
-/// Identity fields the journal head carries for limit resolution: the
-/// generator path and pinned package/contract digests the first
-/// `run_queued`/`run_started` record journals, the same fields
-/// `summaries::runs::run_generator_root` resolves.
-struct HeadIdentity {
-    generator_path: String,
-    package_sha256: Option<String>,
-    contract_sha256: String,
-}
-
-/// Identity fields from the journal head without folding it. Streams the
-/// journal in fixed-size chunks with a small brace/string state machine, so
-/// scan memory stays O(chunk) no matter how large the first event or journal
-/// is; there is no total byte ceiling. Each complete top-level `{...}`
-/// segment is then seek-read in full (allocation proportional to that one
-/// complete event, the same bound the writer and fold readers already operate
-/// under) and parsed; `None` keeps the default limits.
-fn read_head_identity(journal: &Utf8Path) -> Option<HeadIdentity> {
-    let mut file = std::fs::File::open(journal).ok()?;
-    head_identity_from_reader(&mut file)
-}
-
-/// Identity carried by one complete parsed head segment: `Some(None)` skips
-/// a non-identity event whose `t` names another record, while the outer scan
-/// fails closed (`None`) when `t` is missing or not a string, or when a
-/// required identity field is missing — exactly as the former line reader did
-/// (`package_sha256` stays optional).
-fn head_identity_from_value(value: &Value) -> Option<Option<HeadIdentity>> {
-    let kind = value.get("t").and_then(Value::as_str)?;
-    if kind != "run_queued" && kind != "run_started" {
-        return Some(None);
-    }
-    let nonempty = |field: &str| {
-        value
-            .get(field)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    Some(Some(HeadIdentity {
-        generator_path: nonempty("generator_path")?,
-        package_sha256: nonempty("package_sha256"),
-        contract_sha256: nonempty("contract_sha256")?,
-    }))
-}
-
-/// Stream `reader` in fixed-size chunks tracking JSON string/escape/brace
-/// state (`{`/`}` only outside strings; brackets need not be tracked to find
-/// a top-level object end), skipping whitespace between events. On each
-/// complete top-level object segment the reader seeks back to reread exactly
-/// that segment for parsing, then resumes after it, so the scan itself never
-/// buffers event bytes. Stops at the first identity event, at the event bound
-/// (32 complete objects), or at EOF; an incomplete tail or an unparseable
-/// complete segment returns `None` fail-closed without ever buffering the
-/// partial bytes.
-fn head_identity_from_reader<R: Read + Seek>(reader: &mut R) -> Option<HeadIdentity> {
-    const MAX_HEAD_EVENTS: usize = 32;
-    const SCAN_CHUNK_BYTES: usize = 64 * 1024;
-    let mut chunk = [0u8; SCAN_CHUNK_BYTES];
-    let mut next = reader.stream_position().ok()?;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut depth: usize = 0;
-    let mut segment_start: Option<u64> = None;
-    let mut events: usize = 0;
-    loop {
-        reader.seek(std::io::SeekFrom::Start(next)).ok()?;
-        let count = reader.read(&mut chunk).ok()?;
-        if count == 0 {
-            // EOF, whether cleanly between events or mid-object: a partial
-            // tail is never buffered or parsed.
-            return None;
+/// Only for pre-sidecar and engine-only runs. Blank and oversized chunks
+/// consume the same 32-attempt budget; never drain an unbounded partial line.
+fn legacy_identity(journal: &Utf8Path) -> Option<JournalIdentity> {
+    let mut reader = BufReader::new(File::open(journal).ok()?);
+    let mut line = Vec::new();
+    let max = policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES;
+    let mut continuation = false;
+    for _ in 0..32 {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(max as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?
+            == 0
+        {
+            break;
         }
-        let chunk_start = next;
-        next += count as u64;
-        let mut index = 0;
-        let mut parsed_segment = false;
-        while index < count {
-            let byte = chunk[index];
-            let absolute = chunk_start + index as u64;
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                }
-                index += 1;
-                continue;
-            }
-            match byte {
-                b'"' => {
-                    in_string = true;
-                    index += 1;
-                }
-                b'{' => {
-                    if depth == 0 {
-                        segment_start = Some(absolute);
-                    }
-                    depth += 1;
-                    index += 1;
-                }
-                b'}' => {
-                    let Some(start) = segment_start else {
-                        // Stray close outside any object fails closed, like an
-                        // unparseable head line.
-                        return None;
-                    };
-                    depth -= 1;
-                    index += 1;
-                    if depth != 0 {
-                        continue;
-                    }
-                    segment_start = None;
-                    events += 1;
-                    let end = absolute + 1;
-                    let length = usize::try_from(end - start).ok()?;
-                    let mut segment = vec![0u8; length];
-                    reader.seek(std::io::SeekFrom::Start(start)).ok()?;
-                    reader.read_exact(&mut segment).ok()?;
-                    let value: Value = match serde_json::from_slice(&segment) {
-                        Ok(value) => value,
-                        Err(_) => return None,
-                    };
-                    if let Some(identity) = head_identity_from_value(&value)? {
-                        return Some(identity);
-                    }
-                    if events >= MAX_HEAD_EVENTS {
-                        return None;
-                    }
-                    // Resume scanning after the parsed segment; bytes already
-                    // read past `end` in this chunk are re-read, keeping scan
-                    // memory at one chunk.
-                    next = end;
-                    parsed_segment = true;
-                    break;
-                }
-                _ => {
-                    if depth == 0 && !byte.is_ascii_whitespace() {
-                        // Non-whitespace between objects fails closed, like an
-                        // unparseable head line.
-                        return None;
-                    }
-                    index += 1;
-                }
-            }
-        }
-        if parsed_segment {
+        let skip = continuation || line.len() > max;
+        continuation = !line.ends_with(b"\n");
+        if skip || line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
+        let value: Value = serde_json::from_slice(&line).ok()?;
+        if matches!(value.get("t")?.as_str()?, "run_queued" | "run_started") {
+            return serde_json::from_value::<JournalIdentity>(value)
+                .ok()?
+                .nonempty();
+        }
     }
+    None
 }
 
 impl ReadStore {
@@ -921,22 +801,12 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
-    /// Journal limits the run was allowed under.
-    ///
-    /// The writer enforces `engine::JournalLimits::from(&contract.manifest.runtime)`;
-    /// the read cache only sees the run directory, so it resolves the same
-    /// contract the run used — verified pinned package bytes, or the recorded
-    /// generator path for legacy runs, the same owner
-    /// `summaries::runs::run_generator_root` relies on — from a bounded scan
-    /// of the journal head for the identity event instead of a full fold, so
-    /// a journal already past the default total still resolves its own
-    /// raised limit. The identity record cannot be folded with default limits
-    /// once the journal exceeds them, which is why the full-fold loaders
-    /// (`load_run_contract`, `fold_run_state`) cannot serve this site.
-    /// Anything unresolvable keeps `engine::JournalLimits::default()`, fail
-    /// closed to today's behavior.
+    /// Resolve admission limits independently of the size of the journal or
+    /// its first event. Only a missing or malformed sidecar needs a head read.
     fn resolve_journal_limits(run_dir: &Utf8Path) -> engine::JournalLimits {
-        let identity = match read_head_identity(&run_meta_dir(run_dir).join("journal.jsonl")) {
+        let identity = match JournalIdentity::read(run_dir)
+            .or_else(|| legacy_identity(&run_meta_dir(run_dir).join("journal.jsonl")))
+        {
             Some(identity) => identity,
             None => return engine::JournalLimits::default(),
         };
@@ -968,10 +838,8 @@ impl ReadStore {
         let mut file = File::open(&path)?;
         let revision = Revision::of(&file)?;
         let mut limits = engine::JournalLimits::default();
-        if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
-            // The run may have been allowed a raised contract total; resolve
-            // the run's own limits instead of refusing a journal the writer
-            // was permitted to produce.
+        if revision.len > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 {
+            // A single event can exceed its default even below the default total.
             limits = Self::resolve_journal_limits(directory);
             if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
                 return Err(ServiceError::Invalid(
@@ -1843,8 +1711,7 @@ mod tests {
     }
     /// The padding lives inside the first identity event: the event itself
     /// exceeds the default 8 MiB event budget while a raised contract total
-    /// permits the journal. The head scan must parse that whole first line
-    /// intact instead of skipping its first chunk as oversized.
+    /// permits the journal. Limit resolution must not need to parse that line.
     #[test]
     fn read_honors_raised_contract_journal_event_limit_in_identity_event() {
         const PAD_BYTES: usize = 68 * 1024 * 1024;
@@ -1907,118 +1774,70 @@ mod tests {
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
-    /// In-memory head-scan driver: the scanner is factored over
-    /// `Read + Seek` so these tests run without touching the filesystem.
-    fn head_scan(bytes: &[u8]) -> Option<HeadIdentity> {
-        head_identity_from_reader(&mut std::io::Cursor::new(bytes.to_vec()))
-    }
-    fn head_event(value: serde_json::Value) -> Vec<u8> {
-        let mut line = serde_json::to_vec(&value).unwrap();
-        line.push(b'\n');
-        line
-    }
-    fn head_identity_event(generator_path: &str, contract_sha256: &str) -> serde_json::Value {
-        serde_json::json!({
-            "t": "run_queued",
-            "generator_path": generator_path,
-            "package_sha256": "pkg",
-            "contract_sha256": contract_sha256,
-        })
-    }
-    /// Braces and escaped quotes inside strings must not end the segment
-    /// early: the first event carries all three and still parses, so the
-    /// identity in the second event resolves.
     #[test]
-    fn head_scan_ignores_braces_and_escaped_quotes_in_strings() {
-        let mut bytes = head_event(serde_json::json!({
-            "t": "audit",
-            "seq": 1,
-            "msg": "brace } and { and escaped \" quote and \\ backslash",
-        }));
-        bytes.extend(head_event(head_identity_event("gen", "abc")));
-        let identity = head_scan(&bytes).expect("identity must resolve past tricky strings");
-        assert_eq!(identity.generator_path, "gen");
-        assert_eq!(identity.contract_sha256, "abc");
-        assert_eq!(identity.package_sha256.as_deref(), Some("pkg"));
-    }
-    /// A nested object holding a look-alike `"t": "run_queued"` must not
-    /// count: identity is read from the parsed top-level segment, so the
-    /// first event (top-level `t: audit`) is skipped and the real second
-    /// event resolves.
-    #[test]
-    fn head_scan_ignores_nested_run_queued_keys() {
-        let mut bytes = head_event(serde_json::json!({
-            "t": "audit",
-            "seq": 1,
-            "nested": {
-                "t": "run_queued",
-                "generator_path": "fake",
-                "contract_sha256": "fake",
-            },
-        }));
-        bytes.extend(head_event(head_identity_event("real", "real-sha")));
-        let identity = head_scan(&bytes).expect("real identity must resolve");
-        assert_eq!(identity.generator_path, "real");
-        assert_eq!(identity.contract_sha256, "real-sha");
-    }
-    /// An object that never closes (here `{` plus 4 MiB of string-free
-    /// content) returns `None` without ever buffering the partial event.
-    #[test]
-    fn head_scan_returns_none_for_unclosed_object() {
-        let mut bytes = vec![b'{'];
-        bytes.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024));
-        assert!(
-            head_scan(&bytes).is_none(),
-            "incomplete stream must yield no identity"
-        );
-    }
-    /// Identity in the second event resolves after a non-identity first
-    /// event is skipped.
-    #[test]
-    fn head_scan_finds_identity_in_second_event() {
-        let mut bytes = head_event(serde_json::json!({"t": "audit", "seq": 1}));
-        bytes.extend(head_event(head_identity_event("second", "sha2")));
-        let identity = head_scan(&bytes).expect("second-event identity must resolve");
-        assert_eq!(identity.generator_path, "second");
-        assert_eq!(identity.contract_sha256, "sha2");
-    }
-    /// Leading blank lines and CRLF line endings are tolerated, matching the
-    /// former line reader's whitespace skip.
-    #[test]
-    fn head_scan_tolerates_blank_lines_and_crlf() {
-        let mut bytes = b"\r\n\n   \n".to_vec();
-        let mut identity = serde_json::to_vec(&head_identity_event("crlf", "sha3")).unwrap();
-        bytes.append(&mut identity);
-        bytes.extend_from_slice(b"\r\n");
-        let found = head_scan(&bytes).expect("CRLF identity must resolve");
-        assert_eq!(found.generator_path, "crlf");
-        assert_eq!(found.contract_sha256, "sha3");
-    }
-    /// An unparseable complete segment fails closed even when a valid
-    /// identity event follows it.
-    #[test]
-    fn head_scan_fails_closed_on_unparseable_segment() {
-        let mut bytes = b"{\"t\":}\n".to_vec();
-        bytes.extend(head_event(head_identity_event("late", "sha4")));
-        assert!(
-            head_scan(&bytes).is_none(),
-            "unparseable segment must fail closed"
-        );
-    }
-    /// More than 32 complete non-identity events before any identity yields
-    /// `None` under the event-count bound.
-    #[test]
-    fn head_scan_stops_after_event_bound() {
-        let mut bytes = Vec::new();
-        for seq in 1..=33 {
-            bytes.extend(head_event(serde_json::json!({"t": "audit", "seq": seq})));
+    fn raised_identity_record_needs_no_journal_identity_event() {
+        use std::io::Write as _;
+        let root = crate::tests::support::temp_run_dir("record-only");
+        let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
+        let directory = root.join("run");
+        let meta = run_meta_dir(&directory);
+        std::fs::create_dir_all(&meta).unwrap();
+        let payload = serde_json::json!({
+            "generator_path": package,
+            "contract_sha256": contract::Contract::load(&package).unwrap().sha256,
+        });
+        JournalIdentity::record(&directory, &payload).unwrap();
+        // Whitespace is valid in the read view but carries no identity.
+        let mut file = File::create(meta.join("journal.jsonl")).unwrap();
+        let block = vec![b' '; 1024 * 1024];
+        for _ in 0..65 {
+            file.write_all(&block).unwrap();
         }
-        bytes.extend(head_event(head_identity_event("late", "sha5")));
-        assert!(
-            head_scan(&bytes).is_none(),
-            "identity past the event bound must not resolve"
-        );
+        file.write_all(b"\n").unwrap();
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let view = store.read(&directory).unwrap();
+        assert_eq!(view.offset, file.metadata().unwrap().len());
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn legacy_head_stops_after_32_lines_and_refuses_over_default() {
+        let root = crate::tests::support::temp_run_dir("bounded-head");
+        let meta = run_meta_dir(&root);
+        std::fs::create_dir_all(&meta).unwrap();
+        let path = meta.join("journal.jsonl");
+        let event = r#"{"t":"run_started","generator_path":"test","contract_sha256":"abc"}"#;
+        for blanks in [31, 32] {
+            std::fs::write(&path, format!("{}{event}\n", "\n".repeat(blanks))).unwrap();
+            assert_eq!(legacy_identity(&path).is_some(), blanks == 31);
+        }
+        std::fs::write(&path, [b'\n'; 64]).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1)
+            .unwrap();
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let refused = || {
+            assert!(
+                matches!(store.read(&root), Err(ServiceError::Invalid(message)) if message == "run journal exceeds byte limit")
+            )
+        };
+        refused();
+        let record = meta.join("journal-identity.json");
+        std::fs::write(&record, b"{").unwrap();
+        refused();
+        // Valid JSON even with the padding: only the record byte bound rejects it.
+        let mut oversized = event.as_bytes().to_vec();
+        oversized.resize(1024 * 1024 + 1, b' ');
+        std::fs::write(&record, oversized).unwrap();
+        assert!(JournalIdentity::read(&root).is_none());
+        refused();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Fixture generator package with an optional raised journal budget.
     /// Mirrors `crate::tests::support::write_generator_package` plus the
     /// `[runtime]` table the regression journals raise.
@@ -2113,12 +1932,9 @@ enabled = false{runtime}"#
         } else {
             String::new()
         };
-        writer
-            .event(
-                "run_started",
-                serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1,"effective_policy_origin":identity_origin}),
-            )
-            .unwrap();
+        let payload = serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1,"effective_policy_origin":identity_origin});
+        JournalIdentity::record(&directory, &payload).unwrap();
+        writer.event("run_started", payload).unwrap();
         let tail = if pad_identity {
             serde_json::json!({"reason":"limit","record":"regression"})
         } else {

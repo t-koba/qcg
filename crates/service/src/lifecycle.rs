@@ -2672,11 +2672,7 @@ impl LocalService {
             self.blocking_work(move || {
                     let _lease =
                         crate::run_dirs::change_run_membership(&dir_for_admission)?;
-                    engine::JournalWriter::append_single_event_if(
-                        &journal_path_for_admission,
-                        &run_id_for_admission,
-                        "run_queued",
-                        json!({
+                    let payload = json!({
                             "generator": format!("{}@{}", contract_for_admission.manifest.generator.id, contract_for_admission.manifest.generator.version),
                             "generator_path": &generator_path_for_admission,
                             "contract_sha256": &contract_for_admission.sha256,
@@ -2688,7 +2684,13 @@ impl LocalService {
                             "retention_days": retention_for_admission,
                             "effective_max_total_steps": max_steps_for_admission,
                             "effective_policy_origin": origin_for_admission,
-                        }),
+                        });
+                    crate::run_dirs::JournalIdentity::record(&dir_for_admission, &payload)?;
+                    engine::JournalWriter::append_single_event_if(
+                        &journal_path_for_admission,
+                        &run_id_for_admission,
+                        "run_queued",
+                        payload,
                         journal_limits,
                         Some(events_for_admission.clone()),
                         |state| {

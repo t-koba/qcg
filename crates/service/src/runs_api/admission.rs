@@ -1,6 +1,11 @@
 //! Admission operations.
 use super::*;
 
+fn write_admission(staged: &RunRecord, payload: Value) -> Result<(), crate::ServiceError> {
+    crate::run_dirs::JournalIdentity::record(&staged.run_dir, &payload)?;
+    write_run_event(staged, "run_queued", payload)
+}
+
 fn verify_fork_source_identity(state: &engine::RunState, source_id: &str) -> Result<(), ApiError> {
     match state.run_id.as_deref() {
         Some(run_id) if !run_id.is_empty() && run_id == source_id => Ok(()),
@@ -124,9 +129,7 @@ impl LocalService {
                 let fork_flag = is_fork;
                 self.blocking_work(move || {
                     let _lease = crate::run_dirs::change_run_membership(&dir_for_write)?;
-                    if let Err(error) =
-                        crate::run_dirs::write_run_event(&staged_for_write, "run_queued", payload)
-                    {
+                    if let Err(error) = write_admission(&staged_for_write, payload) {
                         // Only our own fresh directory can be removed. The
                         // same lease fences both a partial append and its
                         // cleanup without a second generation bump.
@@ -143,7 +146,7 @@ impl LocalService {
                 })
                 .await
                 .map_err(api_internal)?;
-            } else if let Err(error) = write_run_event(&staged, "run_queued", payload) {
+            } else if let Err(error) = write_admission(&staged, payload) {
                 // Exclusive stores have no `.membership.lock` to fence; a
                 // present lock would still be fenced by the helpers below, but
                 // the append itself needs no blocking wait here.
