@@ -3,8 +3,8 @@ use contract::{CommandIsolation, NodeDef, ToolDecl};
 use engine::{McpResumeInput, StepContext, StepError};
 use llm::{LlmRuntime, ToolSpec};
 use mcp::{
-    McpAccess, McpCallInput, McpCallOutcome, McpCommandAccess, McpCommandIsolation,
-    McpContainerRuntime, McpError, McpSession, McpTaskHandle, McpTool,
+    McpAccess, McpCallInput, McpCallOutcome, McpCommandAccess, McpCommandIsolation, McpError,
+    McpSession, McpTaskHandle, McpTool,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -630,26 +630,9 @@ impl McpAgentTools {
                         image: permission.image.clone(),
                         runtime: match isolation {
                             CommandIsolation::TrustedHost => None,
-                            CommandIsolation::Container => ctx
-                                .run
-                                .contract
-                                .manifest
-                                .permissions
-                                .containers
-                                .runtime
-                                .map(|runtime| match runtime {
-                                    contract::ContainerRuntime::Docker => {
-                                        McpContainerRuntime::Docker
-                                    }
-                                    contract::ContainerRuntime::Podman => {
-                                        McpContainerRuntime::Podman
-                                    }
-                                    contract::ContainerRuntime::DockerRunsc => {
-                                        McpContainerRuntime::DockerRunsc
-                                    }
-                                    contract::ContainerRuntime::Incus => McpContainerRuntime::Incus,
-                                    contract::ContainerRuntime::Lxd => McpContainerRuntime::Lxd,
-                                }),
+                            CommandIsolation::Container => {
+                                ctx.run.contract.manifest.permissions.containers.runtime
+                            }
                         },
                     });
                 }

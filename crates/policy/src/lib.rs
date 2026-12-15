@@ -17,7 +17,7 @@ pub mod audit;
 pub mod container;
 pub mod cost;
 pub mod host_cgroup;
-pub use container::ContainerTimeouts;
+pub use container::{ContainerRuntime, ContainerTimeouts};
 pub use host_cgroup::{
     CGROUP2_MOUNT, HOST_CGROUP_BINDING_FILE, HOST_CGROUP_BINDING_VERSION, HOST_CGROUP_PARENT_ENV,
     HostCgroupBinding, HostCgroupConfig, HostCgroupScope, host_cgroup_cleanup_timing,

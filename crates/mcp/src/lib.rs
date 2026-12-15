@@ -136,7 +136,7 @@ mod tests {
                 argv: command,
                 isolation: McpCommandIsolation::Container,
                 image: Some(format!("images:alpine@sha256:{}", "a".repeat(64))),
-                runtime: Some(McpContainerRuntime::Incus),
+                runtime: Some(policy::ContainerRuntime::Incus),
             }],
             workspace: daemon.root.clone(),
             host_cgroup: None,
@@ -218,7 +218,7 @@ mod tests {
         };
         let (runtime, mut access) = daemon_runtime_and_access(&daemon);
         if docker {
-            access.commands[0].runtime = Some(McpContainerRuntime::Docker);
+            access.commands[0].runtime = Some(policy::ContainerRuntime::Docker);
             access.commands[0].image = Some(format!("alpine@sha256:{}", "a".repeat(64)));
         }
         daemon.mode("hang-stop");

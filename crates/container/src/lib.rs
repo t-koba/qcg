@@ -38,40 +38,30 @@ mod tests {
 
     #[test]
     fn backend_mapping_covers_every_declared_runtime() {
-        use contract::ContainerRuntime;
+        let docker = |binary: &str, flag: Option<&str>| Backend::Docker {
+            binary: binary.into(),
+            runtime_flag: flag.map(String::from),
+        };
+        let incus = |binary: &str| Backend::Incus {
+            binary: binary.into(),
+        };
+        let backends = policy::ContainerRuntime::ALL.map(|runtime| {
+            let backend = backend_for(&runtime);
+            assert!(backend.is_declared());
+            assert_eq!(backend.display_name(), runtime.display_name());
+            backend
+        });
         assert_eq!(
-            backend_for(&ContainerRuntime::Docker),
-            Backend::Docker {
-                binary: "docker".into(),
-                runtime_flag: None
-            }
+            backends,
+            [
+                docker("docker", None),
+                docker("podman", None),
+                docker("docker", Some("runsc")),
+                incus("incus"),
+                incus("lxc")
+            ]
         );
-        assert_eq!(
-            backend_for(&ContainerRuntime::Podman),
-            Backend::Docker {
-                binary: "podman".into(),
-                runtime_flag: None
-            }
-        );
-        assert_eq!(
-            backend_for(&ContainerRuntime::DockerRunsc),
-            Backend::Docker {
-                binary: "docker".into(),
-                runtime_flag: Some("runsc".into())
-            }
-        );
-        assert_eq!(
-            backend_for(&ContainerRuntime::Incus),
-            Backend::Incus {
-                binary: "incus".into()
-            }
-        );
-        assert_eq!(
-            backend_for(&ContainerRuntime::Lxd),
-            Backend::Incus {
-                binary: "lxc".into()
-            }
-        );
+        assert!(!docker("podman", Some("runsc")).is_declared());
     }
 
     #[test]

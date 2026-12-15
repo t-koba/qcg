@@ -1,7 +1,7 @@
 use api::FormSpec;
 use contract::NodeDef;
 use engine::{StepContext, StepError, StepOutcome};
-use mcp::{McpAccess, McpCommandAccess, McpCommandIsolation, McpContainerRuntime};
+use mcp::{McpAccess, McpCommandAccess, McpCommandIsolation};
 use policy::validate_bounded_json_schema;
 use serde_json::Value;
 
@@ -126,17 +126,7 @@ pub(crate) fn mcp_access(ctx: &StepContext<'_>, command: &[String]) -> McpAccess
                 image: permission.image.clone(),
                 runtime: match isolation {
                     contract::CommandIsolation::TrustedHost => None,
-                    contract::CommandIsolation::Container => {
-                        permissions.containers.runtime.map(|runtime| match runtime {
-                            contract::ContainerRuntime::Docker => McpContainerRuntime::Docker,
-                            contract::ContainerRuntime::Podman => McpContainerRuntime::Podman,
-                            contract::ContainerRuntime::DockerRunsc => {
-                                McpContainerRuntime::DockerRunsc
-                            }
-                            contract::ContainerRuntime::Incus => McpContainerRuntime::Incus,
-                            contract::ContainerRuntime::Lxd => McpContainerRuntime::Lxd,
-                        })
-                    }
+                    contract::CommandIsolation::Container => permissions.containers.runtime,
                 },
             })
         })

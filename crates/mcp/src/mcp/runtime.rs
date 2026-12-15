@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(feature = "mcp-oauth")]
 use url::Url;
 
-use super::access::{McpAccess, McpCommandIsolation, mcp_container_backend};
+use super::access::{McpAccess, McpCommandIsolation};
 use super::error::{McpError, McpTaskHandle, TaskSessionOrigin};
 #[cfg(feature = "mcp-oauth")]
 use super::profile::{
@@ -1308,7 +1308,7 @@ impl McpRuntime {
                 let backend = permission
                     .runtime
                     .as_ref()
-                    .and_then(mcp_container_backend)
+                    .and_then(container::resolve_backend)
                     .ok_or_else(|| {
                         McpError::Configuration(format!(
                             "MCP server `{}` requires its declared container runtime",

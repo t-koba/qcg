@@ -580,28 +580,7 @@ pub struct ContainerPermission {
     pub resources: ContainerResources,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ContainerRuntime {
-    Docker,
-    Podman,
-    DockerRunsc,
-    Incus,
-    Lxd,
-}
-
-impl ContainerRuntime {
-    /// Stable display name shared by plans, logs, and journal audit fields.
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Self::Docker => "docker",
-            Self::Podman => "podman",
-            Self::DockerRunsc => "docker+runsc",
-            Self::Incus => "incus",
-            Self::Lxd => "lxd",
-        }
-    }
-}
+pub use policy::ContainerRuntime;
 
 /// Validates a container image reference for the declared runtime.
 ///
@@ -761,10 +740,7 @@ enabled = false
 
     #[test]
     fn container_runtime_display_names_are_stable() {
-        assert_eq!(ContainerRuntime::Docker.display_name(), "docker");
-        assert_eq!(ContainerRuntime::Podman.display_name(), "podman");
-        assert_eq!(ContainerRuntime::DockerRunsc.display_name(), "docker+runsc");
-        assert_eq!(ContainerRuntime::Incus.display_name(), "incus");
-        assert_eq!(ContainerRuntime::Lxd.display_name(), "lxd");
+        let names = ContainerRuntime::ALL.map(|runtime| runtime.display_name());
+        assert_eq!(names, ["docker", "podman", "docker+runsc", "incus", "lxd"]);
     }
 }

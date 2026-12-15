@@ -1,6 +1,39 @@
-//! Host daemon operation budgets, resolved once by deployment startup.
-//! These are not workload limits and never belong in generator contracts.
+//! Supported container runtimes and host daemon operation budgets.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, time::Duration};
+
+/// Runtimes qcg can drive. A manifest selects a runtime, not an arbitrary client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRuntime {
+    Docker,
+    Podman,
+    DockerRunsc,
+    Incus,
+    Lxd,
+}
+
+impl ContainerRuntime {
+    pub const ALL: [Self; 5] = [
+        Self::Docker,
+        Self::Podman,
+        Self::DockerRunsc,
+        Self::Incus,
+        Self::Lxd,
+    ];
+
+    /// Stable display name shared by plans, logs, and journal audit fields.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::DockerRunsc => "docker+runsc",
+            Self::Incus => "incus",
+            Self::Lxd => "lxd",
+        }
+    }
+}
 
 /// Frozen daemon policy. Construction validates every value before use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -215,9 +215,9 @@ async fn frozen_daemon_policy_reaches_normal_container_session_close() {
                 argv: argv.clone(),
                 isolation: mcp::McpCommandIsolation::Container,
                 runtime: Some(if docker {
-                    mcp::McpContainerRuntime::Docker
+                    policy::ContainerRuntime::Docker
                 } else {
-                    mcp::McpContainerRuntime::Incus
+                    policy::ContainerRuntime::Incus
                 }),
                 image: Some(format!(
                     "{}@sha256:{}",

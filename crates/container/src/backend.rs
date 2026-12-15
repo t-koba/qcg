@@ -1,4 +1,4 @@
-use contract::ContainerRuntime;
+use policy::ContainerRuntime;
 
 /// Resolved container backend: a concrete client binary. The LXD runtime
 /// keeps the genuine upstream CLI name `lxc` (like `docker`/`podman` keep
@@ -15,44 +15,20 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// Whether this is a client `backend_for` can produce. A backend read
-    /// back from a journal is acted on only when it passes.
-    pub fn is_declared(&self) -> bool {
-        match self {
-            Self::Docker {
-                binary,
-                runtime_flag,
-            } => {
-                matches!(binary.as_str(), "docker" | "podman")
-                    && runtime_flag.as_deref().is_none_or(|flag| flag == "runsc")
-            }
-            Self::Incus { binary } => matches!(binary.as_str(), "incus" | "lxc"),
-        }
+    fn declared_runtime(&self) -> Option<ContainerRuntime> {
+        ContainerRuntime::ALL
+            .into_iter()
+            .find(|runtime| backend_for(runtime) == *self)
     }
 
-    /// Stable display name for logs, plans, and journal audit fields.
+    /// Only exact descriptors produced by `backend_for` may be reclaimed from a journal.
+    pub fn is_declared(&self) -> bool {
+        self.declared_runtime().is_some()
+    }
+
     pub fn display_name(&self) -> &'static str {
-        match self {
-            Self::Docker {
-                binary,
-                runtime_flag,
-            } => {
-                if runtime_flag.is_some() {
-                    "docker+runsc"
-                } else if binary == "podman" {
-                    "podman"
-                } else {
-                    "docker"
-                }
-            }
-            Self::Incus { binary } => {
-                if binary == "incus" {
-                    "incus"
-                } else {
-                    "lxd"
-                }
-            }
-        }
+        self.declared_runtime()
+            .map_or("unknown", |runtime| runtime.display_name())
     }
 }
 
@@ -81,26 +57,6 @@ pub fn backend_for(runtime: &ContainerRuntime) -> Backend {
     }
 }
 
-/// Binaries that must exist for each backend.
-fn required_binaries(backend: &Backend) -> Vec<&'static str> {
-    match backend {
-        Backend::Docker { binary, .. } => {
-            if binary == "podman" {
-                vec!["podman"]
-            } else {
-                vec!["docker"]
-            }
-        }
-        Backend::Incus { binary } => {
-            if binary == "incus" {
-                vec!["incus"]
-            } else {
-                vec!["lxc"]
-            }
-        }
-    }
-}
-
 pub fn binary_available(binary: &str) -> bool {
     if binary.contains('/') || binary.contains('\\') {
         return std::path::Path::new(binary).is_file();
@@ -115,8 +71,6 @@ pub fn binary_available(binary: &str) -> bool {
 /// different technology silently.
 pub fn resolve_backend(runtime: &ContainerRuntime) -> Option<Backend> {
     let backend = backend_for(runtime);
-    required_binaries(&backend)
-        .iter()
-        .all(|binary| binary_available(binary))
-        .then_some(backend)
+    let (Backend::Docker { binary, .. } | Backend::Incus { binary }) = &backend;
+    binary_available(binary).then_some(backend)
 }
