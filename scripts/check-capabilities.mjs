@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Only the platforms in the CI matrix have known Rust cfg families here.
@@ -365,21 +365,54 @@ function verifyScriptReferences(matrix, rootDir) {
   return assertions;
 }
 
+// Cargo reports package-relative sources, but omits the package name. Match
+// both source and artifact stem; neither alone identifies a workspace target.
+export function labelListing(listing, { packages }) {
+  const owners = new Map();
+  for (const pkg of packages) {
+    const root = posix.dirname(pkg.manifest_path.replaceAll("\\", "/"));
+    for (const target of pkg.targets) {
+      const source = posix.relative(root, target.src_path.replaceAll("\\", "/"));
+      for (const stem of [target.name, target.name.replaceAll("-", "_")]) {
+        const key = `${source}/${stem}`;
+        if (!owners.has(key)) owners.set(key, new Set());
+        owners.get(key).add(pkg.name);
+      }
+    }
+  }
+  return listing.replace(/^[ \t]*Running .+$/gm, (line) => {
+    const header = line.trim().replaceAll("\\", "/");
+    const match = /^Running (?:unittests )?(.+?) \((.+)\)$/.exec(header);
+    if (match) {
+      const [, source, artifact] = match;
+      const stem = posix.basename(artifact).replace(/(?:-[a-f0-9]+)?(?:\.exe)?$/i, "");
+      const candidates = owners.get(`${source}/${stem}`);
+      if (candidates?.size === 1)
+        return `Running ${candidates.values().next().value} ${source} (${artifact})`;
+    }
+    // Retain the entire header, including the artifact, to distinguish collisions.
+    return `Unresolved ${header}`;
+  });
+}
+
 // Capability rows bind to the full qualified test identity exactly as cargo
 // lists it (the text before ": test", e.g. `gateway::tests::foo`), never a
 // bare function basename: an `unrelated_module::same_name` listing must not
 // satisfy a row intending `intended_module::same_name`. Registration verifies
 // identity — that a test exists under that path in this build — not the
 // substance of its assertions.
-// Stable labels use the wrapper's package name and Cargo's target source path,
-// never the build-dependent artifact filename in parentheses. Bare paths
-// listed under multiple labels are ambiguous.
+// Package-attributed labels omit the build-dependent artifact. Unresolved
+// headers keep it so bare paths across distinct binaries remain ambiguous.
 export function parseTestListing(listing) {
   const registered = new Set();
   const pathTargets = new Map();
   let binary = null;
   for (const rawLine of listing.split("\n")) {
     const line = rawLine.trim();
+    if (line.startsWith("Unresolved Running ")) {
+      binary = line.slice("Unresolved ".length);
+      continue;
+    }
     if (line.startsWith("Running ")) {
       binary = line.slice("Running ".length).split(" (", 1)[0].trim().replaceAll("\\", "/") || null;
       continue;
@@ -457,7 +490,10 @@ export function verify(
   return names.length + scriptCount;
 }
 if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
-  if (process.argv[2] === "--observations") {
+  if (process.argv[2] === "--label-listing") {
+    const [, , , listing, metadata] = process.argv;
+    process.stdout.write(labelListing(readFileSync(listing, "utf8"), JSON.parse(readFileSync(metadata, "utf8"))));
+  } else if (process.argv[2] === "--observations") {
     const [, , , matrix, observations] = process.argv;
     const count = verifyObservedMarkers(readFileSync(matrix, "utf8"), readFileSync(observations, "utf8"));
     console.log(`SDK capability assertions observed (${count} matrix references)`);

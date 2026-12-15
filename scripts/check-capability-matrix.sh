@@ -3,17 +3,14 @@
 # Registration verifies identity (the test exists under that path), not the substance of assertions.
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-listing="$(mktemp "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
-trap 'rm -f "$listing"' EXIT
 cd "$repo_root"
-# Cargo's Running headers identify targets, but not their workspace packages.
-packages=$(cargo metadata --format-version 1 --no-deps | node -e '
-  const { packages } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-  for (const pkg of packages) console.log(pkg.name);
-')
-while IFS= read -r package; do
-  # Merge stderr before sed so each header stays with its tests.
-  cargo test --color never -p "$package" -- --list 2>&1 |
-    sed "s/^[[:space:]]*Running /Running $package /" >>"$listing"
-done <<<"$packages"
-node scripts/check-capabilities.mjs docs/capability-matrix.md "$listing"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+# Preserve workspace feature unification and keep stderr headers with their tests.
+cargo test --color never --workspace -- --list >"$tmp/listing" 2>&1 || {
+  cat "$tmp/listing" >&2
+  exit 1
+}
+cargo metadata --format-version 1 --no-deps >"$tmp/metadata.json"
+node scripts/check-capabilities.mjs --label-listing "$tmp/listing" "$tmp/metadata.json" >"$tmp/labeled"
+node scripts/check-capabilities.mjs docs/capability-matrix.md "$tmp/labeled"
