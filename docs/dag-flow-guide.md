@@ -67,8 +67,14 @@ group, and the following implicit node depends on every member. A node cannot
 combine membership in `parallel` with an explicit `needs` list.
 
 When multiple pending nodes become ready in the same scheduler wave, qcg runs
-them in parallel if every node in that wave is deterministic and has no
-`on_fail` strategy. The current parallel-safe step set is:
+them in parallel only when the ready set holds more than one node, fits within
+the configured `max_parallel_steps` (`ready.len() <= max_parallel_steps` in
+`crates/engine/src/engine/run.rs`), and every node in that wave is
+parallel-safe: a deterministic step type with no `on_fail` strategy
+(`is_parallel_safe_node` in `crates/engine/src/engine/repair.rs`). A ready set
+larger than `max_parallel_steps` is not split to fill slots: the scheduler
+takes the single-node path for the first ready node and re-evaluates readiness
+after it settles. The current parallel-safe step set is:
 
 - `render`
 - `write`
