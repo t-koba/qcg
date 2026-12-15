@@ -99,6 +99,16 @@ exit 0
         }
     }
 
+    fn capture_warnings(&self) -> tracing::subscriber::DefaultGuard {
+        let path = self.root.join("warnings");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&path).unwrap())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
     fn session(&self, docker: bool) -> Session {
         Session {
             timeouts: policy::ContainerTimeouts::from_seconds([1; 5]).unwrap(),
@@ -134,50 +144,30 @@ impl Drop for Client {
     }
 }
 
-// Public teardown shares one budget and consumes the stop error. Drive its
-// stages separately to observe that error and give the unheld client its
-// measured startup budget, independent of the pipe deadline.
-async fn check_held_stop(session: &Session, sync: bool, stop: &str) -> Result<(), ContainerError> {
-    let [(stop_cmd, stop_stage), (delete_cmd, delete_stage)] =
-        plans::teardown_argvs(&session.backend, &session.name);
-    let run = async |argv: Vec<String>, stage: &'static str, budget: Duration| {
-        let cmd: Vec<_> = argv.iter().map(String::as_str).collect();
-        if sync {
-            run_sync_bounded(cmd[0], &cmd[1..], budget, &session.name, stage)
-        } else {
-            run_admin_timed(&cmd, budget, &session.name, stage).await
-        }
-    };
-    let start = std::time::Instant::now();
-    let result = run(stop_cmd, stop_stage, session.timeouts.stop()).await;
-    let elapsed = start.elapsed();
-    let Err(TeardownCause::TimedOut(1)) = result else {
-        panic!("{stop}: expected a timeout awaiting stderr EOF: {result:?}");
-    };
-    assert_eq!(stop_stage, stop);
-    assert!(
-        elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
-        "{stop}: {elapsed:?}"
-    );
-    check_teardown_step(session, 0, stop_stage, result).map_err(|e| e.into_error(&session.name))?;
-    let result = run(delete_cmd, delete_stage, CLIENT_START_BUDGET).await;
-    check_teardown_step(session, 1, delete_stage, result)
-        .map_err(|e| e.into_error(&session.name))?;
-    session.close("released");
-    Ok(())
-}
-
 async fn check_inherited_stderr(sync: bool) {
+    // Isolate the warning callsite as in unrelated_absence_phrases_fail_teardown.
+    let Some(_daemon) = super::daemon_policy_test_support::Daemon::isolated(if sync {
+        "session::cleanup_stderr_tests::inherited_stderr_cannot_extend_sync_cleanup_budget"
+    } else {
+        "session::cleanup_stderr_tests::inherited_stderr_cannot_extend_async_cleanup_budget"
+    }) else {
+        return;
+    };
     for docker in [false, true] {
         let stop = if docker { "kill" } else { "stop" };
         let final_stage = if docker { "rm" } else { "delete" };
         for mode in ["held-stop", "held-success", "held-delete"] {
             let client = Client::new(mode);
-            let session = client.session(docker);
+            let mut session = client.session(docker);
+            if mode != "held-delete" {
+                session.timeouts = session
+                    .timeouts
+                    .with_delete_seconds(CLIENT_START_BUDGET.as_secs())
+                    .unwrap();
+            }
+            let _guard = client.capture_warnings();
             let start = std::time::Instant::now();
-            let result = if mode != "held-delete" {
-                check_held_stop(&session, sync, stop).await
-            } else if sync {
+            let result = if sync {
                 teardown_sync(&session)
             } else {
                 teardown(&session).await
@@ -193,12 +183,12 @@ async fn check_inherited_stderr(sync: bool) {
                 "delete/rm must follow even a timed-out stop/kill"
             );
             let exited = std::fs::read_to_string(client.root.join("exited")).unwrap();
+            assert!(
+                elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
+                "{mode}: EOF must be awaited, got {elapsed:?}: {result:?}"
+            );
             if mode == "held-delete" {
                 assert_eq!(exited.trim(), final_stage);
-                assert!(
-                    elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
-                    "{mode}: EOF must be awaited, got {elapsed:?}: {result:?}"
-                );
                 assert!(
                     matches!(result, Err(ContainerError::StageTimedOut { stage, timeout_secs: 1, .. }) if stage == final_stage),
                     "incomplete absence report must not prove absence: {result:?}"
@@ -206,6 +196,14 @@ async fn check_inherited_stderr(sync: bool) {
             } else {
                 assert_eq!(exited.trim(), stop);
                 result.expect("final cleanup must still succeed");
+                let log = std::fs::read_to_string(client.root.join("warnings")).unwrap();
+                assert!(
+                    log.lines()
+                        .any(|line| line.contains("container_stop_failed")
+                            && line.contains(&format!(r#"stage="{stop}""#))
+                            && line.contains("error=timed out after 1s")),
+                    "{mode}: {log}"
+                );
             }
         }
     }
@@ -227,13 +225,7 @@ async fn check_unrelated_absence_phrases_fail(sync: bool) {
         for docker in [false, true] {
             let client = Client::new(mode);
             let session = client.session(docker);
-            let path = client.root.join("warnings");
-            let subscriber = tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(std::fs::File::create(&path).unwrap())
-                .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = client.capture_warnings();
             let result = if sync {
                 teardown_sync(&session)
             } else {
@@ -244,7 +236,7 @@ async fn check_unrelated_absence_phrases_fail(sync: bool) {
                 matches!(result, Err(ContainerError::StageFailed { stage, .. }) if stage == final_stage),
                 "{mode}, docker={docker}, sync={sync}: unrelated absence phrase must fail: {result:?}"
             );
-            let log = std::fs::read_to_string(path).unwrap();
+            let log = std::fs::read_to_string(client.root.join("warnings")).unwrap();
             let operation = if sync { "teardown_sync" } else { "teardown" };
             assert_eq!(log.matches("container_teardown_failed").count(), 1);
             assert!(log.contains(&format!(r#"operation="{operation}""#)));
