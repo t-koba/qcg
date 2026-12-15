@@ -70,16 +70,13 @@ Every API run gets a UUID-based ID and an isolated directory under
 <runs-dir>/<generator-id>-<uuid>/workspace/
 ```
 
-Reads take the sidecar form only: a run without a valid
-`journal-identity.json` record is the pre-sidecar form and is refused until
-operations adds the record from the journal's first `run_queued`/`run_started`
-event.
-
 The default `--run-store exclusive` takes one filesystem lock on `--runs-dir`.
 `--run-store shared-filesystem` allows multiple services on storage with
 coherent file reads and reliable advisory locking. The runs directory is
 [QCG-managed](operations.md#production-topology); do not manually change its
-contents.
+contents except for the [offline pre-install journal identity
+conversion](operations.md#pre-install-journal-identity-conversion). Reads refuse
+the `pre-sidecar` form by name.
 A run-level lease admits exactly one executor;
 services rescan every `SHARED_RESCAN_SECS` (5 seconds by default) to recover
 work after an owner exits, and SSE

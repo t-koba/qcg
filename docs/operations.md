@@ -45,7 +45,9 @@ takes one directory lock. `shared-filesystem` enables active-active services
 when the underlying storage provides coherent file reads and reliable shared
 and exclusive advisory locks. The runs directory is QCG-managed: use QCG
 commands and APIs for changes, not manual additions, edits, or removals (including
-hidden coordination files). Stop all peers before restoring a store from backup
+hidden coordination files). The only exception is the offline
+[journal identity conversion](#pre-install-journal-identity-conversion).
+Stop all peers before restoring a store from backup
 or upgrading from a version that does not maintain the membership generation.
 Shared-mode startup fails if its coordination metadata cannot be initialized.
 Run-level leases prevent duplicate execution. Abandoned work is rescanned every
@@ -72,10 +74,8 @@ each run owns an independent MCP protocol session.
 API runs use a UUID-based run ID with `meta/journal.jsonl`, its
 `meta/journal-identity.json` sidecar, `workspace/`, and
 a pinned `generator-package/` tree inside each run directory below `--runs-dir`.
-Reads take the sidecar form only: a run without a valid
-`journal-identity.json` record is the pre-sidecar form (`journal.jsonl` only)
-and is refused until operations adds the record from the journal's first
-`run_queued`/`run_started` event. Direct runs also reject a second
+
+Direct runs also reject a second
 concurrent invocation targeting the same output directory. Direct (`qcg run`)
 executions share the process execution permits with API runs, and warn when
 their runs directory is owned by a live server, whose `max_active_runs`
@@ -96,6 +96,31 @@ Catchable signals are not crash recovery: SIGKILL and process crashes cannot
 run this cleanup or guarantee a terminal journal event. A trusted-host command
 or MCP stdio process may also outlive qcg; see [host-process crash-recovery
 limits](host-process-crash-recovery.md).
+
+## Pre-install journal identity conversion
+
+Reads require a valid `journal-identity.json` beside `journal.jsonl`. The
+reader refuses the `pre-sidecar` form by name rather than scanning the journal.
+This offline conversion is the only permitted manual store edit.
+
+1. Stop all writers to the store, including every service, server and direct
+   engine process on every host. Keep them stopped through installation.
+2. For each run missing the sidecar, read `meta/journal.jsonl` in file order.
+   Use the first event whose `t` is `run_queued` or `run_started`. Copy its
+   top-level fields into a JSON object with exactly these three keys:
+   - `generator_path`: nonempty string.
+   - `package_sha256`: string or `null`. The parser also accepts an omitted
+     key and ignores extra keys, but match the writer: use `null` for an
+     absent or null package digest and include no extra keys.
+   - `contract_sha256`: nonempty string, never `null`.
+3. Write the object as UTF-8 JSON (at most 1 MiB) to a new temporary file in
+   that run's `meta/` directory. Close it and atomically rename it to
+   `journal-identity.json` in the same directory. Leave the journal unchanged.
+4. Reopen and parse each new sidecar. Check the exact keys and types above
+   and compare all three values with the first identity event, treating an
+   absent package digest as `null`. If the event is missing or any check
+   fails, stop; do not guess values. Install the sidecar-only build only
+   after every run passes.
 
 ## Host-process crash containment configuration
 
