@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Script } from "node:vm";
 import { join, dirname } from "node:path";
@@ -502,9 +502,9 @@ test("capability rows must use the qualified identity, never a basename", () => 
 
 test("target-qualified form disambiguates identical target and test paths in two packages", () => {
   const listing = [
-    "Running tests/integration.rs (target/debug/deps/integration-aaa)",
+    "Running pkg_a tests/integration.rs (target/debug/deps/integration-aaa)",
     "suite::shared_case: test",
-    "Running tests/integration.rs (target/debug/deps/integration-bbb)",
+    "Running pkg_b tests/integration.rs (target/debug/deps/integration-bbb)",
     "suite::shared_case: test",
   ].join("\n");
   const { registered, ambiguousBare } = parseTestListing(listing);
@@ -520,27 +520,45 @@ test("target-qualified form disambiguates identical target and test paths in two
   );
   assert.equal(
     verify(
-      "| A | guarantee | `tests/integration.rs (target/debug/deps/integration-aaa)::suite::shared_case` |",
+      "| A | guarantee | `pkg_a tests/integration.rs::suite::shared_case` |",
       listing,
     ),
     1,
   );
 });
 
-test("matrix wrapper preserves real Cargo binary labels", () => {
-  // Exercise the wrapper's redirection, narrowing Cargo to one library and
-  // returning the captured listing instead of checking the entire matrix.
-  const wrapper = "scripts/check-capability-matrix.sh";
-  const result = spawnSync("bash", ["-c", `
-    cargo() { command cargo test -p policy --lib -- --list; }
-    node() { cat "$3"; }
-    source "$0"
-  `, wrapper], {
-    cwd: new URL("../", import.meta.url),
-    encoding: "utf8",
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  const { registered } = parseTestListing(result.stdout);
-  assert.ok([...registered].some((id) => /^unittests .+ \(.+\)::/.test(id)));
+test("matrix wrapper distinguishes packages across Cargo build configurations", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "capability-workspace-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "docs"));
+  const wrapper = "check-capability-matrix.sh";
+  for (const file of [wrapper, "check-capabilities.mjs"])
+    copyFileSync(new URL(file, import.meta.url), join(root, "scripts", file));
+  writeFileSync(join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');
+  for (const pkg of ["pkg_a", "pkg_b"]) {
+    const dir = join(root, "crates", pkg);
+    mkdirSync(join(dir, "tests"), { recursive: true });
+    writeFileSync(join(dir, "Cargo.toml"), `[package]\nname = "${pkg}"\nversion = "0.1.0"\nedition = "2021"\n`);
+    writeFileSync(join(dir, "tests/integration.rs"), `mod suite {
+      #[test] fn shared_case() {}
+      #[test] fn unique_to_${pkg}() {}
+    }`);
+  }
+  for (const [target, flags] of [["target", ""], ["alternate", "-C debuginfo=0"]]) {
+    function check(identity) {
+      writeFileSync(join(root, "docs/capability-matrix.md"), `| A | guarantee | \`${identity}\` |\n`);
+      const result = spawnSync("bash", [join(root, "scripts", wrapper)], {
+        encoding: "utf8",
+        env: { ...process.env, CARGO_TARGET_DIR: join(root, target), RUSTFLAGS: flags },
+      });
+      assert.ifError(result.error);
+      return result;
+    }
+    const bare = check("suite::shared_case");
+    assert.equal(bare.status, 1);
+    assert.match(bare.stderr, /ambiguous across targets/);
+    const qualified = check("pkg_a tests/integration.rs::suite::shared_case");
+    assert.equal(qualified.status, 0, qualified.stderr);
+  }
 });

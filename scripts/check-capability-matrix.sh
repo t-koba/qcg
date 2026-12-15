@@ -6,6 +6,14 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 listing="$(mktemp "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
 trap 'rm -f "$listing"' EXIT
 cd "$repo_root"
-# Cargo prints Running headers on stderr; keep them in order with test names.
-cargo test --workspace -- --list >"$listing" 2>&1
+# Cargo's Running headers identify targets, but not their workspace packages.
+packages=$(cargo metadata --format-version 1 --no-deps | node -e '
+  const { packages } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  for (const pkg of packages) console.log(pkg.name);
+')
+while IFS= read -r package; do
+  # Merge stderr before sed so each header stays with its tests.
+  cargo test --color never -p "$package" -- --list 2>&1 |
+    sed "s/^[[:space:]]*Running /Running $package /" >>"$listing"
+done <<<"$packages"
 node scripts/check-capabilities.mjs docs/capability-matrix.md "$listing"

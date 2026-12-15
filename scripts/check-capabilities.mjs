@@ -371,9 +371,9 @@ function verifyScriptReferences(matrix, rootDir) {
 // satisfy a row intending `intended_module::same_name`. Registration verifies
 // identity — that a test exists under that path in this build — not the
 // substance of its assertions.
-// Register `<label>::<path>` using the full Cargo `Running <label>` header:
-// the binary path in parentheses distinguishes identical targets in different
-// packages. Bare paths listed under multiple labels are ambiguous.
+// Stable labels use the wrapper's package name and Cargo's target source path,
+// never the build-dependent artifact filename in parentheses. Bare paths
+// listed under multiple labels are ambiguous.
 export function parseTestListing(listing) {
   const registered = new Set();
   const pathTargets = new Map();
@@ -381,7 +381,7 @@ export function parseTestListing(listing) {
   for (const rawLine of listing.split("\n")) {
     const line = rawLine.trim();
     if (line.startsWith("Running ")) {
-      binary = line.slice("Running ".length).trim() || null;
+      binary = line.slice("Running ".length).split(" (", 1)[0].trim().replaceAll("\\", "/") || null;
       continue;
     }
     const match = /^(.+): test$/.exec(line);
