@@ -1,5 +1,15 @@
 # Release notes
 
+## More accurate replay failures and local diagnostics
+
+Legacy LLM memo replay whose failed-attempt usage was not persisted now returns
+`refused`, stops before another provider dispatch, and reports the total as
+unknown instead of claiming a token overrun; measured overruns still carry exact
+amounts. Selected local cleanup, recovery, file/MCP, container, and metrics
+warnings now include actionable operation, cause, and affected-object context.
+Credential-like paths remain redacted, and caller/model-visible outputs stay
+sanitized.
+
 ## Costs now include failed attempts, and estimates are marked
 
 `runs costs` totals now include the token charges of failed model
