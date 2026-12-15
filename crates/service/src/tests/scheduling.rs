@@ -801,10 +801,7 @@ options = ["yes"]
 
 #[tokio::test]
 async fn elapsed_modes_initial_queue_and_exhausted_admission_start_no_effects() {
-    for mode in [
-        ElapsedBudgetMode::WallClock,
-        ElapsedBudgetMode::ActiveExecution,
-    ] {
+    let check = async |mode| {
         let root = temp_run_dir("elapsed-initial-queue");
         let _temp = TempGuard(root.clone());
         generator(&root, "blocker", "30");
@@ -877,15 +874,16 @@ async fn elapsed_modes_initial_queue_and_exhausted_admission_start_no_effects() 
             );
         }
         service.shutdown_active_runs().await.unwrap();
-    }
+    };
+    tokio::join!(
+        check(ElapsedBudgetMode::WallClock),
+        check(ElapsedBudgetMode::ActiveExecution)
+    );
 }
 
 #[tokio::test]
 async fn elapsed_hitl_question_confirmation_restart_and_deployment_change() {
-    for mode in [
-        ElapsedBudgetMode::WallClock,
-        ElapsedBudgetMode::ActiveExecution,
-    ] {
+    let check = async |mode| {
         let root = temp_run_dir("elapsed-hitl");
         let _temp = TempGuard(root.clone());
         let dir = root.join("hitl");
@@ -1057,7 +1055,11 @@ enabled = false
             );
         }
         service.shutdown_active_runs().await.unwrap();
-    }
+    };
+    tokio::join!(
+        check(ElapsedBudgetMode::WallClock),
+        check(ElapsedBudgetMode::ActiveExecution)
+    );
 }
 
 #[tokio::test]

@@ -967,16 +967,10 @@ mod daemon_policy_tests {
     use super::*;
     use std::time::Duration;
 
-    #[tokio::test]
-    async fn gateway_daemon_policy_is_frozen_and_not_a_workload_limit() {
-        let Some(daemon) = Daemon::isolated(
-            "gateway::command::daemon_policy_tests::gateway_daemon_policy_is_frozen_and_not_a_workload_limit",
-        ) else {
-            return;
-        };
+    fn incus_gateway(daemon: &Daemon) -> CmdGateway {
         let mut permissions = Permissions::default();
         permissions.containers.runtime = Some(contract::ContainerRuntime::Incus);
-        let gateway = CmdGateway::new(
+        CmdGateway::new(
             permissions,
             Utf8PathBuf::from_path_buf(daemon.root.clone()).unwrap(),
         )
@@ -989,43 +983,93 @@ mod daemon_policy_tests {
             run_id: "container-client".into(),
             nonce: "invalid".into(),
             boot_id: "boot".into(),
-        }));
+        }))
+    }
+
+    // Each stage gets its own isolated daemon so deadlines can overlap.
+    async fn check_stage(test: &str, mode: &str, stage: &str, seconds: [u64; 5], budget: u64) {
+        let Some(daemon) = Daemon::isolated(test) else {
+            return;
+        };
+        let gateway = incus_gateway(&daemon);
         let image = format!("images:alpine@sha256:{}", "a".repeat(64));
         let argv = vec!["echo".to_string()];
-        // Only the target budget is short: a slow preceding command must not
-        // masquerade as the target timeout. Start and probe share a budget;
-        // allow three seconds for their client startup (the fixture has
-        // measured 444ms under load), still below the eight-second fake hang.
-        for (mode, stage, seconds, budget) in [
-            ("hang-admin", "discover-pool", [30, 30, 1, 30, 1], 1),
-            ("hang-init", "init", [1, 30, 30, 30, 1], 1),
-            ("hang-start", "start", [30, 3, 30, 30, 1], 3),
-            ("hang-probe", "wait-ready", [30, 3, 30, 30, 1], 3),
-        ] {
-            daemon.mode(mode);
-            let target = gateway
-                .clone()
-                .with_container_timeouts(policy::ContainerTimeouts::from_seconds(seconds).unwrap());
-            let error = target
-                .run_container_workload(
-                    ContainerWorkload {
-                        image: &image,
-                        mounts: &[],
-                        workdir: None,
-                        workload_argv: &argv,
-                        stdin: None,
-                    },
-                    10,
-                    None,
-                )
-                .await
-                .unwrap_err();
-            // An exact timeout diagnostic distinguishes deadline enforcement
-            // from natural fake-client exit, without timing unrelated stages.
-            let timeout = format!("{stage} timed out after {budget}s");
-            assert!(error.to_string().contains(&timeout), "{mode}: {error}");
-            assert!(daemon.log().contains("delete -f"));
-        }
+        daemon.mode(mode);
+        let target = gateway
+            .with_container_timeouts(policy::ContainerTimeouts::from_seconds(seconds).unwrap());
+        let error = target
+            .run_container_workload(
+                ContainerWorkload {
+                    image: &image,
+                    mounts: &[],
+                    workdir: None,
+                    workload_argv: &argv,
+                    stdin: None,
+                },
+                10,
+                None,
+            )
+            .await
+            .unwrap_err();
+        // An exact timeout diagnostic distinguishes deadline enforcement
+        // from natural fake-client exit, without timing unrelated stages.
+        let timeout = format!("{stage} timed out after {budget}s");
+        assert!(error.to_string().contains(&timeout), "{mode}: {error}");
+        assert!(daemon.log().contains("delete -f"));
+    }
+
+    // Only the target budget is short: a slow preceding command must not
+    // masquerade as the target timeout. Start and probe share a budget;
+    // allow three seconds for their client startup (the fixture has
+    // measured 444ms under load), still below the eight-second fake hang.
+    macro_rules! stage_test {
+        ($name:ident, $mode:literal, $stage:literal, $seconds:expr, $budget:literal) => {
+            #[tokio::test]
+            async fn $name() {
+                let test = concat!("gateway::command::daemon_policy_tests::", stringify!($name));
+                check_stage(test, $mode, $stage, $seconds, $budget).await;
+            }
+        };
+    }
+    stage_test!(
+        gateway_times_out_admin,
+        "hang-admin",
+        "discover-pool",
+        [30, 30, 1, 30, 1],
+        1
+    );
+    stage_test!(
+        gateway_times_out_init,
+        "hang-init",
+        "init",
+        [1, 30, 30, 30, 1],
+        1
+    );
+    stage_test!(
+        gateway_times_out_start,
+        "hang-start",
+        "start",
+        [30, 3, 30, 30, 1],
+        3
+    );
+    stage_test!(
+        gateway_times_out_probe,
+        "hang-probe",
+        "wait-ready",
+        [30, 3, 30, 30, 1],
+        3
+    );
+
+    #[tokio::test]
+    async fn gateway_daemon_policy_is_frozen_and_not_a_workload_limit() {
+        let Some(daemon) = Daemon::isolated(
+            "gateway::command::daemon_policy_tests::gateway_daemon_policy_is_frozen_and_not_a_workload_limit",
+        ) else {
+            return;
+        };
+        let gateway = incus_gateway(&daemon);
+        let image = format!("images:alpine@sha256:{}", "a".repeat(64));
+        let argv = vec!["echo".to_string()];
         daemon.mode("hang-stop");
         gateway
             .run_container_workload(

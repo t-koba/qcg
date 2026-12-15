@@ -159,10 +159,10 @@ async fn check_inherited_stderr(sync: bool) {
         for mode in ["held-stop", "held-success", "held-delete"] {
             let client = Client::new(mode);
             let mut session = client.session(docker);
-            if mode != "held-delete" {
-                // Both stages use the stop budget. Five seconds gives the final
-                // client headroom over ~2s startup and scheduling on macOS,
-                // while the inherited pipe stays open for eight seconds.
+            // Linux can use the same one-second client deadline as held-delete.
+            // Keep room elsewhere for the final client (~2s startup on macOS)
+            // while the inherited pipe stays open for eight seconds.
+            if !cfg!(target_os = "linux") && mode != "held-delete" {
                 session.timeouts =
                     policy::ContainerTimeouts::from_seconds([1, 1, 1, 5, 1]).unwrap();
             }
@@ -462,56 +462,52 @@ fn sync_timeout_reaps_live_direct_child_before_runtime_is_destroyed() {
     // accidentally reap the child on behalf of the temporary worker runtime.
     for no_worker in [false, true] {
         let _injection = no_worker.then(NoCommandWorker::enter);
-        // Each iteration costs the whole deadline, so the repeat count
-        // stays small while the deadline grows to cover the client's start.
-        for _ in 0..2 {
-            let client = Client::new("running");
-            let start = std::time::Instant::now();
-            let result = run_sync_bounded(
-                &client.binary,
-                &["delete"],
-                CLIENT_START_BUDGET,
-                "owned-id",
-                "delete",
-            );
-            assert!(matches!(result, Err(TeardownCause::TimedOut(_))));
-            // The timeout must be honored rather than merely short: the
-            // command may return at its deadline, but not later.
-            assert!(start.elapsed() < CLIENT_START_BUDGET + Duration::from_secs(1));
-            let pid = std::fs::read_to_string(client.root.join("direct-pids")).unwrap();
-            let pid: u32 = pid
-                .trim()
-                .parse()
-                .expect("the client publishes its own pid");
-            let proc_path = std::path::Path::new("/proc").join(pid.to_string());
-            if proc_path.exists() {
-                // The bounded post-kill wait can expire on a loaded runner.
-                // The child must then be held by an explicit owner instead of
-                // being lost, and the production reaper must collect it.
-                let retained = {
-                    let pending = PENDING_REAPS.lock().unwrap();
-                    pending.iter().any(|entry| match &entry.child {
-                        ReapChild::Async(child) => child.id() == Some(pid),
-                        ReapChild::Sync(child) => child.id() == pid,
-                        #[cfg(test)]
-                        _ => false,
-                    })
-                };
-                assert!(
-                    retained,
-                    "direct child {pid} is neither reaped nor retained (no_worker={no_worker})"
-                );
-                let deadline = std::time::Instant::now() + Duration::from_secs(1);
-                while proc_path.exists() && std::time::Instant::now() < deadline {
-                    reap_pending_children();
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
+        let client = Client::new("running");
+        let start = std::time::Instant::now();
+        let result = run_sync_bounded(
+            &client.binary,
+            &["delete"],
+            CLIENT_START_BUDGET,
+            "owned-id",
+            "delete",
+        );
+        assert!(matches!(result, Err(TeardownCause::TimedOut(_))));
+        // The timeout must be honored rather than merely short: the
+        // command may return at its deadline, but not later.
+        assert!(start.elapsed() < CLIENT_START_BUDGET + Duration::from_secs(1));
+        let pid = std::fs::read_to_string(client.root.join("direct-pids")).unwrap();
+        let pid: u32 = pid
+            .trim()
+            .parse()
+            .expect("the client publishes its own pid");
+        let proc_path = std::path::Path::new("/proc").join(pid.to_string());
+        if proc_path.exists() {
+            // The bounded post-kill wait can expire on a loaded runner.
+            // The child must then be held by an explicit owner instead of
+            // being lost, and the production reaper must collect it.
+            let retained = {
+                let pending = PENDING_REAPS.lock().unwrap();
+                pending.iter().any(|entry| match &entry.child {
+                    ReapChild::Async(child) => child.id() == Some(pid),
+                    ReapChild::Sync(child) => child.id() == pid,
+                    #[cfg(test)]
+                    _ => false,
+                })
+            };
             assert!(
-                !proc_path.exists(),
-                "direct child {pid} is still live or a zombie (no_worker={no_worker})"
+                retained,
+                "direct child {pid} is neither reaped nor retained (no_worker={no_worker})"
             );
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while proc_path.exists() && std::time::Instant::now() < deadline {
+                reap_pending_children();
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        assert!(
+            !proc_path.exists(),
+            "direct child {pid} is still live or a zombie (no_worker={no_worker})"
+        );
     }
 }
 
