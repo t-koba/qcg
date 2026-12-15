@@ -635,15 +635,45 @@ fn report_failure(
     if let JournalError::Io(io) = error
         && let Some(context) = JournalIo::context(io)
     {
-        tracing::warn!(
-            diagnostic_code,
-            operation = context.operation,
-            object = %policy::sanitize_diagnostic_value(context.path.as_str()),
-            failure_kind = ?io.kind(),
-            os_code = ?context.source.raw_os_error(),
-            cause = %context.source,
-            "OTLP metrics indexing failed; journal append continues"
-        );
+        // Never stringify arbitrary/custom source text: custom payloads
+        // (for example NonPlainDirectory) embed the full store path. Only
+        // a direct OS error has a fixed strerror display safe to log.
+        if context.source.raw_os_error().is_some() {
+            tracing::warn!(
+                diagnostic_code,
+                operation = context.operation,
+                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+                failure_kind = ?io.kind(),
+                os_code = ?context.source.raw_os_error(),
+                cause = %context.source,
+                "OTLP metrics indexing failed; journal append continues"
+            );
+        } else if context
+            .source
+            .get_ref()
+            .is_some_and(|source| source.downcast_ref::<NonPlainDirectory>().is_some())
+        {
+            tracing::warn!(
+                diagnostic_code,
+                operation = context.operation,
+                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+                failure_kind = ?io.kind(),
+                os_code = ?context.source.raw_os_error(),
+                cause = "not_plain_directory",
+                "OTLP metrics indexing failed; journal append continues"
+            );
+        } else {
+            let cause = error.failure_kind();
+            tracing::warn!(
+                diagnostic_code,
+                operation = context.operation,
+                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+                failure_kind = ?io.kind(),
+                os_code = ?context.source.raw_os_error(),
+                cause = cause,
+                "OTLP metrics indexing failed; journal append continues"
+            );
+        }
     } else {
         tracing::warn!(
             diagnostic_code,
@@ -710,4 +740,100 @@ fn recovery_retry_generation_invalidates_and_then_clears_sweeps() {
     assert_eq!(fs::metadata(root.join(RECOVERY)).unwrap().len(), 0);
     assert_eq!(fs::metadata(root.join(RECOVERY_RETRY)).unwrap().len(), 0);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn metrics_report_failure_hides_store_path_in_cause() {
+    let secret = format!("SENTINEL_SECRET_{}", uuid::Uuid::now_v7().simple());
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "qcg-metrics-cause-{}-token={secret}",
+            uuid::Uuid::now_v7().simple()
+        ));
+    fs::create_dir(&root).unwrap();
+    // A regular file blocks the index directory so Marker::new fails with
+    // the real path-bearing NonPlainDirectory source.
+    fs::write(root.join(DIRECTORY), b"block").unwrap();
+    let error = match Marker::new(&root, "runabc123")
+        .at("check_metrics_directory", Utf8Path::new(DIRECTORY))
+    {
+        Ok(_) => panic!("blocking file must make Marker::new fail"),
+        Err(error) => error,
+    };
+    // Prove the fixture really carries the store path in its display.
+    assert!(
+        error.to_string().contains(root.as_str()),
+        "fixture must carry the store path: {error}"
+    );
+    let logs = crate::test_support::capture_warns(|| {
+        report_failure(
+            "otlp_metrics_acquire_failed",
+            "acquire_metrics_guard",
+            Utf8Path::new(LOCK),
+            &error,
+        );
+    });
+    assert!(
+        logs.contains("otlp_metrics_acquire_failed"),
+        "diagnostic code must stay: {logs}"
+    );
+    assert!(
+        logs.contains("check_metrics_directory"),
+        "context operation must stay: {logs}"
+    );
+    assert!(
+        logs.contains(DIRECTORY),
+        "store-relative object must stay: {logs}"
+    );
+    assert!(
+        logs.contains("failure_kind"),
+        "failure_kind must stay: {logs}"
+    );
+    assert!(logs.contains("os_code"), "os_code must stay: {logs}");
+    assert!(logs.contains("cause"), "cause field must stay: {logs}");
+    assert!(
+        logs.contains("not_plain_directory"),
+        "custom source must map to a safe static cause: {logs}"
+    );
+    assert!(
+        !logs.contains("SENTINEL_SECRET"),
+        "credential text must never reach the log: {logs}"
+    );
+    assert!(
+        !logs.contains(&secret),
+        "planted secret value must never reach the log: {logs}"
+    );
+    assert!(
+        !logs.contains("is not a plain directory"),
+        "path-bearing source display must never reach the log: {logs}"
+    );
+    assert!(
+        !logs.contains(root.as_str()),
+        "full store path must never reach the log: {logs}"
+    );
+    // A direct OS error keeps its human-readable strerror cause.
+    let os_error = match Err::<(), _>(io::Error::from_raw_os_error(13))
+        .at("probe_os_cause", Utf8Path::new("probe"))
+    {
+        Ok(_) => panic!("probe must fail"),
+        Err(error) => error,
+    };
+    let os_logs = crate::test_support::capture_warns(|| {
+        report_failure(
+            "otlp_metrics_acquire_failed",
+            "probe_os_cause",
+            Utf8Path::new("probe"),
+            &os_error,
+        );
+    });
+    assert!(
+        os_logs.contains("cause"),
+        "os cause field must stay: {os_logs}"
+    );
+    assert!(
+        os_logs.contains("Permission denied") || os_logs.contains("os error 13"),
+        "direct OS error cause must stay human-readable: {os_logs}"
+    );
+    fs::remove_dir_all(&root).unwrap();
 }
