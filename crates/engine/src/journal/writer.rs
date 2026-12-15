@@ -567,6 +567,20 @@ fn stamp_event(object: &mut serde_json::Map<String, Value>, kind: &str, seq: u64
     object.insert("span_id".into(), Value::String(api::span_id_for_seq(seq)));
 }
 
+/// Emits the `audit_write_failed` operator warning for a journal I/O
+/// context. `cause` goes through `JournalIo::safe_cause` so a custom error
+/// source (which may embed paths or secrets) never reaches the log; the
+/// boundary test calls this same helper so regressing the cause expression
+/// here fails that test.
+fn warn_audit_write_failed(run_id: &str, error: &std::io::Error, io: &JournalIo) {
+    tracing::warn!(diagnostic_code = "audit_write_failed", operation = io.operation,
+        run_id = %policy::sanitize_diagnostic_value(run_id),
+        object = %policy::sanitize_diagnostic_value(io.path.as_str()),
+        failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
+        cause = %io.safe_cause(),
+        "audit write failed; degrading observation records");
+}
+
 impl JournalWriter {
     pub fn create(
         path: &Utf8Path,
@@ -879,12 +893,7 @@ impl JournalWriter {
                 if let Err(JournalError::Io(error)) = &outcome
                     && let Some(io) = JournalIo::context(error)
                 {
-                    tracing::warn!(diagnostic_code = "audit_write_failed", operation = io.operation,
-                        run_id = %policy::sanitize_diagnostic_value(&self.run_id),
-                        object = %policy::sanitize_diagnostic_value(io.path.as_str()),
-                        failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
-                        cause = %io.safe_cause(),
-                        "audit write failed; degrading observation records");
+                    warn_audit_write_failed(&self.run_id, error, io);
                 }
                 let reason = match &outcome {
                     Err(JournalError::LimitExceeded { .. })
@@ -2384,14 +2393,9 @@ mod tests {
             crate::engine::io_failure_kind(std::io::ErrorKind::Other)
         );
         let logs = crate::test_support::capture_warns(|| {
-            // Mirrors the `audit_write_failed` emission in `observation_event`
-            // so redaction is checked at the boundary, not on a helper alone.
-            tracing::warn!(diagnostic_code = "audit_write_failed", operation = io.operation,
-                run_id = %policy::sanitize_diagnostic_value("audit-redact"),
-                object = %policy::sanitize_diagnostic_value(io.path.as_str()),
-                failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
-                cause = %io.safe_cause(),
-                "audit write failed; degrading observation records");
+            // The production emission helper itself: regressing its cause
+            // expression (e.g. back to the raw source) fails this test.
+            super::warn_audit_write_failed("audit-redact", &error, &io);
         });
         assert!(
             logs.contains("audit_write_failed"),
