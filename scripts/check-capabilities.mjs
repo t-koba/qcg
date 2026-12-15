@@ -422,8 +422,12 @@ export function verify(
     // vanished entry fails even when no registered basename matches it.
     // Guarantee prose (code spans like `tools/call`) never names a test and
     // is ignored.
-    const cells = row.split("|");
-    const testCell = cells.length >= 4 ? cells.slice(3, cells.length - 1).join("|") : "";
+    // A trailing pipe yields a final empty split cell; without one the
+    // final cell is the Test cell itself and must not be sliced away.
+    const trimmedRow = row.trimEnd();
+    const cells = trimmedRow.split("|");
+    const lastCell = trimmedRow.endsWith("|") ? cells.length - 1 : cells.length;
+    const testCell = cells.length >= 4 ? cells.slice(3, lastCell).join("|") : "";
     for (const match of testCell.matchAll(/`([^`]+?)`/g)) {
       const ref = match[1];
       if (!ref.includes("::")) {

@@ -25,6 +25,21 @@ test("only registered tests satisfy claims; empty inputs fail closed", () => {
   assert.throws(() => verify("", "module::live_test: test"));
   assert.throws(() => verify("| A | guarantee | `module::live_test` |", ""));
 });
+test("rows without a trailing pipe still bind their Test cell", () => {
+  assert.equal(
+    verify("| A | guarantee | `module::live_test`", "module::live_test: test"),
+    1,
+  );
+  assert.throws(() =>
+    verify("| A | guarantee | `module::deleted_test`", "module::live_test: test"),
+  );
+  assert.throws(() =>
+    verify(
+      "| A | guarantee | `module::live_test` |\n| B | guarantee | `module::deleted_test`",
+      "module::live_test: test",
+    ),
+  );
+});
 test("win32 skips unix-gated claims but still demands everything else", () => {
   const matrix =
     "| U | unix guarantee | `module::unix_only_test` |\n| P | portable guarantee | `module::portable_test` |";
