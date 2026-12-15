@@ -333,25 +333,34 @@ struct HeadIdentity {
 }
 
 /// Identity fields from the journal head without folding it. Bounded to the
-/// first few lines within one default event budget so a huge journal costs
-/// one small read; `None` keeps the default limits.
+/// first few lines within a total scan budget so a huge journal costs one
+/// bounded read; `None` keeps the default limits.
 fn read_head_identity(journal: &Utf8Path) -> Option<HeadIdentity> {
     const MAX_HEAD_LINES: usize = 32;
+    // Total head-scan budget: three default journal totals (192 MiB). Lines
+    // are read whole (no per-line cap that could split a large identity
+    // event), so the budget must fit one raised identity event intact:
+    // admission journals inputs/answers/confirmations in `run_queued`, which
+    // can exceed the default 8 MiB event budget while a raised contract
+    // total still permits the journal. Three default totals comfortably
+    // cover such an event plus headroom, while keeping the scan bounded;
+    // anything past the budget (or the line cap) returns `None`, fail-closed
+    // to the default limits.
+    const MAX_HEAD_SCAN_BYTES: usize = 3 * policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES;
     let file = std::fs::File::open(journal).ok()?;
     let mut reader = BufReader::new(file);
+    let mut scanned: usize = 0;
     for _ in 0..MAX_HEAD_LINES {
         let mut line = Vec::new();
-        let count = reader
-            .by_ref()
-            .take(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .ok()?;
+        let count = reader.read_until(b'\n', &mut line).ok()?;
         if count == 0 {
             return None;
         }
-        if line.len() > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES
-            || line.iter().all(u8::is_ascii_whitespace)
-        {
+        scanned = scanned.saturating_add(line.len());
+        if scanned > MAX_HEAD_SCAN_BYTES {
+            return None;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         let value: Value = serde_json::from_slice(&line).ok()?;
@@ -1723,7 +1732,7 @@ mod tests {
         const RAISED_BYTES: usize = 80 * 1024 * 1024;
         let root = crate::tests::support::temp_run_dir("read-raised-journal-limit");
         let package = contract_package(&root, "raised", Some(RAISED_BYTES));
-        let directory = big_journal(&root, "big", &package, PAD_BYTES);
+        let directory = big_journal(&root, "big", &package, PAD_BYTES, false);
         let size = std::fs::metadata(run_meta_dir(&directory).join("journal.jsonl"))
             .unwrap()
             .len();
@@ -1740,6 +1749,39 @@ mod tests {
         assert_eq!(view.state.last_seq, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
+    /// The padding lives inside the first identity event: the event itself
+    /// exceeds the default 8 MiB event budget while a raised contract total
+    /// permits the journal. The head scan must parse that whole first line
+    /// intact instead of skipping its first chunk as oversized.
+    #[test]
+    fn read_honors_raised_contract_journal_event_limit_in_identity_event() {
+        const PAD_BYTES: usize = 68 * 1024 * 1024;
+        const RAISED_BYTES: usize = 80 * 1024 * 1024;
+        let root = crate::tests::support::temp_run_dir("read-raised-identity-event-limit");
+        let package = contract_package(&root, "raised-identity", Some(RAISED_BYTES));
+        let directory = big_journal(&root, "big", &package, PAD_BYTES, true);
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        let bytes = std::fs::read(&path).unwrap();
+        let first_len = bytes.iter().position(|byte| *byte == b'\n').unwrap();
+        assert!(
+            first_len > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES,
+            "identity event must cross the default event budget, got {first_len}"
+        );
+        assert!(
+            bytes.len() > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES,
+            "fixture must cross the default total, got {}",
+            bytes.len()
+        );
+        let resolved = ReadStore::resolve_journal_limits(&directory);
+        assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
+        assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
+        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        let view = store
+            .read(&directory)
+            .expect("raised-limit identity event must stay readable");
+        assert_eq!(view.state.last_seq, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     /// Without a raised limit for the run, a journal past the default total
     /// is still refused, exactly as before.
     #[test]
@@ -1747,7 +1789,7 @@ mod tests {
         const PAD_BYTES: usize = 68 * 1024 * 1024;
         let root = crate::tests::support::temp_run_dir("read-default-journal-limit");
         let package = contract_package(&root, "default", None);
-        let directory = big_journal(&root, "big", &package, PAD_BYTES);
+        let directory = big_journal(&root, "big", &package, PAD_BYTES, false);
         let resolved = ReadStore::resolve_journal_limits(&directory);
         assert_eq!(
             resolved,
@@ -1826,6 +1868,7 @@ enabled = false{runtime}"#
         name: &str,
         package: &Utf8Path,
         pad_bytes: usize,
+        pad_identity: bool,
     ) -> Utf8PathBuf {
         let directory = root.join(name);
         let contract = contract::Contract::load(package).expect("fixture package must load");
@@ -1854,18 +1897,30 @@ enabled = false{runtime}"#
             writer_limits,
         )
         .unwrap();
+        // Padding inside the identity event reproduces admission journals
+        // whose inputs/answers/confirmations push `run_queued`/`run_started`
+        // past the default event budget under a raised contract. The pad
+        // rides in the state-free `effective_policy_origin` string:
+        // `run_started` rejects unknown top-level fields, and padding
+        // `inputs`/`answers`/`confirmations` would land in run state and trip
+        // the state budget instead.
+        let identity_origin = if pad_identity {
+            "v".repeat(pad_bytes)
+        } else {
+            String::new()
+        };
         writer
             .event(
                 "run_started",
-                serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1}),
+                serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1,"effective_policy_origin":identity_origin}),
             )
             .unwrap();
-        writer
-            .event(
-                "audit_degraded",
-                serde_json::json!({"reason":"limit","record":"regression","pad":"v".repeat(pad_bytes)}),
-            )
-            .unwrap();
+        let tail = if pad_identity {
+            serde_json::json!({"reason":"limit","record":"regression"})
+        } else {
+            serde_json::json!({"reason":"limit","record":"regression","pad":"v".repeat(pad_bytes)})
+        };
+        writer.event("audit_degraded", tail).unwrap();
         drop(writer);
         directory
     }
