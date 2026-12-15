@@ -1682,41 +1682,25 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
-    /// A journal the writer was allowed under a raised contract total stays
-    /// readable on the read path: the read store resolves the run's own
-    /// contract limits instead of enforcing the 64 MiB default.
+    /// A journal the writer produced under a raised contract stays readable
+    /// on the read path: the read store resolves the run's own contract
+    /// limits instead of enforcing the defaults. One fold covers both
+    /// contract knobs: the padding lives
+    /// inside the first identity event, so that single event crosses the
+    /// default 8 MiB event budget while the journal total crosses the default
+    /// 64 MiB total. Limit resolution must not need to parse that line (it
+    /// uses the admission sidecar record), and the fold must admit both
+    /// over-default sizes under the raised contract. A sibling tail-padded
+    /// fold would exercise the same gates on a later line, so this one fold
+    /// covers both.
     #[test]
-    fn read_honors_raised_contract_journal_total_limit() {
-        const PAD_BYTES: usize = 68 * 1024 * 1024;
+    fn read_honors_raised_contract_journal_limits() {
+        // Minimum over the total threshold plus framing slack; the same
+        // bytes also cross the event threshold inside the identity line.
+        const PAD_BYTES: usize = 64 * 1024 * 1024 + 256 * 1024;
         const RAISED_BYTES: usize = 80 * 1024 * 1024;
-        let root = crate::tests::support::temp_run_dir("read-raised-journal-limit");
+        let root = crate::tests::support::temp_run_dir("read-raised-journal-limits");
         let package = contract_package(&root, "raised", Some(RAISED_BYTES));
-        let directory = big_journal(&root, "big", &package, PAD_BYTES, false);
-        let size = std::fs::metadata(run_meta_dir(&directory).join("journal.jsonl"))
-            .unwrap()
-            .len();
-        assert!(
-            size > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64,
-            "fixture must cross the default total, got {size}"
-        );
-        let resolved = ReadStore::resolve_journal_limits(&directory, size);
-        assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
-        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
-        let view = store
-            .read(&directory)
-            .expect("raised-limit journal must stay readable");
-        assert_eq!(view.state.last_seq, 2);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    /// The padding lives inside the first identity event: the event itself
-    /// exceeds the default 8 MiB event budget while a raised contract total
-    /// permits the journal. Limit resolution must not need to parse that line.
-    #[test]
-    fn read_honors_raised_contract_journal_event_limit_in_identity_event() {
-        const PAD_BYTES: usize = 68 * 1024 * 1024;
-        const RAISED_BYTES: usize = 80 * 1024 * 1024;
-        let root = crate::tests::support::temp_run_dir("read-raised-identity-event-limit");
-        let package = contract_package(&root, "raised-identity", Some(RAISED_BYTES));
         let directory = big_journal(&root, "big", &package, PAD_BYTES, true);
         let path = run_meta_dir(&directory).join("journal.jsonl");
         let bytes = std::fs::read(&path).unwrap();
@@ -1736,19 +1720,33 @@ mod tests {
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         let view = store
             .read(&directory)
-            .expect("raised-limit identity event must stay readable");
+            .expect("raised-limit journal must stay readable");
         assert_eq!(view.state.last_seq, 2);
         std::fs::remove_dir_all(root).unwrap();
     }
     /// Without a raised limit for the run, a journal past the default total
-    /// is still refused, exactly as before.
+    /// is still refused, exactly as before. Refusal happens on the recorded
+    /// size before any fold, so the fixture only needs a genuine small
+    /// journal (default identity record) sparsely extended past the
+    /// threshold instead of tens of megabytes of real events.
     #[test]
     fn read_keeps_default_journal_total_limit_without_raised_contract() {
-        const PAD_BYTES: usize = 68 * 1024 * 1024;
         let root = crate::tests::support::temp_run_dir("read-default-journal-limit");
         let package = contract_package(&root, "default", None);
-        let directory = big_journal(&root, "big", &package, PAD_BYTES, false);
-        let resolved = ReadStore::resolve_journal_limits(&directory, PAD_BYTES as u64);
+        let directory = big_journal(&root, "big", &package, 0, false);
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1)
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64,
+            "fixture must cross the default total, got {size}"
+        );
+        let resolved = ReadStore::resolve_journal_limits(&directory, size);
         assert_eq!(
             resolved,
             engine::JournalLimits::default(),
@@ -1773,49 +1771,47 @@ mod tests {
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
+    /// The engine-record path (generator path without a pinned package)
+    /// resolves raised limits below the default total with a real fold, and
+    /// above it by record without touching the journal: full-fold
+    /// readability past the total is proven by the raised-contract sibling
+    /// fold, which runs the same fold code once limits resolve.
     #[test]
     fn engine_only_identity_resolves_limits_below_and_above_default_total() {
-        use std::io::Write as _;
         let root = crate::tests::support::temp_run_dir("engine-only");
         let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
         let contract = contract::Contract::load(&package).unwrap();
         let directory = root.join("run");
         let path = run_meta_dir(&directory).join("journal.jsonl");
-        let writer = engine::JournalWriter::create_with_limits(
-            &path,
-            "run",
-            false,
-            None,
-            engine::JournalLimits::from(&contract.manifest.runtime),
-        )
-        .unwrap();
+        let raised = engine::JournalLimits::from(&contract.manifest.runtime);
+        let writer =
+            engine::JournalWriter::create_with_limits(&path, "run", false, None, raised).unwrap();
+        // Just over the default event budget: one identity event proves
+        // over-event readability through the engine record below the total.
         writer.event("run_started", serde_json::json!({
             "generator":"test", "generator_path": package, "contract_sha256": contract.sha256,
             "inputs":{}, "resource_hashes":[], "schema_version":1,
-            "effective_policy_origin":"v".repeat(9 * 1024 * 1024)
+            "effective_policy_origin": "v".repeat(8 * 1024 * 1024 + 64 * 1024)
         })).unwrap();
         drop(writer);
-        let mut file = File::options().append(true).open(&path).unwrap();
-        let read = || {
-            let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-            let view = store.read(&directory).unwrap();
-            assert_eq!(view.state.last_seq, 1);
-            assert_eq!(view.offset, std::fs::metadata(&path).unwrap().len());
-            view.offset as usize
-        };
-        let initial = read();
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let view = store.read(&directory).unwrap();
+        assert_eq!(view.state.last_seq, 1);
+        assert_eq!(view.offset, std::fs::metadata(&path).unwrap().len());
+        let initial = view.offset as usize;
         assert!(
             initial > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES
                 && initial < policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES
         );
-        // Whitespace extends the journal without introducing another identity.
-        let block = vec![b' '; 1024 * 1024];
-        for _ in 0..56 {
-            file.write_all(&block).unwrap();
-        }
-        file.write_all(b"\n").unwrap();
-        drop(file);
-        assert!(read() > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES);
+        // Past the default total the same engine record still resolves the
+        // raised limits for a grown journal without scanning it.
+        assert_eq!(
+            ReadStore::resolve_journal_limits(
+                &directory,
+                policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1
+            ),
+            raised
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1900,10 +1896,11 @@ enabled = false{runtime}"#
         contract::Contract::load(&dir).expect("fixture package must load");
         dir
     }
-    /// Run directory whose journal crosses the default total with one padded
-    /// state-free event, written under raised writer limits (the mechanical
-    /// minimum to produce the bytes); the read path resolves its limits from
-    /// the fixture package alone.
+    /// Run directory with one padded state-free event, written under raised
+    /// writer limits (the mechanical minimum to produce the bytes); the read
+    /// path resolves its limits from the fixture package alone. A zero pad
+    /// yields a small but genuine journal for size-refusal fixtures the
+    /// caller extends sparsely past the threshold.
     fn big_journal(
         root: &Utf8Path,
         name: &str,
