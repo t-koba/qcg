@@ -2941,6 +2941,12 @@ mod tests {
         };
         std::fs::write(&journal, format!("{}\n{}\n", record(41), record(42)))
             .expect("durable journal fixture should be written");
+        // Current-form run, so it carries the engine writer identity sidecar.
+        std::fs::write(
+            journal.with_file_name("journal-identity.json"),
+            serde_json::json!({"generator_path": "test", "contract_sha256": "abc"}).to_string(),
+        )
+        .expect("identity sidecar fixture should be written");
         let shutdown_marker = shutdown_marker_body(41).await;
         assert_idless_shutdown_frame(&shutdown_marker, 42);
         // The browser last saw real id 41. The id-less shutdown frame leaves
@@ -3076,6 +3082,12 @@ mod tests {
             .join("\n");
         std::fs::write(&handler_journal, format!("{journal}\n"))
             .expect("valid handler journal should be written");
+        // Current-form run, so it carries the engine writer identity sidecar.
+        std::fs::write(
+            handler_journal.with_file_name("journal-identity.json"),
+            serde_json::json!({"generator_path": "test", "contract_sha256": "abc"}).to_string(),
+        )
+        .expect("identity sidecar fixture should be written");
         std::fs::write(
             &handler_audit,
             format!("{}\n{}\n", handler_record(1000), r#"{"seq":1001}"#),
@@ -4888,6 +4900,12 @@ mod tests {
             // A future start keeps the display-only live duration at zero.
             "elapsed_budget_mode": "wall_clock"});
         std::fs::write(run_dir.join("meta/journal.jsonl"), format!("{started}\n")).unwrap();
+        // Current-form run, so it carries the engine writer identity sidecar.
+        std::fs::write(
+            run_dir.join("meta/journal-identity.json"),
+            serde_json::json!({"generator_path": "demo", "contract_sha256": "test"}).to_string(),
+        )
+        .unwrap();
         std::fs::write(run_dir.join("workspace/a.bin"), b"data").unwrap();
         let artifact = artifact_for(b"data");
         std::fs::write(
