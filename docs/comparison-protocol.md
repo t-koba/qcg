@@ -4,9 +4,14 @@ The deterministic comparison executes actual qcg, LangGraph, Temporal and Dify
 engines with the same canonical JSON input and exact output-byte validator.
 One recorded run (2026-10-03 Japan time) used two warmups and thirty measured
 trials per product/case; the tables below summarize it. Raw per-trial
-outcomes, including failures, are produced by `scripts/comparison/run.py`
-(see `scripts/comparison/README.md`) and kept with the release process
-rather than shipped in the install bundle. These measurements establish the
+outcomes, including failures, for qcg, LangGraph and Temporal only are
+produced by `scripts/comparison/run.py` (run as
+`python3 scripts/comparison/run.py`; default report
+`docs/comparison-results.json` via `QCG_COMPARISON_REPORT`) and kept with
+the release process rather than shipped in the install bundle. Dify results
+come separately from `python3 scripts/comparison/dify_driver.py` with its
+own report (`docs/dify-comparison-results.json` via `QCG_DIFY_REPORT`);
+see `scripts/comparison/README.md`. These measurements establish the
 tested behavior, not overall product superiority.
 
 ## Common cases and interpretation
