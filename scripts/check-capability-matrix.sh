@@ -7,7 +7,7 @@ cd "$repo_root"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 # Preserve workspace feature unification and keep stderr headers with their tests.
-cargo test --color never --workspace -- --list >"$tmp/listing" 2>&1 || {
+cargo test --color never --workspace --message-format=json -- --list >"$tmp/listing" 2>&1 || {
   cat "$tmp/listing" >&2
   exit 1
 }

@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, dirname, posix } from "node:path";
+import { join, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Only the platforms in the CI matrix have known Rust cfg families here.
@@ -365,30 +365,45 @@ function verifyScriptReferences(matrix, rootDir) {
   return assertions;
 }
 
-// Cargo reports package-relative sources, but omits the package name. Match
-// both source and artifact stem; neither alone identifies a workspace target.
+// The wrapper runs Cargo and this transform from the same directory. Join
+// relative Running paths to absolute executables only within this capture.
 export function labelListing(listing, { packages }) {
-  const owners = new Map();
-  for (const pkg of packages) {
+  const byId = new Map(packages.map((pkg) => [pkg.id, pkg]));
+  const executables = new Map();
+  const targets = new Map();
+  const executableKey = (path) => resolve(path.replaceAll("\\", "/"));
+  function sourcePath(pkg, target) {
     const root = posix.dirname(pkg.manifest_path.replaceAll("\\", "/"));
+    return posix.relative(root, target.src_path.replaceAll("\\", "/"));
+  }
+  function record(index, key, pkg, source) {
+    if (!index.has(key)) index.set(key, new Set());
+    index.get(key).add(`${pkg.name} ${source}`);
+  }
+  for (const pkg of packages) {
     for (const target of pkg.targets) {
-      const source = posix.relative(root, target.src_path.replaceAll("\\", "/"));
-      for (const stem of [target.name, target.name.replaceAll("-", "_")]) {
-        const key = `${source}/${stem}`;
-        if (!owners.has(key)) owners.set(key, new Set());
-        owners.get(key).add(pkg.name);
-      }
+      const source = sourcePath(pkg, target);
+      for (const stem of [target.name, target.name.replaceAll("-", "_")])
+        record(targets, `${source}/${stem}`, pkg, source);
     }
   }
-  return listing.replace(/^[ \t]*Running .+$/gm, (line) => {
+  const plain = listing.replace(/^\{.*$/gm, (line) => {
+    const message = JSON.parse(line);
+    if (message.reason === "compiler-artifact" && message.executable) {
+      const pkg = byId.get(message.package_id);
+      if (pkg) record(executables, executableKey(message.executable), pkg, sourcePath(pkg, message.target));
+    }
+    return "";
+  });
+  return plain.replace(/^[ \t]*Running .+$/gm, (line) => {
     const header = line.trim().replaceAll("\\", "/");
     const match = /^Running (?:unittests )?(.+?) \((.+)\)$/.exec(header);
     if (match) {
       const [, source, artifact] = match;
       const stem = posix.basename(artifact).replace(/(?:-[a-f0-9]+)?(?:\.exe)?$/i, "");
-      const candidates = owners.get(`${source}/${stem}`);
+      const candidates = executables.get(executableKey(artifact)) ?? targets.get(`${source}/${stem}`);
       if (candidates?.size === 1)
-        return `Running ${candidates.values().next().value} ${source} (${artifact})`;
+        return `Running ${candidates.values().next().value} (${artifact})`;
     }
     // Retain the entire header, including the artifact, to distinguish collisions.
     return `Unresolved ${header}`;
@@ -409,6 +424,7 @@ export function parseTestListing(listing) {
   let binary = null;
   for (const rawLine of listing.split("\n")) {
     const line = rawLine.trim();
+    if (line.startsWith("Doc-tests ")) binary = null;
     if (line.startsWith("Unresolved Running ")) {
       binary = line.slice("Unresolved ".length);
       continue;

@@ -504,13 +504,23 @@ test("capability rows must use the qualified identity, never a basename", () => 
 test("listing labels distinguish unresolved binaries and qualify unique targets", () => {
   const packages = ["pkg-a", "pkg-b"].map((name) => ({
     name,
+    id: name,
     manifest_path: `C:\\${name}\\Cargo.toml`,
     targets: [
       { name: "integration", src_path: `C:\\${name}\\tests\\integration.rs`, kind: ["test"] },
       { name, src_path: `C:\\${name}\\src\\lib.rs`, kind: ["lib"] },
     ],
   }));
+  const conflict = packages.map((pkg) => JSON.stringify({
+    reason: "compiler-artifact",
+    executable: "target\\debug\\deps\\pkg_a-def.exe",
+    package_id: pkg.id,
+    target: pkg.targets[1],
+  }));
   const listing = labelListing([
+    ...conflict,
+    "Running unittests src/lib.rs (target/debug/deps/pkg_a-def.exe)",
+    "suite::conflict: test",
     "Running tests/integration.rs (target/debug/deps/integration-aaa)",
     "suite::shared_case: test",
     "Running tests/integration.rs (target/debug/deps/integration-bbb)",
@@ -519,6 +529,7 @@ test("listing labels distinguish unresolved binaries and qualify unique targets"
     "suite::unique: test",
   ].join("\n"), { packages });
   const { registered, ambiguousBare } = parseTestListing(listing);
+  assert.ok(registered.has("Running unittests src/lib.rs (target/debug/deps/pkg_a-def.exe)::suite::conflict"));
   for (const hash of ["aaa", "bbb"])
     assert.ok(registered.has(`Running tests/integration.rs (target/debug/deps/integration-${hash})::suite::shared_case`));
   assert.ok(registered.has("suite::shared_case"));
@@ -549,20 +560,16 @@ test("matrix wrapper distinguishes packages across Cargo build configurations", 
   for (const file of [wrapper, "check-capabilities.mjs"])
     copyFileSync(new URL(file, import.meta.url), join(root, "scripts", file));
   writeFileSync(join(root, "Cargo.toml"), '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');
-  for (const pkg of ["probe", "user"]) {
+  for (const pkg of ["probe", "pkg_a"]) {
     const dir = join(root, "crates", pkg);
     mkdirSync(join(dir, "tests"), { recursive: true });
     const features = pkg === "probe"
       ? '[features]\nprobe = []'
       : '[dev-dependencies]\nprobe = { path = "../probe", features = ["probe"] }';
-    // Distinct artifact stems make the identical source paths attributable.
     writeFileSync(join(dir, "Cargo.toml"), `[package]
 name = "${pkg}"
 version = "0.1.0"
 edition = "2021"
-[[test]]
-name = "${pkg}_integration"
-path = "tests/integration.rs"
 ${features}
 `);
     writeFileSync(join(dir, "tests/integration.rs"), "mod suite { #[test] fn shared_case() {} }");
@@ -573,8 +580,9 @@ ${features}
     mod suite { #[test] fn workspace_feature() {} }
   `);
   for (const [target, flags] of [["target", ""], ["alternate", "-C debuginfo=0"]]) {
-    function check(identity) {
-      writeFileSync(join(root, "docs/capability-matrix.md"), `| A | guarantee | \`${identity}\` \`suite::workspace_feature\` |\n`);
+    function check(...identities) {
+      const refs = identities.map((identity) => `\`${identity}\``).join(" ");
+      writeFileSync(join(root, "docs/capability-matrix.md"), `| A | guarantee | ${refs} \`suite::workspace_feature\` |\n`);
       const result = spawnSync("bash", [join(root, "scripts", wrapper)], {
         encoding: "utf8",
         env: { ...process.env, CARGO_TARGET_DIR: join(root, target), RUSTFLAGS: flags },
@@ -585,7 +593,7 @@ ${features}
     const bare = check("suite::shared_case");
     assert.equal(bare.status, 1);
     assert.match(bare.stderr, /ambiguous across targets/);
-    const qualified = check("probe tests/integration.rs::suite::shared_case");
+    const qualified = check("pkg_a tests/integration.rs::suite::shared_case", "probe tests/integration.rs::suite::shared_case");
     assert.equal(qualified.status, 0, qualified.stderr);
   }
 });
