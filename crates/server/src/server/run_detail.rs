@@ -3469,7 +3469,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&runs);
     }
 
-    fn started_journal(run_id: &str, generators: &camino::Utf8Path) -> Vec<u8> {
+    fn write_started_journal(
+        runs: &camino::Utf8Path,
+        run_id: &str,
+        generators: &camino::Utf8Path,
+    ) -> Vec<u8> {
+        let meta = runs.join(run_id).join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
         let started = serde_json::json!({
             "t": "run_started",
             "seq": 1,
@@ -3485,7 +3491,15 @@ mod tests {
             "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": "wall_clock"
         });
-        format!("{started}\n").into_bytes()
+        let identity = serde_json::json!({
+            "generator_path": started["generator_path"],
+            "package_sha256": null,
+            "contract_sha256": started["contract_sha256"],
+        });
+        std::fs::write(meta.join("journal-identity.json"), identity.to_string()).unwrap();
+        let journal = format!("{started}\n").into_bytes();
+        std::fs::write(meta.join("journal.jsonl"), &journal).unwrap();
+        journal
     }
 
     #[tokio::test]
@@ -3536,14 +3550,9 @@ mod tests {
             ),
         ] {
             let root = runs.join(id);
-            fs::create_dir_all(root.join("meta")).unwrap();
+            write_started_journal(&runs, id, &generators);
             let file = root.join("workspace").join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(
-                root.join("meta/journal.jsonl"),
-                started_journal(id, &generators),
-            )
-            .unwrap();
             let mut artifact = artifact_for(b"original");
             artifact.path = path.into();
             artifact.description = "private-manifest".into();
@@ -4311,9 +4320,7 @@ mod tests {
         let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
         let run_id = "budget-journal";
         let run_dir = runs.join(run_id);
-        std::fs::create_dir_all(run_dir.join("meta")).unwrap();
-        let journal = started_journal(run_id, &generators);
-        std::fs::write(run_dir.join("meta/journal.jsonl"), &journal).unwrap();
+        let journal = write_started_journal(&runs, run_id, &generators);
         let mut state = Arc::new(crate::test_state(
             service,
             runs.clone(),
