@@ -203,6 +203,12 @@ async fn logical_tool_host_records_backend_resolution() {
     assert_journal_has(&run, |event| {
         event.get("t").and_then(Value::as_str) == Some("tool_backend_resolved")
             && event.get("backend").and_then(Value::as_str) == Some("host")
+            && event["argv"][2].as_str().is_some_and(|input| {
+                let path = Utf8Path::new(input);
+                path.is_absolute()
+                    && path.starts_with(direct_run_meta_dir(&run))
+                    && path.file_name() == Some("qpx.yaml")
+            })
     });
 }
 

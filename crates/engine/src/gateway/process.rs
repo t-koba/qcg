@@ -240,8 +240,7 @@ pub(crate) fn args_allowed(permission: &CommandPermission, args: &[String]) -> b
 /// declaration keeps rejecting bare absolutes (fail-closed); when the
 /// caller supplies the run workspace/snapshot roots, an absolute path
 /// rooted in those directories is accepted like its workspace-relative
-/// form. Anything outside the roots, or with `..`, NUL, or backslashes,
-/// is still rejected, so `/etc/passwd` can never match `*`.
+/// form. Backslashes are allowed only in rooted Windows paths.
 pub(crate) fn args_allowed_in(
     permission: &CommandPermission,
     args: &[String],
@@ -284,37 +283,54 @@ fn globish(pattern: &str, actual: &str) -> bool {
 /// outright, so `/root/../escape` can never pass, and the roots themselves
 /// are per-run directories the validator already trusts for relative `*`.
 fn is_safe_wildcard_command_arg_in(actual: &str, allowed_absolute_roots: &[Utf8PathBuf]) -> bool {
-    if actual.is_empty() || actual.contains('\0') || actual.contains('\\') {
+    if actual.is_empty() || actual.contains('\0') || (!cfg!(windows) && actual.contains('\\')) {
         return false;
     }
-    if let Some((_, value)) = actual.split_once('=') {
-        if value.is_empty() {
+    if let Some((key, value)) = actual.split_once('=') {
+        if value.is_empty() || has_parent_component(value) {
             return false;
         }
-        // An `=` value may itself be an absolute run-private path (for
-        // example `--input=/run/meta/snapshot/file`); otherwise it follows
-        // the same relative rules as the whole arg.
-        if value.starts_with('/') {
-            return is_absolute_under_roots(value, allowed_absolute_roots)
-                && !value.split('/').any(|part| part == "..");
-        }
-        if value.split('/').any(|part| part == "..") {
-            return false;
+        // Check --input=<path> as a path in its own right. On Windows a
+        // drive or root on the left must not evade the whole-argument check.
+        if is_rooted_or_prefixed(value) {
+            return (!cfg!(windows) || (!is_rooted_or_prefixed(key) && !key.contains('\\')))
+                && is_absolute_under_roots(value, allowed_absolute_roots);
         }
     }
-    if actual.starts_with('/') {
-        return is_absolute_under_roots(actual, allowed_absolute_roots)
-            && !actual.split('/').any(|part| part == "..");
-    }
-    if actual.split('/').any(|part| part == "..") {
-        return false;
-    }
-    true
+    !has_parent_component(actual)
+        && if is_rooted_or_prefixed(actual) {
+            is_absolute_under_roots(actual, allowed_absolute_roots)
+        } else {
+            !actual.contains('\\')
+        }
 }
 
-/// Lexical root check: the absolute path must equal a root or start with
-/// `root/`. No I/O is performed (the validator is pure); `..` is rejected
-/// by the caller, so prefix matching cannot be escaped lexically.
+fn has_parent_component(value: &str) -> bool {
+    value
+        .split(std::path::is_separator)
+        .any(|part| part == "..")
+}
+
+fn is_rooted_or_prefixed(value: &str) -> bool {
+    use std::path::{Component, Path};
+    matches!(
+        Path::new(value).components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    )
+}
+
+#[cfg(windows)]
+fn is_absolute_under_roots(actual: &str, roots: &[Utf8PathBuf]) -> bool {
+    // Path compares native components, including drive and UNC prefixes.
+    // Drive-relative and current-drive rooted paths are not absolute.
+    let path = Utf8Path::new(actual);
+    path.is_absolute()
+        && roots
+            .iter()
+            .any(|root| root.is_absolute() && path.starts_with(root))
+}
+
+#[cfg(not(windows))]
 fn is_absolute_under_roots(actual: &str, allowed_absolute_roots: &[Utf8PathBuf]) -> bool {
     allowed_absolute_roots.iter().any(|root| {
         let root = root.as_str().trim_end_matches('/');

@@ -52,10 +52,7 @@ input = "qpx.yaml"
 kind = "validator"
 network = "none"
 timeout_seconds = 30
-# No workspace snapshot so the host argv stays relative and matches the
-# wildcard permission: snapshot absolutes never match `*` under the
-# absolute-path safety rule (E13 vs wildcard safety conflict, reported).
-workspace = "none"
+workspace = "read_only"
 
 [tools.qpx_validate.backends.host]
 bin = "git"

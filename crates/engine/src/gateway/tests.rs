@@ -572,16 +572,36 @@ fn documented_tool_backend_permission_admits_rendered_snapshot_argv() {
         isolation: Some(CommandIsolation::TrustedHost),
         image: None,
     };
-    let roots = vec![
-        Utf8PathBuf::from("/work"),
-        Utf8PathBuf::from("/run/meta/check-tool-abc"),
-    ];
-    // Rendered argv after `{input}` substitution with the snapshot path.
-    let rendered = vec![
-        "check".to_string(),
-        "--config".to_string(),
-        "/run/meta/check-tool-abc/qpx.yaml".to_string(),
-    ];
+    #[cfg(windows)]
+    {
+        let roots = [Utf8PathBuf::from(r"C:\run\meta")];
+        for (input, allowed) in [
+            (r"C:\run\meta\snapshot\qpx.yaml", true),
+            (r"--input=C:\run\meta\snapshot\qpx.yaml", true),
+            (r"C:\run\metadata\qpx.yaml", false),
+            (r"C:\run\meta\..\outside", false),
+            (r"--input=C:\run\meta/..\outside", false),
+            (r"C:/outside", false),
+            (r"C:outside", false),
+            (r"\\server\share\qpx.yaml", false),
+            (r"relative\qpx.yaml", false),
+        ] {
+            let argv = ["check".into(), "--config".into(), input.into()];
+            assert_eq!(
+                args_allowed_in(&permission, &argv, &roots),
+                allowed,
+                "{input}"
+            );
+        }
+    }
+    let root = Utf8PathBuf::from(if cfg!(windows) {
+        r"C:\run\meta"
+    } else {
+        "/run/meta"
+    });
+    let input = root.join("check-tool-abc").join("qpx.yaml").into_string();
+    let roots = [root];
+    let rendered = vec!["check".into(), "--config".into(), input.clone()];
     assert!(args_allowed_in(&permission, &rendered, &roots));
     // The old documented shape (literal `{input}` in the permission) never
     // matches the snapshot path.
@@ -601,11 +621,7 @@ fn documented_tool_backend_permission_admits_rendered_snapshot_argv() {
     ];
     assert!(!args_allowed_in(&permission, &outside, &roots));
     // ... as is a different fixed flag.
-    let wrong_flag = vec![
-        "check".to_string(),
-        "--other".to_string(),
-        "/run/meta/check-tool-abc/qpx.yaml".to_string(),
-    ];
+    let wrong_flag = vec!["check".to_string(), "--other".to_string(), input];
     assert!(!args_allowed_in(&permission, &wrong_flag, &roots));
 }
 
