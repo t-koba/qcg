@@ -973,6 +973,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn readable_os_cause(logged: &str) -> bool {
         logged.contains("cause=")
             && (logged.contains("Is a directory")
