@@ -5265,28 +5265,27 @@ Directory-entry durability means both the file bytes and the directory entry
 that names them are durable: data reaches the disk and the parent directory
 is fsynced so a crash cannot lose the rename that installed the file. qcg
 applies this to run metadata (`state.json` atomic replace plus parent
-directory sync in `persist_serialized_atomic`), workspace atomic
+directory sync on Unix only, via `write_sidecar_atomic`/`sync_parent_dir`,
+which is a non-Unix no-op), workspace atomic
 replacements and removals, idempotency records, fork journals and blobs, and
-large operation-result sidecars (file plus parent directory sync);
-journal line appends rely on sync-requesting fsync plus repair (next table),
+large operation-result sidecars (file plus parent directory sync on Unix
+only);
+journal line appends rely on sync-requesting fsync plus repair (below),
 not on a per-append directory fsync. Host power loss and storage-media
 failure stay outside the guaranteed boundary as stated above, so no test
-fault-injects them: the table below pins the process-crash contract that
-native tests do cover.
+fault-injects them.
 
-Journal sync-requesting mapping (summary mirror; `docs/operations.md` owns the full mapping, `crates/engine/src/journal/writer.rs` implements it):
+At a high level, only sync-requesting journal appends fsync: file contents
+via `sync_data`, plus the parent directory on Unix where applicable (a
+non-Unix `sync_parent_dir` is a no-op). Other appends are not individually
+fsynced and rely on the next sync-requesting append or clean shutdown.
+`state.json` persists via atomic replace on every append (state always
+follows the journal) with parent-directory sync on Unix only. The Journal
+synchronization mapping in `docs/operations.md` (implemented in
+`crates/engine/src/journal/writer.rs`) is the authoritative table; this
+section summarizes it instead of mirroring it row-for-row.
 
-| path | what is fsynced | when |
-|---|---|---|
-| `JournalWriter::event` fast path | `file.sync_data()` on the journal file plus parent-directory sync on Unix | when `event_requires_journal_sync` matches: a terminal kind, or `run_queued`, `llm_cost_unresolved`, `operation_started`, `effect_intent`, `operation_finished`, `run_yielded`, `elapsed_accounted`; or when the event writes or retires a private MCP URL (`changes_private_url`) (see `writer.rs`) |
-| `append_events_if` batch path | `file.sync_data()` on the journal file plus parent-directory sync on Unix | when the batch contains an event matching `event_requires_journal_sync` (`needs_sync`), or writes a private MCP answer |
-| torn-tail repair | `sync_data()` after truncate or newline commit | every repair |
-| `state.json` persist | atomic write + replace plus parent directory sync | every append |
-| private dependency trace capture | outcome journal `sync_data()`, then private trace file and parent-directory sync on Unix | terminal node/iteration outcomes with runtime read recorders; evidence failures are nonfatal |
-| `.clean_shutdown` marker | plain write / remove, no fsync | best-effort only, failures propagate (a failed terminal marker fails the operation) |
-
-Appends that did not request sync are not individually fsynced; they rely
-on the next sync-requesting append or clean shutdown. A crash-truncated tail without a trailing
+A crash-truncated tail without a trailing
 newline is repaired on the next open under the journal lock. Repair marker
 semantics (tamper vs crash): a terminal event writes `.clean_shutdown` next
 to the journal; any later non-terminal append clears it. A truncated tail
