@@ -41,3 +41,27 @@ pub fn validate_host(host: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Loopback-host predicate shared by every plaintext-HTTP exception: the
+/// `localhost` name and loopback IP literals in exactly the spelling
+/// `Url::host_str` produces.
+///
+/// Trailing dots are the FQDN root marker, not a different host, so
+/// `localhost.` matches exactly like `localhost`; the comparison stays
+/// case-insensitive. One IPv6 bracket pair is stripped before parsing so
+/// `[::1]` matches like `::1`. Anything else must parse as an IP literal
+/// with `is_loopback` set (covers `127.0.0.0/8` and `::1`); names that
+/// merely contain `localhost` never match.
+pub fn is_loopback_host(host: &str) -> bool {
+    // `Url::host_str` keeps IPv6 brackets (`[::1]`); strip one bracket pair
+    // so loopback detection covers IPv6 loopback too.
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}

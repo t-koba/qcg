@@ -1,5 +1,6 @@
 use policy::MAX_CREDENTIAL_FILE_BYTES;
 use policy::credential_like_name;
+use policy::is_loopback_host;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -138,7 +139,10 @@ pub(crate) fn validate_base_url(raw: &str, requires_credential: bool) -> Result<
     if url.fragment().is_some() {
         return Err("base_url must not include a fragment".into());
     }
-    if requires_credential && url.scheme() == "http" && !is_loopback_host(&url) {
+    if requires_credential
+        && url.scheme() == "http"
+        && !url.host_str().is_some_and(is_loopback_host)
+    {
         return Err("credentialed http base_url is only permitted for loopback hosts".into());
     }
     Ok(url)
@@ -218,16 +222,6 @@ fn has_url_userinfo(url: &Url) -> bool {
         .is_some_and(|authority| authority.contains('@'))
 }
 
-pub(crate) fn is_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-}
-
 // Collect a complete body or reject it; never expose an accepted JSON prefix
 // of an oversized response. Callers retain their own error classification.
 pub(crate) enum BodyReadError {
@@ -252,4 +246,45 @@ pub(crate) async fn read_body_bounded(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentialed_http_allows_unified_loopback_spellings() {
+        // Shared `policy::is_loopback_host` semantics at the LLM boundary:
+        // trailing-dot localhost forms match plain localhost, and bracketed
+        // IPv6 loopback matches the bare literal.
+        for host in [
+            "localhost",
+            "localhost.",
+            "LOCALHOST",
+            "LOCALHOST.",
+            "localhost.:8080",
+            "127.0.0.1",
+            "127.0.0.2",
+            "[::1]",
+        ] {
+            let url = format!("http://{host}/models");
+            validate_base_url(&url, true)
+                .unwrap_or_else(|error| panic!("{url} must be loopback: {error}"));
+        }
+        assert!(is_loopback_host("::1"));
+        for host in [
+            "example.test",
+            "localhost.evil.test",
+            "127.0.0.1.evil.test",
+            "192.168.1.1",
+            "[::2]",
+        ] {
+            let url = format!("http://{host}/models");
+            assert!(
+                validate_base_url(&url, true).is_err(),
+                "{url} must not be loopback"
+            );
+        }
+        assert!(!is_loopback_host("localhost.evil.test"));
+    }
 }

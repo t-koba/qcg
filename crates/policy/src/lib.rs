@@ -53,7 +53,7 @@ pub use destination_decider::{
     DEFAULT_DECIDER_TIMEOUT_SECONDS, MAX_DECIDER_TIMEOUT_SECONDS, MIN_DECIDER_TIMEOUT_SECONDS,
     decider_request_json, decider_verdict_allows, effective_decider_timeout_seconds,
 };
-pub use host::validate_host;
+pub use host::{is_loopback_host, validate_host};
 pub use ip::{ip_is_denied_when_opted_in, ip_literal};
 pub use limits::{
     DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS, DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES,

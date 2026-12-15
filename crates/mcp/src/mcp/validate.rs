@@ -422,7 +422,7 @@ pub(crate) fn validate_remote_url_with_policy(
     }
     let host = url.host_str().expect("validated host");
     if !(url.scheme() == "https"
-        || is_loopback(host)
+        || is_loopback_host(host)
         || (allow_plaintext_private_http && is_private_ip_literal(host)))
     {
         return Err(format!("MCP server `{id}` remote url must use HTTPS"));
@@ -441,7 +441,8 @@ fn is_private_ip_literal(host: &str) -> bool {
 
 #[cfg(feature = "mcp-oauth")]
 pub(crate) fn is_secure_remote_url(url: &Url) -> bool {
-    url.scheme() == "https" || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback))
+    url.scheme() == "https"
+        || (url.scheme() == "http" && url.host_str().is_some_and(is_loopback_host))
 }
 
 #[cfg(feature = "mcp-oauth")]
@@ -453,7 +454,7 @@ pub(crate) fn validate_redirect_uri(raw: &str) -> Result<Url, McpError> {
     if !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || (url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(host)))
+        || (url.scheme() != "https" && !(url.scheme() == "http" && is_loopback_host(host)))
     {
         return Err(McpError::Configuration(
             "OAuth redirect URI must use HTTPS, or HTTP on a loopback host, without credentials or a fragment"
@@ -474,21 +475,8 @@ pub fn validate_destination(destination: &str) -> Result<(), String> {
     validate_host(destination)
 }
 
+use policy::is_loopback_host;
 pub use policy::validate_host;
-
-fn is_loopback(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    // `Url::host_str` keeps IPv6 brackets (`[::1]`); strip one bracket pair
-    // so loopback detection covers IPv6 loopback too.
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
-}
 
 /// Check MRTR elicitation shape before rmcp deserializes it. In rmcp 3.9,
 /// its untagged legacy-form fallback can reinterpret an unknown or malformed
@@ -607,6 +595,42 @@ fn is_json_string(value: &serde_json::value::RawValue) -> bool {
 mod tests {
     use super::*;
     use rmcp::model::{ErrorCode, ErrorData};
+
+    #[test]
+    fn loopback_predicate_treats_trailing_dot_hosts_identically() {
+        // Shared `policy::is_loopback_host` semantics at the MCP boundary:
+        // trailing-dot localhost forms match plain localhost, and bracketed
+        // IPv6 loopback matches the bare literal.
+        for host in [
+            "localhost",
+            "localhost.",
+            "LOCALHOST",
+            "LOCALHOST.",
+            "localhost.:8080",
+            "127.0.0.1",
+            "127.0.0.2",
+            "[::1]",
+        ] {
+            let url = format!("http://{host}/mcp");
+            validate_remote_url("loopback", &url)
+                .unwrap_or_else(|error| panic!("{url} must be loopback: {error}"));
+        }
+        assert!(policy::is_loopback_host("::1"));
+        for host in [
+            "example.test",
+            "localhost.evil.test",
+            "127.0.0.1.evil.test",
+            "192.168.1.1",
+            "[::2]",
+        ] {
+            let url = format!("http://{host}/mcp");
+            assert!(
+                validate_remote_url("loopback", &url).is_err(),
+                "{url} must not be loopback"
+            );
+        }
+        assert!(!policy::is_loopback_host("localhost.evil.test"));
+    }
 
     #[cfg(feature = "mcp-oauth")]
     #[test]

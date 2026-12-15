@@ -210,8 +210,8 @@ impl CatalogConfig {
                     let url = url.trim();
                     let parsed = url::Url::parse(url)
                         .map_err(|_| "[catalog.source] url is not a valid URL".to_owned())?;
-                    let loopback_http =
-                        parsed.scheme() == "http" && crate::config::is_loopback_host(&parsed);
+                    let loopback_http = parsed.scheme() == "http"
+                        && parsed.host_str().is_some_and(policy::is_loopback_host);
                     if parsed.scheme() != "https" && !loopback_http {
                         return Err(format!(
                             "[catalog.source] url `{}` must use HTTPS (loopback HTTP is allowed for tests)",

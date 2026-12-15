@@ -1,4 +1,5 @@
-use crate::config::{is_env_name, is_loopback_host, is_provider_id};
+use crate::config::{is_env_name, is_provider_id};
+use policy::is_loopback_host;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -420,7 +421,7 @@ fn validate_endpoint(id: &str, value: &str, credentialed: bool) -> Result<Url, S
             "search provider `{id}` endpoint must be an HTTP(S) URL without credentials, query, or fragment"
         ));
     }
-    if credentialed && url.scheme() != "https" && !is_loopback_host(&url) {
+    if credentialed && url.scheme() != "https" && !url.host_str().is_some_and(is_loopback_host) {
         return Err(format!(
             "search provider `{id}` requires HTTPS for a credentialed remote endpoint"
         ));
