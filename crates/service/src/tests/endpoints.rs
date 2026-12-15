@@ -639,6 +639,116 @@ params = { content = "x", output_file = "x.txt" }
 }
 
 #[tokio::test]
+async fn cost_metrics_treat_unresolved_llm_liability_as_unpriced() {
+    // Mirrors the CLI `runs costs` liability reporting at the HTTP/service
+    // boundary: a priced call plus a durable `llm_cost_unresolved` record,
+    // with no unresolved-search liability, must report `priced: false`
+    // while the settled amount stays at the priced charge. Without the
+    // folded `unresolved_llm_cost` gate the priced call alone would label
+    // the subtotal fully priced.
+    let root = temp_run_dir("llm-liability-priced");
+    let _ = std::fs::remove_dir_all(&root);
+    let service = test_service(vec![], root.clone());
+    let contract_dir = root.join("contract");
+    std::fs::create_dir_all(&contract_dir).unwrap();
+    std::fs::write(
+        contract_dir.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "llm-liability-fixture"
+name = "LLM Liability Fixture"
+version = "0.1.0"
+
+[llm]
+max_tokens = 1024
+[llm.model]
+provider = "provider"
+model = "model"
+input_cost_per_million_usd = 2.0
+output_cost_per_million_usd = 10.0
+
+[[flow]]
+id = "emit"
+type = "write"
+params = { content = "x", output_file = "x.txt" }
+"#,
+    )
+    .unwrap();
+    let generator_path = contract_dir.as_str();
+    let meta = root.join("llm-liability").join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), "llm-liability", false, None)
+            .unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "llm-liability-fixture@0.1.0",
+                "generator_path": generator_path,
+                "contract_sha256": "test", "inputs": {},
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock"}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    // The liability carries no `web_search` marker, so only the folded
+    // `unresolved_llm_cost` flag (never the search one) may degrade `priced`.
+    journal
+        .event(
+            "llm_cost_unresolved",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "tokens": {"input": 10, "output": 5, "cached_input": 0},
+                "liability": "actual_cost_unrepresentable"}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "run_finished",
+            json!({"status": "success", "metrics": {
+                "llm_calls": 2, "tokens_input": 110, "tokens_output": 25,
+                "cost_microusd": 42_u64,
+            }}),
+        )
+        .unwrap();
+    drop(journal);
+    let view = service
+        .read_view(root.join("llm-liability"))
+        .await
+        .expect("the liability run should read");
+    assert!(
+        view.state.budget.unresolved_llm_cost,
+        "the liability record must mark unresolved LLM cost"
+    );
+    assert!(
+        !view.state.budget.unresolved_search_cost,
+        "no search usage is unmetered, so only the LLM liability degrades priced"
+    );
+    let costs = service
+        .run_cost_metrics("llm-liability".into())
+        .await
+        .expect("cost metrics should load");
+    assert!(
+        !costs.priced,
+        "a durable llm_cost_unresolved liability must keep HTTP cost metrics unpriced"
+    );
+    assert_eq!(
+        costs.metrics.as_ref().map(|metrics| metrics.cost_microusd),
+        Some(42),
+        "the liability settles no dollars: the settled amount is unchanged"
+    );
+    assert_eq!(costs.cost_usd, Some(42_f64 / 1_000_000.0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
     // The gateway settles an omitted cache split at the dearest candidate
     // rate: the journaled figure is exact-or-higher, never an exact

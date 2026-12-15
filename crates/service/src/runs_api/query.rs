@@ -1067,8 +1067,12 @@ impl LocalService {
         // contract reports totals as potentially understated instead of
         // failing metrics the journal already supports. A conservative
         // cache-split settlement degrades the same signal: the total is an
-        // exact-or-higher estimate, not an exact metering.
+        // exact-or-higher estimate, not an exact metering. A durable
+        // `llm_cost_unresolved` liability degrades it as well: known tokens
+        // with unknown dollars keep the subtotal from reading as fully
+        // priced, the same liability reporting the CLI costs path applies.
         let priced = !state.budget.unresolved_search_cost
+            && !state.budget.unresolved_llm_cost
             && !settled_cost_is_estimated(journal_events)
             && pricing_coverage_or_unpriced(
                 &id,
