@@ -65,12 +65,15 @@ Fields:
   present. Provider IDs come from the `providers.toml` registry documented in
   `docs/llm-provider-guide.md`.
 - `input_cost_per_million_usd` / `output_cost_per_million_usd` on `model`:
-  required on the base row and every `cost_tiers` row when `budget.max_cost_usd`
-  is set (capped admission, even without `require_pricing`); uncapped optional
-  pricing dispatches without them. Each row needs an explicit configured value
+  required in every resolved base/tier row (after base inheritance, see
+  `policy::CostRates::resolve`) when `budget.max_cost_usd` is set (capped
+  admission, even without `require_pricing`); uncapped optional pricing
+  dispatches without them. Each resolved row needs ordinary input and output
   (`Some`; explicit `0.0` counts) or admission refuses pre-dispatch; a dearer
-  tier maximum cannot fill an unpriced row. Remedy: name ordinary input/output
-  on the base row and every tier row.
+  tier maximum cannot fill an unpriced resolved row. Remedy for a capped
+  refusal is to supply the missing base pricing and use tiers only for
+  overrides: a tier overriding only input is fine when the base prices output
+  (no stale copied rates needed).
 - `models`: additional priced model entries available to node-level routing.
 - `temperature`: optional sampling temperature from `0` through `2`. Omit it
   when `reasoning_effort` is set.
@@ -110,10 +113,12 @@ Fields:
   microUSD/token and no cache-read rate settle as a 100 microUSD input charge.
   Zero applies only when the resolved rate itself is absent (no cache rate and
   no ordinary input rate). A cost cap (`budget.max_cost_usd`) requires ordinary
-  input/output on every selectable base/tier row but does not require cache
-  rates; the resolved-cache completeness check in every reachable base/tier row
-  stays `require_pricing`-only. Remedy for a capped refusal is to name ordinary
-  input/output on the base row and every tier row. Budgets are estimates, not invoices.
+  input/output in every selectable resolved base/tier row (after base
+  inheritance) but does not require cache rates; the resolved-cache
+  completeness check in every reachable base/tier row stays
+  `require_pricing`-only. Remedy for a capped refusal is to supply the missing
+  base pricing and use tiers only for overrides: a tier overriding only input
+  is fine when the base prices output. Budgets are estimates, not invoices.
   No provider-specific discounts or separate TTL rate schedules are inferred; extended writes use the configured input-rate multiplier.
   See [usage and cost accounting](run-event-reference.md).
 - `cost_tiers` on `model`: optional context tiers. Each tier names

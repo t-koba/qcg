@@ -454,11 +454,13 @@ Fields:
   ordinary input/output rates and checks resolved cache-read and cache-creation
   pricing in every reachable base/tier row before dispatch, even without a cost
   cap. A cost cap (`budget.max_cost_usd`) alone, even without `require_pricing`,
-  requires ordinary input/output (`Some`; explicit `0.0` counts) on every
-  selectable base/tier row or admission refuses pre-dispatch; uncapped optional
-  pricing dispatches without them. The cache-completeness check stays
-  `require_pricing`-only. Remedy for a capped refusal is to name ordinary
-  input/output on the base row and every tier row. A configured Extended TTL
+  requires ordinary input/output (`Some`; explicit `0.0` counts) in every
+  selectable resolved base/tier row (after base inheritance, see
+  `policy::CostRates::resolve`) or admission refuses pre-dispatch; uncapped
+  optional pricing dispatches without them. The cache-completeness check stays
+  `require_pricing`-only. Remedy for a capped refusal is to supply the missing
+  base pricing and use tiers only for overrides: a tier overriding only input
+  is fine when the base prices output. A configured Extended TTL
   may derive creation pricing from the selected context tier's ordinary input
   rate only if every row has an input price. Costs remain estimates, not invoices.
 - `cost_tiers`: optional context tiers, the same shape the contract's
