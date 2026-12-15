@@ -2395,7 +2395,7 @@ mod tests {
         let logs = crate::test_support::capture_warns(|| {
             // The production emission helper itself: regressing its cause
             // expression (e.g. back to the raw source) fails this test.
-            super::warn_audit_write_failed("audit-redact", &error, &io);
+            super::warn_audit_write_failed("audit-redact", &error, io);
         });
         assert!(
             logs.contains("audit_write_failed"),
