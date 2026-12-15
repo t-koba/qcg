@@ -185,8 +185,13 @@ impl StepExecutor for SuppliedAnswerSettlement {
 }
 
 #[tokio::test]
-async fn saved_interactions_direct_supplied_answers_retire_at_terminal_settlement() {
-    for status in ["success", "failed", "skipped"] {
+async fn saved_interactions_consume_supplied_and_durably_accepted_replies_once() {
+    for (status, accepted) in [
+        ("success", false),
+        ("failed", false),
+        ("skipped", false),
+        ("success", true),
+    ] {
         for confirm in [false, true] {
             let dir = crate::test_support::TestDir::create("saved-direct-answer");
             let root = Utf8Path::from_path(dir.path()).unwrap();
@@ -206,13 +211,27 @@ async fn saved_interactions_direct_supplied_answers_retire_at_terminal_settlemen
             let journal = writer(&path);
             start_run(&journal, &contract, root);
             save_prompt(&journal, "owner", confirm, "supplied");
-            drop(journal);
             let mut options = run_options(root.join("workspace"));
-            if confirm {
+            if accepted {
+                // Model acceptance after the driver captured its options.
+                let (kind, reply) = if confirm {
+                    (
+                        "user_confirmed",
+                        json!({"confirmation_id":"supplied", "approved":true}),
+                    )
+                } else {
+                    (
+                        "user_answered",
+                        json!({"question_id":"supplied", "values":{}}),
+                    )
+                };
+                journal.event(kind, reply).unwrap();
+            } else if confirm {
                 options.confirmations.insert("supplied".into(), true);
             } else {
                 options.answers.insert("supplied".into(), json!({}));
             }
+            drop(journal);
             let inspected = Arc::new(AtomicBool::new(false));
             let mut registry = StepRegistry::new();
             registry.register(SuppliedAnswerSettlement {
@@ -236,10 +255,16 @@ async fn saved_interactions_direct_supplied_answers_retire_at_terminal_settlemen
             let events = crate::read_journal_values(&path, crate::JournalLimits::default())
                 .unwrap()
                 .events;
-            assert!(!events.iter().any(|event| matches!(
-                event["t"].as_str(),
-                Some("user_answered" | "user_confirmed")
-            )));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event["t"].as_str(),
+                        Some("user_answered" | "user_confirmed")
+                    ))
+                    .count(),
+                usize::from(accepted)
+            );
         }
     }
 }

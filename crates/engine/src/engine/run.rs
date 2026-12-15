@@ -700,12 +700,19 @@ impl Engine {
             operation_completion_record_failed: Arc::clone(
                 &options.operation_completion_record_failed,
             ),
+            // A reply can commit after spawn captured the options but before
+            // this replay retired the prompt. Consume that same revision's
+            // decisions or we will charge another attempt to ask again.
             answers: {
                 let mut answers = options.answers;
-                answers.extend(replay.state.mcp_url_answers.clone());
+                answers.append(&mut replay.state.answers);
                 answers
             },
-            confirmations: options.confirmations,
+            confirmations: {
+                let mut confirmations = options.confirmations;
+                confirmations.append(&mut replay.state.confirmations);
+                confirmations
+            },
             llm_provider: options.llm_provider,
             llm_seed_override: options.llm_seed_override,
             templates: TemplateService,
