@@ -951,10 +951,9 @@ impl StepExecutor for LlmAgentStep {
                 // `None` means a replayed memo predates the field: fail closed
                 // without inventing zero.
                 let Some(failed_usage) = failed_usage.as_ref() else {
-                    return Err(crate::completion::unknown_failed_usage_exhaustion(
+                    return Err(crate::completion::refused_unknown_failed_usage(
                         node,
-                        max_tokens_total,
-                        "llm.agent token budget exceeded: replayed memo lacks failed-attempt usage",
+                        "llm.agent token ceiling cannot be proven: replayed memo lacks failed-attempt usage",
                     ));
                 };
                 tokens_total = tokens_total

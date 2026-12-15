@@ -90,7 +90,10 @@ copied from typed enforcing errors, not parsed from their messages.
 scope, which can be a gateway call allowance or a run budget. The field does
 not assert that every token error measures a run total. Step-local token caps
 (including `llm.choose.max_tokens_total`) use `tokens_total`, not `tokens`,
-and retain `execution_failed` settlement. Local tool-call caps use
+and retain `execution_failed` settlement when the overrun is measured. A
+replayed legacy memo whose failed-attempt usage is absent carries no numeric
+`exhaustion` at all: the usage is unknown and unprovable, so the terminal
+settles `refused` with further provider dispatch refused. Local tool-call caps use
 `tool_calls_total` or `tool_calls_per_tool`. The `steps` resource
 reports the run-wide step budget: `used` is the exact already-charged count
 and `allowed` the configured maximum, refused once `used` reaches `allowed`.

@@ -746,10 +746,10 @@ stream = true
 /// a 10-token fallback success and accepts under ceiling 110. Stripping
 /// `failed_usage` from the recorded sidecar simulates a cb19ece8-era memo
 /// (the gateway reported the charge but the memo never persisted it).
-/// Replaying the same request under ceiling 100 must fail closed —
-/// local exhaustion for the unknown charge — instead of accepting the
-/// 10-token success, and must not dispatch the provider or double-settle
-/// the journal.
+/// Replaying the same request under ceiling 100 must refuse for the
+/// unknown charge (`refused`, no numeric exhaustion) — instead of accepting
+/// the 10-token success — and must not dispatch the provider or
+/// double-settle the journal.
 #[tokio::test]
 async fn fill_memo_replay_with_stripped_failed_usage_fails_closed() {
     let fixture = Fixture(
@@ -919,8 +919,9 @@ stream = true
         &source_events,
     ));
 
-    // Replaying the stripped memo under ceiling 100 must fail closed for
-    // the unknown charge: no provider dispatch, no accept.
+    // Replaying the stripped memo under ceiling 100 must refuse for the
+    // unknown charge: no provider dispatch, no accept, no numeric
+    // exhaustion.
     provider.0.store(0, Ordering::SeqCst);
     let progress = run("second", &contract100, Some(source)).await;
     assert_eq!(
@@ -929,25 +930,91 @@ stream = true
         "the unknown memo hit must replay without provider dispatch"
     );
     let Progress::Failed(failure) = progress else {
-        panic!("stripped-memo replay must fail closed instead of accepting");
+        panic!("stripped-memo replay must refuse instead of accepting");
     };
-    assert_eq!(failure.code, FailureCode::ExecutionFailed);
-    let exhaustion = failure
-        .exhaustion
-        .as_ref()
-        .expect("unknown failed usage must surface as local exhaustion");
-    assert_eq!(exhaustion.resource, "tokens_total");
-    assert_eq!(exhaustion.allowed, 100);
+    // The in-memory progress carries the refusal text with no numeric
+    // exhaustion; the canonical `refused` code lives in the durable
+    // terminal records below (the engine joins non-distinct run failures
+    // into a generic wrapper for progress).
     assert!(
-        exhaustion.used > exhaustion.allowed,
-        "unknown charge must exhaust: {exhaustion:?}"
+        failure.exhaustion.is_none(),
+        "an unknown charge must not invent numeric exhaustion: {:?}",
+        failure.exhaustion
     );
     assert!(
         failure.message.contains("lacks failed-attempt usage"),
         "the refusal must name the unknown charge: {}",
         failure.message
     );
-    assert!(!root.join("second/workspace/out.json").exists());
+    assert!(
+        failure.message.contains("unknown")
+            && failure.message.contains("unprovable")
+            && failure
+                .message
+                .contains("refusing further provider dispatch"),
+        "the refusal must state the usage is unknown/unprovable and dispatch is refused: {}",
+        failure.message
+    );
+    assert!(
+        !root.join("second/workspace/out.json").exists(),
+        "a refused replay must write no output"
+    );
+
+    // The durable terminal records settle the refusal canonically: the
+    // step summary and the run failure both carry `refused` with no
+    // numeric exhaustion.
+    let events: Vec<Value> = std::fs::read_to_string(root.join("second/meta/journal.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let finished = events
+        .iter()
+        .find(|e| e["t"] == "step_finished" && e["node"] == "fill")
+        .expect("a refused replay must journal step_finished");
+    assert_eq!(finished["status"], "failed");
+    let reason: model::FailureDetail =
+        serde_json::from_value(finished["reason"].clone()).expect("step reason should decode");
+    assert_eq!(reason.code, FailureCode::Refused);
+    assert!(
+        reason.exhaustion.is_none(),
+        "a refused replay must journal no numeric exhaustion: {:?}",
+        reason.exhaustion
+    );
+    for message in [&reason.message, &failure.message] {
+        assert!(
+            message.contains("lacks failed-attempt usage")
+                && message.contains("unknown")
+                && message.contains("unprovable")
+                && message.contains("refusing further provider dispatch"),
+            "the terminal refusal must state the unknown charge and refused dispatch: {message}",
+        );
+    }
+    let terminal = events
+        .iter()
+        .find(|e| e["t"] == "run_finished")
+        .expect("a refused replay must journal run_finished");
+    let terminal_failure = terminal["failures"]
+        .as_array()
+        .expect("run_finished must carry failures")
+        .iter()
+        .find(|entry| entry["path"] == "fill")
+        .expect("run_finished must record the fill refusal");
+    let terminal_detail: model::FailureDetail =
+        serde_json::from_value(terminal_failure["failure"].clone())
+            .expect("terminal failure should decode");
+    assert_eq!(terminal_detail.code, FailureCode::Refused);
+    assert!(
+        terminal_detail.exhaustion.is_none(),
+        "the terminal refusal must carry no numeric exhaustion: {:?}",
+        terminal_detail.exhaustion
+    );
+    assert_eq!(
+        terminal["metrics"]["llm_calls"], 0,
+        "a dispatch-free refusal settles no provider calls"
+    );
+    api::RunEvent::from_flat(finished).unwrap();
+    api::RunEvent::from_flat(terminal).unwrap();
 
     // The run budget must not double-settle the stripped charge: the replay
     // journals no `llm_route_failed` for the unknown memo hit.

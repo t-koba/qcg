@@ -108,26 +108,18 @@ pub(crate) fn checked_usage_total(
         .ok_or_else(|| StepError::failed(&node.id, "LLM token accounting overflowed"))
 }
 
-/// Fail-closed local exhaustion for a replayed memo whose failed-attempt
+/// Fail-closed refusal for a replayed legacy memo whose failed-attempt
 /// charge is unknown (`None`): the ceiling cannot sum what it cannot see,
 /// so it refuses without dispatching the provider and without settling
-/// anything into the journal. `used` carries no invented charge — it
-/// reports just past the ceiling so the exhaustion shape stays
-/// (`tokens_total`, `allowed + 1`, `allowed`).
-pub(crate) fn unknown_failed_usage_exhaustion(
-    node: &NodeDef,
-    max_tokens_total: u64,
-    prefix: &str,
-) -> StepError {
-    local_exhaustion(
-        &node.id,
-        prefix,
-        (
-            "tokens_total",
-            max_tokens_total.saturating_add(1),
-            max_tokens_total,
+/// anything into the journal. No `used` amount is invented: the terminal
+/// failure carries no numeric exhaustion.
+pub(crate) fn refused_unknown_failed_usage(node: &NodeDef, prefix: &str) -> StepError {
+    StepError::Refused {
+        node: node.id.clone(),
+        message: format!(
+            "{prefix}: failed-attempt usage is unknown and unprovable for this replayed legacy memo; refusing further provider dispatch without a known local ceiling"
         ),
-    )
+    }
 }
 
 /// Remap pending prompt reads against the final request after compaction.

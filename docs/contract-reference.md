@@ -1016,7 +1016,10 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
   usage the gateway already settled into the run budget (a superseded
   fallback route's streamed tokens); equality is allowed. Exceeding it fails
   before accepting a value or writing output, with canonical `tokens_total`
-  exhaustion details and code `execution_failed`. Close object schemas with
+  exhaustion details and code `execution_failed`. A replayed legacy memo whose
+  failed-attempt usage is absent refuses instead with code `refused` and no
+  numeric exhaustion: the usage is unknown and unprovable, so further provider
+  dispatch is refused rather than inventing a `used` amount. Close object schemas with
   `additionalProperties: false`: an open schema accepts undeclared extra
   fields, so a passing validation proves field values only, not the absence
   of extras.
@@ -1030,6 +1033,10 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
   accepting a choice or writing output; canonical failure details retain exact
   `exhaustion: {resource: "tokens_total", used, allowed}` with code
   `execution_failed`, not the distinct run-wide `budget_exceeded` token limit.
+  A replayed legacy memo whose failed-attempt usage is absent refuses instead
+  with code `refused` and no numeric exhaustion: the usage is unknown and
+  unprovable, so further provider dispatch is refused rather than inventing a
+  `used` amount.
   This does not change retry policy or authorize continuation.
   When `output_file` is set, the selected option is
   written as UTF-8 text and reported as an output file.
