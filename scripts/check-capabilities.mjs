@@ -411,27 +411,27 @@ export function verify(
 ) {
   const { registered, ambiguousBare } = parseTestListing(listing);
   if (!registered.size) throw new Error("test registry is empty");
-  const knownBasenames = new Set(
-    [...registered].map((entry) => entry.split("::").at(-1)),
-  );
-  for (const gated of [...unixGated, ...windowsGated]) knownBasenames.add(gated);
   const scriptCount = verifyScriptReferences(matrix, rootDir);
   const rows = matrix
     .split("\n")
     .filter((row) => row.startsWith("|") && !row.includes("See `scripts/"));
   const names = [];
   for (const row of rows) {
-    for (const match of row.matchAll(/`([^`]+?)`/g)) {
+    // Only the Test column (after the second `|`) carries references: every
+    // backtick span there is a claimed test identity, so an unqualified or
+    // vanished entry fails even when no registered basename matches it.
+    // Guarantee prose (code spans like `tools/call`) never names a test and
+    // is ignored.
+    const cells = row.split("|");
+    const testCell = cells.length >= 4 ? cells.slice(3, cells.length - 1).join("|") : "";
+    for (const match of testCell.matchAll(/`([^`]+?)`/g)) {
       const ref = match[1];
-      if (ref.includes("::")) {
-        names.push(ref);
-      } else if (/^[a-z0-9_]+$/.test(ref) && knownBasenames.has(ref)) {
+      if (!ref.includes("::")) {
         throw new Error(
           `capability row must use the qualified test identity, not the basename: ${ref}`,
         );
       }
-      // Anything else (prose code spans like `tools/call`) is guarantee
-      // text, not a capability row, and is ignored.
+      names.push(ref);
     }
   }
   if (!names.length && !scriptCount) throw new Error("matrix names no tests");

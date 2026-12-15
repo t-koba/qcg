@@ -451,6 +451,26 @@ test("capability rows bind to qualified identity, not the basename", () => {
   );
 });
 
+test("unqualified Test-column references fail even when unknown to the listing", () => {
+  // Reviewer reproduction: `deleted_test` is bare and absent from the
+  // listing, so the old basename-member check discarded it as prose and the
+  // matrix verified with one reference. Every Test-column entry is a claim.
+  const listing = "module::existing: test";
+  assert.throws(
+    () =>
+      verify(
+        "| A | guarantee | `module::existing` |\n| B | guarantee | `deleted_test` |",
+        listing,
+      ),
+    /must use the qualified test identity, not the basename: deleted_test$/,
+  );
+  assert.throws(
+    () => verify("| A | guarantee | `module::existing` `deleted_test` |", listing),
+    /must use the qualified test identity, not the basename: deleted_test$/,
+  );
+  assert.equal(verify("| A | guarantee | `module::existing` |", listing), 1);
+});
+
 test("capability rows must use the qualified identity, never a basename", () => {
   // A bare basename row fails closed even when a test with that basename is
   // registered: the row no longer names an identity cargo could have listed.
