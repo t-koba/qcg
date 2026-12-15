@@ -6,6 +6,10 @@ pub(crate) mod traces;
 mod types;
 mod writer;
 
+/// Bounded metadata used to resolve contract limits before reading journal events.
+pub const JOURNAL_IDENTITY_FILE: &str = "journal-identity.json";
+pub const JOURNAL_IDENTITY_MAX_BYTES: usize = 1024 * 1024;
+
 pub use counters::{select_series, with_selected_generator_counts};
 pub use read::*;
 pub use serialize::*;

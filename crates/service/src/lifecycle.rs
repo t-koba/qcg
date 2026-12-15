@@ -2685,7 +2685,6 @@ impl LocalService {
                             "effective_max_total_steps": max_steps_for_admission,
                             "effective_policy_origin": origin_for_admission,
                         });
-                    crate::run_dirs::JournalIdentity::record(&dir_for_admission, &payload)?;
                     engine::JournalWriter::append_single_event_if(
                         &journal_path_for_admission,
                         &run_id_for_admission,

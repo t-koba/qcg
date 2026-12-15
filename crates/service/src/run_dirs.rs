@@ -84,7 +84,7 @@ pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceErro
 
 /// Admission metadata for resolving limits before opening a potentially large
 /// journal. The format bounds one filesystem path and two digests, not events.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 pub(crate) struct JournalIdentity {
     pub generator_path: String,
     pub package_sha256: Option<String>,
@@ -92,27 +92,10 @@ pub(crate) struct JournalIdentity {
 }
 
 impl JournalIdentity {
-    const FILE: &str = "journal-identity.json";
-    const MAX_BYTES: usize = 1024 * 1024;
-
-    /// Extract only identity fields from the same payload that will be queued.
-    pub(crate) fn record(run_dir: &Utf8Path, payload: &Value) -> Result<(), ServiceError> {
-        use serde::Deserialize as _;
-        let identity = Self::deserialize(payload)?;
-        let bytes = serde_json::to_vec(&identity)?;
-        if bytes.len() > Self::MAX_BYTES {
-            return Err(ServiceError::Invalid(
-                "journal identity exceeds metadata limit".into(),
-            ));
-        }
-        files::write_sidecar_atomic(&run_meta_dir(run_dir).join(Self::FILE), &bytes)?;
-        Ok(())
-    }
-
     pub(crate) fn read(run_dir: &Utf8Path) -> Option<Self> {
         let bytes = files::read_nofollow_bounded(
-            &run_meta_dir(run_dir).join(Self::FILE),
-            Some(Self::MAX_BYTES),
+            &run_meta_dir(run_dir).join(engine::JOURNAL_IDENTITY_FILE),
+            Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
         )
         .ok()?;
         serde_json::from_slice::<Self>(&bytes).ok()?.nonempty()

@@ -16,6 +16,33 @@ use super::types::{
     JournalError, JournalIo, JournalLimits, JournalScan, JournalStats, JournalWriter, WriterResult,
 };
 
+/// Both durable append paths hold the journal lock and have refreshed the
+/// durable byte count. A later admission must not replace the first identity.
+fn record_initial_identity(
+    path: &Utf8Path,
+    stats: &JournalStats,
+    kind: &str,
+    event: &Value,
+) -> Result<(), JournalError> {
+    if stats.bytes != 0 || !matches!(kind, "run_queued" | "run_started") {
+        return Ok(());
+    }
+    #[derive(Serialize, serde::Deserialize)]
+    struct Identity<'a> {
+        generator_path: &'a str,
+        package_sha256: Option<&'a str>,
+        contract_sha256: &'a str,
+    }
+    let identity: Identity<'_> = serde::Deserialize::deserialize(event)?;
+    let bytes = serialize_bounded(
+        &identity,
+        Some(super::JOURNAL_IDENTITY_MAX_BYTES),
+        "journal identity",
+    )?;
+    let record = path.with_file_name(super::JOURNAL_IDENTITY_FILE);
+    files::write_sidecar_atomic(&record, &bytes).at("write_journal_identity", &record)
+}
+
 /// Adopts a matching ordinary cache. Reset children refold from durable events
 /// because their scheduler gates are intentionally not serialized in state.json.
 fn resync_durable_state(
@@ -1113,6 +1140,7 @@ impl JournalWriter {
             if let Some((id, entry)) = private_url {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
+            record_initial_identity(&self.journal_path, &stats, kind, &value)?;
             metrics.before_append(seq);
             append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)
                 .at("append_journal", &self.journal_path)?;
@@ -1396,6 +1424,7 @@ impl JournalWriter {
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
+            record_initial_identity(journal_path, &stats, kind, &value)?;
             if let Some(guard) = guard {
                 guard.before_append(seq);
             }
@@ -1731,6 +1760,42 @@ mod tests {
         let path = camino::Utf8PathBuf::from_path_buf(dir.join("journal.jsonl"))
             .expect("temporary path must be UTF-8");
         (dir, path)
+    }
+
+    #[test]
+    fn journal_identity_precedes_first_append_and_survives_reopen() {
+        let (dir, path) = marker_fail_dir("identity");
+        let record = dir.join("journal-identity.json");
+        let started = |generator_path: &str| {
+            json!({
+                "generator":"test", "generator_path":generator_path, "contract_sha256":"abc",
+                "inputs":{}, "resource_hashes":[], "schema_version":1
+            })
+        };
+        let journal = JournalWriter::create(&path, "test", false, None).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(matches!(
+            journal.event("run_started", started("first")),
+            Err(crate::JournalError::Io(_))
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        std::fs::remove_dir(&record).unwrap();
+        journal.event("run_started", started("first")).unwrap();
+        let original = std::fs::read(&record).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&original).unwrap(),
+            json!({
+                "generator_path":"first", "contract_sha256":"abc", "package_sha256":null
+            })
+        );
+        journal.event("run_started", started("second")).unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), original);
+        drop(journal);
+        let reopened = JournalWriter::create(&path, "test", false, None).unwrap();
+        reopened.event("run_started", started("third")).unwrap();
+        assert_eq!(std::fs::read(&record).unwrap(), original);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn persisted_state_with_schema_version(

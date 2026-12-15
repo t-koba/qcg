@@ -323,7 +323,7 @@ pub(crate) enum StampValidation {
     Pending { facts: RunFacts, revision: u64 },
 }
 
-/// Only for pre-sidecar and engine-only runs. Blank and oversized chunks
+/// Only for runs without a usable sidecar. Blank and oversized chunks
 /// consume the same 32-attempt budget; never drain an unbounded partial line.
 fn legacy_identity(journal: &Utf8Path) -> Option<JournalIdentity> {
     let mut reader = BufReader::new(File::open(journal).ok()?);
@@ -801,12 +801,15 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
-    /// Resolve admission limits independently of the size of the journal or
-    /// its first event. Only a missing or malformed sidecar needs a head read.
-    fn resolve_journal_limits(run_dir: &Utf8Path) -> engine::JournalLimits {
-        let identity = match JournalIdentity::read(run_dir)
-            .or_else(|| legacy_identity(&run_meta_dir(run_dir).join("journal.jsonl")))
-        {
+    /// Use recorded limits for every fold. Without a record, probe the head
+    /// only when the journal could contain an over-default event.
+    fn resolve_journal_limits(run_dir: &Utf8Path, len: u64) -> engine::JournalLimits {
+        let identity = match JournalIdentity::read(run_dir).or_else(|| {
+            if len <= policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 {
+                return None;
+            }
+            legacy_identity(&run_meta_dir(run_dir).join("journal.jsonl"))
+        }) {
             Some(identity) => identity,
             None => return engine::JournalLimits::default(),
         };
@@ -837,16 +840,6 @@ impl ReadStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = File::open(&path)?;
         let revision = Revision::of(&file)?;
-        let mut limits = engine::JournalLimits::default();
-        if revision.len > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 {
-            // A single event can exceed its default even below the default total.
-            limits = Self::resolve_journal_limits(directory);
-            if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
-                return Err(ServiceError::Invalid(
-                    "run journal exceeds byte limit".into(),
-                ));
-            }
-        }
         let prior = {
             let mut entries = self.lock();
             if let Some(entry) = entries.views.get(&path)
@@ -881,6 +874,12 @@ impl ReadStore {
             }
             entries.remove(&path)
         };
+        let limits = Self::resolve_journal_limits(directory, revision.len);
+        if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
+            return Err(ServiceError::Invalid(
+                "run journal exceeds byte limit".into(),
+            ));
+        }
         // Unix identity makes growth a candidate append.
         // Other platforms rebuild rather than guess replacement semantics.
         use sha2::Digest as _;
@@ -1700,7 +1699,7 @@ mod tests {
             size > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64,
             "fixture must cross the default total, got {size}"
         );
-        let resolved = ReadStore::resolve_journal_limits(&directory);
+        let resolved = ReadStore::resolve_journal_limits(&directory, size);
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         let view = store
@@ -1731,7 +1730,7 @@ mod tests {
             "fixture must cross the default total, got {}",
             bytes.len()
         );
-        let resolved = ReadStore::resolve_journal_limits(&directory);
+        let resolved = ReadStore::resolve_journal_limits(&directory, bytes.len() as u64);
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
@@ -1749,7 +1748,7 @@ mod tests {
         let root = crate::tests::support::temp_run_dir("read-default-journal-limit");
         let package = contract_package(&root, "default", None);
         let directory = big_journal(&root, "big", &package, PAD_BYTES, false);
-        let resolved = ReadStore::resolve_journal_limits(&directory);
+        let resolved = ReadStore::resolve_journal_limits(&directory, PAD_BYTES as u64);
         assert_eq!(
             resolved,
             engine::JournalLimits::default(),
@@ -1769,35 +1768,54 @@ mod tests {
         let (directory, writer) = journal();
         drop(writer);
         assert_eq!(
-            ReadStore::resolve_journal_limits(&directory),
+            ReadStore::resolve_journal_limits(&directory, 0),
             engine::JournalLimits::default()
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
-    fn raised_identity_record_needs_no_journal_identity_event() {
+    fn engine_only_identity_resolves_limits_below_and_above_default_total() {
         use std::io::Write as _;
-        let root = crate::tests::support::temp_run_dir("record-only");
+        let root = crate::tests::support::temp_run_dir("engine-only");
         let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
+        let contract = contract::Contract::load(&package).unwrap();
         let directory = root.join("run");
-        let meta = run_meta_dir(&directory);
-        std::fs::create_dir_all(&meta).unwrap();
-        let payload = serde_json::json!({
-            "generator_path": package,
-            "contract_sha256": contract::Contract::load(&package).unwrap().sha256,
-        });
-        JournalIdentity::record(&directory, &payload).unwrap();
-        // Whitespace is valid in the read view but carries no identity.
-        let mut file = File::create(meta.join("journal.jsonl")).unwrap();
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        let writer = engine::JournalWriter::create_with_limits(
+            &path,
+            "run",
+            false,
+            None,
+            engine::JournalLimits::from(&contract.manifest.runtime),
+        )
+        .unwrap();
+        writer.event("run_started", serde_json::json!({
+            "generator":"test", "generator_path": package, "contract_sha256": contract.sha256,
+            "inputs":{}, "resource_hashes":[], "schema_version":1,
+            "effective_policy_origin":"v".repeat(9 * 1024 * 1024)
+        })).unwrap();
+        drop(writer);
+        let mut file = File::options().append(true).open(&path).unwrap();
+        let read = || {
+            let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+            let view = store.read(&directory).unwrap();
+            assert_eq!(view.state.last_seq, 1);
+            assert_eq!(view.offset, std::fs::metadata(&path).unwrap().len());
+            view.offset as usize
+        };
+        let initial = read();
+        assert!(
+            initial > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES
+                && initial < policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES
+        );
+        // Whitespace extends the journal without introducing another identity.
         let block = vec![b' '; 1024 * 1024];
-        for _ in 0..65 {
+        for _ in 0..56 {
             file.write_all(&block).unwrap();
         }
         file.write_all(b"\n").unwrap();
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-        let view = store.read(&directory).unwrap();
-        assert_eq!(view.offset, file.metadata().unwrap().len());
         drop(file);
+        assert!(read() > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1933,7 +1951,6 @@ enabled = false{runtime}"#
             String::new()
         };
         let payload = serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1,"effective_policy_origin":identity_origin});
-        JournalIdentity::record(&directory, &payload).unwrap();
         writer.event("run_started", payload).unwrap();
         let tail = if pad_identity {
             serde_json::json!({"reason":"limit","record":"regression"})
