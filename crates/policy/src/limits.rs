@@ -496,7 +496,7 @@ pub const DEFAULT_LLM_CONTEXT_LIMIT_BYTES: usize = 1024 * 1024;
 /// the caller to validate. Non-Unicode previously fell through to the
 /// default in these parsers; refusing instead is intentional so a broken
 /// deployment cannot boot with silently substituted policy (E04).
-fn read_env_value(name: &str) -> Result<Option<String>, String> {
+pub fn read_env_value(name: &str) -> Result<Option<String>, String> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid {name}: must be Unicode")),

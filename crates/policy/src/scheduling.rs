@@ -3,10 +3,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 fn parse_env<T: Default>(name: &str, parse: fn(&str) -> Result<T, String>) -> Result<T, String> {
-    match std::env::var(name) {
-        Ok(value) => parse(&value).map_err(|error| format!("{name}: {error}")),
-        Err(std::env::VarError::NotPresent) => Ok(T::default()),
-        Err(_) => Err(format!("{name} must be Unicode")),
+    match crate::read_env_value(name)? {
+        Some(value) => parse(&value).map_err(|error| format!("{name}: {error}")),
+        None => Ok(T::default()),
     }
 }
 

@@ -42,18 +42,11 @@ type OtlpConfigs = (Option<OtlpConfig>, Option<OtlpMetricsConfig>);
 
 /// Resolve the independent endpoints and their shared cadence once at boot.
 pub(crate) fn resolve_otlp_config() -> Result<OtlpConfigs, String> {
-    fn optional_env(name: &str) -> Result<Option<String>, String> {
-        match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be Unicode")),
-        }
-    }
     resolve_otlp_config_values(
-        optional_env("OTLP_ENDPOINT")?,
-        optional_env("OTLP_METRICS_ENDPOINT")?,
-        optional_env("OTLP_INTERVAL_MS")?,
-        optional_env("OTLP_METRICS_SERIES_LIMIT")?,
+        policy::read_env_value("OTLP_ENDPOINT")?,
+        policy::read_env_value("OTLP_METRICS_ENDPOINT")?,
+        policy::read_env_value("OTLP_INTERVAL_MS")?,
+        policy::read_env_value("OTLP_METRICS_SERIES_LIMIT")?,
     )
 }
 

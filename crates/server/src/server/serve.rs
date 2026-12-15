@@ -159,15 +159,12 @@ fn reject_zero_explicit_max(config: &ServerConfig) -> Result<(), String> {
 /// reverse proxy. Unset keeps today's loopback-only behavior. A malformed
 /// value refuses boot instead of silently widening the accepted origins.
 fn resolve_oauth_public_origin() -> Result<Option<String>, String> {
-    match std::env::var("OAUTH_PUBLIC_ORIGIN") {
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        // Never surface `VarError`'s `Display`: its non-Unicode form echoes
-        // the raw bytes. Startup errors stay a static, actionable category.
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("invalid OAUTH_PUBLIC_ORIGIN: must be Unicode".to_string())
-        }
-        Ok(value) => parse_oauth_public_origin(&value).map(Some),
-    }
+    // Keep startup errors static so the origin is never echoed.
+    policy::read_env_value("OAUTH_PUBLIC_ORIGIN")
+        .map_err(|_| "invalid OAUTH_PUBLIC_ORIGIN: must be Unicode".to_string())?
+        .as_deref()
+        .map(parse_oauth_public_origin)
+        .transpose()
 }
 
 /// Parses one strict HTTPS origin: no whitespace, userinfo, path beyond the
