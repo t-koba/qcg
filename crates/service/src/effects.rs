@@ -492,6 +492,8 @@ mod tests {
         terminal_effect(&dir);
         let journal = run_meta_dir(&dir).join("journal.jsonl");
         let original = std::fs::read(&journal).unwrap();
+        let identity = run_meta_dir(&dir).join(engine::JOURNAL_IDENTITY_FILE);
+        let original_identity = std::fs::read(&identity).unwrap();
         let admission = try_lock_run_admission(&runs.join("run-0"))
             .unwrap()
             .unwrap();
@@ -543,6 +545,7 @@ mod tests {
         // An empty journal is not proof of settlement, and only a ScanHint
         // (never confirmed/preserved evidence) clears when evidence disappears.
         std::fs::create_dir_all(run_meta_dir(&dir)).unwrap();
+        std::fs::write(identity, original_identity).unwrap();
         std::fs::write(&journal, b"").unwrap();
         service.reconcile_startup_effects().await;
         assert_eq!(

@@ -48,8 +48,11 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
     let healthy = waiting_run(&owner).await;
     // The peer exists before either entry, so success must adopt the run,
     // not just leave an already-rehydrated record observable.
+    let healthy_meta = crate::summaries::run_meta_dir(&runs.join(&healthy));
+    let identity = engine::JOURNAL_IDENTITY_FILE;
     let corrupt_meta = crate::summaries::run_meta_dir(&runs.join("corrupt"));
     std::fs::create_dir_all(&corrupt_meta).unwrap();
+    std::fs::copy(healthy_meta.join(identity), corrupt_meta.join(identity)).unwrap();
     std::fs::write(corrupt_meta.join("journal.jsonl"), b"not json\n").unwrap();
     assert!(
         crate::summaries::rehydrate_runs(&runs, 10, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY)
@@ -78,11 +81,9 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
     // A valid journal with a broken package still consumes the run cap.
     let package_meta = crate::summaries::run_meta_dir(&runs.join("missing-package"));
     std::fs::create_dir_all(&package_meta).unwrap();
-    std::fs::copy(
-        crate::summaries::run_meta_dir(&runs.join(&healthy)).join("journal.jsonl"),
-        package_meta.join("journal.jsonl"),
-    )
-    .unwrap();
+    for file in [identity, "journal.jsonl"] {
+        std::fs::copy(healthy_meta.join(file), package_meta.join(file)).unwrap();
+    }
     assert!(
         crate::summaries::refresh_runs(&runs, 1, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err()
     );
