@@ -1589,6 +1589,7 @@ fn is_distinct_execution_error(error: &EngineError) -> bool {
                 StepError::TimedOut { .. }
                     | StepError::ProviderContextExhausted { .. }
                     | StepError::LocalResourceExhausted { .. }
+                    | StepError::Refused { .. }
             )
         )
 }

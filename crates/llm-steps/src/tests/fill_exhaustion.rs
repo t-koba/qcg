@@ -932,10 +932,7 @@ stream = true
     let Progress::Failed(failure) = progress else {
         panic!("stripped-memo replay must refuse instead of accepting");
     };
-    // The in-memory progress carries the refusal text with no numeric
-    // exhaustion; the canonical `refused` code lives in the durable
-    // terminal records below (the engine joins non-distinct run failures
-    // into a generic wrapper for progress).
+    assert_eq!(failure.code, FailureCode::Refused);
     assert!(
         failure.exhaustion.is_none(),
         "an unknown charge must not invent numeric exhaustion: {:?}",
