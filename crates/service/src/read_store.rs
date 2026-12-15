@@ -322,6 +322,59 @@ pub(crate) enum StampValidation {
     Pending { facts: RunFacts, revision: u64 },
 }
 
+/// Identity fields the journal head carries for limit resolution: the
+/// generator path and pinned package/contract digests the first
+/// `run_queued`/`run_started` record journals, the same fields
+/// `summaries::runs::run_generator_root` resolves.
+struct HeadIdentity {
+    generator_path: String,
+    package_sha256: Option<String>,
+    contract_sha256: String,
+}
+
+/// Identity fields from the journal head without folding it. Bounded to the
+/// first few lines within one default event budget so a huge journal costs
+/// one small read; `None` keeps the default limits.
+fn read_head_identity(journal: &Utf8Path) -> Option<HeadIdentity> {
+    const MAX_HEAD_LINES: usize = 32;
+    let file = std::fs::File::open(journal).ok()?;
+    let mut reader = BufReader::new(file);
+    for _ in 0..MAX_HEAD_LINES {
+        let mut line = Vec::new();
+        let count = reader
+            .by_ref()
+            .take(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if count == 0 {
+            return None;
+        }
+        if line.len() > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES
+            || line.iter().all(u8::is_ascii_whitespace)
+        {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(&line).ok()?;
+        let kind = value.get("t").and_then(Value::as_str)?;
+        if kind != "run_queued" && kind != "run_started" {
+            continue;
+        }
+        let nonempty = |field: &str| {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        return Some(HeadIdentity {
+            generator_path: nonempty("generator_path")?,
+            package_sha256: nonempty("package_sha256"),
+            contract_sha256: nonempty("contract_sha256")?,
+        });
+    }
+    None
+}
+
 impl ReadStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.entries
@@ -767,6 +820,38 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
+    /// Journal limits the run was allowed under.
+    ///
+    /// The writer enforces `engine::JournalLimits::from(&contract.manifest.runtime)`;
+    /// the read cache only sees the run directory, so it resolves the same
+    /// contract the run used — verified pinned package bytes, or the recorded
+    /// generator path for legacy runs, the same owner
+    /// `summaries::runs::run_generator_root` relies on — from a bounded scan
+    /// of the journal head for the identity event instead of a full fold, so
+    /// a journal already past the default total still resolves its own
+    /// raised limit. The identity record cannot be folded with default limits
+    /// once the journal exceeds them, which is why the full-fold loaders
+    /// (`load_run_contract`, `fold_run_state`) cannot serve this site.
+    /// Anything unresolvable keeps `engine::JournalLimits::default()`, fail
+    /// closed to today's behavior.
+    fn resolve_journal_limits(run_dir: &Utf8Path) -> engine::JournalLimits {
+        let identity = match read_head_identity(&run_meta_dir(run_dir).join("journal.jsonl")) {
+            Some(identity) => identity,
+            None => return engine::JournalLimits::default(),
+        };
+        let contract = match identity.package_sha256.as_deref() {
+            Some(package) => crate::run_package::load_identity(
+                run_dir,
+                Some(package),
+                Some(identity.contract_sha256.as_str()),
+            )
+            .ok(),
+            None => contract::Contract::load(Utf8Path::new(&identity.generator_path)).ok(),
+        };
+        contract
+            .map(|contract| engine::JournalLimits::from(&contract.manifest.runtime))
+            .unwrap_or_default()
+    }
     fn read_cached_inner(
         &self,
         directory: &Utf8Path,
@@ -781,11 +866,17 @@ impl ReadStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut file = File::open(&path)?;
         let revision = Revision::of(&file)?;
-        let limits = engine::JournalLimits::default();
+        let mut limits = engine::JournalLimits::default();
         if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
-            return Err(ServiceError::Invalid(
-                "run journal exceeds byte limit".into(),
-            ));
+            // The run may have been allowed a raised contract total; resolve
+            // the run's own limits instead of refusing a journal the writer
+            // was permitted to produce.
+            limits = Self::resolve_journal_limits(directory);
+            if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
+                return Err(ServiceError::Invalid(
+                    "run journal exceeds byte limit".into(),
+                ));
+            }
         }
         let prior = {
             let mut entries = self.lock();
@@ -1622,6 +1713,161 @@ mod tests {
         );
         std::fs::remove_dir_all(directory).unwrap();
         std::fs::remove_dir_all(other).unwrap();
+    }
+    /// A journal the writer was allowed under a raised contract total stays
+    /// readable on the read path: the read store resolves the run's own
+    /// contract limits instead of enforcing the 64 MiB default.
+    #[test]
+    fn read_honors_raised_contract_journal_total_limit() {
+        const PAD_BYTES: usize = 68 * 1024 * 1024;
+        const RAISED_BYTES: usize = 80 * 1024 * 1024;
+        let root = crate::tests::support::temp_run_dir("read-raised-journal-limit");
+        let package = contract_package(&root, "raised", Some(RAISED_BYTES));
+        let directory = big_journal(&root, "big", &package, PAD_BYTES);
+        let size = std::fs::metadata(run_meta_dir(&directory).join("journal.jsonl"))
+            .unwrap()
+            .len();
+        assert!(
+            size > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64,
+            "fixture must cross the default total, got {size}"
+        );
+        let resolved = ReadStore::resolve_journal_limits(&directory);
+        assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
+        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        let view = store
+            .read(&directory)
+            .expect("raised-limit journal must stay readable");
+        assert_eq!(view.state.last_seq, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Without a raised limit for the run, a journal past the default total
+    /// is still refused, exactly as before.
+    #[test]
+    fn read_keeps_default_journal_total_limit_without_raised_contract() {
+        const PAD_BYTES: usize = 68 * 1024 * 1024;
+        let root = crate::tests::support::temp_run_dir("read-default-journal-limit");
+        let package = contract_package(&root, "default", None);
+        let directory = big_journal(&root, "big", &package, PAD_BYTES);
+        let resolved = ReadStore::resolve_journal_limits(&directory);
+        assert_eq!(
+            resolved,
+            engine::JournalLimits::default(),
+            "no raised limit must resolve to the default"
+        );
+        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        assert!(
+            store.read(&directory).is_err(),
+            "default-limit journal past the default total must stay refused"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Unresolvable contract identity (as in the existing small fixtures,
+    /// whose generator path is not a package) keeps the default limits.
+    #[test]
+    fn resolve_journal_limits_falls_back_to_default() {
+        let (directory, writer) = journal();
+        drop(writer);
+        assert_eq!(
+            ReadStore::resolve_journal_limits(&directory),
+            engine::JournalLimits::default()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// Fixture generator package with an optional raised journal budget.
+    /// Mirrors `crate::tests::support::write_generator_package` plus the
+    /// `[runtime]` table the regression journals raise.
+    fn contract_package(root: &Utf8Path, id: &str, raised_bytes: Option<usize>) -> Utf8PathBuf {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = raised_bytes.map_or(String::new(), |bytes| {
+            format!(
+                "\n[runtime]\njournal_total_limit_bytes = {bytes}\njournal_event_limit_bytes = {bytes}\n"
+            )
+        });
+        std::fs::write(
+            dir.join(contract::MANIFEST_FILE),
+            format!(
+                r#"
+[generator]
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+
+[[inputs.stages]]
+id = "basic"
+
+[[inputs.stages.fields]]
+id = "name"
+required = true
+type = "string"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+
+[permissions.containers]
+enabled = false{runtime}"#
+            ),
+        )
+        .unwrap();
+        contract::Contract::load(&dir).expect("fixture package must load");
+        dir
+    }
+    /// Run directory whose journal crosses the default total with one padded
+    /// state-free event, written under raised writer limits (the mechanical
+    /// minimum to produce the bytes); the read path resolves its limits from
+    /// the fixture package alone.
+    fn big_journal(
+        root: &Utf8Path,
+        name: &str,
+        package: &Utf8Path,
+        pad_bytes: usize,
+    ) -> Utf8PathBuf {
+        let directory = root.join(name);
+        let contract = contract::Contract::load(package).expect("fixture package must load");
+        let package_sha256 = crate::package::package_identity_sha256(
+            package,
+            &crate::package::PackageLimits::default(),
+        )
+        .expect("fixture package identity must hash");
+        std::fs::create_dir_all(run_meta_dir(&directory)).unwrap();
+        // Pin the generator package into the run exactly as admission does;
+        // the read path verifies these bytes before trusting their limits.
+        crate::run_package::copy(package, &directory, &package_sha256)
+            .expect("fixture package must pin");
+        // Raised writer ceiling: the regression journals the read path must
+        // admit could only ever be produced under a raised contract budget.
+        let writer_limits = engine::JournalLimits {
+            max_event_bytes: Some(pad_bytes + 1024 * 1024),
+            max_total_bytes: Some(pad_bytes + 1024 * 1024),
+            ..engine::JournalLimits::default()
+        };
+        let writer = engine::JournalWriter::create_with_limits(
+            &run_meta_dir(&directory).join("journal.jsonl"),
+            name,
+            false,
+            None,
+            writer_limits,
+        )
+        .unwrap();
+        writer
+            .event(
+                "run_started",
+                serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"schema_version":1}),
+            )
+            .unwrap();
+        writer
+            .event(
+                "audit_degraded",
+                serde_json::json!({"reason":"limit","record":"regression","pad":"v".repeat(pad_bytes)}),
+            )
+            .unwrap();
+        drop(writer);
+        directory
     }
     #[test]
     fn replacement_with_same_length_and_mtime_refreshes_cached_list() {
