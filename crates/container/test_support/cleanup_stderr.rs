@@ -160,11 +160,13 @@ async fn check_inherited_stderr(sync: bool) {
             let client = Client::new(mode);
             let mut session = client.session(docker);
             if mode != "held-delete" {
-                session.timeouts = session
-                    .timeouts
-                    .with_delete_seconds(CLIENT_START_BUDGET.as_secs())
-                    .unwrap();
+                // Both stages use the stop budget. Five seconds gives the final
+                // client headroom over ~2s startup and scheduling on macOS,
+                // while the inherited pipe stays open for eight seconds.
+                session.timeouts =
+                    policy::ContainerTimeouts::from_seconds([1, 1, 1, 5, 1]).unwrap();
             }
+            let budget = session.timeouts.stop();
             let _guard = client.capture_warnings();
             let start = std::time::Instant::now();
             let result = if sync {
@@ -174,7 +176,7 @@ async fn check_inherited_stderr(sync: bool) {
             };
             let elapsed = start.elapsed();
             assert!(
-                elapsed < Duration::from_secs(3),
+                elapsed < budget + CLIENT_START_BUDGET,
                 "{mode}: {elapsed:?}: {result:?}"
             );
             assert_eq!(
@@ -184,7 +186,7 @@ async fn check_inherited_stderr(sync: bool) {
             );
             let exited = std::fs::read_to_string(client.root.join("exited")).unwrap();
             assert!(
-                elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
+                elapsed + Duration::from_millis(50) >= budget,
                 "{mode}: EOF must be awaited, got {elapsed:?}: {result:?}"
             );
             if mode == "held-delete" {
@@ -201,7 +203,8 @@ async fn check_inherited_stderr(sync: bool) {
                     log.lines()
                         .any(|line| line.contains("container_stop_failed")
                             && line.contains(&format!(r#"stage="{stop}""#))
-                            && line.contains("error=timed out after 1s")),
+                            && line
+                                .contains(&format!("error=timed out after {}s", budget.as_secs()))),
                     "{mode}: {log}"
                 );
             }

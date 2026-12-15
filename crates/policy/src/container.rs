@@ -9,7 +9,6 @@ pub struct ContainerTimeouts {
     start: Duration,
     admin: Duration,
     stop: Duration,
-    delete: Duration,
     settle: Duration,
 }
 
@@ -54,7 +53,9 @@ impl ContainerTimeouts {
 
     pub fn from_seconds(seconds: [u64; 5]) -> Result<Self, String> {
         for (name, value) in Self::ENV_NAMES.iter().zip(seconds) {
-            validate_seconds(name, value)?;
+            if !(1..=3600).contains(&value) {
+                return Err(invalid(name));
+            }
         }
         let [create, start, admin, stop, settle] = seconds.map(Duration::from_secs);
         Ok(Self {
@@ -62,7 +63,6 @@ impl ContainerTimeouts {
             start,
             admin,
             stop,
-            delete: stop,
             settle,
         })
     }
@@ -79,28 +79,11 @@ impl ContainerTimeouts {
     pub fn stop(self) -> Duration {
         self.stop
     }
-    /// Override the delete/rm budget, which otherwise follows stop/kill.
-    pub fn with_delete_seconds(mut self, seconds: u64) -> Result<Self, String> {
-        validate_seconds("delete timeout", seconds)?;
-        self.delete = Duration::from_secs(seconds);
-        Ok(self)
-    }
-    /// Per-command budgets in teardown order: stop/kill, then delete/rm.
-    pub fn teardown(self) -> [Duration; 2] {
-        [self.stop, self.delete]
-    }
     /// Wait before the final absence re-check of a journaled effect: a
     /// create submitted before a crash may still be completing.
     pub fn settle(self) -> Duration {
         self.settle
     }
-}
-
-fn validate_seconds(name: &str, seconds: u64) -> Result<(), String> {
-    if !(1..=3600).contains(&seconds) {
-        return Err(invalid(name));
-    }
-    Ok(())
 }
 
 fn invalid(name: &str) -> String {

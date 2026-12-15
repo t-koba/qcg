@@ -544,12 +544,12 @@ pub async fn teardown(session: &Session) -> Result<(), ContainerError> {
 }
 
 async fn teardown_inner(session: &Session) -> Result<(), TeardownFailure> {
-    for (index, ((argv, stage), timeout)) in plans::teardown_argvs(&session.backend, &session.name)
+    for (index, (argv, stage)) in plans::teardown_argvs(&session.backend, &session.name)
         .into_iter()
-        .zip(session.timeouts.teardown())
         .enumerate()
     {
-        let result = run_admin_timed_vec(&argv, timeout, &session.name, stage).await;
+        let result =
+            run_admin_timed_vec(&argv, session.timeouts.stop(), &session.name, stage).await;
         check_teardown_step(session, index, stage, result)?;
     }
     session.close("released");
@@ -682,16 +682,15 @@ pub fn teardown_sync(session: &Session) -> Result<(), ContainerError> {
 }
 
 fn teardown_sync_inner(session: &Session) -> Result<(), TeardownFailure> {
-    for (index, ((argv, stage), timeout)) in plans::teardown_argvs(&session.backend, &session.name)
+    for (index, (argv, stage)) in plans::teardown_argvs(&session.backend, &session.name)
         .into_iter()
-        .zip(session.timeouts.teardown())
         .enumerate()
     {
         let Some((bin, args)) = argv.split_first() else {
             continue;
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let result = run_sync_bounded(bin, &args, timeout, &session.name, stage);
+        let result = run_sync_bounded(bin, &args, session.timeouts.stop(), &session.name, stage);
         check_teardown_step(session, index, stage, result)?;
     }
     session.close("released");
