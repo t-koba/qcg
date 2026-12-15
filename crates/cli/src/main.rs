@@ -9,6 +9,9 @@ use std::collections::BTreeSet;
 
 mod cli;
 mod http;
+#[cfg(test)]
+#[path = "../tests/support/journal.rs"]
+mod journal_fixture;
 mod registry;
 
 use cli::args::{Cli, Command, DocsCommand, RegistryCommand, RunsCommand, SkillCommand};
@@ -1935,6 +1938,7 @@ content = "result"
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(run_meta_dir(&root))
             .expect("run metadata directory should be created");
+        journal_fixture::write_identity(&run_meta_dir(&root));
         let journal = engine::JournalWriter::create(
             &run_meta_dir(&root).join("journal.jsonl"),
             "seed-run",

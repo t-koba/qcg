@@ -99,12 +99,16 @@ mod tests {
         std::fs::create_dir_all(run_meta_dir(run_dir)).expect("meta dir should be created");
         let trace = "ab".repeat(16);
         let run_id = run_dir.file_name().unwrap_or("run");
-        let retain = retention_days
-            .map(|days| format!(",\"retention_days\":{days}"))
-            .unwrap_or_default();
-        let started = format!(
-            "{{\"t\":\"run_started\",\"seq\":1,\"ts\":\"{started_at}\",\"run_id\":\"{run_id}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd01\",\"generator\":\"gc@0.1.0\",\"generator_path\":\"gc\",\"contract_sha256\":\"abc\",\"inputs\":{{}},\"resource_hashes\":[],\"schema_version\":1{retain}}}"
-        );
+        let identity = crate::journal_fixture::write_identity(&run_meta_dir(run_dir));
+        let mut started = serde_json::json!({
+            "t": "run_started", "seq": 1, "ts": started_at, "run_id": run_id,
+            "trace_id": trace, "span_id": "cd01", "generator": "llm-repair-fake@0.1.0",
+            "generator_path": identity["generator_path"], "contract_sha256": identity["contract_sha256"],
+            "inputs": {}, "resource_hashes": [], "schema_version": 1,
+        });
+        if let Some(days) = retention_days {
+            started["retention_days"] = days.into();
+        }
         // An interrupted run is a terminal event of its own, not a failure.
         let terminal = if status == "interrupted" {
             format!(

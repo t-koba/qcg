@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/journal.rs"]
+mod journal_fixture;
+
 mod genai_trace {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -22,6 +25,7 @@ fn trace_command_exports_only_observed_genai_routes() {
         .join(format!("runs-trace-genai-{}", uuid::Uuid::now_v7()));
     let meta = root.join("runs").join(genai_trace::RUN).join("meta");
     std::fs::create_dir_all(&meta).unwrap();
+    journal_fixture::write_identity(&meta);
     let records = genai_trace::records();
     let mut journal = std::fs::File::create(meta.join("journal.jsonl")).unwrap();
     for record in &records {
