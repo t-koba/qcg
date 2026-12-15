@@ -26,7 +26,7 @@ layer below must pass independently before the feature is considered working.
 
 | Area | Required behavior | Verification |
 |---|---|---|
-| Mode selection | `auto` selects native strict, native compatible, or prompt plus local validation from the schema and provider capabilities. | `explicit_native_strict_rejects_incompatible_schema_before_transport` |
+| Mode selection | `auto` selects native strict, native compatible, or prompt plus local validation from the schema and provider capabilities. | `native_schema_string_length_keeps_local_unicode_validation` (Auto selects native strict, then native compatible after the schema changes, with local unicode length validation) and `unsupported_native_schema_keywords_use_prompt_or_fail_explicit_mode` (Auto falls back to prompt for unsupported keywords while explicit native fails) |
 | Structured output with tools | Native schema mode is used during tool-enabled turns only when the provider advertises `structured_output_with_tools`; otherwise `auto` selects prompt mode. An explicit unsupported native mode fails. | `structured_output_with_tools_respects_the_provider_capability` |
 | Local validation | The complete supported JSON Schema dialect is compiled once per validation operation and reports every violation, including references, combinators, strings, numbers, arrays, and closed objects. Provider-native compatibility is a separate transport decision and never weakens local validation. | `engine` validation tests and response-schema step validation |
 | OpenAI Chat | Tool call IDs, arguments, finish reasons, streaming deltas, and usage are normalized. | `llm` Chat request/response and stream tests |
