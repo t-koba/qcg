@@ -365,6 +365,42 @@ function verifyScriptReferences(matrix, rootDir) {
   return assertions;
 }
 
+// Capability rows bind to the full qualified test identity exactly as cargo
+// lists it (the text before ": test", e.g. `gateway::tests::foo`), never a
+// bare function basename: an `unrelated_module::same_name` listing must not
+// satisfy a row intending `intended_module::same_name`. Registration verifies
+// identity — that a test exists under that path in this build — not the
+// substance of its assertions.
+// A `Running <target>` header (cargo's per-test-binary section label, e.g.
+// `unittests src/lib.rs`) prefixes a second registered form
+// `<target>::<path>`; a bare path listed under more than one target is
+// ambiguous and must use its target-qualified form.
+export function parseTestListing(listing) {
+  const registered = new Set();
+  const pathTargets = new Map();
+  let binary = null;
+  for (const rawLine of listing.split("\n")) {
+    const line = rawLine.trim();
+    if (line.startsWith("Running ")) {
+      binary = line.slice("Running ".length).split(" (")[0].trim() || null;
+      continue;
+    }
+    const match = /^(.+): test$/.exec(line);
+    if (!match) continue;
+    const path = match[1].trim();
+    registered.add(path);
+    if (binary) registered.add(`${binary}::${path}`);
+    if (!pathTargets.has(path)) pathTargets.set(path, new Set());
+    if (binary) pathTargets.get(path).add(binary);
+  }
+  const ambiguousBare = new Set(
+    [...pathTargets.entries()]
+      .filter(([, targets]) => targets.size > 1)
+      .map(([path]) => path),
+  );
+  return { registered, ambiguousBare };
+}
+
 export function verify(
   matrix,
   listing,
@@ -373,22 +409,46 @@ export function verify(
   rootDir = join(dirname(fileURLToPath(import.meta.url)), ".."),
   windowsGated = new Set(),
 ) {
-  const registered = new Set(
-    [...listing.matchAll(/^(.+): test$/gm)].map((m) => m[1].split("::").at(-1)),
-  );
+  const { registered, ambiguousBare } = parseTestListing(listing);
   if (!registered.size) throw new Error("test registry is empty");
+  const knownBasenames = new Set(
+    [...registered].map((entry) => entry.split("::").at(-1)),
+  );
+  for (const gated of [...unixGated, ...windowsGated]) knownBasenames.add(gated);
   const scriptCount = verifyScriptReferences(matrix, rootDir);
   const rows = matrix
     .split("\n")
     .filter((row) => row.startsWith("|") && !row.includes("See `scripts/"));
-  const names = rows.flatMap((row) =>
-    [...row.matchAll(/`([a-z0-9_]+)`/g)].map((m) => m[1]),
-  );
+  const names = [];
+  for (const row of rows) {
+    for (const match of row.matchAll(/`([^`]+?)`/g)) {
+      const ref = match[1];
+      if (ref.includes("::")) {
+        names.push(ref);
+      } else if (/^[a-z0-9_]+$/.test(ref) && knownBasenames.has(ref)) {
+        throw new Error(
+          `capability row must use the qualified test identity, not the basename: ${ref}`,
+        );
+      }
+      // Anything else (prose code spans like `tools/call`) is guarantee
+      // text, not a capability row, and is ignored.
+    }
+  }
   if (!names.length && !scriptCount) throw new Error("matrix names no tests");
   const windows = windowsTarget(platform);
-  const unavailable = windows === true ? unixGated : windows === false ? windowsGated : undefined;
+  const gated =
+    windows === true ? unixGated : windows === false ? windowsGated : undefined;
+  // Platform treatment is unchanged: the source scan reports gated basenames
+  // and a row whose basename is gated is not required on that target, exactly
+  // as before. Only the claim side binds to qualified identities: when the
+  // row is required, its full identity must be registered.
   for (const name of names) {
-    if (!registered.has(name) && !unavailable?.has(name))
+    if (ambiguousBare.has(name))
+      throw new Error(
+        `test identity is ambiguous across targets, qualify it with its binary: ${name}`,
+      );
+    if (gated?.has(name.split("::").at(-1))) continue;
+    if (!registered.has(name))
       throw new Error(`test is not registered in this build: ${name}`);
   }
   return names.length + scriptCount;

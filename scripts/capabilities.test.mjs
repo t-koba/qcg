@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   verify,
   verifyObservedMarkers,
+  parseTestListing,
   platformGatedInFile,
   platformGatedTests,
   unixGatedInFile,
@@ -15,18 +16,18 @@ import {
 } from "./check-capabilities.mjs";
 test("only registered tests satisfy claims; empty inputs fail closed", () => {
   assert.equal(
-    verify("| A | guarantee | `live_test` |", "module::live_test: test"),
+    verify("| A | guarantee | `module::live_test` |", "module::live_test: test"),
     1,
   );
   assert.throws(() =>
-    verify("| A | guarantee | `inert_function` |", "module::live_test: test"),
+    verify("| A | guarantee | `module::inert_function` |", "module::live_test: test"),
   );
   assert.throws(() => verify("", "module::live_test: test"));
-  assert.throws(() => verify("| A | guarantee | `live_test` |", ""));
+  assert.throws(() => verify("| A | guarantee | `module::live_test` |", ""));
 });
 test("win32 skips unix-gated claims but still demands everything else", () => {
   const matrix =
-    "| U | unix guarantee | `unix_only_test` |\n| P | portable guarantee | `portable_test` |";
+    "| U | unix guarantee | `module::unix_only_test` |\n| P | portable guarantee | `module::portable_test` |";
   const gated = new Set(["unix_only_test"]);
   assert.equal(
     verify(matrix, "module::portable_test: test", "win32", gated),
@@ -117,7 +118,7 @@ test("scan exempts direct tests and modules only when cfg is false on the target
 test("verify requires all claims not proved unavailable on the target", () => {
   const shared = ["portable_test", "unknown_test", "unknown_windows_test", "unknown_negated_test"];
   const names = [...unixOnly, ...windowsOnly, ...shared];
-  const matrix = names.map((name) => `| C | guarantee | \`${name}\` |`).join("\n");
+  const matrix = names.map((name) => `| C | guarantee | \`module::${name}\` |`).join("\n");
   const unixGated = platformGatedInFile(platformSource, "win32");
   const windowsGated = platformGatedInFile(platformSource, "linux");
   const verifyListing = (platform, listed) => verify(
@@ -138,7 +139,7 @@ test("verify requires all claims not proved unavailable on the target", () => {
     for (const missing of required)
       assert.throws(
         () => verifyListing(platform, required.filter((name) => name !== missing)),
-        new RegExp(`test is not registered in this build: ${missing}$`),
+        new RegExp(`test is not registered in this build: module::${missing}$`),
       );
   }
 });
@@ -154,10 +155,10 @@ async fn unix_only_test() {}
   const gated = unixGatedInFile(source);
   assert.deepEqual([...gated], ["unix_only_test"]);
   const matrix =
-    "| U | unix guarantee | `unix_only_test` |\n| P | portable guarantee | `portable_test` |";
+    "| U | unix guarantee | `module::unix_only_test` |\n| P | portable guarantee | `module::portable_test` |";
   assert.throws(
     () => verify(matrix, "module::unrelated_test: test", "win32", gated),
-    /portable_test/,
+    /module::portable_test/,
   );
   assert.equal(
     verify(matrix, "module::portable_test: test", "win32", gated),
@@ -268,12 +269,12 @@ mod local { #[test] fn local_test() {} } #[test] fn portable_test() {}
 
   const listing = "module::unrelated_test: test";
   assert.equal(
-    verify("| U | Unix module test | `local_test` |", listing, "win32", gated),
+    verify("| U | Unix module test | `module::local_test` |", listing, "win32", gated),
     1,
   );
   assert.throws(
-    () => verify("| P | portable test | `portable_test` |", listing, "win32", gated),
-    /portable_test/,
+    () => verify("| P | portable test | `module::portable_test` |", listing, "win32", gated),
+    /module::portable_test/,
   );
 });
 
@@ -304,7 +305,7 @@ test("live tree exposes platform-gated matrix claims to the gate", () => {
 const pythonPath = "scripts/sdk-behavior/test_sse_behavior.py";
 const redirectPath = "scripts/sdk-behavior/test_sse_redirect.mjs";
 const scriptMatrix = [
-  "| R | Rust | `live_test` |",
+  "| R | Rust | `module::live_test` |",
   `| G04 | immediate SSE and consistent splits | See \`${pythonPath}::test_g04_01_immediate_delivery_over_real_http\` and \`${pythonPath}::test_g04_02_split_positions_match_unsplit\`, run by \`scripts/check-sdk-behavior.sh\` |`,
   `| G05 | safe redirects | See \`${redirectPath}::G05-01\`, run by \`scripts/check-sdk-behavior.sh\` |`,
   "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
@@ -428,4 +429,64 @@ test("the SDK gate rejects malformed records even with complete observations", (
   for (const bad of ["{\n", observation(pythonPath, null), observation("unknown-script", "test_immediate")]) {
     assert.throws(() => verifyObservedMarkers(scriptMatrix, complete + bad), /malformed SDK observation at line 4/);
   }
+});
+
+test("capability rows bind to qualified identity, not the basename", () => {
+  // An unrelated module exporting the same basename must not satisfy a row
+  // intending a different module: the old basename comparison passed this.
+  assert.throws(
+    () =>
+      verify(
+        "| A | guarantee | `intended_module::same_name` |",
+        "unrelated_module::same_name: test",
+      ),
+    /test is not registered in this build: intended_module::same_name$/,
+  );
+  assert.equal(
+    verify(
+      "| A | guarantee | `intended_module::same_name` |",
+      "intended_module::same_name: test",
+    ),
+    1,
+  );
+});
+
+test("capability rows must use the qualified identity, never a basename", () => {
+  // A bare basename row fails closed even when a test with that basename is
+  // registered: the row no longer names an identity cargo could have listed.
+  assert.throws(
+    () =>
+      verify(
+        "| A | guarantee | `same_name` |",
+        "intended_module::same_name: test",
+      ),
+    /must use the qualified test identity, not the basename: same_name$/,
+  );
+});
+
+test("target-qualified form disambiguates a path listed under two binaries", () => {
+  const listing = [
+    "Running unittests src/lib.rs (target/debug/deps/app-aaa)",
+    "suite::shared_case: test",
+    "Running tests/integration.rs (target/debug/deps/integration-bbb)",
+    "suite::shared_case: test",
+  ].join("\n");
+  const { registered, ambiguousBare } = parseTestListing(listing);
+  assert.ok(registered.has("suite::shared_case"));
+  assert.ok(ambiguousBare.has("suite::shared_case"));
+  assert.throws(
+    () =>
+      verify(
+        "| A | guarantee | `suite::shared_case` |",
+        listing,
+      ),
+    /ambiguous across targets/,
+  );
+  assert.equal(
+    verify(
+      "| A | guarantee | `unittests src/lib.rs::suite::shared_case` |",
+      listing,
+    ),
+    1,
+  );
 });

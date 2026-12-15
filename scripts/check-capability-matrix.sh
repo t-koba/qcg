@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Use Cargo's registered tests; source names alone are not proof of coverage.
+# Use Cargo's registered qualified test identities; source names alone are not proof of coverage.
+# Registration verifies identity (the test exists under that path), not the substance of assertions.
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 listing="$(mktemp "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"
