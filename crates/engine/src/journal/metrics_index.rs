@@ -635,20 +635,9 @@ fn report_failure(
     if let JournalError::Io(io) = error
         && let Some(context) = JournalIo::context(io)
     {
-        // Never stringify arbitrary/custom source text: custom payloads
-        // (for example NonPlainDirectory) embed the full store path. Only
-        // a direct OS error has a fixed strerror display safe to log.
-        let cause = if context.source.raw_os_error().is_some() {
-            context.source.to_string()
-        } else if context
-            .source
-            .get_ref()
-            .is_some_and(|source| source.downcast_ref::<NonPlainDirectory>().is_some())
-        {
-            "not_plain_directory".to_owned()
-        } else {
-            error.failure_kind().to_owned()
-        };
+        // Never stringify arbitrary/custom source text: use the shared
+        // safe-cause selection so every local warning redacts the same way.
+        let cause = context.safe_cause();
         tracing::warn!(
             diagnostic_code,
             operation = context.operation,

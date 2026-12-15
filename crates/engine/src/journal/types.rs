@@ -99,7 +99,8 @@ pub enum JournalError {
 }
 
 /// Writer context survives conversion through io::Error. Display remains
-/// transparent; redact the path before logging and never log source text.
+/// transparent; redact the path before logging and log the source only
+/// through [`JournalIo::safe_cause`], never its raw display.
 #[derive(Debug, thiserror::Error)]
 #[error("{source}")]
 pub struct JournalIo {
@@ -139,6 +140,24 @@ impl JournalIo {
         Self::context(error)
             .map_or(error, |io| &io.source)
             .raw_os_error()
+    }
+
+    /// Safe log cause for a wrapped I/O failure. Only a direct OS error has
+    /// a fixed strerror display safe to log; custom sources may embed paths
+    /// or secrets, so a known path-bearing payload maps to a static
+    /// category and any other custom source maps to its typed failure kind.
+    pub fn safe_cause(&self) -> String {
+        if self.source.raw_os_error().is_some() {
+            self.source.to_string()
+        } else if self.source.get_ref().is_some_and(|source| {
+            source
+                .downcast_ref::<super::metrics_index::NonPlainDirectory>()
+                .is_some()
+        }) {
+            "not_plain_directory".to_owned()
+        } else {
+            crate::engine::io_failure_kind(self.source.kind()).to_owned()
+        }
     }
 }
 
@@ -217,4 +236,84 @@ pub(crate) struct JournalMetrics {
     pub(crate) tokens_total: u64,
     pub(crate) cost_microusd: u64,
     pub(crate) duration_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrapped(operation: &'static str, source: std::io::Error) -> JournalError {
+        JournalError::Io(std::io::Error::new(
+            source.kind(),
+            JournalIo {
+                operation,
+                path: Utf8PathBuf::from("audit.jsonl"),
+                source,
+            },
+        ))
+    }
+
+    fn safe_cause_of(error: &JournalError) -> String {
+        match error {
+            JournalError::Io(outer) => JournalIo::context(outer)
+                .expect("fixture must carry JournalIo context")
+                .safe_cause(),
+            other => panic!("fixture must be an I/O error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safe_cause_never_logs_custom_source_text() {
+        let sentinel = format!("CRED_SENTINEL_{}", uuid::Uuid::now_v7().simple());
+        let path = format!("/secret/store/{sentinel}/audit.jsonl");
+        let source = std::io::Error::other(format!("store blew up at {path} token={sentinel}"));
+        // Prove the fixture really carries the secret in its display.
+        assert!(source.to_string().contains(&sentinel));
+        let cause = safe_cause_of(&wrapped("append_audit", source));
+        assert_eq!(
+            cause,
+            crate::engine::io_failure_kind(std::io::ErrorKind::Other)
+        );
+        assert!(
+            !cause.contains(&sentinel),
+            "credential text must never reach the log: {cause}"
+        );
+        assert!(
+            !cause.contains(&path),
+            "path text must never reach the log: {cause}"
+        );
+    }
+
+    #[test]
+    fn safe_cause_maps_non_plain_directory_to_a_static_category() {
+        let dir =
+            std::env::temp_dir().join(format!("qcg-safe-cause-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).expect("test dir should be created");
+        let blocker =
+            Utf8PathBuf::from_path_buf(dir.join("block")).expect("temp path must be UTF-8");
+        std::fs::write(&blocker, b"block").expect("blocker file should be written");
+        let source = crate::journal::metrics_index::require_directory(&blocker)
+            .expect_err("a file must fail the directory check");
+        // Prove the fixture really carries the store path in its display.
+        assert!(source.to_string().contains(blocker.as_str()));
+        let cause = safe_cause_of(&wrapped("check_metrics_directory", source));
+        assert_eq!(cause, "not_plain_directory");
+        assert!(
+            !cause.contains(blocker.as_str()),
+            "store path must never reach the log: {cause}"
+        );
+        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
+    #[test]
+    fn safe_cause_keeps_direct_os_errors_human_readable() {
+        let cause = safe_cause_of(&wrapped(
+            "probe_os_cause",
+            std::io::Error::from_raw_os_error(13),
+        ));
+        assert!(
+            cause.contains("Permission denied") || cause.contains("os error 13"),
+            "direct OS error cause must stay human-readable: {cause}"
+        );
+    }
 }

@@ -883,7 +883,7 @@ impl JournalWriter {
                         run_id = %policy::sanitize_diagnostic_value(&self.run_id),
                         object = %policy::sanitize_diagnostic_value(io.path.as_str()),
                         failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
-                        cause = %io.source,
+                        cause = %io.safe_cause(),
                         "audit write failed; degrading observation records");
                 }
                 let reason = match &outcome {
