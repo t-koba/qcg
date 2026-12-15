@@ -285,8 +285,7 @@ mod tests {
             run_dir.file_name().unwrap_or("run"),
             run_dir.file_name().unwrap_or("run"),
         );
-        std::fs::write(run_meta_dir(run_dir).join("journal.jsonl"), lines)
-            .expect("journal should be written");
+        crate::tests::support::write_fixture_journal(&run_meta_dir(run_dir), &lines);
     }
 
     #[test]

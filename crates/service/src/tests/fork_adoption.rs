@@ -9,6 +9,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+fn write_history(meta: &Utf8Path, events: &[Value]) {
+    let lines = events
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect::<String>();
+    write_fixture_journal(meta, &lines);
+}
+
 #[tokio::test]
 async fn failed_engine_terminal_is_reconciled_before_fork() {
     let root = temp_run_dir("failed-run-fork-without-restart");
@@ -1074,7 +1082,7 @@ async fn fork_adoption_requires_the_same_source() {
         "effective_max_total_steps": 64,
         "effective_policy_origin": "unit-test",
     });
-    std::fs::write(fork_meta.join("journal.jsonl"), format!("{}\n", event)).expect("fork journal");
+    write_fixture_journal(&fork_meta, &format!("{event}\n"));
     let empty = BTreeMap::new();
     // Single-read proof: materialize one snapshot, then seed purely
     // from it (no second journal read).
@@ -1181,7 +1189,7 @@ async fn plain_start_cannot_adopt_a_fork_journal() {
         "effective_max_total_steps": 64,
         "effective_policy_origin": "unit-test",
     });
-    std::fs::write(fork_meta.join("journal.jsonl"), format!("{}\n", event)).expect("fork journal");
+    write_fixture_journal(&fork_meta, &format!("{event}\n"));
     let empty = BTreeMap::new();
     let snapshot_events =
         crate::summaries::read_journal_events(&fork_dir).expect("fork journal should read");
@@ -1258,11 +1266,7 @@ async fn adopted_seed_keeps_later_user_answers() {
         "question_id": "q1",
         "values": {"answer": "yes"},
     });
-    std::fs::write(
-        meta.join("journal.jsonl"),
-        format!("{}\n{}\n", queued, answered),
-    )
-    .expect("journal");
+    write_fixture_journal(&meta, &format!("{queued}\n{answered}\n"));
     let empty = BTreeMap::new();
     let snapshot_events =
         crate::summaries::read_journal_events(&run_dir).expect("journal should read");
@@ -1493,12 +1497,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
             "files": [{"path": "out.txt", "sha256": sha(failed)}],
         }),
     ];
-    let mut journal = String::new();
-    for event in &events {
-        journal.push_str(&event.to_string());
-        journal.push('\n');
-    }
-    std::fs::write(source_meta.join("journal.jsonl"), journal).expect("source journal");
+    write_history(&source_meta, &events);
     // Scope metadata is an ownership capability, not checkpoint data.
     std::fs::write(
         engine::host_cgroup::binding_path(&source_meta),
@@ -1621,12 +1620,7 @@ async fn fork_reverse_name_order_projects_journal_later_revision() {
             "files": [{"path": "out.txt", "sha256": sha(v2)}],
         }),
     ];
-    let mut journal = String::new();
-    for event in &events {
-        journal.push_str(&event.to_string());
-        journal.push('\n');
-    }
-    std::fs::write(source_meta.join("journal.jsonl"), journal).expect("source journal");
+    write_history(&source_meta, &events);
     let fork_id = "g-fork-rev-1".to_string();
     let fork_dir = runs.join(&fork_id);
     crate::run_dirs::prepare_checkpoint_fork(
@@ -1679,12 +1673,7 @@ fn checkpoint_fork_does_not_restore_a_file_removed_after_its_success_pin() {
             "node":"agent", "removed_files":["out.txt"], "written_files":[]
         }),
     ];
-    let mut journal = String::new();
-    for event in events {
-        journal.push_str(&event.to_string());
-        journal.push('\n');
-    }
-    std::fs::write(source_meta.join("journal.jsonl"), journal).expect("source journal");
+    write_history(&source_meta, &events);
 
     let fork_dir = root.join("fork");
     crate::run_dirs::prepare_checkpoint_fork(
@@ -1774,12 +1763,7 @@ fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
             "files": [{"path": "artifact.txt", "sha256": digest}]
         }),
     ];
-    let mut journal = String::new();
-    for event in &events {
-        journal.push_str(&event.to_string());
-        journal.push('\n');
-    }
-    std::fs::write(source_meta.join("journal.jsonl"), journal).expect("source journal");
+    write_history(&source_meta, &events);
 
     let fork_id = "fork-confirmation";
     let fork_dir = runs.join(fork_id);
@@ -2452,12 +2436,7 @@ fn fork_adoption_ignores_source_admission_without_a_marker() {
         event(1, "source", serde_json::json!({"stale": "answer"})),
         fork_event,
     ];
-    let mut text = String::new();
-    for event in &journal {
-        text.push_str(&event.to_string());
-        text.push('\n');
-    }
-    std::fs::write(meta.join("journal.jsonl"), text).expect("journal should be written");
+    write_history(&meta, &journal);
     // Single-read: one snapshot serves both seed derivations below.
     let snapshot_events =
         crate::summaries::read_journal_events(&run_dir).expect("journal should read");

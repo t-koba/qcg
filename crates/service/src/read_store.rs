@@ -821,8 +821,9 @@ impl ReadStore {
             .map(|contract| engine::JournalLimits::from(&contract.manifest.runtime))
             .unwrap_or_default())
     }
-    #[cfg(test)]
-    fn resolve_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
+    pub(crate) fn resolve_journal_limits(
+        run_dir: &Utf8Path,
+    ) -> Result<engine::JournalLimits, ServiceError> {
         let bytes = Self::read_identity_bytes(run_dir);
         Self::resolve_journal_limits_from_bytes(run_dir, bytes.as_deref())
     }
@@ -1728,6 +1729,11 @@ mod tests {
             "fixture must cross the default total, got {}",
             bytes.len()
         );
+        drop(bytes);
+        let events = crate::summaries::read_events_from_meta(&run_meta_dir(&directory))
+            .expect("uncached reads must honor the same raised journal limits");
+        assert_eq!(events.len(), 2);
+        drop(events);
         let resolved = ReadStore::resolve_journal_limits(&directory)
             .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
@@ -1821,8 +1827,8 @@ mod tests {
             .expect_err("journal without a record must be refused by name");
         assert_presidecar_refusal(&error);
         assert_presidecar_refusal(
-            &ReadStore::resolve_journal_limits(&directory)
-                .expect_err("limit resolution without a record must refuse"),
+            &crate::summaries::read_events_from_meta(&run_meta_dir(&directory))
+                .expect_err("uncached reads without a record must refuse"),
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -319,7 +319,8 @@ impl LocalService {
                     .map_err(ServiceError::Io)?
                     .len();
                 check_bundle_limits(j_len, 0, &limits)?;
-                let mut journal_limits = JournalLimits::default();
+                let mut journal_limits =
+                    crate::read_store::ReadStore::resolve_journal_limits(&directory)?;
                 if let Some(cap) = limits.max_bytes {
                     let cap = usize::try_from(cap)
                         .map_err(|_| ServiceError::Invalid("bundle limit overflow".into()))?;

@@ -201,8 +201,12 @@ pub(crate) fn read_events_from_meta(meta_dir: &Utf8Path) -> Result<Vec<Value>, S
 }
 
 pub(crate) fn journal_values(meta_dir: &Utf8Path) -> Result<Vec<Value>, engine::JournalError> {
-    read_journal_values(&meta_dir.join("journal.jsonl"), JournalLimits::default())
-        .map(|scan| scan.events)
+    let run_dir = meta_dir.parent().ok_or_else(|| {
+        engine::JournalError::InvalidEvent(crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into())
+    })?;
+    let limits = crate::read_store::ReadStore::resolve_journal_limits(run_dir)
+        .map_err(|error| engine::JournalError::InvalidEvent(error.to_string()))?;
+    read_journal_values(&meta_dir.join("journal.jsonl"), limits).map(|scan| scan.events)
 }
 
 /// Merged public record view: durable and observation records share one seq

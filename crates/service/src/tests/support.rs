@@ -8,6 +8,18 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+/// Handcrafted histories bypass the writer, so emit its identity record too.
+pub(crate) fn write_fixture_journal(meta: &Utf8Path, lines: &str) {
+    let identity =
+        crate::run_dirs::JournalIdentity::parse(lines.lines().next().unwrap().as_bytes()).unwrap();
+    std::fs::write(
+        meta.join(engine::JOURNAL_IDENTITY_FILE),
+        serde_json::to_vec(&identity).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(meta.join("journal.jsonl"), lines).unwrap();
+}
+
 /// The elapsed budget the timing tests declare.
 ///
 /// It must exceed the run's own queue and startup: a loaded runner spent
