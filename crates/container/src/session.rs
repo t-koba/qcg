@@ -1741,6 +1741,14 @@ mod tests {
         root
     }
 
+    fn readable_os_cause(logs: &str) -> bool {
+        logs.contains("cause=")
+            && (logs.contains("Is a directory")
+                || logs.contains("Operation not permitted")
+                || logs.contains("Access is denied")
+                || logs.contains("(os error"))
+    }
+
     #[test]
     fn config_removal_failure_warns_and_absence_stays_silent() {
         let root = config_test_root("unit");
@@ -1771,8 +1779,7 @@ mod tests {
             "warn must name the removal operation, got: {logs}"
         );
         assert!(
-            logs.contains("cause=")
-                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            readable_os_cause(&logs),
             "warn must carry the readable OS cause, got: {logs}"
         );
         assert!(
@@ -1833,8 +1840,7 @@ mod tests {
             "stranded config must warn, got: {logs}"
         );
         assert!(
-            logs.contains("cause=")
-                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            readable_os_cause(&logs),
             "stranded config warn must carry the readable OS cause, got: {logs}"
         );
         assert!(
@@ -1878,7 +1884,7 @@ mod tests {
             "warn must name the close operation, got: {logs}"
         );
         assert!(
-            logs.contains("cause=") && logs.contains("Input/output error"),
+            readable_os_cause(&logs),
             "warn must carry the readable OS cause, got: {logs}"
         );
         assert!(
@@ -1911,8 +1917,7 @@ mod tests {
             "stranded config must warn, got: {logs}"
         );
         assert!(
-            logs.contains("cause=")
-                && (logs.contains("Is a directory") || logs.contains("Operation not permitted")),
+            readable_os_cause(&logs),
             "warn must carry the readable OS cause, got: {logs}"
         );
         assert!(

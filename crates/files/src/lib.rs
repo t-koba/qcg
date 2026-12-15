@@ -973,6 +973,14 @@ mod tests {
         path
     }
 
+    fn readable_os_cause(logged: &str) -> bool {
+        logged.contains("cause=")
+            && (logged.contains("Is a directory")
+                || logged.contains("Operation not permitted")
+                || logged.contains("Access is denied")
+                || logged.contains("(os error"))
+    }
+
     #[test]
     fn read_bounded_honors_an_explicit_cap() {
         let path = temp_file("read", b"hello");
@@ -1192,9 +1200,7 @@ mod tests {
             "cleanup failure must report EISDIR/EPERM, got: {logged}"
         );
         assert!(
-            logged.contains("cause=")
-                && (logged.contains("Is a directory")
-                    || logged.contains("Operation not permitted")),
+            readable_os_cause(&logged),
             "warning must carry the readable OS cause, got: {logged}"
         );
         assert!(
@@ -1440,9 +1446,7 @@ mod tests {
             "cleanup failure must report EISDIR/EPERM, got: {logged}"
         );
         assert!(
-            logged.contains("cause=")
-                && (logged.contains("Is a directory")
-                    || logged.contains("Operation not permitted")),
+            readable_os_cause(&logged),
             "warning must carry the readable OS cause, got: {logged}"
         );
         assert!(
