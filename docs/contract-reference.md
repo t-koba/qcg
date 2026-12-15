@@ -555,19 +555,30 @@ limits. Stdio MCP processes use the same declared isolation mode.
 
 ## `[tools.<name>]`
 
-Logical validator tools describe what a `check.tool` flow node needs without
-forcing the flow to know how the runtime will execute it. This section is
-mechanism for validator backends only and is distinct from `llm.agent` inline
-`tools` (policy): agent tools (`fs.write`, `command`, `http`, `ask_user`,
+`[tools.*]` entries declare named tools referenced by name from flow nodes,
+in two supported kinds with different consumers. This section is mechanism
+(named tool declarations) and is distinct from `llm.agent` inline `tools`
+(policy): agent tools (`fs.write`, `command`, `http`, `ask_user`,
 `web.search`, `mcp`, `agent`, `skill`) are declared inline under
-`[flow.params]` per node with their own budgets and side-effect flags, while
-`[tools.*]` entries are referenced by name from `check.tool` nodes only.
-Conflating the two is rejected: a validator entry never grants agent
-capabilities and an agent tool never selects a validator backend.
+`[flow.params]` per node with their own budgets and side-effect flags.
+Conflating the two is rejected: a `[tools.*]` entry never grants agent
+capabilities and an agent tool never selects a named-tool backend.
+
+- `kind = "validator"`: logical validator tools consumed via `check.tool`
+  (the `tool` param names the entry; `check.tool` rejects any other kind).
+  Validator backends resolve through `resolution` across the `host`,
+  `bundled`, and `container` backends below.
+- `kind = "command"`: generator-packaged command tools consumed via the
+  `command` step's `tool` param through bundled execution
+  (`execute_bundled_tool` in `crates/steps/src/command.rs`). Host and
+  container backends stay reserved for `check.tool`'s validator resolution.
+  See the generator-packaged tools example in
+  [external-process-guide](external-process-guide.md#generator-packaged-tools)
+  for the required shape.
 
 Common fields:
 
-- `kind`: currently `validator`
+- `kind`: `validator` or `command`
 - `input`: default input path for the tool
 - `command`: logical command vector. `{input}` is replaced with the node input.
 - `network`: `none`. The set is closed: no tool backend grants network access,
