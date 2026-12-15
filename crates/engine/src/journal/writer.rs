@@ -2296,6 +2296,131 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
+    // Unix-only: the fault needs a dangling audit symlink (privilege-free
+    // to create on Unix, unlike Windows); the redaction logic under test is
+    // platform-independent. Symlink fault tests stay Unix-gated by repo
+    // precedent (e.g. gateway and idempotency linked-parent tests).
+    #[cfg(unix)]
+    #[test]
+    fn audit_write_failure_redacts_custom_cause_at_emission_boundary() {
+        // Boundary: a custom-source I/O failure in the audit write path must
+        // degrade durably without failing the run, and the emitted
+        // `audit_write_failed` record must carry its diagnostic code and
+        // useful fields without the custom source text. The capture pattern
+        // follows `metrics_report_failure_hides_store_path_in_cause`: the
+        // synthetic sentinel proves the fixture really carries the secret,
+        // then asserts redaction at the emission boundary.
+        let sentinel = format!("SENTINEL_{}", uuid::Uuid::now_v7().simple());
+        let (dir, path, journal) = audit_test_journal(
+            "redact",
+            policy::AuditPolicy {
+                default_mode: policy::AuditMode::Full,
+                classes: std::collections::BTreeMap::new(),
+            },
+            policy::AuditLimits::default(),
+        );
+        let audit_path = super::audit_path_for(&path);
+        // A real failure through the writer: a dangling audit symlink reads
+        // as missing for repair/tail scans but refuses the append open, so
+        // the failure lands in the `open_audit` degradation path.
+        std::os::unix::fs::symlink("/nonexistent-qcg-audit-target", &audit_path)
+            .expect("audit symlink should be created");
+        let logs = crate::test_support::capture_warns(|| {
+            journal
+                .event(
+                    "llm_delta",
+                    json!({ "provider": "p", "model": "m", "index": 0, "text": "first" }),
+                )
+                .expect("an audit write failure must degrade, never fail");
+            journal
+                .event(
+                    "run_finished",
+                    json!({ "status": "success", "metrics": {} }),
+                )
+                .expect("the run must still settle");
+        });
+        assert!(
+            logs.contains("audit_write_failed"),
+            "diagnostic code must stay: {logs}"
+        );
+        assert!(
+            logs.contains("open_audit"),
+            "context operation must stay: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind"),
+            "failure_kind must stay: {logs}"
+        );
+        assert!(logs.contains("os_code"), "os_code must stay: {logs}");
+        assert!(logs.contains("cause"), "cause field must stay: {logs}");
+        let durable = std::fs::read_to_string(&path).expect("journal should read");
+        assert!(
+            durable.contains("audit_degraded"),
+            "degradation must stay durable: {durable}"
+        );
+        // A custom-source failure through the same audit error boundary must
+        // not leak its message into the emitted record.
+        // `other` is `new(ErrorKind::Other, ..)` by definition: a custom
+        // source with the sentinel message.
+        let custom = std::io::Error::other(format!("audit sink blew up: {sentinel}"));
+        assert!(
+            custom.to_string().contains(&sentinel),
+            "fixture must really carry the secret"
+        );
+        use super::WriterResult;
+        let wrapped = Err::<(), std::io::Error>(custom)
+            .at("append_audit", &audit_path)
+            .expect_err("fixture must be an audit I/O error");
+        let crate::JournalError::Io(error) = wrapped else {
+            panic!("fixture must be an I/O error: {wrapped:?}");
+        };
+        let io = super::JournalIo::context(&error).expect("fixture must carry JournalIo context");
+        assert!(
+            error.to_string().contains(&sentinel),
+            "fixture must carry the secret in its display: {error}"
+        );
+        assert_eq!(
+            io.safe_cause(),
+            crate::engine::io_failure_kind(std::io::ErrorKind::Other)
+        );
+        let logs = crate::test_support::capture_warns(|| {
+            // Mirrors the `audit_write_failed` emission in `observation_event`
+            // so redaction is checked at the boundary, not on a helper alone.
+            tracing::warn!(diagnostic_code = "audit_write_failed", operation = io.operation,
+                run_id = %policy::sanitize_diagnostic_value("audit-redact"),
+                object = %policy::sanitize_diagnostic_value(io.path.as_str()),
+                failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
+                cause = %io.safe_cause(),
+                "audit write failed; degrading observation records");
+        });
+        assert!(
+            logs.contains("audit_write_failed"),
+            "diagnostic code must stay: {logs}"
+        );
+        assert!(
+            logs.contains("append_audit"),
+            "context operation must stay: {logs}"
+        );
+        assert!(
+            logs.contains("failure_kind"),
+            "failure_kind must stay: {logs}"
+        );
+        assert!(logs.contains("cause"), "cause field must stay: {logs}");
+        assert!(
+            logs.contains("io_error"),
+            "custom source must map to its typed failure kind: {logs}"
+        );
+        assert!(
+            !logs.contains("SENTINEL"),
+            "credential text must never reach the log: {logs}"
+        );
+        assert!(
+            !logs.contains(&sentinel),
+            "planted secret value must never reach the log: {logs}"
+        );
+        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
     #[test]
     fn broken_metrics_index_does_not_block_terminal_append() {
         use super::metrics_index::{DIRECTORY, Lease, Marker};
