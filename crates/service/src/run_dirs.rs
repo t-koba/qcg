@@ -2411,31 +2411,46 @@ fn remove_cancel_temp_at(dir_fd: &File, name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Safe log cause for a failed staging cleanup. Only a direct OS error has
+/// a fixed strerror display safe to log; a custom error may embed paths or
+/// secrets, so it maps to its typed failure kind instead. Kind text plus the
+/// numeric code mirrors the `io_cause` redaction rule at the API boundary:
+/// never arbitrary error text.
+fn cancel_cleanup_cause(cleanup: &std::io::Error) -> String {
+    match cleanup.raw_os_error() {
+        Some(code) => format!("{:?} (os error {code})", cleanup.kind()),
+        None => format!("{:?}", cleanup.kind()),
+    }
+}
+
 /// Best-effort staging-temp reclaim for the Linux `publish_cancel_control`:
 /// unlinks `tmp_name` relative to the pinned directory. An `ENOENT` (already
 /// reclaimed, e.g. by the concurrent reaper) is silent success, matching
 /// `discard_staging` in crates/files: the goal state is "temp gone", and only
 /// a surviving temp needs attention. Any other failure warns with the typed
 /// `cancel_control_staging_cleanup_failed` diagnostic and never replaces the
-/// caller's primary result. `cause` names the publish site that gave up the
-/// temp so each path stays distinguishable.
+/// caller's primary result. `cause` carries the safe removal failure while
+/// `trigger` names the publish site that gave up the temp so each path
+/// stays distinguishable.
 #[cfg(target_os = "linux")]
 fn cleanup_cancel_staging_at(
     dir_fd: &File,
     temporary: &Utf8Path,
     tmp_name: &str,
-    cause: &'static str,
+    trigger: &'static str,
 ) {
     if let Err(cleanup) = remove_cancel_temp_at(dir_fd, tmp_name)
         && cleanup.kind() != std::io::ErrorKind::NotFound
     {
+        let cause = cancel_cleanup_cause(&cleanup);
         let failure_kind = cleanup.kind();
         let os_code = cleanup.raw_os_error();
         tracing::warn!(
             diagnostic_code = "cancel_control_staging_cleanup_failed",
             operation = "cancel_publish_staging_cleanup",
             object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-            cause = cause,
+            cause = %cause,
+            trigger = trigger,
             failure_kind = ?failure_kind,
             os_code = ?os_code,
             "failed to clean cancel staging temp"
@@ -2448,17 +2463,19 @@ fn cleanup_cancel_staging_at(
 /// `ENOENT` rule, same typed diagnostic, same never-replaces-primary-result
 /// contract; only the removal primitive differs.
 #[cfg(not(target_os = "linux"))]
-fn cleanup_cancel_staging(temporary: &Utf8Path, cause: &'static str) {
+fn cleanup_cancel_staging(temporary: &Utf8Path, trigger: &'static str) {
     if let Err(cleanup) = std::fs::remove_file(temporary)
         && cleanup.kind() != std::io::ErrorKind::NotFound
     {
+        let cause = cancel_cleanup_cause(&cleanup);
         let failure_kind = cleanup.kind();
         let os_code = cleanup.raw_os_error();
         tracing::warn!(
             diagnostic_code = "cancel_control_staging_cleanup_failed",
             operation = "cancel_publish_staging_cleanup",
             object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-            cause = cause,
+            cause = %cause,
+            trigger = trigger,
             failure_kind = ?failure_kind,
             os_code = ?os_code,
             "failed to clean cancel staging temp"
@@ -2913,13 +2930,15 @@ fn publish_cancel_control(
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let cause = cancel_cleanup_cause(&cleanup);
                     let failure_kind = cleanup.kind();
                     let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
                         operation = "cancel_publish_staging_cleanup",
                         object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = "overwrite_refused",
+                        cause = %cause,
+                        trigger = "overwrite_refused",
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "failed to clean cancel staging after overwrite refusal"
@@ -2930,13 +2949,15 @@ fn publish_cancel_control(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let cause = cancel_cleanup_cause(&cleanup);
                     let failure_kind = cleanup.kind();
                     let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
                         operation = "cancel_publish_staging_cleanup",
                         object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = "probe_failed",
+                        cause = %cause,
+                        trigger = "probe_failed",
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "failed to clean cancel staging after probe failure"
@@ -2949,13 +2970,15 @@ fn publish_cancel_control(
             Ok(()) => {
                 // Already published: failed staging cleanup must not refuse it.
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let cause = cancel_cleanup_cause(&cleanup);
                     let failure_kind = cleanup.kind();
                     let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_stage_unlink_failed",
                         operation = "cancel_publish_stage_unlink",
                         object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = "published",
+                        cause = %cause,
+                        trigger = "published",
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "published cancel control but failed to unlink staging temp"
@@ -2965,13 +2988,15 @@ fn publish_cancel_control(
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let cause = cancel_cleanup_cause(&cleanup);
                     let failure_kind = cleanup.kind();
                     let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_staging_cleanup_failed",
                         operation = "cancel_publish_staging_cleanup",
                         object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = "overwrite_refused",
+                        cause = %cause,
+                        trigger = "overwrite_refused",
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "failed to clean cancel staging after overwrite refusal"
@@ -2981,13 +3006,15 @@ fn publish_cancel_control(
             }
             Err(error) => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
+                    let cause = cancel_cleanup_cause(&cleanup);
                     let failure_kind = cleanup.kind();
                     let os_code = cleanup.raw_os_error();
                     tracing::warn!(
                         diagnostic_code = "cancel_control_temp_cleanup_failed",
                         operation = "cancel_publish_temp_cleanup",
                         object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = "link_failed",
+                        cause = %cause,
+                        trigger = "link_failed",
                         failure_kind = ?failure_kind,
                         os_code = ?os_code,
                         "failed to clean unpublished cancel temp after link failure"
@@ -4798,6 +4825,24 @@ mod tests {
         assert!(
             failures[0].contains(&expected_object),
             "the diagnostic must name the sanitized staging path: {failures:?}"
+        );
+        // The staging temp is a directory, so the reclaim fails with EISDIR:
+        // `cause` must carry that safe removal failure while the refused
+        // publish outcome stays in its own `trigger` field. Before the fix
+        // both fields named the trigger and the removal error was only
+        // visible via the typed `failure_kind`/`os_code` pair.
+        assert!(
+            failures[0].contains("IsADirectory (os error 21)"),
+            "cause must carry the safe removal failure: {failures:?}"
+        );
+        assert!(
+            failures[0].contains("trigger="),
+            "the refused-publish outcome must stay in its own trigger field: {failures:?}"
+        );
+        assert_eq!(
+            failures[0].matches("overwrite_refused").count(),
+            1,
+            "overwrite_refused must appear only as the trigger, never as the cause: {failures:?}"
         );
     }
 
