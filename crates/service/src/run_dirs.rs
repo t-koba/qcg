@@ -2417,9 +2417,10 @@ fn remove_cancel_temp_at(dir_fd: &File, name: &str) -> std::io::Result<()> {
 /// numeric code mirrors the `io_cause` redaction rule at the API boundary:
 /// never arbitrary error text.
 fn cancel_cleanup_cause(cleanup: &std::io::Error) -> String {
-    match cleanup.raw_os_error() {
-        Some(code) => format!("{:?} (os error {code})", cleanup.kind()),
-        None => format!("{:?}", cleanup.kind()),
+    if cleanup.raw_os_error().is_some() {
+        format!("{cleanup}")
+    } else {
+        format!("{:?}", cleanup.kind())
     }
 }
 
@@ -4832,7 +4833,7 @@ mod tests {
         // both fields named the trigger and the removal error was only
         // visible via the typed `failure_kind`/`os_code` pair.
         assert!(
-            failures[0].contains("IsADirectory (os error 21)"),
+            failures[0].contains("Is a directory (os error 21)"),
             "cause must carry the safe removal failure: {failures:?}"
         );
         assert!(
