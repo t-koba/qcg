@@ -638,42 +638,26 @@ fn report_failure(
         // Never stringify arbitrary/custom source text: custom payloads
         // (for example NonPlainDirectory) embed the full store path. Only
         // a direct OS error has a fixed strerror display safe to log.
-        if context.source.raw_os_error().is_some() {
-            tracing::warn!(
-                diagnostic_code,
-                operation = context.operation,
-                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
-                failure_kind = ?io.kind(),
-                os_code = ?context.source.raw_os_error(),
-                cause = %context.source,
-                "OTLP metrics indexing failed; journal append continues"
-            );
+        let cause = if context.source.raw_os_error().is_some() {
+            context.source.to_string()
         } else if context
             .source
             .get_ref()
             .is_some_and(|source| source.downcast_ref::<NonPlainDirectory>().is_some())
         {
-            tracing::warn!(
-                diagnostic_code,
-                operation = context.operation,
-                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
-                failure_kind = ?io.kind(),
-                os_code = ?context.source.raw_os_error(),
-                cause = "not_plain_directory",
-                "OTLP metrics indexing failed; journal append continues"
-            );
+            "not_plain_directory".to_owned()
         } else {
-            let cause = error.failure_kind();
-            tracing::warn!(
-                diagnostic_code,
-                operation = context.operation,
-                object = %policy::sanitize_diagnostic_value(context.path.as_str()),
-                failure_kind = ?io.kind(),
-                os_code = ?context.source.raw_os_error(),
-                cause = cause,
-                "OTLP metrics indexing failed; journal append continues"
-            );
-        }
+            error.failure_kind().to_owned()
+        };
+        tracing::warn!(
+            diagnostic_code,
+            operation = context.operation,
+            object = %policy::sanitize_diagnostic_value(context.path.as_str()),
+            failure_kind = ?io.kind(),
+            os_code = ?context.source.raw_os_error(),
+            cause = %cause,
+            "OTLP metrics indexing failed; journal append continues"
+        );
     } else {
         tracing::warn!(
             diagnostic_code,
