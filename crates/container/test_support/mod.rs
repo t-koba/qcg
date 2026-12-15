@@ -10,7 +10,6 @@ use std::{path::PathBuf, time::Duration};
 /// and reached 444 ms on the same runner, so every deadline that covers a
 /// client start uses this budget. It stays below the client's own lifetime
 /// so a timeout still fires before the client exits on its own.
-#[cfg(target_os = "linux")]
 pub(super) const CLIENT_START_BUDGET: Duration = Duration::from_secs(2);
 
 /// Slack allowed between a stage deadline and the operation's return.

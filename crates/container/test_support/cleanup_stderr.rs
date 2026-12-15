@@ -1,8 +1,6 @@
 //! Unix process/pipe regressions. Every fixture uses its own absolute path;
 //! no PATH or other process-wide environment changes are needed.
-#[cfg(target_os = "linux")]
-use super::daemon_policy_test_support::CLIENT_START_BUDGET;
-use super::daemon_policy_test_support::DEADLINE_OVERSHOOT_SLACK;
+use super::daemon_policy_test_support::{CLIENT_START_BUDGET, DEADLINE_OVERSHOOT_SLACK};
 use super::*;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -136,69 +134,78 @@ impl Drop for Client {
     }
 }
 
+// Public teardown shares one budget and consumes the stop error. Drive its
+// stages separately to observe that error and give the unheld client its
+// measured startup budget, independent of the pipe deadline.
+async fn check_held_stop(session: &Session, sync: bool, stop: &str) -> Result<(), ContainerError> {
+    let [(stop_cmd, stop_stage), (delete_cmd, delete_stage)] =
+        plans::teardown_argvs(&session.backend, &session.name);
+    let run = async |argv: Vec<String>, stage: &'static str, budget: Duration| {
+        let cmd: Vec<_> = argv.iter().map(String::as_str).collect();
+        if sync {
+            run_sync_bounded(cmd[0], &cmd[1..], budget, &session.name, stage)
+        } else {
+            run_admin_timed(&cmd, budget, &session.name, stage).await
+        }
+    };
+    let start = std::time::Instant::now();
+    let result = run(stop_cmd, stop_stage, session.timeouts.stop()).await;
+    let elapsed = start.elapsed();
+    let Err(TeardownCause::TimedOut(1)) = result else {
+        panic!("{stop}: expected a timeout awaiting stderr EOF: {result:?}");
+    };
+    assert_eq!(stop_stage, stop);
+    assert!(
+        elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
+        "{stop}: {elapsed:?}"
+    );
+    check_teardown_step(session, 0, stop_stage, result).map_err(|e| e.into_error(&session.name))?;
+    let result = run(delete_cmd, delete_stage, CLIENT_START_BUDGET).await;
+    check_teardown_step(session, 1, delete_stage, result)
+        .map_err(|e| e.into_error(&session.name))?;
+    session.close("released");
+    Ok(())
+}
+
 async fn check_inherited_stderr(sync: bool) {
     for docker in [false, true] {
+        let stop = if docker { "kill" } else { "stop" };
+        let final_stage = if docker { "rm" } else { "delete" };
         for mode in ["held-stop", "held-success", "held-delete"] {
-            // The held-stop/held-success delete/rm client path exits immediately
-            // and spawns no pipe-holding child (only the stop/kill arms background
-            // `/bin/sleep ... >&2 &`), so a final-stage timeout there measures
-            // loaded-runner spawn/scheduling overhead against the shared 1s stop
-            // budget, not the inherited-stderr mechanism under test. Retry those
-            // with a fresh fixture; every attempt still proves the stop/kill
-            // budget property asserted below, and a stop that stops awaiting EOF
-            // would fail the lower bound on the accepted attempt, so the retry
-            // cannot mask the mechanism under test.
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let client = Client::new(mode);
-                let session = client.session(docker);
-                let start = std::time::Instant::now();
-                let result = if sync {
-                    teardown_sync(&session)
-                } else {
-                    teardown(&session).await
-                };
-                let elapsed = start.elapsed();
+            let client = Client::new(mode);
+            let session = client.session(docker);
+            let start = std::time::Instant::now();
+            let result = if mode != "held-delete" {
+                check_held_stop(&session, sync, stop).await
+            } else if sync {
+                teardown_sync(&session)
+            } else {
+                teardown(&session).await
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "{mode}: {elapsed:?}: {result:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(client.root.join("log")).unwrap(),
+                format!("{stop}\n{final_stage}\n"),
+                "delete/rm must follow even a timed-out stop/kill"
+            );
+            let exited = std::fs::read_to_string(client.root.join("exited")).unwrap();
+            if mode == "held-delete" {
+                assert_eq!(exited.trim(), final_stage);
                 assert!(
                     elapsed + Duration::from_millis(50) >= session.timeouts.stop(),
                     "{mode}: EOF must be awaited, got {elapsed:?}: {result:?}"
                 );
-                assert!(elapsed < Duration::from_secs(3), "{mode}: {elapsed:?}");
-                let final_stage = if docker { "rm" } else { "delete" };
-                assert_eq!(
-                    std::fs::read_to_string(client.root.join("log")).unwrap(),
-                    format!("{}\n{final_stage}\n", if docker { "kill" } else { "stop" }),
-                    "delete/rm must follow even a timed-out stop/kill"
+                assert!(
+                    matches!(result, Err(ContainerError::StageTimedOut { stage, timeout_secs: 1, .. }) if stage == final_stage),
+                    "incomplete absence report must not prove absence: {result:?}"
                 );
-                let exited = std::fs::read_to_string(client.root.join("exited")).unwrap();
-                assert!(exited.contains(if mode == "held-delete" {
-                    final_stage
-                } else if docker {
-                    "kill"
-                } else {
-                    "stop"
-                }));
-                if mode == "held-delete" {
-                    assert!(
-                        matches!(
-                            result,
-                            Err(ContainerError::StageTimedOut { stage, timeout_secs: 1, .. })
-                                if stage == final_stage
-                        ),
-                        "incomplete absence report must not prove absence: {result:?}"
-                    );
-                    break;
-                }
-                match result {
-                    Ok(()) => break,
-                    Err(ContainerError::StageTimedOut { stage, .. })
-                        if stage == final_stage && attempt < 3 =>
-                    {
-                        continue;
-                    }
-                    Err(error) => panic!("final cleanup must still succeed: {error:?}"),
-                }
+            } else {
+                assert_eq!(exited.trim(), stop);
+                result.expect("final cleanup must still succeed");
             }
         }
     }
