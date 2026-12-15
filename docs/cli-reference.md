@@ -429,8 +429,8 @@ multiple services over a filesystem with reliable advisory locks, uses a
 run-level execution lease to prevent duplicate execution, polls for abandoned
 runs every `SHARED_RESCAN_SECS` (5 seconds by default), and follows journals
 written by another process. Each API
-run has a UUID-based ID and separate `meta/journal.jsonl`
-and `workspace/` paths. Direct `qcg run --output` invocations reject concurrent
+run has a UUID-based ID and separate `meta/journal.jsonl`,
+`meta/journal-identity.json`, and `workspace/` paths. Direct `qcg run --output` invocations reject concurrent
 use of the same output directory.
 
 ## ChatGPT subscription credentials (standalone)

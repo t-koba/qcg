@@ -69,8 +69,13 @@ search provider runtimes and provider HTTP clients, so provider quotas and
 credentials are shared. MCP OAuth token managers are shared by profile, but
 each run owns an independent MCP protocol session.
 
-API runs use a UUID-based run ID with `meta/journal.jsonl`, `workspace/`, and
-a pinned `generator-package/` tree inside each run directory below `--runs-dir`. Direct runs also reject a second
+API runs use a UUID-based run ID with `meta/journal.jsonl`, its
+`meta/journal-identity.json` sidecar, `workspace/`, and
+a pinned `generator-package/` tree inside each run directory below `--runs-dir`.
+Reads take the sidecar form only: a run without a valid
+`journal-identity.json` record is the pre-sidecar form (`journal.jsonl` only)
+and is refused until operations adds the record from the journal's first
+`run_queued`/`run_started` event. Direct runs also reject a second
 concurrent invocation targeting the same output directory. Direct (`qcg run`)
 executions share the process execution permits with API runs, and warn when
 their runs directory is owned by a live server, whose `max_active_runs`

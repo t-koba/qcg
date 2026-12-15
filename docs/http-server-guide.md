@@ -66,8 +66,14 @@ Every API run gets a UUID-based ID and an isolated directory under
 
 ```text
 <runs-dir>/<generator-id>-<uuid>/meta/journal.jsonl
+<runs-dir>/<generator-id>-<uuid>/meta/journal-identity.json
 <runs-dir>/<generator-id>-<uuid>/workspace/
 ```
+
+Reads take the sidecar form only: a run without a valid
+`journal-identity.json` record is the pre-sidecar form and is refused until
+operations adds the record from the journal's first `run_queued`/`run_started`
+event.
 
 The default `--run-store exclusive` takes one filesystem lock on `--runs-dir`.
 `--run-store shared-filesystem` allows multiple services on storage with

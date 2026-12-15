@@ -323,39 +323,6 @@ pub(crate) enum StampValidation {
     Pending { facts: RunFacts, revision: u64 },
 }
 
-/// Only for runs without a usable sidecar. Blank and oversized chunks
-/// consume the same 32-attempt budget; never drain an unbounded partial line.
-fn legacy_identity(journal: &Utf8Path) -> Option<JournalIdentity> {
-    let mut reader = BufReader::new(File::open(journal).ok()?);
-    let mut line = Vec::new();
-    let max = policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES;
-    let mut continuation = false;
-    for _ in 0..32 {
-        line.clear();
-        if reader
-            .by_ref()
-            .take(max as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .ok()?
-            == 0
-        {
-            break;
-        }
-        let skip = continuation || line.len() > max;
-        continuation = !line.ends_with(b"\n");
-        if skip || line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&line).ok()?;
-        if matches!(value.get("t")?.as_str()?, "run_queued" | "run_started") {
-            return serde_json::from_value::<JournalIdentity>(value)
-                .ok()?
-                .nonempty();
-        }
-    }
-    None
-}
-
 impl ReadStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.entries
@@ -801,18 +768,16 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
-    /// Use recorded limits for every fold. Without a record, probe the head
-    /// only when the journal could contain an over-default event.
-    fn resolve_journal_limits(run_dir: &Utf8Path, len: u64) -> engine::JournalLimits {
-        let identity = match JournalIdentity::read(run_dir).or_else(|| {
-            if len <= policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES as u64 {
-                return None;
-            }
-            legacy_identity(&run_meta_dir(run_dir).join("journal.jsonl"))
-        }) {
-            Some(identity) => identity,
-            None => return engine::JournalLimits::default(),
-        };
+    /// Resolve the journal limits from the sidecar record. Old form:
+    /// `journal.jsonl` only, with the identity only inside the first identity
+    /// event. New form: `journal-identity.json` beside `journal.jsonl`,
+    /// written atomically by the engine writer before the first append;
+    /// operations add the record to existing runs from the first identity
+    /// event before installing this build. A run without a valid record is
+    /// the pre-sidecar form and is refused by name. A valid record whose
+    /// contract no longer resolves keeps the default limits, as before.
+    fn resolve_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
+        let identity = JournalIdentity::require(run_dir)?;
         let contract = match identity.package_sha256.as_deref() {
             Some(package) => crate::run_package::load_identity(
                 run_dir,
@@ -822,9 +787,9 @@ impl ReadStore {
             .ok(),
             None => contract::Contract::load(Utf8Path::new(&identity.generator_path)).ok(),
         };
-        contract
+        Ok(contract
             .map(|contract| engine::JournalLimits::from(&contract.manifest.runtime))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     fn read_cached_inner(
         &self,
@@ -874,7 +839,7 @@ impl ReadStore {
             }
             entries.remove(&path)
         };
-        let limits = Self::resolve_journal_limits(directory, revision.len);
+        let limits = Self::resolve_journal_limits(directory)?;
         if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
             return Err(ServiceError::Invalid(
                 "run journal exceeds byte limit".into(),
@@ -1714,7 +1679,8 @@ mod tests {
             "fixture must cross the default total, got {}",
             bytes.len()
         );
-        let resolved = ReadStore::resolve_journal_limits(&directory, bytes.len() as u64);
+        let resolved = ReadStore::resolve_journal_limits(&directory)
+            .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
@@ -1746,7 +1712,8 @@ mod tests {
             size > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64,
             "fixture must cross the default total, got {size}"
         );
-        let resolved = ReadStore::resolve_journal_limits(&directory, size);
+        let resolved = ReadStore::resolve_journal_limits(&directory)
+            .expect("recorded run must resolve limits");
         assert_eq!(
             resolved,
             engine::JournalLimits::default(),
@@ -1759,15 +1726,133 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// Unresolvable contract identity (as in the existing small fixtures,
-    /// whose generator path is not a package) keeps the default limits.
+    /// A valid record whose contract no longer resolves keeps the default
+    /// limits, as before: only the missing/corrupt-record branch refuses.
+    /// (The small fixtures carry a generator path that is not a package, so
+    /// the engine record resolves but the contract load fails.)
     #[test]
-    fn resolve_journal_limits_falls_back_to_default() {
+    fn resolve_journal_limits_keeps_default_for_unresolvable_contract() {
         let (directory, writer) = journal();
         drop(writer);
         assert_eq!(
-            ReadStore::resolve_journal_limits(&directory, 0),
+            ReadStore::resolve_journal_limits(&directory)
+                .expect("valid record with an unresolvable contract keeps defaults"),
             engine::JournalLimits::default()
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// Refusal detail for a run without a usable sidecar record. One stable
+    /// string; assert the `journal-identity.json` and `pre-sidecar` markers.
+    fn assert_presidecar_refusal(error: &ServiceError) {
+        let message = match error {
+            ServiceError::Invalid(message) => message,
+            other => panic!("expected pre-sidecar refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("journal-identity.json"),
+            "refusal must name the sidecar record, got: {message}"
+        );
+        assert!(
+            message.contains("pre-sidecar"),
+            "refusal must name the pre-sidecar form, got: {message}"
+        );
+    }
+    /// Without a sidecar record the read is refused by name, even for a small
+    /// journal that previously folded under the default limits.
+    #[test]
+    fn read_refuses_missing_identity_by_name() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let record = run_meta_dir(&directory).join("journal-identity.json");
+        assert!(record.exists(), "engine writer must record the identity");
+        std::fs::remove_file(&record).unwrap();
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let error = store
+            .read(&directory)
+            .expect_err("journal without a record must be refused by name");
+        assert_presidecar_refusal(&error);
+        assert_presidecar_refusal(
+            &ReadStore::resolve_journal_limits(&directory)
+                .expect_err("limit resolution without a record must refuse"),
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A journal past the default total without a record is refused for the
+    /// missing record rather than the size: the fixture only needs a genuine
+    /// small journal sparsely extended past the threshold.
+    #[test]
+    fn read_refuses_oversized_journal_without_identity_by_name() {
+        let (directory, writer) = journal();
+        drop(writer);
+        std::fs::remove_file(run_meta_dir(&directory).join("journal-identity.json")).unwrap();
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len()
+                > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64
+        );
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let error = store
+            .read(&directory)
+            .expect_err("oversized journal without a record must be refused by name");
+        assert_presidecar_refusal(&error);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A corrupt sidecar record is the pre-sidecar form and is refused by
+    /// name: unparseable bytes, valid JSON of the wrong shape, and an empty
+    /// identity all refuse.
+    #[test]
+    fn read_refuses_corrupt_identity_by_name() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let record = run_meta_dir(&directory).join("journal-identity.json");
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        for contents in [
+            b"{".to_vec(),
+            b"{}".to_vec(),
+            b"null".to_vec(),
+            serde_json::json!({"generator_path": "", "contract_sha256": ""})
+                .to_string()
+                .into_bytes(),
+        ] {
+            std::fs::write(&record, &contents).unwrap();
+            let error = store
+                .read(&directory)
+                .expect_err("corrupt record must be refused by name");
+            assert_presidecar_refusal(&error);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// An oversized sidecar record is refused by name through the bounded
+    /// read: valid JSON padding is rejected by the 1MiB record bound, not by
+    /// parsing the journal. Sparse extension proves the bound.
+    #[test]
+    fn read_refuses_oversized_identity_by_name() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let record = run_meta_dir(&directory).join("journal-identity.json");
+        File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_len(engine::JOURNAL_IDENTITY_MAX_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            std::fs::metadata(&record).unwrap().len() > engine::JOURNAL_IDENTITY_MAX_BYTES as u64
+        );
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let error = store
+            .read(&directory)
+            .expect_err("oversized record must be refused by name");
+        assert_presidecar_refusal(&error);
+        assert_presidecar_refusal(
+            &ReadStore::resolve_journal_limits(&directory)
+                .expect_err("oversized record must refuse limit resolution"),
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1806,49 +1891,9 @@ mod tests {
         // Past the default total the same engine record still resolves the
         // raised limits for a grown journal without scanning it.
         assert_eq!(
-            ReadStore::resolve_journal_limits(
-                &directory,
-                policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1
-            ),
+            ReadStore::resolve_journal_limits(&directory).expect("engine record must resolve"),
             raised
         );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn legacy_head_stops_after_32_lines_and_refuses_over_default() {
-        let root = crate::tests::support::temp_run_dir("bounded-head");
-        let meta = run_meta_dir(&root);
-        std::fs::create_dir_all(&meta).unwrap();
-        let path = meta.join("journal.jsonl");
-        let event = r#"{"t":"run_started","generator_path":"test","contract_sha256":"abc"}"#;
-        for blanks in [31, 32] {
-            std::fs::write(&path, format!("{}{event}\n", "\n".repeat(blanks))).unwrap();
-            assert_eq!(legacy_identity(&path).is_some(), blanks == 31);
-        }
-        std::fs::write(&path, [b'\n'; 64]).unwrap();
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64 + 1)
-            .unwrap();
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-        let refused = || {
-            assert!(
-                matches!(store.read(&root), Err(ServiceError::Invalid(message)) if message == "run journal exceeds byte limit")
-            )
-        };
-        refused();
-        let record = meta.join("journal-identity.json");
-        std::fs::write(&record, b"{").unwrap();
-        refused();
-        // Valid JSON even with the padding: only the record byte bound rejects it.
-        let mut oversized = event.as_bytes().to_vec();
-        oversized.resize(1024 * 1024 + 1, b' ');
-        std::fs::write(&record, oversized).unwrap();
-        assert!(JournalIdentity::read(&root).is_none());
-        refused();
         std::fs::remove_dir_all(root).unwrap();
     }
 

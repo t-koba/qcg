@@ -82,26 +82,42 @@ pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceErro
     Ok(())
 }
 
-/// Admission metadata for resolving limits before opening a potentially large
-/// journal. The format bounds one filesystem path and two digests, not events.
-#[derive(serde::Deserialize)]
+/// Sidecar identity for resolving journal limits before opening a potentially
+/// large journal. Old form: `journal.jsonl` only, with the run identity only
+/// inside its first identity event. New form: a `journal-identity.json`
+/// sibling written atomically by the engine writer before the first append;
+/// operations add the record to existing runs from the journal's first
+/// `run_queued`/`run_started` event before installing this build. The format
+/// bounds one filesystem path and two digests, not events.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct JournalIdentity {
     pub generator_path: String,
     pub package_sha256: Option<String>,
     pub contract_sha256: String,
 }
 
+/// Refusal for a run without a usable sidecar record. One stable string;
+/// tests assert the `journal-identity.json` and `pre-sidecar` substrings.
+pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or unreadable: expected journal-identity.json beside journal.jsonl (fields generator_path/package_sha256/contract_sha256, written by the journal writer before the first append); a run without it is the pre-sidecar form, which this build does not read; add the record from the journal's first run_queued/run_started event (generator_path, package_sha256, contract_sha256) before installing this build";
+
 impl JournalIdentity {
-    pub(crate) fn read(run_dir: &Utf8Path) -> Option<Self> {
+    /// Require the sidecar record. A missing, unreadable, oversized (>1MiB
+    /// bounded read), or unparseable record is the pre-sidecar form and is
+    /// refused by name.
+    pub(crate) fn require(run_dir: &Utf8Path) -> Result<Self, ServiceError> {
+        let refused = || ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into());
         let bytes = files::read_nofollow_bounded(
             &run_meta_dir(run_dir).join(engine::JOURNAL_IDENTITY_FILE),
             Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
         )
-        .ok()?;
-        serde_json::from_slice::<Self>(&bytes).ok()?.nonempty()
+        .map_err(|_| refused())?;
+        serde_json::from_slice::<Self>(&bytes)
+            .ok()
+            .and_then(Self::nonempty)
+            .ok_or_else(refused)
     }
 
-    pub(crate) fn nonempty(self) -> Option<Self> {
+    fn nonempty(self) -> Option<Self> {
         (!self.generator_path.is_empty() && !self.contract_sha256.is_empty()).then_some(self)
     }
 }
@@ -1492,6 +1508,37 @@ fn populate_checkpoint_fork(
         }
     }
     history.sort_by_key(|(seq, is_audit, _)| (*seq, *is_audit));
+    // The fork journal is built with plain appends, bypassing the engine
+    // writer, so record the fork identity here before the first append: the
+    // copied first identity event carries the fork's generator package and
+    // contract digests, and every read of the fork resolves its limits from
+    // this record. A fork without it would be refused as the pre-sidecar
+    // form by its own build.
+    let identity = history
+        .iter()
+        .filter(|(_, is_audit, _)| !is_audit)
+        .map(|(_, _, event)| event)
+        .filter(|event| {
+            matches!(
+                event.get("t").and_then(Value::as_str),
+                Some("run_queued" | "run_started")
+            )
+        })
+        .find_map(|event| {
+            serde_json::from_value::<JournalIdentity>(event.clone())
+                .ok()
+                .and_then(JournalIdentity::nonempty)
+        })
+        .ok_or_else(|| {
+            ServiceError::Invalid("checkpoint fork has no usable run identity".into())
+        })?;
+    let bytes = engine::serialize_bounded(
+        &identity,
+        Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
+        "journal identity",
+    )
+    .map_err(ServiceError::journal)?;
+    files::write_sidecar_atomic(&target_meta.join(engine::JOURNAL_IDENTITY_FILE), &bytes)?;
     let mut journal = OpenOptions::new().append(true).open(&journal_path)?;
     let audit_path = target_meta.join("audit.jsonl");
     let mut audit_writer = if history.iter().any(|(_, is_audit, _)| *is_audit) {

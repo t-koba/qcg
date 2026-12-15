@@ -1,5 +1,15 @@
 # Release notes
 
+## Reads now require the journal identity sidecar
+
+Reads resolve journal limits only from `meta/journal-identity.json` beside
+`meta/journal.jsonl`. A run without a valid record is the pre-sidecar form
+(`journal.jsonl` only) and is refused by name instead of being read under
+default limits. Before installing this build, add the record to existing runs
+from the journal's first `run_queued`/`run_started` event (`generator_path`,
+`package_sha256`, `contract_sha256`); the engine writer already records it
+atomically before the first append on new runs.
+
 ## More accurate replay failures and local diagnostics
 
 Legacy LLM memo replay whose failed-attempt usage was not persisted now returns
