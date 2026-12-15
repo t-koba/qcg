@@ -490,14 +490,29 @@ pub const DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES: usize = 64 * 1024;
 /// Default cap, in bytes, for LLM request context.
 pub const DEFAULT_LLM_CONTEXT_LIMIT_BYTES: usize = 1024 * 1024;
 
+/// Single owner for reading deployment environment variables, fail-closed:
+/// absent selects the caller's default, non-Unicode refuses naming the
+/// variable (never a silent default), and present values are returned for
+/// the caller to validate. Non-Unicode previously fell through to the
+/// default in these parsers; refusing instead is intentional so a broken
+/// deployment cannot boot with silently substituted policy (E04).
+fn read_env_value(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid {name}: must be Unicode")),
+        Ok(value) => Ok(Some(value)),
+    }
+}
+
 /// Parses a boolean deployment knob with exactly one standard: `1`, `true`,
 /// `yes`, or `on` (any case) enable; `0`, `false`, `no`, or `off` disable;
-/// unset means `default`. Anything else — including the empty string — is
-/// an error naming the variable, never a silent truthy/falsy fold (E04).
+/// unset means `default`. Anything else — including the empty string and
+/// non-Unicode — is an error naming the variable, never a silent
+/// truthy/falsy fold or silent default (E04).
 pub fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(default),
-        Ok(value) => match value.to_ascii_lowercase().as_str() {
+    match read_env_value(name)? {
+        None => Ok(default),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Ok(true),
             "0" | "false" | "no" | "off" => Ok(false),
             _ => Err(format!(
@@ -507,12 +522,14 @@ pub fn parse_bool_env(name: &str, default: bool) -> Result<bool, String> {
     }
 }
 
-/// Strict bounded-integer env parse: out-of-range and unparseable values
-/// refuse boot with the variable name, its bounds, and the actual value.
+/// Strict bounded-integer env parse: out-of-range, unparseable, and
+/// non-Unicode values refuse boot with the variable name, its bounds, and
+/// the actual value (non-Unicode names only the variable, having no value
+/// to quote). Unset means `default`.
 pub fn parse_bounded_env(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(default),
-        Ok(value) => match value.parse::<u64>() {
+    match read_env_value(name)? {
+        None => Ok(default),
+        Some(value) => match value.parse::<u64>() {
             Ok(parsed) if (min..=max).contains(&parsed) => Ok(parsed),
             _ => Err(format!(
                 "invalid {name} `{value}`: must be an integer between {min} and {max}"
@@ -522,12 +539,18 @@ pub fn parse_bounded_env(name: &str, default: u64, min: u64, max: u64) -> Result
 }
 
 /// Strict positive-integer env parse: invalid, zero, and negative values
-/// refuse boot with an error naming the variable (E04).
-pub fn parse_positive_env(name: &str, default: usize) -> Result<usize, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(default),
-        Ok(value) => match value.parse::<usize>() {
-            Ok(parsed) if parsed >= 1 => Ok(parsed),
+/// refuse boot with an error naming the variable and the offending value;
+/// non-Unicode refuses naming the variable (E04). Unset means `default`.
+/// Generic over the caller's integer type; positive means strictly greater
+/// than that type's default (zero for every integer caller).
+pub fn parse_positive_env<T>(name: &str, default: T) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + Default,
+{
+    match read_env_value(name)? {
+        None => Ok(default),
+        Some(value) => match value.parse::<T>() {
+            Ok(parsed) if parsed > T::default() => Ok(parsed),
             _ => Err(format!(
                 "invalid {name} `{value}`: must be an integer of at least 1"
             )),
@@ -763,11 +786,160 @@ mod bool_env_tests {
                 std::env::remove_var("POLICY_BOOL_TEST");
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            unsafe {
+                std::env::set_var("POLICY_BOOL_TEST", std::ffi::OsString::from_vec(vec![0xff]));
+            }
+            let error =
+                parse_bool_env("POLICY_BOOL_TEST", true).expect_err("non-Unicode must refuse");
+            assert!(
+                error.contains("POLICY_BOOL_TEST"),
+                "the error must name the variable: {error}"
+            );
+            assert!(
+                error.contains("Unicode"),
+                "non-Unicode refusal must name the cause: {error}"
+            );
+            unsafe {
+                std::env::remove_var("POLICY_BOOL_TEST");
+            }
+        }
         unsafe {
             std::env::remove_var("POLICY_BOOL_TEST");
         }
         assert_eq!(parse_bool_env("POLICY_BOOL_TEST", true), Ok(true));
         assert_eq!(parse_bool_env("POLICY_BOOL_TEST", false), Ok(false));
+    }
+}
+
+#[cfg(test)]
+mod bounded_env_tests {
+    use super::env_process;
+    use super::{parse_bounded_env, parse_positive_env};
+
+    #[test]
+    fn bounded_values_resolve_or_refuse_naming_variable_and_value() {
+        if env_process::isolated() {
+            return;
+        }
+        // SAFETY: isolated child process owns this environment.
+        unsafe {
+            std::env::remove_var("POLICY_BOUNDED_TEST");
+        }
+        assert_eq!(parse_bounded_env("POLICY_BOUNDED_TEST", 7, 1, 10), Ok(7));
+        unsafe {
+            std::env::set_var("POLICY_BOUNDED_TEST", "5");
+        }
+        assert_eq!(parse_bounded_env("POLICY_BOUNDED_TEST", 7, 1, 10), Ok(5));
+        for bad in ["0", "11", "-1", "", "many", "18446744073709551616"] {
+            unsafe {
+                std::env::set_var("POLICY_BOUNDED_TEST", bad);
+            }
+            let error = parse_bounded_env("POLICY_BOUNDED_TEST", 7, 1, 10)
+                .expect_err("out-of-range or unparseable must refuse");
+            assert!(
+                error.contains("POLICY_BOUNDED_TEST"),
+                "the error must name the variable: {error}"
+            );
+            assert!(
+                error.contains(bad),
+                "the error must name the offending value: {error}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            unsafe {
+                std::env::set_var(
+                    "POLICY_BOUNDED_TEST",
+                    std::ffi::OsString::from_vec(vec![0xff]),
+                );
+            }
+            let error = parse_bounded_env("POLICY_BOUNDED_TEST", 7, 1, 10)
+                .expect_err("non-Unicode must refuse, never silently default");
+            assert!(
+                error.contains("POLICY_BOUNDED_TEST"),
+                "the error must name the variable: {error}"
+            );
+            assert!(
+                error.contains("Unicode"),
+                "non-Unicode refusal must name the cause: {error}"
+            );
+        }
+        unsafe {
+            std::env::remove_var("POLICY_BOUNDED_TEST");
+        }
+        assert_eq!(parse_bounded_env("POLICY_BOUNDED_TEST", 7, 1, 10), Ok(7));
+    }
+
+    #[test]
+    fn positive_values_resolve_or_refuse_naming_variable_and_value() {
+        if env_process::isolated() {
+            return;
+        }
+        // SAFETY: isolated child process owns this environment.
+        unsafe {
+            std::env::remove_var("POLICY_POSITIVE_TEST");
+        }
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7usize), Ok(7));
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7u64), Ok(7));
+        unsafe {
+            std::env::set_var("POLICY_POSITIVE_TEST", "9");
+        }
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7usize), Ok(9));
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7u64), Ok(9));
+        for bad in ["0", "-1", "", "many", "18446744073709551616"] {
+            unsafe {
+                std::env::set_var("POLICY_POSITIVE_TEST", bad);
+            }
+            let error: Result<usize, String> = parse_positive_env("POLICY_POSITIVE_TEST", 7usize);
+            let error = error.expect_err("zero or unparseable must refuse");
+            assert!(
+                error.contains("POLICY_POSITIVE_TEST"),
+                "the error must name the variable: {error}"
+            );
+            assert!(
+                error.contains(bad),
+                "the error must name the offending value: {error}"
+            );
+            let error_u64: Result<u64, String> = parse_positive_env("POLICY_POSITIVE_TEST", 7u64);
+            let error_u64 = error_u64.expect_err("zero or unparseable must refuse");
+            assert!(
+                error_u64.contains("POLICY_POSITIVE_TEST"),
+                "the error must name the variable: {error_u64}"
+            );
+            assert!(
+                error_u64.contains(bad),
+                "the error must name the offending value: {error_u64}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            unsafe {
+                std::env::set_var(
+                    "POLICY_POSITIVE_TEST",
+                    std::ffi::OsString::from_vec(vec![0xff]),
+                );
+            }
+            let error: Result<usize, String> = parse_positive_env("POLICY_POSITIVE_TEST", 7usize);
+            let error = error.expect_err("non-Unicode must refuse, never silently default");
+            assert!(
+                error.contains("POLICY_POSITIVE_TEST"),
+                "the error must name the variable: {error}"
+            );
+            assert!(
+                error.contains("Unicode"),
+                "non-Unicode refusal must name the cause: {error}"
+            );
+        }
+        unsafe {
+            std::env::remove_var("POLICY_POSITIVE_TEST");
+        }
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7usize), Ok(7));
+        assert_eq!(parse_positive_env("POLICY_POSITIVE_TEST", 7u64), Ok(7));
     }
 }
 

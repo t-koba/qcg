@@ -3,38 +3,21 @@
 //! owner cleanup in [`guard`], request orchestration in the parent module.
 
 use super::durable::DurableIdempotencyRecord;
-use policy::{IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_TTL};
+use policy::{IDEMPOTENCY_MAX_ENTRIES, IDEMPOTENCY_TTL, parse_positive_env};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// Frozen positive-integer deployment settings; unset alone selects the
-/// default. Invalid or non-Unicode values refuse startup, never fall back.
-fn positive_env<T: std::str::FromStr + PartialOrd + Default>(
-    name: &str,
-    default: T,
-) -> Result<T, String> {
-    match std::env::var(name) {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid {name}: must be Unicode")),
-        Ok(value) => value
-            .parse::<T>()
-            .ok()
-            .filter(|v| *v > T::default())
-            .ok_or_else(|| format!("invalid {name}: must be a positive integer")),
-    }
-}
-
 pub(crate) fn effective_idempotency_max_entries() -> Result<usize, String> {
-    positive_env("IDEMPOTENCY_MAX_ENTRIES", IDEMPOTENCY_MAX_ENTRIES)
+    parse_positive_env("IDEMPOTENCY_MAX_ENTRIES", IDEMPOTENCY_MAX_ENTRIES)
 }
 
 pub(crate) fn effective_idempotency_ttl() -> Result<std::time::Duration, String> {
-    positive_env("IDEMPOTENCY_TTL_SECS", IDEMPOTENCY_TTL.as_secs())
+    parse_positive_env("IDEMPOTENCY_TTL_SECS", IDEMPOTENCY_TTL.as_secs())
         .map(std::time::Duration::from_secs)
 }
 
 pub(crate) fn effective_idempotency_sweep_interval() -> Result<std::time::Duration, String> {
-    positive_env(
+    parse_positive_env(
         "IDEMPOTENCY_SWEEP_INTERVAL_SECS",
         policy::IDEMPOTENCY_SWEEP_INTERVAL.as_secs(),
     )
@@ -42,7 +25,7 @@ pub(crate) fn effective_idempotency_sweep_interval() -> Result<std::time::Durati
 }
 
 pub(crate) fn effective_idempotency_sweep_max_entries() -> Result<usize, String> {
-    positive_env(
+    parse_positive_env(
         "IDEMPOTENCY_SWEEP_MAX_ENTRIES",
         policy::IDEMPOTENCY_SWEEP_MAX_ENTRIES,
     )
@@ -66,15 +49,15 @@ impl IdempotencyTiming {
     }
     pub(crate) fn resolve() -> Result<Self, String> {
         Ok(Self {
-            pending_lease_secs: positive_env(
+            pending_lease_secs: parse_positive_env(
                 "IDEMPOTENCY_PENDING_LEASE_SECS",
                 Self::DEFAULT.pending_lease_secs,
             )?,
-            peer_wait: Duration::from_secs(positive_env(
+            peer_wait: Duration::from_secs(parse_positive_env(
                 "IDEMPOTENCY_PEER_WAIT_SECS",
                 Self::DEFAULT.peer_wait.as_secs(),
             )?),
-            peer_poll: Duration::from_millis(positive_env(
+            peer_poll: Duration::from_millis(parse_positive_env(
                 "IDEMPOTENCY_PEER_POLL_MS",
                 Self::DEFAULT.peer_poll.as_millis() as u64,
             )?),
