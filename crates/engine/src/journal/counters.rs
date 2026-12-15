@@ -31,15 +31,6 @@ pub(crate) fn observe(kind: &str, event: &Value, first_queued: bool) {
     *counters.1.entry(status).or_default() += 1;
 }
 
-/// Runs admitted per generator id and runs settled per terminal status by
-/// this process since start.
-pub fn run_counters() -> (Counts<String>, Counts<&'static str>) {
-    COUNTERS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-}
-
 /// Selects the bounded generator series from borrowed counts without cloning
 /// labels: pinned ids present in the inventory are emitted first in caller
 /// order, then the remainder is filled top by count (descending, ties by id

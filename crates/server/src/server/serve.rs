@@ -61,31 +61,6 @@ pub async fn serve_with_resolved_boot(
     serve_with_resolved_boot_and_deadline(boot, config, listener, settle).await
 }
 
-/// Serve with policy resolved by a caller that already owns a bound listener.
-/// Callers that need provider-registry refusal before bind should use
-/// [`resolve_server_boot`] and [`serve_with_resolved_boot`] instead.
-pub async fn serve_with_resolved_policy(
-    policy: ResolvedServerPolicy,
-    config: ServerConfig,
-    listener: tokio::net::TcpListener,
-) -> Result<SocketAddr> {
-    let provider_runtime = service::load_llm_runtime_with_container_timeouts(
-        config.providers_path.as_deref(),
-        policy.container_timeouts,
-    )
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            ServerBootError::InvalidProvidersRegistry,
-        )
-    })?;
-    let boot = ResolvedServerBoot {
-        policy,
-        provider_runtime,
-    };
-    serve_with_resolved_boot(boot, config, listener).await
-}
-
 /// Safe startup refusal categories. Provider loader detail remains internal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerBootError {

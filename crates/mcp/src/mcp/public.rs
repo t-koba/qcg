@@ -166,18 +166,6 @@ impl PublicProfiles {
     }
 }
 
-/// Parses the public table of a providers registry text. `None` means the
-/// registry did not declare the table and the shipped defaults apply.
-pub fn parse_public_profiles(text: &str) -> Result<Option<PublicProfiles>, String> {
-    let section: PublicProfileSection = toml::from_str(text)
-        .map_err(|error| format!("invalid public MCP profile configuration: {error}"))?;
-    section
-        .public_mcp_server
-        .as_ref()
-        .map(PublicProfiles::from_value)
-        .transpose()
-}
-
 pub fn is_reserved_public_id(id: &str) -> bool {
     reserved_public_ids().contains(&id)
 }

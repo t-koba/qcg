@@ -212,12 +212,6 @@ impl ReadRecorder {
         !trace.overflow && !trace.poisoned
     }
 
-    /// Snapshot only a complete exact owner's reads, under one recorder lock.
-    /// No unrelated owner payload is cloned at terminal outcome boundaries.
-    pub fn complete_reads_for(&self, owner: &ReadOwner) -> Option<Vec<ReadDependency>> {
-        self.complete_evidence_for(owner).map(|(_, reads)| reads)
-    }
-
     /// Atomically capture the executor attestation and exact owner reads.
     pub fn complete_evidence_for(
         &self,

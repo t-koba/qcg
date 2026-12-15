@@ -134,6 +134,3 @@ run_event_data_registry! {
     "run_finished" => RunFinished: RunFinishedEventData,
     "lagged" => Lagged: LaggedEventData,
 }
-#[derive(Debug, Clone, Default, Serialize, serde::Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EmptyEventData {}
