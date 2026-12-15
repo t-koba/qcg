@@ -37,7 +37,7 @@ bin = "qpxd"
 # when `bundled` is the preferred backend.
 [[permissions.commands]]
 bin = "qpxd"
-args = ["check", "--config", "{input}"]
+args = ["check", "--config", "*"]
 purpose = "run the qpx validator"
 isolation = "trusted_host"
 
@@ -46,6 +46,13 @@ enabled = true
 runtime = "docker"
 images = ["ghcr.io/t-koba/qpxd@sha256:..."]
 ```
+
+The tool `command` keeps the `{input}` placeholder: `tool_argv` substitutes
+it with the check.tool snapshot path before execution. The permission entry
+instead matches that rendered argv, so its final slot is the static wildcard
+`"*"` (admitted only for absolute paths rooted in the run workspace or
+metadata directories). Copying `{input}` into the permission never matches
+the snapshot path and is denied at runtime.
 
 `fallback = "explicit"` means qcg must not silently switch from a safer
 backend to host execution. Interactive runs can ask for confirmation. CI and

@@ -560,6 +560,56 @@ fn wildcard_command_args_reject_path_escape_shapes() {
 }
 
 #[test]
+fn documented_tool_backend_permission_admits_rendered_snapshot_argv() {
+    // docs/tool-backend-guide.md: the tool template keeps `{input}` for
+    // `tool_argv` substitution (snapshot absolute path), while the
+    // permission matches the rendered argv, so only the final dynamic
+    // slot is the static rooted wildcard `*` (`args_allowed_in`).
+    let permission = CommandPermission {
+        bin: "qpxd".into(),
+        args: vec!["check".into(), "--config".into(), "*".into()],
+        purpose: "run the qpx validator".into(),
+        isolation: Some(CommandIsolation::TrustedHost),
+        image: None,
+    };
+    let roots = vec![
+        Utf8PathBuf::from("/work"),
+        Utf8PathBuf::from("/run/meta/check-tool-abc"),
+    ];
+    // Rendered argv after `{input}` substitution with the snapshot path.
+    let rendered = vec![
+        "check".to_string(),
+        "--config".to_string(),
+        "/run/meta/check-tool-abc/qpx.yaml".to_string(),
+    ];
+    assert!(args_allowed_in(&permission, &rendered, &roots));
+    // The old documented shape (literal `{input}` in the permission) never
+    // matches the snapshot path.
+    let literal = CommandPermission {
+        bin: "qpxd".into(),
+        args: vec!["check".into(), "--config".into(), "{input}".into()],
+        purpose: "run the qpx validator".into(),
+        isolation: Some(CommandIsolation::TrustedHost),
+        image: None,
+    };
+    assert!(!args_allowed_in(&literal, &rendered, &roots));
+    // A snapshot path outside the run roots is still denied ...
+    let outside = vec![
+        "check".to_string(),
+        "--config".to_string(),
+        "/etc/passwd".to_string(),
+    ];
+    assert!(!args_allowed_in(&permission, &outside, &roots));
+    // ... as is a different fixed flag.
+    let wrong_flag = vec![
+        "check".to_string(),
+        "--other".to_string(),
+        "/run/meta/check-tool-abc/qpx.yaml".to_string(),
+    ];
+    assert!(!args_allowed_in(&permission, &wrong_flag, &roots));
+}
+
+#[test]
 fn suffix_wildcard_command_args_reject_path_escape_shapes() {
     let permission = CommandPermission {
         bin: "cc".into(),
