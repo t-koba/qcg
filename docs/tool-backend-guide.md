@@ -50,9 +50,15 @@ images = ["ghcr.io/t-koba/qpxd@sha256:..."]
 The tool `command` keeps the `{input}` placeholder: `tool_argv` substitutes
 it with the check.tool snapshot path before execution. The permission entry
 instead matches that rendered argv, so its final slot is the static wildcard
-`"*"` (admitted only for absolute paths rooted in the run workspace or
-metadata directories). Copying `{input}` into the permission never matches
-the snapshot path and is denied at runtime.
+`"*"` (`is_safe_wildcard_command_arg_in` in
+`crates/engine/src/gateway/process.rs`). Only *absolute* values are
+root-restricted: they must lie under the run workspace or metadata
+directories. Safe relative values (such as `configs/qpx.yaml`) and ordinary
+non-path strings also match, so the wildcard does not confine this argument
+to run-private paths — and because the permission matches a command shape
+(binary plus preceding args), it applies to any gateway command using this
+binary that way, not only to this tool invocation. Copying `{input}` into
+the permission never matches the snapshot path and is denied at runtime.
 
 `fallback = "explicit"` means qcg must not silently switch from a safer
 backend to host execution. Interactive runs can ask for confirmation. CI and
