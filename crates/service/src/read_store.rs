@@ -332,56 +332,148 @@ struct HeadIdentity {
     contract_sha256: String,
 }
 
-/// Identity fields from the journal head without folding it. Bounded to the
-/// first few lines within a total scan budget so a huge journal costs one
-/// bounded read; `None` keeps the default limits.
+/// Identity fields from the journal head without folding it. Streams the
+/// journal in fixed-size chunks with a small brace/string state machine, so
+/// scan memory stays O(chunk) no matter how large the first event or journal
+/// is; there is no total byte ceiling. Each complete top-level `{...}`
+/// segment is then seek-read in full (allocation proportional to that one
+/// complete event, the same bound the writer and fold readers already operate
+/// under) and parsed; `None` keeps the default limits.
 fn read_head_identity(journal: &Utf8Path) -> Option<HeadIdentity> {
-    const MAX_HEAD_LINES: usize = 32;
-    // Total head-scan budget: three default journal totals (192 MiB). Lines
-    // are read whole (no per-line cap that could split a large identity
-    // event), so the budget must fit one raised identity event intact:
-    // admission journals inputs/answers/confirmations in `run_queued`, which
-    // can exceed the default 8 MiB event budget while a raised contract
-    // total still permits the journal. Three default totals comfortably
-    // cover such an event plus headroom, while keeping the scan bounded;
-    // anything past the budget (or the line cap) returns `None`, fail-closed
-    // to the default limits.
-    const MAX_HEAD_SCAN_BYTES: usize = 3 * policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES;
-    let file = std::fs::File::open(journal).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut scanned: usize = 0;
-    for _ in 0..MAX_HEAD_LINES {
-        let mut line = Vec::new();
-        let count = reader.read_until(b'\n', &mut line).ok()?;
-        if count == 0 {
-            return None;
-        }
-        scanned = scanned.saturating_add(line.len());
-        if scanned > MAX_HEAD_SCAN_BYTES {
-            return None;
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let value: Value = serde_json::from_slice(&line).ok()?;
-        let kind = value.get("t").and_then(Value::as_str)?;
-        if kind != "run_queued" && kind != "run_started" {
-            continue;
-        }
-        let nonempty = |field: &str| {
-            value
-                .get(field)
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-        };
-        return Some(HeadIdentity {
-            generator_path: nonempty("generator_path")?,
-            package_sha256: nonempty("package_sha256"),
-            contract_sha256: nonempty("contract_sha256")?,
-        });
+    let mut file = std::fs::File::open(journal).ok()?;
+    head_identity_from_reader(&mut file)
+}
+
+/// Identity carried by one complete parsed head segment: `Some(None)` skips
+/// a non-identity event whose `t` names another record, while the outer scan
+/// fails closed (`None`) when `t` is missing or not a string, or when a
+/// required identity field is missing — exactly as the former line reader did
+/// (`package_sha256` stays optional).
+fn head_identity_from_value(value: &Value) -> Option<Option<HeadIdentity>> {
+    let kind = value.get("t").and_then(Value::as_str)?;
+    if kind != "run_queued" && kind != "run_started" {
+        return Some(None);
     }
-    None
+    let nonempty = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Some(Some(HeadIdentity {
+        generator_path: nonempty("generator_path")?,
+        package_sha256: nonempty("package_sha256"),
+        contract_sha256: nonempty("contract_sha256")?,
+    }))
+}
+
+/// Stream `reader` in fixed-size chunks tracking JSON string/escape/brace
+/// state (`{`/`}` only outside strings; brackets need not be tracked to find
+/// a top-level object end), skipping whitespace between events. On each
+/// complete top-level object segment the reader seeks back to reread exactly
+/// that segment for parsing, then resumes after it, so the scan itself never
+/// buffers event bytes. Stops at the first identity event, at the event bound
+/// (32 complete objects), or at EOF; an incomplete tail or an unparseable
+/// complete segment returns `None` fail-closed without ever buffering the
+/// partial bytes.
+fn head_identity_from_reader<R: Read + Seek>(reader: &mut R) -> Option<HeadIdentity> {
+    const MAX_HEAD_EVENTS: usize = 32;
+    const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+    let mut chunk = [0u8; SCAN_CHUNK_BYTES];
+    let mut next = reader.stream_position().ok()?;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut segment_start: Option<u64> = None;
+    let mut events: usize = 0;
+    loop {
+        reader.seek(std::io::SeekFrom::Start(next)).ok()?;
+        let count = reader.read(&mut chunk).ok()?;
+        if count == 0 {
+            // EOF, whether cleanly between events or mid-object: a partial
+            // tail is never buffered or parsed.
+            return None;
+        }
+        let chunk_start = next;
+        next += count as u64;
+        let mut index = 0;
+        let mut parsed_segment = false;
+        while index < count {
+            let byte = chunk[index];
+            let absolute = chunk_start + index as u64;
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                index += 1;
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    in_string = true;
+                    index += 1;
+                }
+                b'{' => {
+                    if depth == 0 {
+                        segment_start = Some(absolute);
+                    }
+                    depth += 1;
+                    index += 1;
+                }
+                b'}' => {
+                    let Some(start) = segment_start else {
+                        // Stray close outside any object fails closed, like an
+                        // unparseable head line.
+                        return None;
+                    };
+                    depth -= 1;
+                    index += 1;
+                    if depth != 0 {
+                        continue;
+                    }
+                    segment_start = None;
+                    events += 1;
+                    let end = absolute + 1;
+                    let length = usize::try_from(end - start).ok()?;
+                    let mut segment = vec![0u8; length];
+                    reader.seek(std::io::SeekFrom::Start(start)).ok()?;
+                    reader.read_exact(&mut segment).ok()?;
+                    let value: Value = match serde_json::from_slice(&segment) {
+                        Ok(value) => value,
+                        Err(_) => return None,
+                    };
+                    if let Some(identity) = head_identity_from_value(&value)? {
+                        return Some(identity);
+                    }
+                    if events >= MAX_HEAD_EVENTS {
+                        return None;
+                    }
+                    // Resume scanning after the parsed segment; bytes already
+                    // read past `end` in this chunk are re-read, keeping scan
+                    // memory at one chunk.
+                    next = end;
+                    parsed_segment = true;
+                    break;
+                }
+                _ => {
+                    if depth == 0 && !byte.is_ascii_whitespace() {
+                        // Non-whitespace between objects fails closed, like an
+                        // unparseable head line.
+                        return None;
+                    }
+                    index += 1;
+                }
+            }
+        }
+        if parsed_segment {
+            continue;
+        }
+    }
 }
 
 impl ReadStore {
@@ -1814,6 +1906,118 @@ mod tests {
             engine::JournalLimits::default()
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// In-memory head-scan driver: the scanner is factored over
+    /// `Read + Seek` so these tests run without touching the filesystem.
+    fn head_scan(bytes: &[u8]) -> Option<HeadIdentity> {
+        head_identity_from_reader(&mut std::io::Cursor::new(bytes.to_vec()))
+    }
+    fn head_event(value: serde_json::Value) -> Vec<u8> {
+        let mut line = serde_json::to_vec(&value).unwrap();
+        line.push(b'\n');
+        line
+    }
+    fn head_identity_event(generator_path: &str, contract_sha256: &str) -> serde_json::Value {
+        serde_json::json!({
+            "t": "run_queued",
+            "generator_path": generator_path,
+            "package_sha256": "pkg",
+            "contract_sha256": contract_sha256,
+        })
+    }
+    /// Braces and escaped quotes inside strings must not end the segment
+    /// early: the first event carries all three and still parses, so the
+    /// identity in the second event resolves.
+    #[test]
+    fn head_scan_ignores_braces_and_escaped_quotes_in_strings() {
+        let mut bytes = head_event(serde_json::json!({
+            "t": "audit",
+            "seq": 1,
+            "msg": "brace } and { and escaped \" quote and \\ backslash",
+        }));
+        bytes.extend(head_event(head_identity_event("gen", "abc")));
+        let identity = head_scan(&bytes).expect("identity must resolve past tricky strings");
+        assert_eq!(identity.generator_path, "gen");
+        assert_eq!(identity.contract_sha256, "abc");
+        assert_eq!(identity.package_sha256.as_deref(), Some("pkg"));
+    }
+    /// A nested object holding a look-alike `"t": "run_queued"` must not
+    /// count: identity is read from the parsed top-level segment, so the
+    /// first event (top-level `t: audit`) is skipped and the real second
+    /// event resolves.
+    #[test]
+    fn head_scan_ignores_nested_run_queued_keys() {
+        let mut bytes = head_event(serde_json::json!({
+            "t": "audit",
+            "seq": 1,
+            "nested": {
+                "t": "run_queued",
+                "generator_path": "fake",
+                "contract_sha256": "fake",
+            },
+        }));
+        bytes.extend(head_event(head_identity_event("real", "real-sha")));
+        let identity = head_scan(&bytes).expect("real identity must resolve");
+        assert_eq!(identity.generator_path, "real");
+        assert_eq!(identity.contract_sha256, "real-sha");
+    }
+    /// An object that never closes (here `{` plus 4 MiB of string-free
+    /// content) returns `None` without ever buffering the partial event.
+    #[test]
+    fn head_scan_returns_none_for_unclosed_object() {
+        let mut bytes = vec![b'{'];
+        bytes.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024));
+        assert!(
+            head_scan(&bytes).is_none(),
+            "incomplete stream must yield no identity"
+        );
+    }
+    /// Identity in the second event resolves after a non-identity first
+    /// event is skipped.
+    #[test]
+    fn head_scan_finds_identity_in_second_event() {
+        let mut bytes = head_event(serde_json::json!({"t": "audit", "seq": 1}));
+        bytes.extend(head_event(head_identity_event("second", "sha2")));
+        let identity = head_scan(&bytes).expect("second-event identity must resolve");
+        assert_eq!(identity.generator_path, "second");
+        assert_eq!(identity.contract_sha256, "sha2");
+    }
+    /// Leading blank lines and CRLF line endings are tolerated, matching the
+    /// former line reader's whitespace skip.
+    #[test]
+    fn head_scan_tolerates_blank_lines_and_crlf() {
+        let mut bytes = b"\r\n\n   \n".to_vec();
+        let mut identity = serde_json::to_vec(&head_identity_event("crlf", "sha3")).unwrap();
+        bytes.append(&mut identity);
+        bytes.extend_from_slice(b"\r\n");
+        let found = head_scan(&bytes).expect("CRLF identity must resolve");
+        assert_eq!(found.generator_path, "crlf");
+        assert_eq!(found.contract_sha256, "sha3");
+    }
+    /// An unparseable complete segment fails closed even when a valid
+    /// identity event follows it.
+    #[test]
+    fn head_scan_fails_closed_on_unparseable_segment() {
+        let mut bytes = b"{\"t\":}\n".to_vec();
+        bytes.extend(head_event(head_identity_event("late", "sha4")));
+        assert!(
+            head_scan(&bytes).is_none(),
+            "unparseable segment must fail closed"
+        );
+    }
+    /// More than 32 complete non-identity events before any identity yields
+    /// `None` under the event-count bound.
+    #[test]
+    fn head_scan_stops_after_event_bound() {
+        let mut bytes = Vec::new();
+        for seq in 1..=33 {
+            bytes.extend(head_event(serde_json::json!({"t": "audit", "seq": seq})));
+        }
+        bytes.extend(head_event(head_identity_event("late", "sha5")));
+        assert!(
+            head_scan(&bytes).is_none(),
+            "identity past the event bound must not resolve"
+        );
     }
     /// Fixture generator package with an optional raised journal budget.
     /// Mirrors `crate::tests::support::write_generator_package` plus the
