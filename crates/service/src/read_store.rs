@@ -1148,6 +1148,41 @@ impl LocalService {
         .await
     }
 
+    /// Fold an existing run and retain the same budget for its settlement writer.
+    pub(crate) async fn settlement_state(
+        &self,
+        directory: &Utf8Path,
+    ) -> Result<(RunState, engine::JournalLimits), ServiceError> {
+        #[cfg(test)]
+        crate::tests::cancel_observation::fail_observation(directory, "fold")?;
+        let directory = directory.to_owned();
+        self.blocking_work(move || {
+            let path = run_meta_dir(&directory).join("journal.jsonl");
+            let limits = match ReadStore::resolve_journal_limits(&directory) {
+                Ok(limits) => limits,
+                Err(error) => {
+                    // A vanished or not-yet-admitted directory is not a pre-sidecar run.
+                    if crate::run_dirs::journal_is_empty(&path)? {
+                        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+                    }
+                    // Discovery can only warn and skip unreadable orphans. Name the
+                    // refusal without logging journal-controlled error text.
+                    tracing::warn!(
+                        diagnostic_code = "journal_identity_refused",
+                        operation = "resolve_journal_limits",
+                        object = %policy::sanitize_diagnostic_value(path.as_str()),
+                        "{}", crate::run_dirs::JOURNAL_IDENTITY_REFUSAL
+                    );
+                    return Err(error);
+                }
+            };
+            let state =
+                RunState::fold_journal_with_limits(&path, limits).map_err(ServiceError::journal)?;
+            Ok((state, limits))
+        })
+        .await
+    }
+
     pub(crate) async fn blocking_work<T: Send + 'static>(
         &self,
         read: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
@@ -1700,15 +1735,17 @@ mod tests {
     /// The padded identity event exceeds both default budgets. Uncached reads,
     /// recovery settlement and the subsequent stored view must all honor the
     /// raised contract without parsing that event to resolve limits.
-    #[test]
-    fn read_and_settlement_honor_raised_contract_journal_limits() {
+    #[tokio::test]
+    async fn read_and_settlement_honor_raised_contract_journal_limits() {
         // Minimum over the total threshold plus framing slack; the same
         // bytes also cross the event threshold inside the identity line.
         const PAD_BYTES: usize = 64 * 1024 * 1024 + 256 * 1024;
         const RAISED_BYTES: usize = 80 * 1024 * 1024;
         let root = crate::tests::support::temp_run_dir("read-raised-journal-limits");
         let package = contract_package(&root, "raised", Some(RAISED_BYTES));
-        let directory = big_journal(&root, "big", &package, PAD_BYTES, true);
+        let runs = root.join("runs");
+        let service = crate::tests::support::test_service(vec![], runs.clone());
+        let directory = big_journal(&runs, "big", &package, PAD_BYTES, true);
         let path = run_meta_dir(&directory).join("journal.jsonl");
         let bytes = std::fs::read(&path).unwrap();
         let first_len = bytes.iter().position(|byte| *byte == b'\n').unwrap();
@@ -1730,12 +1767,17 @@ mod tests {
             .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
+        service.shutdown_active_runs().await.unwrap();
         crate::run_dirs::settle_unresolved_effect(&directory)
             .expect("settlement must fold with the same raised journal limits");
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         let view = store
             .read(&directory)
             .expect("raised-limit journal must stay readable");
+        assert!(matches!(
+            view.state.terminal,
+            Some(engine::TerminalState::Interrupted)
+        ));
         assert!(view.state.has_unresolved_effect_diagnostic());
         assert_eq!(view.state.last_seq, 4);
         std::fs::remove_dir_all(root).unwrap();

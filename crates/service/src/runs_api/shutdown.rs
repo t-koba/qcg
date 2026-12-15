@@ -277,8 +277,8 @@ impl LocalService {
             if self.inner.runs.read().await.contains_key(&id) {
                 continue;
             }
-            let state = match self.authoritative_state(&run_dir).await {
-                Ok(state) => state,
+            let state = match self.settlement_state(&run_dir).await {
+                Ok((state, _)) => state,
                 Err(ServiceError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
                 }
@@ -344,8 +344,8 @@ impl LocalService {
                 );
                 return Err(api_internal(error));
             }
-            let terminal = match self.authoritative_state(&run_dir).await {
-                Ok(state) => state.terminal.is_some(),
+            let (state, limits) = match self.settlement_state(&run_dir).await {
+                Ok(result) => result,
                 Err(error) => {
                     crate::lifecycle::lifecycle_failure!(
                         error,
@@ -363,18 +363,17 @@ impl LocalService {
                     return Err(error.into());
                 }
             };
-            if terminal {
+            if state.terminal.is_some() {
                 continue;
             }
             let journal_path = crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl");
-            // Disk-only legacy settlement retains its scan limits. Ledger
-            // recovery must succeed before appending an interruption.
+            // Reopen with the under-lease fold budget before settling the ledger.
             let journal = match engine::JournalWriter::create_with_limits(
                 &journal_path,
                 &id,
                 false,
                 None,
-                engine::JournalLimits::default(),
+                limits,
             ) {
                 Ok(journal) => journal,
                 Err(error) => {

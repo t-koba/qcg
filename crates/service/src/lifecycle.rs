@@ -1800,7 +1800,7 @@ impl LocalService {
                 let _execution_lock = execution_lock;
                 // Refuse journal-observation failures before cleanup without
                 // changing the last-known queued state or interaction.
-                let state = match fold_run_state(&run_dir) {
+                let (state, journal_limits) = match service.settlement_state(&run_dir).await {
                     Ok(state) => state,
                     Err(error) => {
                         lifecycle_failure!(
@@ -1935,7 +1935,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             serde_json::json!({"error": OWNERSHIP_REENTRY_REFUSAL}),
-                            engine::JournalLimits::default(),
+                            journal_limits,
                             Some(events.clone()),
                         )
                     {
@@ -2203,7 +2203,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             serde_json::json!({"error": "pinned generator verification failed; refusing execution"}),
-                            engine::JournalLimits::default(),
+                            journal_limits,
                             None,
                         ) {
                             log_append_failure!(
@@ -2295,7 +2295,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             payload,
-                            engine::JournalLimits::default(),
+                            journal_limits,
                             None,
                         ) {
                             log_append_failure!(
