@@ -1697,19 +1697,11 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
-    /// A journal the writer produced under a raised contract stays readable
-    /// on the read path: the read store resolves the run's own contract
-    /// limits instead of enforcing the defaults. One fold covers both
-    /// contract knobs: the padding lives
-    /// inside the first identity event, so that single event crosses the
-    /// default 8 MiB event budget while the journal total crosses the default
-    /// 64 MiB total. Limit resolution must not need to parse that line (it
-    /// uses the admission sidecar record), and the fold must admit both
-    /// over-default sizes under the raised contract. A sibling tail-padded
-    /// fold would exercise the same gates on a later line, so this one fold
-    /// covers both.
+    /// The padded identity event exceeds both default budgets. Uncached reads,
+    /// recovery settlement and the subsequent stored view must all honor the
+    /// raised contract without parsing that event to resolve limits.
     #[test]
-    fn read_honors_raised_contract_journal_limits() {
+    fn read_and_settlement_honor_raised_contract_journal_limits() {
         // Minimum over the total threshold plus framing slack; the same
         // bytes also cross the event threshold inside the identity line.
         const PAD_BYTES: usize = 64 * 1024 * 1024 + 256 * 1024;
@@ -1738,11 +1730,14 @@ mod tests {
             .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
+        crate::run_dirs::settle_unresolved_effect(&directory)
+            .expect("settlement must fold with the same raised journal limits");
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         let view = store
             .read(&directory)
             .expect("raised-limit journal must stay readable");
-        assert_eq!(view.state.last_seq, 2);
+        assert!(view.state.has_unresolved_effect_diagnostic());
+        assert_eq!(view.state.last_seq, 4);
         std::fs::remove_dir_all(root).unwrap();
     }
     /// Without a raised limit for the run, a journal past the default total

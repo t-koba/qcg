@@ -1,3 +1,4 @@
+use crate::read_store::ReadStore;
 use crate::summaries::{read_events_from_meta, run_meta_dir, run_workspace_dir};
 use crate::types::{RunRecord, ServiceError};
 use api::ForkStatePatch;
@@ -216,7 +217,8 @@ pub(crate) fn try_interrupt_admission(
             ));
         }
     }
-    JournalWriter::append_events_with(&journal, run_id, JournalLimits::default(), None, |state| {
+    let limits = ReadStore::resolve_journal_limits(run_dir)?;
+    JournalWriter::append_events_with(&journal, run_id, limits, None, |state| {
         if expected_seq.is_some_and(|seq| state.last_seq != seq) {
             return Err(JournalError::PreconditionFailed(
                 "fork journal changed during recovery".into(),
@@ -249,7 +251,8 @@ pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), Service
         .file_name()
         .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
     let journal = run_meta_dir(run_dir).join("journal.jsonl");
-    JournalWriter::append_events_with(&journal, run_id, JournalLimits::default(), None, |state| {
+    let limits = ReadStore::resolve_journal_limits(run_dir)?;
+    JournalWriter::append_events_with(&journal, run_id, limits, None, |state| {
         Ok(if state.terminal.is_none() {
             // The diagnostic leads the batch so every durable prefix already
             // exposes the derived `unresolved_effect` flag
@@ -1307,11 +1310,12 @@ fn populate_checkpoint_fork(
 
     // Optional private evidence follows only selected durable journal events.
     // Audit records are merged later and can never supply source identity.
+    let source_limits = ReadStore::resolve_journal_limits(source_dir)?;
     let mut trace_projection = engine::ForkTraceProjection::new(
         &source_meta.join("journal.jsonl"),
         &selected,
         at_seq,
-        JournalLimits::default(),
+        source_limits,
     );
 
     let target_meta = run_meta_dir(target_dir);
@@ -1492,10 +1496,9 @@ fn populate_checkpoint_fork(
         .collect();
     let source_audit_path = source_meta.join("audit.jsonl");
     if source_audit_path.exists() {
-        let audit_events =
-            engine::read_journal_values(&source_audit_path, JournalLimits::default())
-                .map(|scan| scan.events)
-                .map_err(ServiceError::invalid)?;
+        let audit_events = engine::read_journal_values(&source_audit_path, source_limits)
+            .map(|scan| scan.events)
+            .map_err(ServiceError::invalid)?;
         for event in audit_events {
             let Some(seq) = event.get("seq").and_then(Value::as_u64) else {
                 continue;
