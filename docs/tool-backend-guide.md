@@ -28,6 +28,23 @@ mount = "/work"
 
 [tools.qpx_validate.backends.host]
 bin = "qpxd"
+
+# Companion declarations required for the `host` and `container` backends
+# above: `validate_tool` (`crates/contract/src/manifest/assets.rs`) rejects a
+# declared host backend without a matching `[[permissions.commands]]` entry,
+# and a declared container backend unless `[permissions.containers]` is
+# enabled with the image allowlisted. Both are checked at manifest load even
+# when `bundled` is the preferred backend.
+[[permissions.commands]]
+bin = "qpxd"
+args = ["check", "--config", "{input}"]
+purpose = "run the qpx validator"
+isolation = "trusted_host"
+
+[permissions.containers]
+enabled = true
+runtime = "docker"
+images = ["ghcr.io/t-koba/qpxd@sha256:..."]
 ```
 
 `fallback = "explicit"` means qcg must not silently switch from a safer
