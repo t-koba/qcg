@@ -778,14 +778,7 @@ async fn repair_recheck_sees_the_journal_folded_repair_child_status() {
     let run_dir = temp_run_dir("repair-child-status-visibility");
     let mut registry = test_registry();
     registry.register(AssertRepairMetadataStep);
-    Engine::new(registry)
-        .run_with_id(
-            "repair-child-status-visibility".into(),
-            run_dir.join("meta"),
-            test_contract(&run_dir, manifest),
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect("repair recheck should see the preceding repair child status");
     let state = RunState::fold_journal(&run_dir.join("meta/journal.jsonl"))
@@ -905,20 +898,11 @@ async fn repair_node_honors_its_own_retry_policy() {
         node("recheck", "test.pass"),
     ]);
     let run_dir = temp_run_dir("repair-retry");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
     registry.register(TestPassStep);
     registry.register(TestCheckFailStep);
-    let result = Engine::new(registry)
-        .run_with_id(
-            "repair-retry".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await;
+    let result = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100).await;
     assert!(
         result.is_ok(),
         "repair must recover through retry: {result:?}"
@@ -1589,7 +1573,6 @@ async fn run_engine_with(
             contract,
             inputs,
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 max_total_steps,
                 ..run_options(run_dir.join("workspace"))
             },
@@ -1597,49 +1580,42 @@ async fn run_engine_with(
         .await
 }
 
-#[tokio::test]
-async fn foreach_parallel_children_share_the_run_budget() {
-    // E10 single-charge rule: the outer foreach node is charged once
-    // total; children share that budget without per-child consume.
-    // Three children therefore fit a two-step budget (outer = 1), and
-    // the shared counter still covers concurrent execution.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 0,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        3,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.flaky")]);
-    let run_dir = temp_run_dir("foreach-budget");
+fn foreach_manifest(parallel: i64, child: NodeDef) -> Manifest {
+    let each = foreach_node("each", "each_body", "inputs.items", parallel, 10);
+    let mut flow = manifest(vec![each]);
+    flow.inputs = foreach_items_input();
+    flow.blocks.insert("each_body".into(), vec![child]);
+    flow
+}
+
+fn serial_foreach(child: NodeDef, nested: bool) -> Manifest {
+    if !nested {
+        return foreach_manifest(1, child);
+    }
+    let inner = foreach_node("inner", "inner_body", "inputs.items", 1, 10);
+    let mut flow = foreach_manifest(1, inner);
+    flow.blocks.insert("inner_body".into(), vec![child]);
+    flow
+}
+
+async fn run_foreach(
+    flow: Manifest,
+    child: impl StepExecutor + 'static,
+    items: Value,
+    dir: &Utf8PathBuf,
+    budget: usize,
+) -> Result<OutputManifest, EngineError> {
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
-    registry.register(flaky);
+    registry.register(child);
     run_engine_with(
-        manifest,
+        flow,
         registry,
-        BTreeMap::from([("items".into(), json!(["a", "b", "c"]))]),
-        run_dir.clone(),
-        2,
+        BTreeMap::from([("items".into(), items)]),
+        dir.clone(),
+        budget,
     )
     .await
-    .expect("three singly-charged children must fit a two-step budget under single-charge");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        3,
-        "all three children must execute under single-charge"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 struct UnsafeStep;
@@ -1679,30 +1655,11 @@ async fn foreach_parallel_refuses_parallel_unsafe_children() {
     // budget, so a parallel-unsafe child is refused like a top-level
     // parallel wave refuses one. Sequential execution of the same
     // child stays allowed.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.unsafe")]);
+    let flow = foreach_manifest(2, node("child", "test.unsafe"));
     let run_dir = temp_run_dir("foreach-unsafe");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(UnsafeStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("parallel-unsafe children must be refused");
+    let error = run_foreach(flow, UnsafeStep, json!(["a", "b"]), &run_dir, 100)
+        .await
+        .expect_err("parallel-unsafe children must be refused");
     assert!(
         error.to_string().contains("not parallel-safe"),
         "the refusal must name the cause: {error}"
@@ -1887,177 +1844,48 @@ async fn foreach_parallel_merges_child_outputs_into_the_parent_scope() {
 }
 
 #[tokio::test]
-async fn foreach_parallel_children_retry_and_timeout() {
-    // E10: parallel children run through the same retry wrapper as
-    // top-level nodes, so a child's own max_attempts retries inside
-    // the foreach. Per-attempt timeout still applies through the same
-    // attempt path.
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    // A transient child failure with max_attempts = 2 converges inside
-    // the foreach without needing an outer retry.
-    let calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: std::sync::Arc::clone(&calls),
-        fail_first: 1,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut test_manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    test_manifest.inputs = foreach_items_input();
-    test_manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.flaky", 2, 0, None)],
-    );
-    let run_dir = temp_run_dir("foreach-parallel-retry");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(flaky);
-    run_engine_with(
-        test_manifest,
-        registry,
-        // Two items force the true parallel path (parallel=2 with
-        // item_count > 1 takes the JoinSet arm, not the sequential
-        // fast path) (E10).
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("a child with max_attempts = 2 must converge inside the foreach (E10)");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        3,
-        "the shared flaky step fails once globally, so two parallel children need three calls total"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-    // The outer foreach node's own retry repeats the whole loop instead:
-    // one transient failure plus one outer retry converges.
-    let outer_calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let outer_flaky = FlakyStep {
-        calls: std::sync::Arc::clone(&outer_calls),
-        fail_first: 1,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut outer_manifest = manifest(vec![{
-        let mut each = foreach_node("each", "each_body", "inputs.items", 1, 10);
-        each.retry = Some(RetryPolicy {
-            max_attempts: 2,
-            backoff_ms: 0,
-            timeout_secs: None,
-            on_indeterminate: contract::RetryOnIndeterminate::Fail,
-        });
-        each
-    }]);
-    outer_manifest.inputs = foreach_items_input();
-    outer_manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.flaky")]);
-    let run_dir = temp_run_dir("foreach-outer-retry");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(outer_flaky);
-    run_engine_with(
-        outer_manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("the outer foreach retry must repeat the loop to convergence");
-    assert_eq!(
-        outer_calls.load(Ordering::SeqCst),
-        2,
-        "one failed outer attempt plus one repeated loop"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-    // Single-charge budget (E10): the outer foreach node charges once
-    // total; children share that budget without per-child consume
-    // (`charge=false`). Budget 1 must pass; any per-child double
-    // counting exceeds it.
-    let exact_calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let exact_flaky = FlakyStep {
-        calls: std::sync::Arc::clone(&exact_calls),
-        fail_first: 0,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut exact_manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    exact_manifest.inputs = foreach_items_input();
-    exact_manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.flaky")]);
-    let run_dir = temp_run_dir("foreach-parallel-exact-budget");
-    let _temp_guard = TempGuard(run_dir.clone());
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(exact_flaky);
-    run_engine_with(
-        exact_manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        1,
-    )
-    .await
-    .expect("outer-only single charge must fit a budget of 1 with 2 children");
-    assert_eq!(
-        exact_calls.load(Ordering::SeqCst),
-        2,
-        "each child must execute exactly once"
-    );
-    // Child timeout shorter than the parent applies per attempt. The
-    // child sleeps past timeout+grace so the grace expires and the
-    // timeout is recorded instead of adopting a late success (E10).
-    let slow = FlakyStep {
-        calls: std::sync::Arc::new(AtomicUsize::new(0)),
-        fail_first: 0,
-        permanent: false,
-        slow_secs: 7,
-    };
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.flaky", 1, 0, Some(1))],
-    );
-    let run_dir = temp_run_dir("foreach-parallel-timeout");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(slow);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("a 7s child past its 1s timeout must fail");
-    assert!(
-        matches!(error, EngineError::Step(StepError::TimedOut { .. })),
-        "child timeout must surface strictly as TimedOut, got: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
+async fn foreach_retries_at_the_declared_level() {
+    let child = || retry_node("child", "test.flaky", 2, 0, None);
+    let mut outer = foreach_manifest(1, node("child", "test.flaky"));
+    outer.flow[0].retry = Some(retry_policy(2, 0, None));
+    for (name, flow, items, expected) in [
+        (
+            "foreach-child-retry",
+            foreach_manifest(1, child()),
+            json!(["a"]),
+            2,
+        ),
+        (
+            "foreach-nested-retry",
+            serial_foreach(child(), true),
+            json!(["a"]),
+            2,
+        ),
+        (
+            "foreach-parallel-retry",
+            foreach_manifest(2, child()),
+            json!(["a", "b"]),
+            3,
+        ),
+        ("foreach-outer-retry", outer, json!(["a"]), 2),
+    ] {
+        let dir = temp_run_dir(name);
+        let _guard = TempGuard(dir.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let flaky = FlakyStep {
+            calls: calls.clone(),
+            fail_first: 1,
+            ..Default::default()
+        };
+        run_foreach(flow, flaky, items, &dir, 100)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            expected,
+            "{name}: one extra call for the transient failure"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2100,33 +1928,13 @@ async fn repair_node_interaction_suspends_the_cycle() {
 async fn foreach_fails_fast_and_drains_remaining_iterations() {
     // E10: an immediate failure aborts a sibling held pending, so drain
     // records the deterministic scheduler abort before returning the failure.
-    let manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    let manifest = {
-        let mut manifest = manifest;
-        manifest.inputs = foreach_items_input();
-        manifest
-    };
+    let flow = foreach_manifest(2, node("child", "test.fail_on_item"));
     let run_dir = temp_run_dir("foreach-fail-fast");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(TestFailOnItemStep);
-    let error = run_engine_with(
-        {
-            let mut manifest = manifest;
-            manifest
-                .blocks
-                .insert("each_body".into(), vec![node("child", "test.fail_on_item")]);
-            manifest
-        },
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b", "c", "d"]))]),
-        run_dir.clone(),
+    let error = run_foreach(
+        flow,
+        TestFailOnItemStep,
+        json!(["a", "b", "c", "d"]),
+        &run_dir,
         100,
     )
     .await
@@ -2194,32 +2002,12 @@ async fn foreach_fails_fast_and_drains_remaining_iterations() {
 async fn foreach_child_elapsed_is_not_retried() {
     // E10: the run-wide elapsed deadline stops a foreach child with a
     // distinct, non-retryable error like any top-level node.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.budget.max_elapsed_seconds = Some(1);
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![node("child", "test.slow_cancellable")],
-    );
+    let mut flow = foreach_manifest(1, node("child", "test.slow_cancellable"));
+    flow.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("foreach-child-elapsed");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(SlowCancellableStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("elapsed must stop the child");
+    let error = run_foreach(flow, SlowCancellableStep, json!(["a"]), &run_dir, 100)
+        .await
+        .expect_err("elapsed must stop the child");
     assert!(
         is_elapsed_failure(&error, 1),
         "the child must report elapsed, not a retryable failure: {error}"
@@ -2256,198 +2044,30 @@ async fn regenerate_recovers_a_check_failed_node() {
 }
 
 #[tokio::test]
-async fn foreach_child_confirmation_suspends_the_loop() {
-    // E10: a NeedsConfirm child suspends the whole foreach with the
-    // child's confirmation instead of being buffered or skipped.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![node("child", "test.needs_confirm")],
-    );
-    let run_dir = temp_run_dir("foreach-needs-confirm");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(TestNeedsConfirmStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the child confirmation must suspend the loop");
-    assert!(
-        matches!(error, EngineError::NeedsConfirm { .. }),
-        "the suspension must surface as NeedsConfirm: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn foreach_child_needs_user_suspends_the_loop() {
-    // E10: a NeedsUser child suspends the whole foreach with the
-    // child's question instead of being buffered or skipped.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.needs_user")]);
-    let run_dir = temp_run_dir("foreach-needs-user");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(TestNeedsUserStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the child question must suspend the loop");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn foreach_panicking_child_fails_without_hanging() {
-    // E10: a panicking iteration fails the run with a scheduler error
-    // instead of hanging the join or losing the classification.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("each_body".into(), vec![node("child", "test.panicking")]);
-    let run_dir = temp_run_dir("foreach-panic");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(TestPanickingStep);
-    // Two items force the parallel branch; a single item would
-    // run sequentially and panic the caller directly.
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("a panicking child must fail the run");
-    assert!(
-        !error.is_canceled(),
-        "a panic must not be misclassified as cancellation: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn foreach_child_honors_its_timeout() {
-    // E10: a foreach child applies its own per-attempt timeout like a
-    // top-level node and reports a distinct timeout error.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.slow_cancellable", 1, 0, Some(1))],
-    );
-    let run_dir = temp_run_dir("foreach-child-timeout");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(SlowCancellableStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the child must time out");
-    assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut {
-                timeout_secs: 1,
-                ..
-            })
-        ),
-        "a foreach child timeout must classify as TimedOut: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn foreach_child_does_retry_internally() {
-    // E10: a child's declared retry applies inside the foreach through
-    // the same wrapper as top-level nodes (checklist acceptance:
-    // max_attempts = 2 retries a transient failure).
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 1,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.flaky", 2, 0, None)],
-    );
-    let run_dir = temp_run_dir("foreach-child-retry");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(flaky);
-    run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("the child must recover through its own retry (E10)");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "one transient failure with max_attempts = 2 must execute the child twice"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
+async fn parallel_foreach_surfaces_child_errors() {
+    // Two items force parallel dispatch, where errors cross a task boundary.
+    for kind in ["test.needs_user", "test.needs_confirm", "test.panicking"] {
+        let dir = temp_run_dir(kind);
+        let _guard = TempGuard(dir.clone());
+        let mut registry = StepRegistry::new();
+        registry.register(TestForeachStep);
+        registry.register(TestNeedsUserStep);
+        registry.register(TestNeedsConfirmStep);
+        registry.register(TestPanickingStep);
+        let flow = foreach_manifest(2, node("child", kind));
+        let inputs = BTreeMap::from([("items".into(), json!(["a", "b"]))]);
+        let error = run_engine_with(flow, registry, inputs, dir, 100)
+            .await
+            .expect_err(kind);
+        assert!(
+            match kind {
+                "test.needs_user" => matches!(error, EngineError::NeedsUser { .. }),
+                "test.needs_confirm" => matches!(error, EngineError::NeedsConfirm { .. }),
+                _ => !error.is_canceled(),
+            },
+            "{kind}: {error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2456,39 +2076,14 @@ async fn foreach_supports_nested_subflows() {
     // loop for every outer item.
     let calls = Arc::new(AtomicUsize::new(0));
     let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 0,
-        permanent: false,
-        slow_secs: 0,
+        calls: calls.clone(),
+        ..Default::default()
     };
-    let mut manifest = manifest(vec![foreach_node(
-        "outer",
-        "outer_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "outer_body".into(),
-        vec![foreach_node("inner", "inner_body", "inputs.items", 1, 10)],
-    );
-    manifest
-        .blocks
-        .insert("inner_body".into(), vec![node("leaf", "test.flaky")]);
+    let flow = serial_foreach(node("leaf", "test.flaky"), true);
     let run_dir = temp_run_dir("foreach-nested");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(flaky);
-    run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("nested foreach must complete");
+    run_foreach(flow, flaky, json!(["a", "b"]), &run_dir, 100)
+        .await
+        .expect("nested foreach must complete");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         4,
@@ -2498,46 +2093,32 @@ async fn foreach_supports_nested_subflows() {
 }
 
 #[tokio::test]
-async fn foreach_child_timeout_wins_over_parent_timeout() {
-    // E10: a child timeout shorter than its foreach parent's stops the
-    // child with the child's own budget.
-    let mut foreach = foreach_node("each", "each_body", "inputs.items", 1, 10);
-    foreach.retry = Some(RetryPolicy {
-        max_attempts: 1,
-        backoff_ms: 0,
-        timeout_secs: Some(30),
-        on_indeterminate: contract::RetryOnIndeterminate::Fail,
-    });
-    let mut manifest = manifest(vec![foreach]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.slow_cancellable", 1, 0, Some(1))],
-    );
-    let run_dir = temp_run_dir("foreach-child-timeout-wins");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(SlowCancellableStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the child must time out before the parent budget");
-    assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut {
-                timeout_secs: 1,
-                ..
-            })
-        ),
-        "the child timeout must win: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
+async fn foreach_shorter_timeout_wins() {
+    async fn check(parent: u64, child: u64) {
+        let dir = temp_run_dir(&format!("foreach-timeout-parent-{parent}"));
+        let _guard = TempGuard(dir.clone());
+        let mut flow = foreach_manifest(
+            1,
+            retry_node("child", "test.slow_cancellable", 1, 0, Some(child)),
+        );
+        flow.flow[0].retry = Some(retry_policy(1, 0, Some(parent)));
+        let error = run_foreach(flow, SlowCancellableStep, json!(["a"]), &dir, 100)
+            .await
+            .unwrap_err();
+        let EngineError::Step(StepError::TimedOut {
+            node, timeout_secs, ..
+        }) = error
+        else {
+            panic!("expected timeout, got {error}")
+        };
+        assert_eq!(timeout_secs, 1);
+        if parent < child {
+            assert_eq!(node, "each");
+        } else {
+            assert!(node.ends_with("child"), "{node}");
+        }
+    }
+    tokio::join!(check(30, 1), check(1, 30));
 }
 
 #[tokio::test]
@@ -2688,41 +2269,28 @@ impl StepExecutor for FailOnceChildStep {
 }
 
 #[tokio::test]
-async fn foreach_agent_child_generic_error_settles_without_resuming() {
-    // Explicit continuation contract: a generic `StepError::failed` from an
-    // `llm.agent` child is an ordinary failure. Node kind alone never
-    // synthesizes a resumable continuation, so the owners settle terminally
-    // and a second run never redispatches the child.
-    for nested in [false, true] {
-        let mut manifest = manifest(vec![foreach_node(
-            "each",
-            "each_body",
-            "inputs.items",
-            1,
-            10,
-        )]);
-        manifest.inputs = foreach_items_input();
-        let child = node("child", "llm.agent");
+async fn foreach_generic_child_errors_stay_terminal_on_resume() {
+    // Even an agent kind cannot turn an ordinary failure into a continuation.
+    for (kind, nested) in [
+        ("test.fail_once_child", false),
+        ("llm.agent", false),
+        ("llm.agent", true),
+    ] {
+        let manifest = serial_foreach(node("child", kind), nested);
         let paths = if nested {
-            manifest.blocks.insert(
-                "each_body".into(),
-                vec![foreach_node("inner", "inner_body", "inputs.items", 1, 10)],
-            );
-            manifest.blocks.insert("inner_body".into(), vec![child]);
             vec!["each", "each[0]/inner", "each[0]/inner[0]/child"]
         } else {
-            manifest.blocks.insert("each_body".into(), vec![child]);
             vec!["each", "each[0]/child"]
         };
         let calls = Arc::new(AtomicUsize::new(0));
         let mut registry = StepRegistry::new();
         registry.register(TestForeachStep);
         registry.register(FailOnceChildStep {
-            kind: "llm.agent",
+            kind,
             calls: Arc::clone(&calls),
         });
         let engine = Engine::new(registry);
-        let run_dir = temp_run_dir(&format!("foreach-agent-settles-{nested}"));
+        let run_dir = temp_run_dir(&format!("foreach-{kind}-settles-{nested}"));
         let _guard = TempGuard(run_dir.clone());
         let contract = test_contract(&run_dir, manifest);
         let inputs = || BTreeMap::from([("items".into(), json!(["a"]))]);
@@ -2763,11 +2331,7 @@ async fn foreach_agent_child_generic_error_settles_without_resuming() {
         let events = journal_events(&run_dir);
         for path in &paths {
             assert!(
-                events.iter().any(|event| {
-                    event["t"] == "step_finished"
-                        && event["node"] == *path
-                        && event["status"] == "failed"
-                }),
+                has_status(&events, "step_finished", path, "failed"),
                 "missing terminal failure for {path}",
             );
         }
@@ -2780,28 +2344,11 @@ async fn foreach_typed_interaction_child_stays_resumable_with_stable_identity() 
     // foreach stays resumable with the same question identity. The owners
     // never settle terminally; a second run suspends again instead of failing.
     for nested in [false, true] {
-        let mut manifest = manifest(vec![foreach_node(
-            "each",
-            "each_body",
-            "inputs.items",
-            1,
-            10,
-        )]);
-        manifest.inputs = foreach_items_input();
-        let child = node("child", "test.needs_user");
+        let manifest = serial_foreach(node("child", "test.needs_user"), nested);
         let (owner_paths, child_path) = if nested {
-            manifest.blocks.insert(
-                "each_body".into(),
-                vec![foreach_node("inner", "inner_body", "inputs.items", 1, 10)],
-            );
-            manifest.blocks.insert("inner_body".into(), vec![child]);
-            (
-                vec!["each", "each[0]/inner"],
-                "each[0]/inner[0]/child".to_string(),
-            )
+            (vec!["each", "each[0]/inner"], "each[0]/inner[0]/child")
         } else {
-            manifest.blocks.insert("each_body".into(), vec![child]);
-            (vec!["each"], "each[0]/child".to_string())
+            (vec!["each"], "each[0]/child")
         };
         let mut registry = StepRegistry::new();
         registry.register(TestForeachStep);
@@ -2862,105 +2409,6 @@ async fn foreach_typed_interaction_child_stays_resumable_with_stable_identity() 
             );
         }
     }
-}
-
-#[tokio::test]
-async fn foreach_ordinary_child_error_stays_terminal_on_resume() {
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![node("child", "test.fail_once_child")],
-    );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(FailOnceChildStep {
-        kind: "test.fail_once_child",
-        calls: Arc::clone(&calls),
-    });
-    let engine = Engine::new(registry);
-    let run_dir = temp_run_dir("foreach-ordinary-child-terminal");
-    let _guard = TempGuard(run_dir.clone());
-    let contract = test_contract(&run_dir, manifest);
-    for _ in 0..2 {
-        engine
-            .run_with_id(
-                "ordinary-child-terminal".into(),
-                run_dir.join("meta"),
-                contract.clone(),
-                BTreeMap::from([("items".into(), json!(["a"]))]),
-                run_options(run_dir.join("workspace")),
-            )
-            .await
-            .expect_err("ordinary child failure remains terminal even on resume");
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let events = journal_events(&run_dir);
-    for path in ["each", "each[0]/child"] {
-        assert!(
-            events.iter().any(|event| {
-                event["t"] == "step_finished"
-                    && event["node"] == path
-                    && event["status"] == "failed"
-            }),
-            "missing terminal failure for {path}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn foreach_nested_children_retry_inside() {
-    // E10: nested foreach children apply their own retry at every
-    // level, not just pass-through success.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 1,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let mut manifest = manifest(vec![foreach_node(
-        "outer",
-        "outer_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "outer_body".into(),
-        vec![foreach_node("inner", "inner_body", "inputs.items", 1, 10)],
-    );
-    manifest.blocks.insert(
-        "inner_body".into(),
-        vec![retry_node("child", "test.flaky", 2, 0, None)],
-    );
-    let run_dir = temp_run_dir("foreach-nested-retry");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(flaky);
-    run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("nested children must recover through their own retry (E10)");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "one transient failure in the nested child must execute twice"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 #[tokio::test]
@@ -3157,46 +2605,6 @@ async fn elapsed_deadline_stops_a_real_command_process() {
 }
 
 #[tokio::test]
-async fn foreach_parent_timeout_wins_over_child_timeout() {
-    // E10: when the foreach node's own timeout and a child's timeout
-    // race, the parent's shorter deadline fires and names the parent.
-    let mut each = foreach_node("each", "each_body", "inputs.items", 1, 10);
-    each.retry = Some(RetryPolicy {
-        max_attempts: 1,
-        backoff_ms: 0,
-        timeout_secs: Some(1),
-        on_indeterminate: contract::RetryOnIndeterminate::Fail,
-    });
-    let mut manifest = manifest(vec![each]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![retry_node("child", "test.slow_cancellable", 1, 0, Some(30))],
-    );
-    let run_dir = temp_run_dir("foreach-parent-timeout");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(SlowCancellableStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the parent timeout must fire first");
-    assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut { ref node, .. }) if node == "each"
-        ),
-        "the parent timeout must name the foreach node, got: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
 async fn foreach_nested_parallel_runs_every_leaf() {
     // E10: nested parallel foreach loops (outer and inner both
     // parallel) run every leaf exactly once.
@@ -3236,7 +2644,6 @@ async fn foreach_nested_parallel_runs_every_leaf() {
             contract,
             BTreeMap::from([("items".into(), json!(["a", "b"]))]),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 max_parallel_steps: 8,
                 ..run_options(run_dir.join("workspace"))
             },
@@ -3252,60 +2659,34 @@ async fn foreach_nested_parallel_runs_every_leaf() {
 }
 
 #[tokio::test]
-async fn foreach_timeout_charges_cooperative_and_uncooperative_once() {
-    // E10: cooperative (cancellation-observing) and uncooperative
-    // (grace-expiring) children both classify as TimedOut under the
-    // single-charge rule: the outer foreach charges once total and
-    // children share without per-child consume, so budget 1 proves no
-    // double counting on either path.
-    let cases = [
-        ("foreach-timeout-cooperative", "test.slow_cancellable", {
-            let mut registry = StepRegistry::new();
-            registry.register(TestForeachStep);
-            registry.register(SlowCancellableStep);
-            registry
-        }),
-        ("foreach-timeout-uncooperative", "test.flaky", {
-            let mut registry = StepRegistry::new();
-            registry.register(TestForeachStep);
-            registry.register(FlakyStep {
-                calls: Arc::new(AtomicUsize::new(0)),
-                fail_first: 0,
-                permanent: false,
-                slow_secs: 7,
-            });
-            registry
-        }),
-    ];
-    for (name, child_kind, registry) in cases {
-        let mut manifest = manifest(vec![foreach_node(
-            "each",
-            "each_body",
-            "inputs.items",
-            1,
-            10,
-        )]);
-        manifest.inputs = foreach_items_input();
-        manifest.blocks.insert(
-            "each_body".into(),
-            vec![retry_node("child", child_kind, 1, 0, Some(1))],
-        );
-        let run_dir = temp_run_dir(name);
-        let error = run_engine_with(
-            manifest,
-            registry,
-            BTreeMap::from([("items".into(), json!(["a"]))]),
-            run_dir.clone(),
-            1,
-        )
-        .await
-        .expect_err("the child must time out on both paths");
+async fn foreach_child_timeouts_fit_one_charge() {
+    // Exercise both cancellation acknowledgement and expiry past the grace period.
+    async fn check(parallel: i64, step: impl StepExecutor + 'static, items: Value) {
+        let kind = step.type_id();
+        let dir = temp_run_dir(&format!("timeout-{kind}-{parallel}"));
+        let _guard = TempGuard(dir.clone());
+        let flow = foreach_manifest(parallel, retry_node("child", kind, 1, 0, Some(1)));
+        let error = run_foreach(flow, step, items, &dir, 1).await.unwrap_err();
         assert!(
-            matches!(error, EngineError::Step(StepError::TimedOut { .. })),
-            "{name}: both paths must classify as TimedOut, got: {error}"
+            matches!(
+                error,
+                EngineError::Step(StepError::TimedOut {
+                    timeout_secs: 1,
+                    ..
+                })
+            ),
+            "{kind} parallel={parallel}: {error}"
         );
-        let _ = std::fs::remove_dir_all(&run_dir);
     }
+    let slow = || FlakyStep {
+        slow_secs: 7,
+        ..Default::default()
+    };
+    tokio::join!(
+        check(1, SlowCancellableStep, json!(["a"])),
+        check(1, slow(), json!(["a"])),
+        check(2, slow(), json!(["a", "b"]))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3569,7 +2950,6 @@ async fn parallel_wave_records_every_started_node_before_reporting_failure() {
 async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
     let manifest = manifest(vec![node("a", "test.pass"), node("b", "test.pass")]);
     let run_dir = temp_run_dir("journal-replay");
-    let _ = std::fs::remove_dir_all(&run_dir);
     let counter = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(CountingPassStep {
@@ -3609,7 +2989,6 @@ async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
 async fn journal_replay_rejects_contract_drift_before_executing_steps() {
     let manifest = manifest(vec![node("a", "test.pass")]);
     let run_dir = temp_run_dir("journal-contract-drift");
-    let _ = std::fs::remove_dir_all(&run_dir);
     let counter = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(CountingPassStep {
@@ -3698,7 +3077,6 @@ async fn run_manifest(
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 max_parallel_steps,
                 ..run_options(output_dir.join("workspace"))
             },
@@ -3797,7 +3175,7 @@ impl StepExecutor for TestCheckFailStep {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct FlakyStep {
     calls: Arc<AtomicUsize>,
     fail_first: usize,
@@ -3919,13 +3297,17 @@ fn retry_node(
     timeout_secs: Option<u64>,
 ) -> NodeDef {
     let mut result = node(id, kind);
-    result.retry = Some(RetryPolicy {
+    result.retry = Some(retry_policy(max_attempts, backoff_ms, timeout_secs));
+    result
+}
+
+fn retry_policy(max_attempts: u32, backoff_ms: u64, timeout_secs: Option<u64>) -> RetryPolicy {
+    RetryPolicy {
         max_attempts,
         backoff_ms,
         timeout_secs,
         on_indeterminate: contract::RetryOnIndeterminate::Fail,
-    });
-    result
+    }
 }
 
 fn retry_event_count(events: &[Value], node_id: &str) -> usize {
@@ -3939,64 +3321,34 @@ fn retry_event_count(events: &[Value], node_id: &str) -> usize {
 }
 
 #[tokio::test]
-async fn retry_succeeds_after_transient_failures() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 2,
-        permanent: false,
-        slow_secs: 0,
-    };
-    let manifest = manifest(vec![retry_node("flaky", "test.flaky", 3, 0, None)]);
-    let run_dir = temp_run_dir("retry-transient");
-    let contract = test_contract(&run_dir, manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(flaky);
-    Engine::new(registry)
-        .run_with_id(
-            "retry-transient".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect("transient failures within budget should succeed");
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let events = journal_events(&run_dir);
-    assert_eq!(retry_event_count(&events, "flaky"), 2);
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn retry_exhaustion_fails_after_max_attempts() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 0,
-        permanent: true,
-        slow_secs: 0,
-    };
-    let manifest = manifest(vec![retry_node("flaky", "test.flaky", 2, 0, None)]);
-    let run_dir = temp_run_dir("retry-exhaustion");
-    let contract = test_contract(&run_dir, manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(flaky);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "retry-exhaustion".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect_err("exhausted retries should fail the run");
-    assert!(error.to_string().contains("flaky failure 2"));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let events = journal_events(&run_dir);
-    assert_eq!(retry_event_count(&events, "flaky"), 1);
-    let _ = std::fs::remove_dir_all(&run_dir);
+async fn retry_attempts_match_journal_and_folded_budget() {
+    for (name, attempts, permanent) in
+        [("retry-transient", 3, false), ("retry-exhaustion", 2, true)]
+    {
+        let dir = temp_run_dir(name);
+        let _guard = TempGuard(dir.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = StepRegistry::new();
+        registry.register(FlakyStep {
+            calls: calls.clone(),
+            fail_first: if permanent { 0 } else { 2 },
+            permanent,
+            slow_secs: 0,
+        });
+        let flow = manifest(vec![retry_node("flaky", "test.flaky", attempts, 0, None)]);
+        let result = run_engine_with(flow, registry, BTreeMap::new(), dir.clone(), 100).await;
+        if permanent {
+            assert!(result.unwrap_err().to_string().contains("flaky failure 2"));
+        } else {
+            result.expect("last attempt must succeed");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), attempts as usize);
+        assert_eq!(
+            retry_event_count(&journal_events(&dir), "flaky"),
+            attempts as usize - 1
+        );
+        assert_budget_charges(&dir, attempts as usize);
+    }
 }
 
 #[tokio::test]
@@ -4011,26 +3363,16 @@ async fn typed_agent_exhaustion_obeys_step_retry_policy() {
             failure,
         };
         let run_dir = temp_run_dir(&format!("retry-agent-{name}"));
-        let contract = test_contract(
-            &run_dir,
-            manifest(vec![retry_node(
-                name,
-                "test.typed_agent_failure",
-                2,
-                0,
-                None,
-            )]),
-        );
+        let manifest = manifest(vec![retry_node(
+            name,
+            "test.typed_agent_failure",
+            2,
+            0,
+            None,
+        )]);
         let mut registry = StepRegistry::new();
         registry.register(step);
-        Engine::new(registry)
-            .run_with_id(
-                format!("retry-agent-{name}"),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::new(),
-                run_options(run_dir.join("workspace")),
-            )
+        run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
             .await
             .expect_err("typed exhaustion remains an ordinary retryable failure");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "{name} attempts");
@@ -4045,19 +3387,11 @@ async fn non_execution_errors_fail_fast_without_retry() {
     let calls = Arc::new(AtomicUsize::new(0));
     let manifest = manifest(vec![retry_node("iofail", "test.io_fail", 5, 0, None)]);
     let run_dir = temp_run_dir("retry-non-execution");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(IoFailStep {
         calls: Arc::clone(&calls),
     });
-    Engine::new(registry)
-        .run_with_id(
-            "retry-non-execution".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("non-execution errors should fail without retry");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -4077,17 +3411,9 @@ async fn per_attempt_timeout_fails_slow_nodes() {
     };
     let manifest = manifest(vec![retry_node("slow", "test.flaky", 1, 0, Some(1))]);
     let run_dir = temp_run_dir("retry-timeout");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "retry-timeout".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("slow nodes should hit the per-attempt timeout");
     assert!(error.to_string().contains("timed out after 1s"));
@@ -4119,17 +3445,9 @@ async fn elapsed_budget_is_a_hard_deadline() {
     let mut manifest = manifest(vec![retry_node("slow", "test.flaky", 3, 0, None)]);
     manifest.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("elapsed-deadline");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-deadline".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the run must stop at the elapsed limit");
     assert!(
@@ -4191,7 +3509,6 @@ async fn elapsed_node_overrun_settles_and_skips_failure_hooks() {
         .run_failed
         .push(hook("notify", "test.pass", HookErrorPolicy::Fail));
     let run_dir = temp_run_dir("elapsed-node-failure-hooks");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(CooperativeWaitStep {
         calls: Arc::clone(&slow_calls),
@@ -4200,14 +3517,7 @@ async fn elapsed_node_overrun_settles_and_skips_failure_hooks() {
         calls: Arc::clone(&later_calls),
     });
 
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-node-failure-hooks".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the elapsed node must fail and settle");
     assert!(
@@ -4247,19 +3557,11 @@ async fn elapsed_run_settlement_records_the_run_scope_breach() {
     let mut manifest = manifest(vec![node("slow", "test.cooperative_wait")]);
     manifest.budget.max_elapsed_seconds = Some(3);
     let run_dir = temp_run_dir("elapsed-run-scope-breach");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(CooperativeWaitStep {
         calls: Arc::new(AtomicUsize::new(0)),
     });
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-run-scope-breach".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the elapsed limit must fail the run");
     assert!(
@@ -4299,7 +3601,6 @@ async fn elapsed_overrun_skips_failure_hooks_without_hook_failures() {
         .run_failed
         .push(hook("notify", "test.pass", HookErrorPolicy::Fail));
     let run_dir = temp_run_dir("elapsed-failure-hooks");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(TestCheckFailStep);
     registry.register(CooperativeWaitStep {
@@ -4309,14 +3610,7 @@ async fn elapsed_overrun_skips_failure_hooks_without_hook_failures() {
         calls: Arc::clone(&notify_calls),
     });
 
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-failure-hooks".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the failed hook must not turn the run into a hook failure");
     assert!(
@@ -4361,21 +3655,13 @@ async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
         .run_succeeded
         .push(hook("wait", "test.cooperative_wait", HookErrorPolicy::Warn));
     let run_dir = temp_run_dir("elapsed-run-succeeded-hook");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(CooperativeWaitStep {
         calls: Arc::clone(&calls),
     });
 
     let started = tokio::time::Instant::now();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-run-succeeded-hook".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("a run_succeeded hook cannot downgrade the hard elapsed limit");
     assert!(
@@ -4417,17 +3703,9 @@ async fn elapsed_deadline_binds_the_final_operation() {
     let mut manifest = manifest(vec![retry_node("slow-final", "test.flaky", 1, 0, Some(10))]);
     manifest.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("elapsed-final-op");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(slow_final);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-final-op".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the final operation must not outlive the elapsed limit");
     assert!(
@@ -4499,7 +3777,6 @@ async fn deadline_precedence_is_deterministic() {
                 contract,
                 BTreeMap::new(),
                 RunOptions {
-                    elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                     cancellation,
                     ..run_options(run_dir.join("workspace"))
                 },
@@ -4610,18 +3887,10 @@ async fn elapsed_deadline_wins_over_retry_backoff() {
     manifest.budget.max_elapsed_seconds = Some(elapsed_limit_secs);
     let run_dir = temp_run_dir("elapsed-backoff");
     let _temp_guard = TempGuard(run_dir.clone());
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
     let started = tokio::time::Instant::now();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-backoff".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the elapsed deadline must stop the run");
     assert!(
@@ -4650,17 +3919,9 @@ async fn elapsed_grace_never_returns_success() {
     let mut manifest = manifest(vec![retry_node("slow", "test.flaky", 1, 0, None)]);
     manifest.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("elapsed-grace");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(flaky);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-grace".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("a post-deadline success must still be elapsed");
     assert!(
@@ -4720,7 +3981,6 @@ async fn parent_cancel_reaches_node_execution_promptly() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 cancellation: run_cancellation,
                 ..run_options(run_dir.join("workspace"))
             },
@@ -4798,7 +4058,6 @@ async fn node_timeout_stops_only_the_node_and_adopts_cooperative_settlement() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 cancellation: run_cancellation.clone(),
                 ..run_options(run_dir.join("workspace"))
             },
@@ -4865,19 +4124,11 @@ async fn deadline_cancel_normalizes_to_timed_out_for_retry() {
         Some(1),
     )]);
     let run_dir = temp_run_dir("deadline-cancel-normalizes");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(CancelingStep {
         calls: Arc::clone(&calls),
     });
-    let error = Engine::new(registry)
-        .run_with_id(
-            "deadline-cancel-normalizes".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("exhausted timeout retries should fail the run");
     assert!(
@@ -4953,7 +4204,6 @@ async fn parent_cancel_during_deadline_stays_canceled() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 cancellation: run_cancellation,
                 ..run_options(run_dir.join("workspace"))
             },
@@ -5112,92 +4362,53 @@ fn hook(id: &str, kind: &str, on_error: HookErrorPolicy) -> contract::HookDef {
     }
 }
 
-async fn run_hook_case(
-    name: &str,
-    on_error: HookErrorPolicy,
-    registry: StepRegistry,
-) -> (Utf8PathBuf, Result<OutputManifest, EngineError>) {
-    let run_dir = temp_run_dir(name);
-    let _ = std::fs::remove_dir_all(&run_dir);
-    let mut manifest = manifest(vec![]);
-    manifest
-        .hooks
-        .run_started
-        .push(hook("notify", "test.check_fail", on_error));
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest,
-        graph,
-        sha256: "hooks-test".into(),
-    };
-    let result = Engine::new(registry)
-        .run_with_id(
-            name.into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await;
-    (run_dir, result)
-}
-
 #[tokio::test]
 async fn hook_failure_warn_continues_and_fail_stops_the_run() {
-    let (run_dir, result) =
-        run_hook_case("hook-warn", HookErrorPolicy::Warn, test_registry()).await;
-    result.expect("a warn hook must not fail the run");
-    let journal =
-        std::fs::read_to_string(run_dir.join("meta/journal.jsonl")).expect("journal reads");
-    assert!(
-        journal.contains("hook_failed") && journal.contains("\"policy\":\"warn\""),
-        "the durable record states the policy: {journal}"
-    );
-
-    let (run_dir, result) =
-        run_hook_case("hook-fail", HookErrorPolicy::Fail, test_registry()).await;
-    let error = result.expect_err("a fail hook must fail the run");
-    assert!(
-        error.to_string().contains("hook `notify` failed"),
-        "the error names the hook: {error}"
-    );
-    let journal =
-        std::fs::read_to_string(run_dir.join("meta/journal.jsonl")).expect("journal reads");
-    assert!(journal.contains("hook_failed"), "{journal}");
+    for policy in [HookErrorPolicy::Warn, HookErrorPolicy::Fail] {
+        let dir = temp_run_dir(&format!("hook-{policy:?}"));
+        let _guard = TempGuard(dir.clone());
+        let mut flow = manifest(vec![]);
+        flow.hooks
+            .run_started
+            .push(hook("notify", "test.check_fail", policy));
+        let result = run_manifest(flow, dir.clone(), 1).await;
+        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+        assert!(journal.contains("hook_failed"), "{journal}");
+        match policy {
+            HookErrorPolicy::Warn => {
+                result.expect("a warn hook must not fail the run");
+                assert!(journal.contains("\"policy\":\"warn\""), "{journal}");
+            }
+            HookErrorPolicy::Fail => {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("hook `notify` failed"),
+                    "{error}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
 async fn budget_exhausted_hooks_are_recorded_as_skipped() {
     let run_dir = temp_run_dir("hooks-budget-skip");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let _guard = TempGuard(run_dir.clone());
     let mut manifest = manifest(vec![node("build", "test.pass")]);
     manifest.budget.max_steps = 1;
     manifest
         .hooks
         .run_succeeded
         .push(hook("after", "test.pass", HookErrorPolicy::Fail));
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
+    run_engine_with(
         manifest,
-        graph,
-        sha256: "hooks-budget-skip".into(),
-    };
-    Engine::new(test_registry())
-        .run_with_id(
-            "hooks-budget-skip".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
-                max_total_steps: 1,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect("an exhausted hook must not fail a successful run");
+        test_registry(),
+        BTreeMap::new(),
+        run_dir.clone(),
+        1,
+    )
+    .await
+    .expect("an exhausted hook must not fail a successful run");
     let journal =
         std::fs::read_to_string(run_dir.join("meta/journal.jsonl")).expect("journal reads");
     assert!(
@@ -5213,27 +4424,13 @@ async fn budget_exhausted_hooks_are_recorded_as_skipped() {
 #[tokio::test]
 async fn step_failed_hooks_observe_a_failed_settlement() {
     let run_dir = temp_run_dir("hooks-step-failed");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let _guard = TempGuard(run_dir.clone());
     let mut manifest = manifest(vec![node("broken", "test.check_fail")]);
     manifest
         .hooks
         .step_failed
         .push(hook("report", "test.pass", HookErrorPolicy::Warn));
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest,
-        graph,
-        sha256: "hooks-step-failed".into(),
-    };
-    Engine::new(test_registry())
-        .run_with_id(
-            "hooks-step-failed".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    run_manifest(manifest, run_dir.clone(), 1)
         .await
         .expect_err("the broken node must still fail the run");
     let journal =
@@ -5248,7 +4445,6 @@ async fn step_failed_hooks_observe_a_failed_settlement() {
 #[tokio::test]
 async fn lifecycle_hooks_execute_once_and_replay_across_resume() {
     let run_dir = temp_run_dir("hooks-once");
-    let _ = std::fs::remove_dir_all(&run_dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(CountingPassStep {
@@ -5259,13 +4455,7 @@ async fn lifecycle_hooks_execute_once_and_replay_across_resume() {
         .hooks
         .run_started
         .push(hook("seed", "test.pass", HookErrorPolicy::Warn));
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest,
-        graph,
-        sha256: "hooks-once".into(),
-    };
+    let contract = test_contract(&run_dir, manifest);
     let options = || run_options(run_dir.join("workspace"));
     Engine::new(registry.clone())
         .run_with_id(
@@ -5333,7 +4523,6 @@ async fn ordinary_execution_errors_reach_failure_hooks() {
         // F07-01: an ordinary step Err (not a CheckFailed outcome) must
         // still run step_failed/run_failed hooks exactly once each.
         let run_dir = temp_run_dir("hooks-ordinary-err");
-        let _ = std::fs::remove_dir_all(&run_dir);
         let mut manifest = manifest(vec![node("broken", kind)]);
         manifest
             .hooks
@@ -5343,23 +4532,9 @@ async fn ordinary_execution_errors_reach_failure_hooks() {
             .hooks
             .run_failed
             .push(hook("notify", "test.pass", HookErrorPolicy::Warn));
-        let graph = Graph::build(&manifest).expect("test graph should build");
-        let contract = Contract {
-            root: run_dir.clone(),
-            manifest,
-            graph,
-            sha256: "hooks-ordinary-err".into(),
-        };
         let mut registry = test_registry();
         registry.register(IterationExhausted { validation });
-        let error = Engine::new(registry)
-            .run_with_id(
-                "hooks-ordinary-err".into(),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::new(),
-                run_options(run_dir.join("workspace")),
-            )
+        let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
             .await
             .expect_err("the broken node must still fail the run");
         assert!(
@@ -5381,150 +4556,56 @@ async fn ordinary_execution_errors_reach_failure_hooks() {
     }
 }
 
-#[tokio::test]
-async fn foreach_single_charge_matches_live_and_fold() {
-    // F13-02: the single-charge rule (one outer charge, children share
-    // it) must read identically live and after a journal fold: five
-    // children journal six step_started events but a single
-    // budget_charged delta, and recovery seeds from the delta.
-    struct ForeachPassKind;
-    #[async_trait]
-    impl StepExecutor for ForeachPassKind {
-        fn type_id(&self) -> &'static str {
-            "test.foreach"
-        }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: false,
-                control_flow: crate::StepControlFlow::Foreach,
-                reuse: Default::default(),
-            }
-        }
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            Err(StepError::failed(
-                &node.id,
-                "foreach must not execute its body",
-            ))
-        }
-    }
-    let run_dir = temp_run_dir("foreach-charge");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    let mut flow_manifest = manifest(vec![foreach_node("each", "body", "inputs.items", 1, 10)]);
-    flow_manifest.inputs = foreach_items_input();
-    flow_manifest
-        .blocks
-        .insert("body".into(), vec![node("child", "test.pass")]);
-    let graph = Graph::build(&flow_manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest: flow_manifest,
-        graph,
-        sha256: "foreach-charge".into(),
-    };
-    let mut registry = StepRegistry::new();
-    registry.register(ForeachPassKind);
-    registry.register(TestPassStep);
-    Engine::new(registry)
-        .run_with_id(
-            "foreach-charge".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::from([("items".into(), json!(["a", "b", "c", "d", "e"]))]),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect("five passing children must succeed");
-    let journal =
-        std::fs::read_to_string(run_dir.join("meta/journal.jsonl")).expect("journal reads");
+fn assert_budget_charges(dir: &Utf8Path, expected: usize) {
+    let path = dir.join("meta/journal.jsonl");
+    let journal = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
         journal.matches("\"t\":\"budget_charged\"").count(),
-        1,
-        "single-charge: one delta for the whole foreach: {journal}"
+        expected
     );
-    assert_eq!(
-        journal.matches("\"t\":\"step_started\"").count(),
-        6,
-        "observational count still sees outer plus five children: {journal}"
-    );
-    let state =
-        RunState::fold_journal(&run_dir.join("meta/journal.jsonl")).expect("fold must succeed");
-    assert_eq!(
-        state.budget.budget_charged, 1,
-        "fold must recover one charge"
-    );
-    assert!(
-        state.budget.has_budget_charges,
-        "one-unit charge baseline, not six observational starts"
-    );
-    assert_eq!(state.budget.step_budget_consumed(), Ok(1));
-    assert!(!state.budget.legacy_step_budget_unknown);
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let budget = RunState::fold_journal(&path).unwrap().budget;
+    assert_eq!(budget.budget_charged, expected);
+    assert!(budget.has_budget_charges);
+    assert_eq!(budget.step_budget_consumed(), Ok(expected));
+    assert!(!budget.legacy_step_budget_unknown);
 }
 
 #[tokio::test]
-async fn budget_charges_match_attempts_live_and_after_fold() {
-    // F13-01: three attempts on one node charge three budget units
-    // live; folding the journal yields the same consumption so a
-    // resume (SIGKILL/HITL) sees identical remaining budget.
-    let run_dir = temp_run_dir("budget-charges");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut registry = StepRegistry::new();
-    registry.register(FlakyStep {
-        calls: Arc::clone(&calls),
-        fail_first: 2,
-        permanent: false,
-        slow_secs: 0,
-    });
-    let flow_manifest = manifest(vec![retry_node("flaky", "test.flaky", 3, 0, None)]);
-    let graph = Graph::build(&flow_manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest: flow_manifest,
-        graph,
-        sha256: "budget-charges".into(),
-    };
-    Engine::new(registry)
-        .run_with_id(
-            "budget-charges".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect("three attempts must succeed on the last try");
-    assert_eq!(calls.load(Ordering::SeqCst), 3, "three attempts must run");
-    let journal =
-        std::fs::read_to_string(run_dir.join("meta/journal.jsonl")).expect("journal reads");
-    assert_eq!(
-        journal.matches("\"t\":\"budget_charged\"").count(),
-        3,
-        "each attempt must journal its charge: {journal}"
-    );
-    let state =
-        RunState::fold_journal(&run_dir.join("meta/journal.jsonl")).expect("fold must succeed");
-    assert_eq!(
-        state.budget.budget_charged, 3,
-        "fold must recover 3 charges"
-    );
-    assert!(
-        state.budget.has_budget_charges,
-        "the durable baseline and deltas recover attempts, not event counts"
-    );
-    assert_eq!(state.budget.step_budget_consumed(), Ok(3));
-    assert!(!state.budget.legacy_step_budget_unknown);
-    let _ = std::fs::remove_dir_all(&run_dir);
+async fn foreach_single_charge_matches_live_and_fold() {
+    // Only the outer node consumes budget, regardless of child concurrency.
+    for (parallel, items, budget) in [
+        (1, json!(["a", "b", "c", "d", "e"]), 100),
+        (2, json!(["a", "b"]), 1),
+        (3, json!(["a", "b", "c"]), 2),
+    ] {
+        let dir = temp_run_dir(&format!("foreach-charge-{parallel}"));
+        let _guard = TempGuard(dir.clone());
+        let children = items.as_array().unwrap().len();
+        let flow = foreach_manifest(parallel, node("child", "test.flaky"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let step = FlakyStep {
+            calls: calls.clone(),
+            ..Default::default()
+        };
+        run_foreach(flow, step, items, &dir, budget)
+            .await
+            .expect("children must share one charge");
+        assert_eq!(calls.load(Ordering::SeqCst), children);
+        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+        assert_eq!(
+            journal.matches("\"t\":\"step_started\"").count(),
+            children + 1
+        );
+        assert_budget_charges(&dir, 1);
+        if parallel > 1 {
+            assert_fail_fast_provenance(&dir);
+        }
+    }
 }
 
 #[tokio::test]
 async fn legacy_retry_without_charge_ledger_refuses_resume_before_writing() {
     let run_dir = temp_run_dir("legacy-budget-retry");
-    let _ = std::fs::remove_dir_all(&run_dir);
     std::fs::create_dir_all(run_dir.join("meta").as_std_path()).unwrap();
     let contract = test_contract(&run_dir, manifest(vec![node("next", "test.pass")]));
     let run_id = "legacy-budget-retry";
@@ -5600,71 +4681,28 @@ async fn legacy_retry_without_charge_ledger_refuses_resume_before_writing() {
 
 #[tokio::test]
 async fn budget_boundary_exact_succeeds_and_over_fails() {
-    // F13-03: at exactly the limit the run succeeds; one over fails
-    // through shared settlement with the budget cause preserved.
-    // Metrics meaning: steps_executed counts starts (observational),
-    // budget_charged drives enforcement (F13).
-    let run_case = |name: &str, max_total_steps: usize| {
-        let run_dir = temp_run_dir(name);
-        let _ = std::fs::remove_dir_all(&run_dir);
-        let flow_manifest = manifest(vec![
+    for limit in [2, 1] {
+        let dir = temp_run_dir(&format!("budget-boundary-{limit}"));
+        let _guard = TempGuard(dir.clone());
+        let flow = manifest(vec![
             node("first", "test.pass"),
             node("second", "test.pass"),
         ]);
-        let graph = Graph::build(&flow_manifest).expect("test graph should build");
-        let contract = Contract {
-            root: run_dir.clone(),
-            manifest: flow_manifest,
-            graph,
-            sha256: "budget-boundary".into(),
-        };
-        let mut registry = StepRegistry::new();
-        registry.register(TestPassStep);
-        (run_dir, contract, registry, max_total_steps)
-    };
-    let run_options = |run_dir: &Utf8PathBuf, max_total_steps: usize| RunOptions {
-        elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
-        max_total_steps,
-        ..run_options(run_dir.join("workspace"))
-    };
-    let (ok_dir, ok_contract, ok_registry, _) = run_case("budget-exact", 2);
-    Engine::new(ok_registry)
-        .run_with_id(
-            "budget-exact".into(),
-            ok_dir.join("meta"),
-            ok_contract,
-            BTreeMap::new(),
-            run_options(&ok_dir, 2),
-        )
-        .await
-        .expect("exactly at the limit must succeed");
-    let state =
-        RunState::fold_journal(&ok_dir.join("meta/journal.jsonl")).expect("fold must succeed");
-    assert_eq!(state.budget.budget_charged, 2);
-    assert_eq!(state.budget.steps_executed, 2);
-    let _ = std::fs::remove_dir_all(&ok_dir);
-    let (over_dir, over_contract, over_registry, _) = run_case("budget-over", 1);
-    let error = Engine::new(over_registry)
-        .run_with_id(
-            "budget-over".into(),
-            over_dir.join("meta"),
-            over_contract,
-            BTreeMap::new(),
-            run_options(&over_dir, 1),
-        )
-        .await
-        .expect_err("one over the limit must fail");
-    assert!(
-        error.to_string().contains("budget"),
-        "the cause must stay a budget error: {error}"
-    );
-    let journal =
-        std::fs::read_to_string(over_dir.join("meta/journal.jsonl")).expect("journal reads");
-    assert!(
-        journal.contains("\"status\":\"failed\""),
-        "over-limit must settle durably: {journal}"
-    );
-    let _ = std::fs::remove_dir_all(&over_dir);
+        let result =
+            run_engine_with(flow, test_registry(), BTreeMap::new(), dir.clone(), limit).await;
+        let path = dir.join("meta/journal.jsonl");
+        if limit == 2 {
+            result.expect("exactly at the limit must succeed");
+            let budget = RunState::fold_journal(&path).unwrap().budget;
+            assert_eq!(budget.budget_charged, 2);
+            assert_eq!(budget.steps_executed, 2);
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("budget"), "{error}");
+            let journal = std::fs::read_to_string(path).unwrap();
+            assert!(journal.contains("\"status\":\"failed\""), "{journal}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -5778,15 +4816,8 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
         observer,
     ]);
     flow_manifest.parallel = vec!["fast".into(), "slow".into()];
-    let graph = Graph::build(&flow_manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest: flow_manifest,
-        graph,
-        sha256: "parallel-hitl".into(),
-    };
+    let contract = test_contract(&run_dir, flow_manifest);
     let options = |answers: BTreeMap<String, Value>| RunOptions {
-        elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
         max_parallel_steps: 2,
         answers,
         ..run_options(run_dir.join("workspace"))
@@ -5916,90 +4947,32 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
 
 #[tokio::test]
 async fn sequential_and_parallel_waves_agree_on_success() {
-    // F12-03: the same two side-effect-free steps succeed identically
-    // sequential and parallel; completed results are kept in both
-    // paths with no duplication.
-    struct EchoStep;
-    #[async_trait]
-    impl StepExecutor for EchoStep {
-        fn type_id(&self) -> &'static str {
-            "test.echo"
-        }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            Ok(StepOutcome::Success {
-                output: Some(json!({ "node": node.id })),
-                files: vec![],
-            })
-        }
-    }
-    let run_case = |name: &str, parallel: Vec<String>| {
-        let run_dir = temp_run_dir(name);
-        let _ = std::fs::remove_dir_all(&run_dir);
-        let mut flow_manifest = manifest(vec![node("a", "test.echo"), node("b", "test.echo")]);
-        flow_manifest.parallel = parallel;
-        let graph = Graph::build(&flow_manifest).expect("test graph should build");
-        let contract = Contract {
-            root: run_dir.clone(),
-            manifest: flow_manifest,
-            graph,
-            sha256: "wave-agree".into(),
-        };
-        let mut registry = StepRegistry::new();
-        registry.register(EchoStep);
-        (run_dir, contract, registry)
-    };
-    let run_options = |run_dir: &Utf8PathBuf| RunOptions {
-        elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
-        max_parallel_steps: 2,
-        ..run_options(run_dir.join("workspace"))
-    };
-    let (seq_dir, seq_contract, seq_registry) = run_case("wave-seq", vec![]);
-    let seq_out = Engine::new(seq_registry)
-        .run_with_id(
-            "wave-seq".into(),
-            seq_dir.join("meta"),
-            seq_contract,
-            BTreeMap::new(),
-            run_options(&seq_dir),
-        )
-        .await
-        .expect("sequential wave must succeed");
-    let (par_dir, par_contract, par_registry) = run_case("wave-par", vec!["a".into(), "b".into()]);
-    let par_out = Engine::new(par_registry)
-        .run_with_id(
-            "wave-par".into(),
-            par_dir.join("meta"),
-            par_contract,
-            BTreeMap::new(),
-            run_options(&par_dir),
-        )
-        .await
-        .expect("parallel wave must succeed");
-    assert_eq!(
-        seq_out.artifacts.len(),
-        par_out.artifacts.len(),
-        "both paths must settle the same outputs"
-    );
-    for (dir, name) in [(&seq_dir, "seq"), (&par_dir, "par")] {
-        let journal =
-            std::fs::read_to_string(dir.join("meta/journal.jsonl")).expect("journal reads");
+    let mut counts = Vec::new();
+    for (name, parallel) in [
+        ("wave-seq", vec![]),
+        ("wave-par", vec!["a".into(), "b".into()]),
+    ] {
+        let dir = temp_run_dir(name);
+        let _guard = TempGuard(dir.clone());
+        let mut flow = manifest(vec![node("a", "test.pass"), node("b", "test.pass")]);
+        let is_parallel = !parallel.is_empty();
+        flow.parallel = parallel;
+        let output = run_manifest(flow, dir.clone(), 2).await.expect(name);
+        counts.push(output.artifacts.len());
+        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
         assert_eq!(
             journal.matches("\"t\":\"step_finished\"").count(),
             2,
-            "{name}: each step finishes exactly once"
+            "{name}"
         );
-        let _ = std::fs::remove_dir_all(dir);
+        if is_parallel {
+            assert_fail_fast_provenance(&dir);
+        }
     }
+    assert_eq!(
+        counts[0], counts[1],
+        "both paths must settle the same outputs"
+    );
 }
 
 #[tokio::test]
@@ -6007,7 +4980,6 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
     // F07-02: a Warn-ended run_started hook is processed; a later HITL
     // resume must not re-execute it.
     let run_dir = temp_run_dir("hooks-warn-hitl");
-    let _ = std::fs::remove_dir_all(&run_dir);
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(CountingPassStep {
@@ -6020,13 +4992,7 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
         .hooks
         .run_started
         .push(hook("seed", "test.check_fail", HookErrorPolicy::Warn));
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest,
-        graph,
-        sha256: "hooks-warn-hitl".into(),
-    };
+    let contract = test_contract(&run_dir, manifest);
     let options = || run_options(run_dir.join("workspace"));
     // First run succeeds; the Warn hook settles (Warn continues).
     Engine::new(registry.clone())
@@ -6312,14 +5278,8 @@ async fn run_resumed_follows_successful_verification_only() {
     }
     let run_dir = temp_run_dir("resume-marker-order");
     let manifest = manifest(vec![node("writer", "test.pinned_output")]);
-    let graph = Graph::build(&manifest).expect("test graph should build");
     let run_id = format!("resume-order-{}", run_dir.file_name().unwrap_or("run"));
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest,
-        graph,
-        sha256: "test".into(),
-    };
+    let contract = test_contract(&run_dir, manifest);
     let options = || run_options(run_dir.join("workspace"));
     let mut registry = StepRegistry::new();
     registry.register(PinnedOutputStep);
@@ -6458,7 +5418,6 @@ async fn suspension_journal_carries_failed_evidence() {
                 contract,
                 BTreeMap::new(),
                 RunOptions {
-                    elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                     max_parallel_steps,
                     ..run_options(run_dir.join("workspace"))
                 },
@@ -6583,12 +5542,23 @@ async fn suspension_journal_carries_failed_evidence() {
 /// the files the attempt produced, so the writes it made before asking
 /// survive the suspension. This step writes a file and only then asks,
 /// so a site that drops the pin loses the write.
-struct WriteThenAskStep;
+#[derive(Default)]
+struct WriteThenAskStep {
+    parallel: bool,
+    fail_first: AtomicBool,
+}
 
 #[async_trait]
 impl StepExecutor for WriteThenAskStep {
     fn type_id(&self) -> &'static str {
         "test.write_then_ask"
+    }
+    fn traits(&self) -> StepTraits {
+        if self.parallel {
+            StepTraits::parallel()
+        } else {
+            StepTraits::default()
+        }
     }
 
     async fn execute(
@@ -6596,8 +5566,9 @@ impl StepExecutor for WriteThenAskStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        // The step writes a file and only then asks the user: the writes
-        // the attempt made before the suspension must survive it.
+        if self.fail_first.swap(false, Ordering::SeqCst) {
+            return TestCheckFailStep.execute(ctx, node).await;
+        }
         let target = ctx
             .run
             .fs
@@ -6655,234 +5626,14 @@ fn assert_suspension_pins_written_file(events: &[Value], run_dir: &Utf8Path, nod
 
 #[tokio::test]
 async fn a_suspension_journals_the_files_the_attempt_wrote() {
-    // E06: a suspension carries the files the attempt produced under the
-    // same `files` key the success path uses, so a resume restores the
-    // writes the attempt made before it asked instead of losing them with
-    // the attempt. The pin names the file workspace-relative and its
-    // digest, and the digest's blob is kept under `meta/checkpoint-blobs`.
-    let run_dir = temp_run_dir("suspension-files");
-    let mut registry = StepRegistry::new();
-    registry.register(WriteThenAskStep);
-    let error = run_engine_with(
-        manifest(vec![node("writer", "test.write_then_ask")]),
-        registry,
-        BTreeMap::new(),
-        run_dir.clone(),
-        10,
-    )
-    .await
-    .expect_err("the suspension must stop the run");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert_suspension_pins_written_file(&events, &run_dir, "writer");
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn a_regenerated_suspension_journals_the_files_the_attempt_wrote() {
-    // E06: the regenerate path is a suspension site too. A node that
-    // check-fails, is regenerated, and whose regenerated attempt writes a
-    // file before asking must journal that write: the attempt's files
-    // are the run's record of what it produced, whichever path suspended
-    // it.
-    struct CheckFailThenWriteThenAskStep {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl StepExecutor for CheckFailThenWriteThenAskStep {
-        fn type_id(&self) -> &'static str {
-            "test.check_fail_then_write_then_ask"
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Ok(StepOutcome::CheckFailed {
-                    findings: vec![Finding {
-                        severity: model::Severity::Error,
-                        message: "check failed".into(),
-                        location: None,
-                        raw_output: None,
-                    }],
-                    output: None,
-                    files: vec![],
-                });
-            }
-            let target = ctx
-                .run
-                .fs
-                .resolve_write("written.txt")
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            std::fs::write(target.as_std_path(), b"written before the question")
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            Ok(StepOutcome::NeedsUser {
-                question: api::FormSpec {
-                    id: "write-then-ask".into(),
-                    title: "The write happened before the question".into(),
-                    mcp_urls: None,
-                    title_i18n: Default::default(),
-                    fields: vec![],
-                },
-                files: vec![target],
-            })
-        }
-    }
-
-    let run_dir = temp_run_dir("regenerated-suspension-files");
-    let mut registry = StepRegistry::new();
-    registry.register(CheckFailThenWriteThenAskStep {
-        calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let mut unstable = node("unstable", "test.check_fail_then_write_then_ask");
+    let writer = |id| node(id, "test.write_then_ask");
+    let mut unstable = writer("unstable");
     unstable.on_fail = Some(OnFail::Regenerate {
         max_attempts: 2,
         on_exhausted: ExhaustedAction::Fail,
     });
-    let error = run_engine_with(
-        manifest(vec![unstable]),
-        registry,
-        BTreeMap::new(),
-        run_dir.clone(),
-        10,
-    )
-    .await
-    .expect_err("the suspension must stop the run");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert_suspension_pins_written_file(&events, &run_dir, "unstable");
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn a_parallel_suspension_journals_the_files_the_attempt_wrote() {
-    // E06: the parallel wave is a suspension site too, and it shares the
-    // notation with the sequential path: a step that writes a file and
-    // then asks inside a wave must journal the write.
-    struct ParallelWriteThenAskStep;
-
-    #[async_trait]
-    impl StepExecutor for ParallelWriteThenAskStep {
-        fn type_id(&self) -> &'static str {
-            "test.parallel_write_then_ask"
-        }
-
-        fn traits(&self) -> StepTraits {
-            StepTraits::parallel()
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            let target = ctx
-                .run
-                .fs
-                .resolve_write("written.txt")
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            std::fs::write(target.as_std_path(), b"written before the question")
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            Ok(StepOutcome::NeedsUser {
-                question: api::FormSpec {
-                    id: "write-then-ask".into(),
-                    title: "The write happened before the question".into(),
-                    mcp_urls: None,
-                    title_i18n: Default::default(),
-                    fields: vec![],
-                },
-                files: vec![target],
-            })
-        }
-    }
-
-    let run_dir = temp_run_dir("parallel-suspension-files");
-    let mut registry = StepRegistry::new();
-    registry.register(ParallelWriteThenAskStep);
-    registry.register(TestOutputStampStep);
-    let mut flow_manifest = manifest(vec![
-        node("writer", "test.parallel_write_then_ask"),
-        node("stamper", "test.output_stamp"),
-    ]);
-    flow_manifest.parallel = vec!["writer".into(), "stamper".into()];
-    let contract = test_contract(&run_dir, flow_manifest);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "parallel-suspension-files".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
-                max_parallel_steps: 2,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("the suspension must stop the run");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert_suspension_pins_written_file(&events, &run_dir, "writer");
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn a_foreach_child_suspension_journals_the_files_the_attempt_wrote() {
-    // E06: the foreach child is a suspension site too. A child that writes
-    // a file and then asks must journal the write, so the loop's
-    // suspension keeps what the child produced.
-    // The child writes into the workspace, so the block runs serially.
-    let mut manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        1,
-        10,
-    )]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "each_body".into(),
-        vec![node("child", "test.write_then_ask")],
-    );
-    let run_dir = temp_run_dir("foreach-suspension-files");
-    let mut registry = StepRegistry::new();
-    registry.register(TestForeachStep);
-    registry.register(WriteThenAskStep);
-    let error = run_engine_with(
-        manifest,
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect_err("the child question must suspend the loop");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert_suspension_pins_written_file(&events, &run_dir, "each[0]/child");
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn a_named_repair_suspension_journals_the_files_the_attempt_wrote() {
-    // E06: the named repair node is a suspension site too. A repair node
-    // that writes a file and then asks must journal the write, so the
-    // repair cycle's suspension keeps what the attempt produced.
+    let mut wave = manifest(vec![writer("writer"), node("stamper", "test.output_stamp")]);
+    wave.parallel = vec!["writer".into(), "stamper".into()];
     let mut broken = node("broken", "test.check_fail");
     broken.on_fail = Some(OnFail::Repair {
         repair: "fixer".into(),
@@ -6890,26 +5641,75 @@ async fn a_named_repair_suspension_journals_the_files_the_attempt_wrote() {
         max_attempts: 1,
         on_exhausted: ExhaustedAction::Fail,
     });
-    let manifest = manifest(vec![
-        broken,
-        node("fixer", "test.write_then_ask"),
-        node("recheck", "test.pass"),
-    ]);
-    let run_dir = temp_run_dir("repair-suspension-files");
-    let mut registry = StepRegistry::new();
-    registry.register(TestCheckFailStep);
-    registry.register(WriteThenAskStep);
-    registry.register(TestPassStep);
-    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
-        .await
-        .expect_err("the repair question must suspend the cycle");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the suspension must surface as NeedsUser: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert_suspension_pins_written_file(&events, &run_dir, "broken@repair.1/fixer");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let repair = manifest(vec![broken, writer("fixer"), node("recheck", "test.pass")]);
+    for (name, flow, step, inputs, path) in [
+        (
+            "direct",
+            manifest(vec![writer("writer")]),
+            WriteThenAskStep::default(),
+            BTreeMap::new(),
+            "writer",
+        ),
+        (
+            "regenerated",
+            manifest(vec![unstable]),
+            WriteThenAskStep {
+                fail_first: AtomicBool::new(true),
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            "unstable",
+        ),
+        (
+            "parallel",
+            wave,
+            WriteThenAskStep {
+                parallel: true,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            "writer",
+        ),
+        (
+            "foreach",
+            foreach_manifest(1, writer("child")),
+            WriteThenAskStep::default(),
+            BTreeMap::from([("items".into(), json!(["a", "b"]))]),
+            "each[0]/child",
+        ),
+        (
+            "repair",
+            repair,
+            WriteThenAskStep::default(),
+            BTreeMap::new(),
+            "broken@repair.1/fixer",
+        ),
+    ] {
+        let dir = temp_run_dir(&format!("{name}-suspension-files"));
+        let _guard = TempGuard(dir.clone());
+        let mut registry = test_registry();
+        registry.register(TestOutputStampStep);
+        registry.register(TestForeachStep);
+        registry.register(step);
+        let error = Engine::new(registry)
+            .run_with_id(
+                name.into(),
+                dir.join("meta"),
+                test_contract(&dir, flow),
+                inputs,
+                RunOptions {
+                    max_parallel_steps: 2,
+                    ..run_options(dir.join("workspace"))
+                },
+            )
+            .await
+            .expect_err(name);
+        assert!(
+            matches!(error, EngineError::NeedsUser { .. }),
+            "{name}: {error}"
+        );
+        assert_suspension_pins_written_file(&journal_events(&dir), &dir, path);
+    }
 }
 
 #[tokio::test]
@@ -6935,17 +5735,9 @@ async fn elapsed_cap_binds_failed_finalization_too() {
     let mut manifest = manifest(vec![node("slow-fail", "test.slow_fail")]);
     manifest.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("elapsed-failed-path");
-    let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(SlowFailStep);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "elapsed-failed".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the slow failure must surface");
     let events = journal_events(&run_dir);
@@ -7042,65 +5834,9 @@ async fn foreach_early_return_preserves_failed_files() {
             })
         }
     }
-    struct ForeachKind;
-    #[async_trait]
-    impl StepExecutor for ForeachKind {
-        fn type_id(&self) -> &'static str {
-            "test.foreach"
-        }
-        fn traits(&self) -> crate::StepTraits {
-            crate::StepTraits {
-                parallel_safe: false,
-                control_flow: crate::StepControlFlow::Foreach,
-                reuse: Default::default(),
-            }
-        }
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            Err(StepError::failed(
-                &node.id,
-                "foreach must not execute its body",
-            ))
-        }
-    }
-    let mut manifest = manifest(vec![{
-        let mut each = node("each", "test.foreach");
-        each.params
-            .insert("items".into(), toml::Value::String("inputs.items".into()));
-        each.params
-            .insert("subflow".into(), toml::Value::String("body".into()));
-        each.params
-            .insert("parallel".into(), toml::Value::Integer(1));
-        each.params
-            .insert("max_iterations".into(), toml::Value::Integer(10));
-        each
-    }]);
-    manifest.inputs = serde_json::from_value(json!({
-        "stages": [{
-            "id": "basic",
-            "fields": [{"id": "items", "type": "list", "item_type": "string", "required": true}],
-        }],
-    }))
-    .expect("foreach input spec should parse");
-    manifest
-        .blocks
-        .insert("body".into(), vec![node("child", "test.failing_file")]);
+    let flow = foreach_manifest(1, node("child", "test.failing_file"));
     let run_dir = temp_run_dir("foreach-early-files");
-    let contract = test_contract(&run_dir, manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(ForeachKind);
-    registry.register(FailingFileStep);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "early-files".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-            run_options(run_dir.join("workspace")),
-        )
+    let error = run_foreach(flow, FailingFileStep, json!(["a", "b"]), &run_dir, 100)
         .await
         .expect_err("failing child must fail the foreach");
     assert!(
@@ -7160,7 +5896,6 @@ async fn canceled_failure_does_not_append_elapsed_breach() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 cancellation,
                 ..run_options(run_dir.join("workspace"))
             },
@@ -7259,13 +5994,7 @@ async fn rewound_survives_to_progress_as_distinct_kind() {
     let run_dir = temp_run_dir("rewound-progress");
     let manifest = manifest(vec![node("writer", "test.pass")]);
     // First run succeeds with no files (fresh journal, no pins).
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let contract = Contract {
-        root: run_dir.clone(),
-        manifest: manifest.clone(),
-        graph,
-        sha256: "test".into(),
-    };
+    let contract = test_contract(&run_dir, manifest.clone());
     Engine::new(test_registry())
         .run_with_id(
             "rewound-run".into(),
@@ -7968,7 +6697,6 @@ async fn boundary_yield_drains_and_checkpoints_parallel_wave_once() {
     let contract = test_contract(&root, flow);
     let engine = Engine::new(registry);
     let options = RunOptions {
-        elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
         scheduler_yield: token,
         max_parallel_steps: 2,
         ..run_options(root.join("workspace"))
@@ -8003,7 +6731,6 @@ async fn boundary_yield_drains_and_checkpoints_parallel_wave_once() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 ..run_options(root.join("workspace"))
             },
         )
@@ -8039,7 +6766,6 @@ async fn hitl_suspension_wins_over_boundary_yield() {
             contract,
             BTreeMap::new(),
             RunOptions {
-                elapsed_budget_mode: policy::ElapsedBudgetMode::default(),
                 scheduler_yield: token,
                 ..run_options(root.join("workspace"))
             },
@@ -8281,30 +7007,8 @@ async fn active_parallel_wave_has_one_elapsed_interval_not_one_per_node() {
     let _ = std::fs::remove_dir_all(run_dir);
 }
 
-#[test]
-fn parallel_compatibility_wiring_preserves_fail_fast() {
-    let dir = temp_run_dir("compat-wiring");
-    let options = run_options(dir.join("workspace"));
-    assert_eq!(
-        options.parallel_compatibility,
-        policy::scheduling::ParallelCompatibility::FailFast
-    );
-    assert_eq!(
-        super::execute::parallel_terminal_decision(options.parallel_compatibility),
-        super::execute::ParallelTerminalDecision::AbortAndDrain
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn parallel_wave_all_success_retains_behavior_with_provenance() {
-    let mut manifest = manifest(vec![node("a", "test.pass"), node("b", "test.pass")]);
-    manifest.parallel = vec!["a".into(), "b".into()];
-    let run_dir = temp_run_dir("compat-wave-success");
-    run_manifest(manifest, run_dir.clone(), 2)
-        .await
-        .expect("all-success wave must succeed");
-    let events = journal_events(&run_dir);
+fn assert_fail_fast_provenance(dir: &Utf8PathBuf) {
+    let events = journal_events(dir);
     let started = events
         .iter()
         .find(|event| event["t"] == "run_started")
@@ -8314,53 +7018,6 @@ async fn parallel_wave_all_success_retains_behavior_with_provenance() {
         started["parallel_compatibility_origin"],
         "deployment_policy"
     );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn foreach_parallel_all_success_retains_behavior_with_provenance() {
-    let manifest = manifest(vec![foreach_node(
-        "each",
-        "each_body",
-        "inputs.items",
-        2,
-        10,
-    )]);
-    let manifest = {
-        let mut manifest = manifest;
-        manifest.inputs = foreach_items_input();
-        manifest
-    };
-    let run_dir = temp_run_dir("compat-foreach-success");
-    let mut registry = StepRegistry::new();
-    registry.register(TestPassStep);
-    registry.register(TestForeachStep);
-    run_engine_with(
-        {
-            let mut manifest = manifest;
-            manifest
-                .blocks
-                .insert("each_body".into(), vec![node("child", "test.pass")]);
-            manifest
-        },
-        registry,
-        BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-        run_dir.clone(),
-        100,
-    )
-    .await
-    .expect("all-success foreach must succeed");
-    let events = journal_events(&run_dir);
-    let started = events
-        .iter()
-        .find(|event| event["t"] == "run_started")
-        .expect("run_started must be journaled");
-    assert_eq!(started["parallel_compatibility"], "fail_fast");
-    assert_eq!(
-        started["parallel_compatibility_origin"],
-        "deployment_policy"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 #[tokio::test]
@@ -8388,54 +7045,24 @@ async fn raised_retry_ceiling_accepts_twenty_attempts_at_validation_and_executio
     }
     assert_eq!(policy::operational_limits().retry_attempts, 32);
 
-    // Validation accepts twenty attempts with the raised ceiling.
-    let ok_manifest = manifest(vec![retry_node("flaky", "test.pass", 20, 0, None)]);
-    ok_manifest
-        .validate()
-        .expect("twenty retry attempts must validate with a raised ceiling");
-
-    // Execution accepts twenty attempts: a passing step with a twenty-attempt
-    // budget succeeds instead of failing closed on the legacy sixteen cap.
-    let run_dir = temp_run_dir("raised-retry-twenty");
-    let contract = test_contract(&run_dir, ok_manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(TestPassStep);
-    Engine::new(registry)
-        .run_with_id(
-            "raised-retry-twenty".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect("twenty-attempt budget must execute with a raised ceiling");
-    let _ = std::fs::remove_dir_all(&run_dir);
-
-    // Values above the configured ceiling stay refused at validation and at
-    // execution, never silently clamped.
-    let over_manifest = manifest(vec![retry_node("flaky", "test.pass", 33, 0, None)]);
-    let error = over_manifest
-        .validate()
-        .expect_err("thirty-three attempts must be refused above the raised ceiling");
-    assert!(error.to_string().contains("between 1 and 32"), "{error}");
-
-    let run_dir = temp_run_dir("raised-retry-over");
-    let contract = test_contract(&run_dir, over_manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(TestPassStep);
-    let error = Engine::new(registry)
-        .run_with_id(
-            "raised-retry-over".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
-        .expect_err("thirty-three attempts must fail execution above the ceiling");
-    assert!(error.to_string().contains("between 1 and 32"), "{error}");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    for attempts in [20, 33] {
+        let dir = temp_run_dir(&format!("raised-retry-{attempts}"));
+        let _guard = TempGuard(dir.clone());
+        let flow = manifest(vec![retry_node("flaky", "test.pass", attempts, 0, None)]);
+        let validation = flow.validate();
+        let execution = run_manifest(flow, dir, 1).await;
+        if attempts == 20 {
+            validation.expect("twenty attempts must validate with the raised ceiling");
+            execution.expect("twenty-attempt budget must execute with the raised ceiling");
+        } else {
+            for error in [
+                validation.unwrap_err().to_string(),
+                execution.unwrap_err().to_string(),
+            ] {
+                assert!(error.contains("between 1 and 32"), "{error}");
+            }
+        }
+    }
 }
 
 #[path = "tests/parallel_facts.rs"]
