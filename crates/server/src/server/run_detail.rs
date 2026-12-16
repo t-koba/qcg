@@ -5085,9 +5085,8 @@ mod tests {
                 .expect("service");
         let run_id = "bounds-run".to_string();
         let run_dir = runs.join(&run_id);
-        std::fs::create_dir_all(run_dir.join("meta")).expect("meta");
+        write_started_journal(&runs, &run_id, &workspace.join("fixtures/generators"));
         std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
-        std::fs::write(run_dir.join("meta/journal.jsonl"), "").expect("journal");
         let payload = vec![b'y'; 2048];
         std::fs::write(run_dir.join("workspace/large.bin"), &payload).expect("artifact file");
         let digest = {
@@ -5542,9 +5541,8 @@ mod tests {
                 .expect("service");
         let run_id = "zip-stream-run".to_string();
         let run_dir = runs.join(&run_id);
-        std::fs::create_dir_all(run_dir.join("meta")).expect("meta");
+        write_started_journal(&runs, &run_id, &workspace.join("fixtures/generators"));
         std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
-        std::fs::write(run_dir.join("meta/journal.jsonl"), "").expect("journal");
         let mut payload = vec![0u8; 4096];
         let mut st: u32 = 0x9e3779b9;
         for b in payload.iter_mut() {
@@ -5574,18 +5572,15 @@ mod tests {
         )
         .expect("manifest write");
         let mut probe = std::io::Cursor::new(Vec::new());
-        let full = service::write_artifacts_zip_stream_with_limits(
+        service::write_artifacts_zip_stream_with_limits(
             &run_dir,
             &mut probe,
             &service::ArtifactZipLimits {
                 max_bytes: None,
                 max_entries: None,
             },
-        );
-        assert!(
-            full.is_ok(),
-            "full zip must succeed to size the overrun cap"
-        );
+        )
+        .expect("full zip must succeed to size the overrun cap");
         let full_bytes = service::read_artifacts_zip_with_limits(
             &run_dir,
             &service::ArtifactZipLimits {
