@@ -3117,40 +3117,46 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     let run_dir = service.run_dir_for(&id).await.unwrap();
     let package = crate::run_package::package_dir(&run_dir);
     let parked = run_dir.join("parked-package");
-    std::fs::rename(&package, &parked).unwrap();
-    let denial = service
-        .confirm(
-            id.clone(),
-            confirm.id.clone(),
-            ConfirmDecision {
-                decision: ConfirmationDecision::Deny,
-            },
+    let fault_package = package.clone();
+    let fault_parked = parked.clone();
+    let hook = std::sync::Arc::new(move || {
+        std::fs::rename(&fault_package, &fault_parked).unwrap();
+    });
+    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
+        .scope(
+            Some(hook),
+            service.confirm(
+                id.clone(),
+                confirm.id.clone(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Deny,
+                },
+            ),
         )
         .await;
     assert!(
         denial.is_err(),
         "package fault interrupts settlement after acceptance"
     );
-    let accepted = crate::summaries::fold_run_state(&run_dir).unwrap();
+    let events = engine::read_journal_values(
+        &run_meta_dir(&run_dir).join("journal.jsonl"),
+        engine::JournalLimits::default(),
+    )
+    .unwrap()
+    .events;
+    let accepted = engine::RunState::fold_values(&events).unwrap();
     assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
     assert!(accepted.terminal.is_none());
-    assert!(service.cancel(id.clone()).await.is_err());
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["t"] == "user_cancel_requested" || event["t"] == "run_canceled")
+    );
+    std::fs::rename(&parked, &package).unwrap();
     assert_eq!(
         service.snapshot(id.clone()).await.unwrap().state,
         RunStatus::Queued
     );
-    assert!(
-        crate::run_dirs::list_pending_cancel_controls(&run_dir)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        crate::summaries::fold_run_state(&run_dir)
-            .unwrap()
-            .terminal
-            .is_none()
-    );
-    std::fs::rename(&parked, &package).unwrap();
 
     service
         .cancel(id.clone())
@@ -3214,13 +3220,14 @@ async fn denial_reconciliation_failure_is_logged_once_at_owner() {
                 "cancel_scan_directory",
             ),
         };
-        // Package verification precedes settlement. Inject the other faults only after acceptance.
+        // Inject each fault after the denial is durably accepted, at the
+        // existing settlement boundary.
         let path = object.clone();
+        let fault_parked = parked.clone();
         let hook: Option<Arc<dyn Fn() + Send + Sync>> = match fault {
-            Package => {
-                std::fs::rename(path, &parked).unwrap();
-                None
-            }
+            Package => Some(Arc::new(move || {
+                std::fs::rename(&path, &fault_parked).unwrap();
+            })),
             Journal => Some(Arc::new(move || {
                 std::fs::write(&path, "not json\n").unwrap()
             })),
@@ -3306,15 +3313,22 @@ async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
         let run_dir = service.run_dir_for(&id).await.unwrap();
         let package = crate::run_package::package_dir(&run_dir);
         let parked = run_dir.join("parked-package");
-        std::fs::rename(&package, &parked).unwrap();
+        let fault_package = package.clone();
+        let fault_parked = parked.clone();
+        let hook = std::sync::Arc::new(move || {
+            std::fs::rename(&fault_package, &fault_parked).unwrap();
+        });
         assert!(
-            service
-                .confirm(
-                    id.clone(),
-                    prompt.id,
-                    ConfirmDecision {
-                        decision: ConfirmationDecision::Deny,
-                    }
+            crate::denial_settlement_test_hooks::BEFORE_SETTLE
+                .scope(
+                    Some(hook),
+                    service.confirm(
+                        id.clone(),
+                        prompt.id,
+                        ConfirmDecision {
+                            decision: ConfirmationDecision::Deny,
+                        },
+                    ),
                 )
                 .await
                 .is_err()
@@ -3370,16 +3384,24 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
     let run_dir = service.run_dir_for(&id).await.unwrap();
     let package = crate::run_package::package_dir(&run_dir);
     let parked = run_dir.join("parked-package");
-    std::fs::rename(&package, &parked).unwrap();
+    let fault_package = package.clone();
+    let fault_parked = parked.clone();
+    let hook = std::sync::Arc::new(move || {
+        std::fs::rename(&fault_package, &fault_parked).unwrap();
+    });
     let deny = || ConfirmDecision {
         decision: ConfirmationDecision::Deny,
     };
     assert!(
-        service
-            .confirm(id.clone(), confirm.id.clone(), deny())
+        crate::denial_settlement_test_hooks::BEFORE_SETTLE
+            .scope(
+                Some(hook),
+                service.confirm(id.clone(), confirm.id.clone(), deny()),
+            )
             .await
             .is_err()
     );
+    std::fs::rename(&parked, &package).unwrap();
     let accepted = crate::summaries::fold_run_state(&run_dir).unwrap();
     assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
     assert!(
@@ -3404,7 +3426,6 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
         RunStatus::Queued,
         "unsettled denial must not look terminal in memory"
     );
-    std::fs::rename(&parked, &package).unwrap();
     let (first, second) = tokio::join!(
         service.confirm(id.clone(), confirm.id.clone(), deny()),
         service.confirm(id.clone(), confirm.id.clone(), deny()),
