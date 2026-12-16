@@ -116,7 +116,10 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
         journal
             .event(
                 "run_forked",
-                json!({"source_run_id": "source", "source_seq": 1}),
+                json!({
+                    "source_run_id": "source", "source_seq": 1,
+                    "fork_tree_commit_version": crate::fork_commit::VERSION,
+                }),
             )
             .unwrap();
 
@@ -140,6 +143,12 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
                     }),
                 )
                 .unwrap();
+            let queue_seq = engine::read_last_seq_from_tail(
+                &meta.join("journal.jsonl"),
+                engine::JournalLimits::default(),
+            )
+            .unwrap();
+            crate::fork_commit::publish(&run_dir, "child", queue_seq, false).unwrap();
         }
         // Crash between the child's durable queue and its visibility commit.
         // Another reader can rebuild and cache the hidden child during this window.
