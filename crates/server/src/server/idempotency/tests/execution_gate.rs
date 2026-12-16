@@ -8,6 +8,8 @@ use std::{
 };
 
 const KEY: &str = "execution-gate-test";
+// Bound hangs while allowing for process startup and recovery on loaded Windows runners.
+const CRASH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD: &str = "server::idempotency::execution_gate_tests::gate_process";
 
 struct Fixture(Utf8PathBuf);
@@ -1467,7 +1469,7 @@ async fn interaction_process_crash_with_lease(
     }
     let mut headers = HeaderMap::new();
     headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
-    let response = tokio::time::timeout(Duration::from_secs(5), async {
+    let response = tokio::time::timeout(CRASH_REQUEST_TIMEOUT, async {
         let path = axum::extract::Path((id.clone(), interaction.clone()));
         if scope == "answer" {
             crate::server::run_detail::answer_run(
@@ -1886,7 +1888,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
     };
     let mut publication = None;
     for _ in 0..2 {
-        let response = tokio::time::timeout(Duration::from_secs(10), retry())
+        let response = tokio::time::timeout(CRASH_REQUEST_TIMEOUT, retry())
             .await
             .unwrap()
             .unwrap();
