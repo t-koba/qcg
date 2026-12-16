@@ -24,31 +24,14 @@ impl StepExecutor for ReadAnchoredStep {
     engine::step_type_id!("read_anchored");
 
     fn params_schema(&self) -> Option<Value> {
-        Some(params_schema(
-            &["path"],
-            json!({
-                "path": string_schema(),
-                "offset": { "type": "integer", "minimum": 1 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 },
-            }),
-        ))
+        Some(read_anchored_params_schema(policy::operational_limits()))
     }
 
     engine::parallel_step_traits!();
 
     fn validate(&self, node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
         let params = read_anchored_params(node)?;
-        if let Some(limit) = params.limit
-            && (limit == 0 || limit > policy::MAX_ANCHORED_READ_LINES as u64)
-        {
-            return Err(StepError::failed(
-                &node.id,
-                format!(
-                    "read_anchored limit must be from 1 through {}",
-                    policy::MAX_ANCHORED_READ_LINES
-                ),
-            ));
-        }
+        resolve_read_anchored_limit(&node.id, params.limit, policy::operational_limits())?;
         Ok(())
     }
 
@@ -65,16 +48,8 @@ impl StepExecutor for ReadAnchoredStep {
             .resolve_read(&path)
             .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let offset = params.offset.unwrap_or(1).max(1) as usize;
-        let limit = params.limit.unwrap_or(200) as usize;
-        if limit == 0 || limit > policy::MAX_ANCHORED_READ_LINES {
-            return Err(StepError::failed(
-                &node.id,
-                format!(
-                    "read_anchored limit must be from 1 through {}",
-                    policy::MAX_ANCHORED_READ_LINES
-                ),
-            ));
-        }
+        let limit =
+            resolve_read_anchored_limit(&node.id, params.limit, policy::operational_limits())?;
         let max_bytes = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
         let snapshot = ctx
             .run
@@ -93,6 +68,32 @@ impl StepExecutor for ReadAnchoredStep {
             "lines": lines,
         }))))
     }
+}
+
+fn read_anchored_params_schema(limits: &OperationalLimits) -> Value {
+    params_schema(
+        &["path"],
+        json!({
+            "path": string_schema(),
+            "offset": { "type": "integer", "minimum": 1 },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": limits.anchored_read_lines_limit,
+                "default": limits.default_anchored_read_lines_limit()
+            },
+        }),
+    )
+}
+
+fn resolve_read_anchored_limit(
+    node_id: &str,
+    configured: Option<u64>,
+    limits: &OperationalLimits,
+) -> Result<usize, StepError> {
+    limits
+        .resolve_anchored_read_lines_limit(configured)
+        .map_err(|error| StepError::failed(node_id, error))
 }
 
 fn read_anchored_params(node: &NodeDef) -> Result<ReadAnchoredParams, StepError> {
@@ -305,6 +306,43 @@ fn patch_error_message(error: &files::AnchoredPatchError) -> String {
 mod tests {
     use super::*;
     use crate::common::test_helpers::{package_node, test_contract};
+
+    #[test]
+    fn read_anchored_schema_and_limit_follow_deployment_ceiling() {
+        for (ceiling, default) in [(2_000, 200), (8, 8), (3_000, 200)] {
+            let limits = OperationalLimits {
+                anchored_read_lines_limit: ceiling,
+                ..OperationalLimits::default()
+            };
+            let schema = read_anchored_params_schema(&limits);
+            assert_eq!(schema["properties"]["limit"]["maximum"], ceiling);
+            assert_eq!(schema["properties"]["limit"]["default"], default);
+        }
+
+        let tightened = OperationalLimits {
+            anchored_read_lines_limit: 8,
+            ..OperationalLimits::default()
+        };
+        assert_eq!(
+            resolve_read_anchored_limit("read", None, &tightened).expect("resolved default"),
+            8
+        );
+        assert_eq!(
+            resolve_read_anchored_limit("read", Some(8), &tightened).expect("ceiling value"),
+            8
+        );
+        assert!(resolve_read_anchored_limit("read", Some(9), &tightened).is_err());
+
+        let raised = OperationalLimits {
+            anchored_read_lines_limit: 3_000,
+            ..OperationalLimits::default()
+        };
+        assert_eq!(
+            resolve_read_anchored_limit("read", Some(2_500), &raised)
+                .expect("raised deployment value"),
+            2_500
+        );
+    }
 
     #[test]
     fn patch_schema_and_validation_follow_effective_limits() {

@@ -88,7 +88,8 @@
 # and `foreach_parallelism` bound each declared foreach node at validation and
 # execution. `patch_hunks_limit` and `patch_bytes_limit` bound contract patch
 # settings; omitted runtime values use the shipped defaults unless the ceiling
-# is lower.
+# is lower. `anchored_read_lines_limit` bounds `read_anchored` and agent
+# `fs.read` windows; omitted per-call limits default to 200 or a tighter ceiling.
 # `provider_request_timeout_seconds` is the timeout for
 # provider rows that omit their own `timeout_seconds` (an explicit row value
 # wins); `catalog_fetch_timeout_seconds` bounds both external catalog fetches
@@ -108,6 +109,7 @@
 # catalog_fetch_timeout_seconds = 30
 # patch_hunks_limit = 128
 # patch_bytes_limit = 262144
+# anchored_read_lines_limit = 2000
 # patch_target_bytes = 8388608
 # audit_tool_value_bytes = 32768
 # direct_mcp_tool_value_bytes = 65536

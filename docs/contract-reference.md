@@ -877,8 +877,11 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 
 `read_anchored`
 : Read a workspace file window with hash-anchored lines. Params are `path`
-  plus optional `offset` (1-indexed, default `1`) and `limit` (default `200`,
-  at most `2000`). The output carries `file`, `base_sha256`, `total_lines`,
+  plus optional `offset` (1-indexed, default `1`) and `limit`. The limit defaults
+  to 200 lines or a tighter deployment ceiling and may not exceed
+  `[operational_limits].anchored_read_lines_limit` (2,000 by default); the
+  independent `[runtime].file_input_limit_bytes` still bounds bytes read. The
+  output carries `file`, `base_sha256`, `total_lines`,
   and `lines` (`{anchor, text}` with `LINE:HASH` anchors). Use the returned
   `base_sha256` and anchors as the inputs of a later `patch` step.
 
@@ -4538,6 +4541,7 @@ metadata. Update it with `qcg docs step-schemas`.
   "additionalProperties": false,
   "properties": {
     "limit": {
+      "default": 200,
       "maximum": 2000,
       "minimum": 1,
       "type": "integer"

@@ -627,7 +627,11 @@ fn agent_tool_schema_with_limits(
             "properties": {
                 "path": { "type": "string" },
                 "offset": { "type": "integer", "minimum": 1 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": limits.anchored_read_lines_limit
+                }
             }
         }),
         ToolDecl::FsPatch { .. } => {
@@ -816,6 +820,29 @@ mod tests {
             description: None,
             input_schema: None,
             path_prefix: "out/".into(),
+        }
+    }
+
+    fn fs_read_tool() -> ToolDecl {
+        ToolDecl::FsRead {
+            name: "read".into(),
+            description: None,
+            input_schema: None,
+            path_prefix: "out/".into(),
+        }
+    }
+
+    #[test]
+    fn fs_read_schema_tracks_deployment_line_ceiling() {
+        let tool = fs_read_tool();
+        for ceiling in [2_000, 8, 3_000] {
+            let limits = policy::OperationalLimits {
+                anchored_read_lines_limit: ceiling,
+                ..policy::OperationalLimits::default()
+            };
+            let schema =
+                agent_tool_schema_with_limits(&tool, None, &limits).expect("agent read schema");
+            assert_eq!(schema["properties"]["limit"]["maximum"], ceiling);
         }
     }
 

@@ -309,7 +309,7 @@ URL is a registry field.
 ## Operational limits
 
 The same registry carries the deployment ceilings and timeout defaults for
-the sixteen operational limits shared by contract validation and execution:
+the seventeen operational limits shared by contract validation and execution:
 
 ```toml
 [operational_limits]
@@ -326,6 +326,7 @@ provider_request_timeout_seconds = 120  # rows omitting timeout_seconds
 catalog_fetch_timeout_seconds = 30      # catalog fetch and model discovery
 patch_hunks_limit = 128      # max edits per patch call
 patch_bytes_limit = 262144   # replacement payload bytes per patch call
+anchored_read_lines_limit = 2000 # maximum lines in one anchored-read window
 patch_target_bytes = 8388608  # 8 MiB target file ceiling
 audit_tool_value_bytes = 32768  # 32 KiB general tool-call detail ceiling
 direct_mcp_tool_value_bytes = 65536  # 64 KiB direct mcp.call detail ceiling
@@ -346,7 +347,11 @@ Contracts declare their own values (`max_calls`, agent `max_iterations`,
 the effective ceiling is refused at validation and at execution, never silently
 clamped. Omitted patch runtime limits use the shipped defaults (32 edits and
 64 KiB) unless a tighter deployment ceiling applies, in which case the
-deployment ceiling is the effective default. The skill library ceiling differs: it
+deployment ceiling is the effective default. `anchored_read_lines_limit` is a
+deployment-only ceiling for the per-call `limit` on the `read_anchored` step and
+agent `fs.read` tool; an omitted limit defaults to 200 lines or the lower ceiling.
+The existing `[runtime].file_input_limit_bytes` remains an independent byte bound.
+The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a
 resource can only tighten that scan further. The ceiling is installed before
 contracts are validated (CLI local runs preload it before `Contract::load`;

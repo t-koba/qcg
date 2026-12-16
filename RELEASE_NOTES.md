@@ -1,12 +1,17 @@
 # Release notes
 
-## Bounded patch operations
+## Bounded file operations
 
-Deployment policy now sets the maximum patch hunks and payload size, defaulting
-to 128 hunks and 256 KiB. Contracts retain defaults of 32 hunks and 64 KiB;
-omitted limits fit tighter deployment ceilings, while explicit values above a
-ceiling are rejected. The default agent `fs.patch` schema and argument
-validation match execution's effective hunk limit.
+Deployment policy sets maximum patch hunks and payload size, defaulting to 128
+hunks and 256 KiB. Contracts retain defaults of 32 hunks and 64 KiB; omitted
+limits fit tighter deployment ceilings, while explicit values above a ceiling
+are rejected. The default agent `fs.patch` schema and argument validation match
+execution's effective hunk limit.
+
+The deployment also sets the maximum lines in one anchored-read window
+(default 2,000) for `read_anchored` and agent `fs.read`. Their schemas and
+execution use the same ceiling; omitted per-call limits default to 200 lines or
+a tighter deployment ceiling. The existing byte limit remains independent.
 
 ## Run data and compatibility
 

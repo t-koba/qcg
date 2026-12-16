@@ -1391,16 +1391,10 @@ pub(crate) async fn execute_agent_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .max(1) as usize;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-            if limit == 0 || limit > policy::MAX_ANCHORED_READ_LINES {
-                return Err(StepError::failed(
-                    &node.id,
-                    format!(
-                        "fs.read limit must be from 1 through {}",
-                        policy::MAX_ANCHORED_READ_LINES
-                    ),
-                ));
-            }
+            let configured_limit = args.get("limit").and_then(Value::as_u64);
+            let limit = policy::operational_limits()
+                .resolve_anchored_read_lines_limit(configured_limit)
+                .map_err(|error| StepError::failed(&node.id, error))?;
             let target = ctx
                 .run
                 .fs

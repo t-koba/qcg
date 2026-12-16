@@ -188,10 +188,11 @@ pub const MIN_PATCH_BYTES: usize = 1;
 /// `OperationalLimits::patch_bytes_limit`.
 pub const DEFAULT_PATCH_BYTES_CEILING: usize = 256 * 1024;
 
-/// Inclusive mechanism bound for anchored read windows.
-/// The lower bound is structural (line numbers start at 1) and enforced at
-/// each call site, so only the upper bound lives here as policy.
-pub const MAX_ANCHORED_READ_LINES: usize = 2_000;
+/// Shipped deployment ceiling for one anchored-read line window.
+pub const DEFAULT_ANCHORED_READ_LINES_CEILING: usize = 2_000;
+
+/// Default line window when an anchored read omits its per-call limit.
+pub const DEFAULT_ANCHORED_READ_WINDOW_LINES: usize = 200;
 
 /// Default anchored patch budgets applied when the contract leaves
 /// the corresponding runtime limit unset.
@@ -270,6 +271,9 @@ pub struct OperationalLimits {
     /// Deployment ceiling for `[runtime].patch_bytes_limit`.
     #[serde(default = "default_patch_bytes_limit")]
     pub patch_bytes_limit: usize,
+    /// Deployment ceiling for one `read_anchored` or agent `fs.read` window.
+    #[serde(default = "default_anchored_read_lines_limit")]
+    pub anchored_read_lines_limit: usize,
     /// Effective hash-anchored patch target ceiling, in bytes (Q01).
     #[serde(default = "default_patch_target_bytes")]
     pub patch_target_bytes: usize,
@@ -334,6 +338,9 @@ const fn default_patch_hunks_limit() -> usize {
 const fn default_patch_bytes_limit() -> usize {
     DEFAULT_PATCH_BYTES_CEILING
 }
+const fn default_anchored_read_lines_limit() -> usize {
+    DEFAULT_ANCHORED_READ_LINES_CEILING
+}
 const fn default_patch_target_bytes() -> usize {
     MAX_PATCH_TARGET_BYTES
 }
@@ -355,7 +362,7 @@ impl OperationalLimits {
     /// An omitted value keeps the shipped default when possible, or uses the
     /// lower deployment ceiling when the deployment tightens it.
     pub fn resolve_patch_hunks_limit(&self, configured: Option<usize>) -> Result<usize, String> {
-        resolve_patch_limit(
+        resolve_limit(
             "runtime.patch_hunks_limit",
             configured,
             DEFAULT_PATCH_EDITS,
@@ -368,13 +375,44 @@ impl OperationalLimits {
     /// An omitted value keeps the shipped default when possible, or uses the
     /// lower deployment ceiling when the deployment tightens it.
     pub fn resolve_patch_bytes_limit(&self, configured: Option<usize>) -> Result<usize, String> {
-        resolve_patch_limit(
+        resolve_limit(
             "runtime.patch_bytes_limit",
             configured,
             DEFAULT_PATCH_BYTES,
             MIN_PATCH_BYTES,
             self.patch_bytes_limit,
         )
+    }
+
+    /// Resolve a per-call anchored-read window against this deployment ceiling.
+    /// Omitted limits keep the shipped 200-line default when possible, or use
+    /// the lower deployment ceiling; explicit values above it are refused.
+    pub fn resolve_anchored_read_lines_limit(
+        &self,
+        configured: Option<u64>,
+    ) -> Result<usize, String> {
+        let configured = configured
+            .map(|value| {
+                usize::try_from(value).map_err(|_| {
+                    format!(
+                        "anchored read line limit {value} exceeds the platform maximum {}",
+                        usize::MAX
+                    )
+                })
+            })
+            .transpose()?;
+        resolve_limit(
+            "anchored read line limit",
+            configured,
+            DEFAULT_ANCHORED_READ_WINDOW_LINES,
+            1,
+            self.anchored_read_lines_limit,
+        )
+    }
+
+    /// Default per-call window after applying the deployment ceiling.
+    pub fn default_anchored_read_lines_limit(&self) -> usize {
+        DEFAULT_ANCHORED_READ_WINDOW_LINES.min(self.anchored_read_lines_limit)
     }
 
     /// Refuse only intrinsic ill-formedness: every count, byte target and
@@ -401,6 +439,7 @@ impl OperationalLimits {
             ),
             ("patch_hunks_limit", self.patch_hunks_limit),
             ("patch_bytes_limit", self.patch_bytes_limit),
+            ("anchored_read_lines_limit", self.anchored_read_lines_limit),
             ("patch_target_bytes", self.patch_target_bytes),
             ("audit_tool_value_bytes", self.audit_tool_value_bytes),
             (
@@ -427,7 +466,7 @@ impl OperationalLimits {
     }
 }
 
-fn resolve_patch_limit(
+fn resolve_limit(
     name: &str,
     configured: Option<usize>,
     default: usize,
@@ -461,6 +500,7 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
     patch_hunks_limit: default_patch_hunks_limit(),
     patch_bytes_limit: default_patch_bytes_limit(),
+    anchored_read_lines_limit: default_anchored_read_lines_limit(),
     patch_target_bytes: default_patch_target_bytes(),
     audit_tool_value_bytes: default_audit_tool_value_bytes(),
     direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
@@ -659,6 +699,7 @@ mod operational_limits_tests {
                 catalog_fetch_timeout_seconds: 30,
                 patch_hunks_limit: DEFAULT_PATCH_HUNKS_CEILING,
                 patch_bytes_limit: DEFAULT_PATCH_BYTES_CEILING,
+                anchored_read_lines_limit: DEFAULT_ANCHORED_READ_LINES_CEILING,
                 patch_target_bytes: 8 * 1024 * 1024,
                 audit_tool_value_bytes: 32 * 1024,
                 direct_mcp_tool_value_bytes: 64 * 1024,
@@ -751,6 +792,54 @@ mod operational_limits_tests {
             raised.resolve_patch_bytes_limit(Some(DEFAULT_PATCH_BYTES_CEILING * 2)),
             Ok(DEFAULT_PATCH_BYTES_CEILING * 2)
         );
+    }
+
+    #[test]
+    fn anchored_read_ceiling_resolves_default_and_overrides() {
+        let defaults = OperationalLimits::default();
+        assert_eq!(
+            defaults.anchored_read_lines_limit,
+            DEFAULT_ANCHORED_READ_LINES_CEILING
+        );
+        assert_eq!(
+            defaults.default_anchored_read_lines_limit(),
+            DEFAULT_ANCHORED_READ_WINDOW_LINES
+        );
+        assert_eq!(
+            defaults.resolve_anchored_read_lines_limit(None),
+            Ok(DEFAULT_ANCHORED_READ_WINDOW_LINES)
+        );
+
+        let tightened: OperationalLimits =
+            serde_json::from_str(r#"{"anchored_read_lines_limit": 8}"#).unwrap();
+        tightened.validate().expect("a tightened ceiling is valid");
+        assert_eq!(tightened.resolve_anchored_read_lines_limit(None), Ok(8));
+        assert_eq!(tightened.resolve_anchored_read_lines_limit(Some(8)), Ok(8));
+        assert!(
+            tightened
+                .resolve_anchored_read_lines_limit(Some(9))
+                .is_err()
+        );
+
+        let raised: OperationalLimits =
+            serde_json::from_str(r#"{"anchored_read_lines_limit": 3000}"#).unwrap();
+        raised.validate().expect("a raised ceiling is valid");
+        assert_eq!(
+            raised.resolve_anchored_read_lines_limit(None),
+            Ok(DEFAULT_ANCHORED_READ_WINDOW_LINES)
+        );
+        assert_eq!(
+            raised.resolve_anchored_read_lines_limit(Some(2_500)),
+            Ok(2_500)
+        );
+
+        for (json, expected_valid) in [
+            (r#"{"anchored_read_lines_limit": 0}"#, false),
+            (r#"{"anchored_read_lines_limit": 1}"#, true),
+        ] {
+            let limits: OperationalLimits = serde_json::from_str(json).unwrap();
+            assert_eq!(limits.validate().is_ok(), expected_valid);
+        }
     }
 
     #[test]
