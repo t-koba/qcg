@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
-use engine::read_output_manifest;
 use model::OutputManifest;
 use serde_json::{Value, json};
 use service::{
-    DirectRun, read_run_events, read_run_inputs, resolve_run_dir, run_generator_root, run_meta_dir,
+    DirectRun, read_run_events, read_run_inputs, read_run_output_manifest, resolve_run_dir,
+    run_generator_root,
 };
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,6 +57,7 @@ pub(crate) async fn replay_run(
             runs_dir.join(format!("{id}-replay-{timestamp}"))
         }
     };
+    let original_manifest = read_run_output_manifest(&original_dir)?;
     let replay_manifest = service
         .run_generator_path(DirectRun {
             generator_path: generator_path.clone(),
@@ -70,11 +71,6 @@ pub(crate) async fn replay_run(
             cancellation: Default::default(),
         })
         .await?;
-    let original_manifest = match read_output_manifest(&run_meta_dir(&original_dir)) {
-        Ok(manifest) => Some(manifest),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
     let comparison = compare_output_manifests(original_manifest.as_ref(), &replay_manifest);
     let result = json!({
         "source_run": id,

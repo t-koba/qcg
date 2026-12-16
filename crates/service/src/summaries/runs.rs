@@ -38,6 +38,15 @@ pub fn read_run_inputs(run_dir: &Utf8Path) -> Result<BTreeMap<String, Value>, Se
     Ok(started.inputs.clone())
 }
 
+/// Read the stored manifest under the source run's limits, even when replay
+/// selects a different generator.
+pub fn read_run_output_manifest(
+    run_dir: &Utf8Path,
+) -> Result<Option<model::OutputManifest>, ServiceError> {
+    let runtime = crate::read_store::ReadStore::resolve_runtime(run_dir)?;
+    read_optional_output_manifest(run_dir, &runtime)
+}
+
 pub fn run_summary(run_dir: &Utf8Path) -> Result<RunSummary, ServiceError> {
     run_summary_with_seq(run_dir).map(|(summary, _)| summary)
 }

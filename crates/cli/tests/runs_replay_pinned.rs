@@ -81,8 +81,8 @@ fn seed_run(runs: &Utf8PathBuf, id: &str, generator_path: &Utf8PathBuf, pinned: 
         .unwrap();
 }
 
-fn replay(runs: &Utf8PathBuf, id: &str) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+fn replay_output(runs: &Utf8PathBuf, id: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_qcg"))
         .args(["runs", "replay", id, "--runs-dir"])
         .arg(runs)
         .arg("--json")
@@ -90,7 +90,11 @@ fn replay(runs: &Utf8PathBuf, id: &str) -> Value {
         .env("AUTO_GC", "false")
         .env("RUST_LOG", "off")
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn replay(runs: &Utf8PathBuf, id: &str) -> Value {
+    let output = replay_output(runs, id);
     assert!(
         output.status.success(),
         "{}",
@@ -132,4 +136,34 @@ fn replay_keeps_the_recorded_path_for_legacy_runs() {
     assert_eq!(report["generator_path"], source.as_str());
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn replay_bounds_the_original_manifest_by_the_pinned_contract() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("qcg-replay-limit-{}", uuid::Uuid::now_v7()));
+    let runs = root.join("runs");
+    let source = root.join("source");
+    write_contract(&source);
+    let path = source.join(contract::MANIFEST_FILE);
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[runtime]\noutput_file_limit_bytes = 1024\n");
+    std::fs::write(path, text).unwrap();
+    seed_run(&runs, "bounded", &source, true);
+    std::fs::remove_dir_all(source).unwrap();
+
+    let path = runs.join("bounded/meta/outputs.json");
+    let mut manifest = br#"{"artifacts":[]}"#.to_vec();
+    manifest.resize(1025, b' ');
+    std::fs::write(&path, &manifest).unwrap();
+    let output = replay_output(&runs, "bounded");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
+
+    std::fs::write(path, &manifest[..1024]).unwrap();
+    let report = replay(&runs, "bounded");
+    assert_eq!(report["matched"], true);
+    std::fs::remove_dir_all(root).unwrap();
 }
