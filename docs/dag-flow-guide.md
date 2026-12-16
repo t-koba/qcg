@@ -154,7 +154,10 @@ Registry-backed validation (`qcg validate`, install, and run preflight) rejects
 `command`) or declares any `on_fail` routing. This depends on the declaration,
 not the eventual item count: even zero or one item requires `parallel = 1`
 for these children. Nested control-flow children remain allowed, with each
-foreach validated against its own declared parallelism and block.
+foreach validated against its own declared parallelism and block. The deployment
+ceilings `[operational_limits].foreach_iterations` (10,000 by default) and
+`[operational_limits].foreach_parallelism` (256 by default) may be tightened or
+raised; validation, the published step schema, and execution use the same values.
 
 `items` may resolve to an array or an object. Array entries are exposed directly
 as `item`; object entries are exposed as `item.key` and `item.value`. Items

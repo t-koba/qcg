@@ -15,7 +15,27 @@ use super::types::{
     Engine, EngineError, ForeachControlParams, ForeachIteration, RunContext,
     failure_detail_for_error, with_failed_evidence,
 };
-use policy::{MAX_FOREACH_ITERATIONS, MAX_FOREACH_PARALLELISM};
+use policy::OperationalLimits;
+
+fn validate_foreach_bounds(
+    node_id: &str,
+    max_iterations: usize,
+    parallel: usize,
+    limits: &OperationalLimits,
+) -> Result<(), StepError> {
+    for (field, value, max) in [
+        ("max_iterations", max_iterations, limits.foreach_iterations),
+        ("parallel", parallel, limits.foreach_parallelism),
+    ] {
+        if !(1..=max).contains(&value) {
+            return Err(StepError::failed(
+                node_id,
+                format!("foreach {field} must be from 1 through {max}"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl Engine {
     pub(crate) async fn execute_foreach(
@@ -34,22 +54,12 @@ impl Engine {
         for (field, value) in [("items", &params.items), ("subflow", &params.subflow)] {
             crate::require_field(node, Some(value.trim()), &format!("foreach {field}"))?;
         }
-        for (field, value, max) in [
-            (
-                "max_iterations",
-                params.max_iterations,
-                MAX_FOREACH_ITERATIONS,
-            ),
-            ("parallel", params.parallel, MAX_FOREACH_PARALLELISM),
-        ] {
-            if !(1..=max).contains(&value) {
-                return Err(StepError::failed(
-                    &node.id,
-                    format!("foreach {field} must be from 1 through {max}"),
-                )
-                .into());
-            }
-        }
+        validate_foreach_bounds(
+            &node.id,
+            params.max_iterations,
+            params.parallel,
+            policy::operational_limits(),
+        )?;
         let items_ref = params.items.as_str();
         let items_value = match vars.get_path(items_ref) {
             Some(value) => value.clone(),
@@ -773,6 +783,36 @@ mod tests {
     use super::*;
     use crate::{JournalLimits, RunState, read_journal_values};
     mod settlement;
+
+    #[test]
+    fn runtime_foreach_bounds_follow_deployment_limits() {
+        let raised = OperationalLimits {
+            foreach_iterations: policy::DEFAULT_FOREACH_ITERATIONS + 1,
+            foreach_parallelism: policy::DEFAULT_FOREACH_PARALLELISM + 1,
+            ..OperationalLimits::default()
+        };
+        validate_foreach_bounds(
+            "loop",
+            raised.foreach_iterations,
+            raised.foreach_parallelism,
+            &raised,
+        )
+        .expect("raised values are valid");
+        assert!(
+            validate_foreach_bounds("loop", raised.foreach_iterations + 1, 1, &raised).is_err()
+        );
+        assert!(
+            validate_foreach_bounds("loop", 1, raised.foreach_parallelism + 1, &raised).is_err()
+        );
+
+        let lowered = OperationalLimits {
+            foreach_iterations: 4,
+            foreach_parallelism: 2,
+            ..OperationalLimits::default()
+        };
+        validate_foreach_bounds("loop", 4, 2, &lowered).expect("lowered ceiling is used");
+        assert!(validate_foreach_bounds("loop", 5, 2, &lowered).is_err());
+    }
 
     async fn drain_foreach_tasks(
         tasks: &mut JoinSet<ForeachTaskOutcome>,

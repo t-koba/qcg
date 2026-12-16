@@ -79,8 +79,8 @@ pub const MAX_SHUTDOWN_PHASE_SECS: u64 = 3_600;
 /// Maximum bytes read from a credential or secret file.
 pub const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
 
-/// Inclusive upper bound for `foreach` iteration counts.
-pub const MAX_FOREACH_ITERATIONS: usize = 10_000;
+/// Shipped deployment ceiling for iterations on one `foreach` node.
+pub const DEFAULT_FOREACH_ITERATIONS: usize = 10_000;
 
 /// Default number of terminal runs kept by the automatic retention sweep.
 pub const DEFAULT_GC_KEEP: usize = 50;
@@ -132,8 +132,8 @@ pub const DEFAULT_PROVIDER_REQUEST_TIMEOUT_SECONDS: u64 = 120;
 /// Default timeout for external catalog fetches and model discovery.
 pub const DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS: u64 = 30;
 
-/// Inclusive upper bound for `foreach` parallel fan-out.
-pub const MAX_FOREACH_PARALLELISM: usize = 256;
+/// Shipped deployment ceiling for parallel work on one `foreach` node.
+pub const DEFAULT_FOREACH_PARALLELISM: usize = 256;
 
 /// Default cap for total executed steps per run.
 pub const DEFAULT_MAX_TOTAL_STEPS: usize = 10_000;
@@ -236,6 +236,12 @@ pub struct OperationalLimits {
     /// the 4096-entry value contract validation has always enforced.
     #[serde(default = "default_max_skill_library_entries")]
     pub max_skill_library_entries: usize,
+    /// Maximum iterations declared on one `foreach` node.
+    #[serde(default = "default_foreach_iterations")]
+    pub foreach_iterations: usize,
+    /// Maximum parallel fan-out declared on one `foreach` node.
+    #[serde(default = "default_foreach_parallelism")]
+    pub foreach_parallelism: usize,
     /// Maximum `web.search` results per call.
     #[serde(default = "default_web_search_results")]
     pub web_search_results: usize,
@@ -291,6 +297,12 @@ const fn default_fallback_models() -> usize {
 const fn default_max_skill_library_entries() -> usize {
     DEFAULT_MAX_SKILL_LIBRARY_ENTRIES
 }
+const fn default_foreach_iterations() -> usize {
+    DEFAULT_FOREACH_ITERATIONS
+}
+const fn default_foreach_parallelism() -> usize {
+    DEFAULT_FOREACH_PARALLELISM
+}
 const fn default_web_search_results() -> usize {
     MAX_WEB_SEARCH_RESULTS
 }
@@ -333,6 +345,8 @@ impl OperationalLimits {
             ("agent_iterations", self.agent_iterations),
             ("fallback_models", self.fallback_models),
             ("max_skill_library_entries", self.max_skill_library_entries),
+            ("foreach_iterations", self.foreach_iterations),
+            ("foreach_parallelism", self.foreach_parallelism),
             ("web_search_results", self.web_search_results),
             ("retry_attempts", self.retry_attempts as usize),
             (
@@ -377,6 +391,8 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     agent_iterations: default_agent_iterations(),
     fallback_models: default_fallback_models(),
     max_skill_library_entries: default_max_skill_library_entries(),
+    foreach_iterations: default_foreach_iterations(),
+    foreach_parallelism: default_foreach_parallelism(),
     web_search_results: default_web_search_results(),
     retry_attempts: default_retry_attempts(),
     retry_backoff_ms: default_retry_backoff_ms(),
@@ -571,6 +587,8 @@ mod operational_limits_tests {
                 agent_iterations: 32,
                 fallback_models: 8,
                 max_skill_library_entries: 4096,
+                foreach_iterations: DEFAULT_FOREACH_ITERATIONS,
+                foreach_parallelism: DEFAULT_FOREACH_PARALLELISM,
                 web_search_results: 20,
                 retry_attempts: 16,
                 retry_backoff_ms: 60_000,
@@ -589,6 +607,31 @@ mod operational_limits_tests {
             serde_json::from_str::<OperationalLimits>("{}").unwrap(),
             OperationalLimits::default()
         );
+    }
+
+    #[test]
+    fn foreach_ceilings_default_and_allow_deployment_overrides() {
+        let defaults = OperationalLimits::default();
+        assert_eq!(defaults.foreach_iterations, DEFAULT_FOREACH_ITERATIONS);
+        assert_eq!(defaults.foreach_parallelism, DEFAULT_FOREACH_PARALLELISM);
+
+        for (iterations, parallelism) in [(1, 1), (20_000, 512)] {
+            let limits: OperationalLimits = serde_json::from_str(&format!(
+                r#"{{"foreach_iterations":{iterations},"foreach_parallelism":{parallelism}}}"#
+            ))
+            .unwrap();
+            limits
+                .validate()
+                .expect("finite positive ceilings are valid");
+            assert_eq!(limits.foreach_iterations, iterations);
+            assert_eq!(limits.foreach_parallelism, parallelism);
+        }
+
+        for field in ["foreach_iterations", "foreach_parallelism"] {
+            let limits: OperationalLimits =
+                serde_json::from_str(&format!(r#"{{"{field}":0}}"#)).unwrap();
+            assert!(limits.validate().is_err(), "zero {field} must be refused");
+        }
     }
 
     #[test]

@@ -309,7 +309,7 @@ URL is a registry field.
 ## Operational limits
 
 The same registry carries the deployment ceilings and timeout defaults for
-the twelve operational limits shared by contract validation and execution:
+the fourteen operational limits shared by contract validation and execution:
 
 ```toml
 [operational_limits]
@@ -318,6 +318,8 @@ agent_iterations = 32
 fallback_models = 8
 max_skill_library_entries = 4096 # skill_library directory scan ceiling
 web_search_results = 20
+foreach_iterations = 10000 # per foreach node
+foreach_parallelism = 256 # per foreach node
 retry_attempts = 16
 retry_backoff_ms = 60000
 provider_request_timeout_seconds = 120  # rows omitting timeout_seconds
@@ -335,9 +337,9 @@ tighten or raise them, and a contract declaring more than today's defaults
 validates when the deployment raises the ceiling. The two timeout values are
 defaults rather than ceilings: an explicit provider row `timeout_seconds`
 always wins, and both catalog network paths use the one configured value.
-Contracts declare their own values (`max_calls`,
-`max_iterations`, `fallback_models`, `max_results`, `retry.max_attempts`,
-`retry.backoff_ms`, and `[audit].max_tool_value_bytes`);
+Contracts declare their own values (`max_calls`, agent `max_iterations`,
+`foreach.max_iterations`, `foreach.parallel`, `fallback_models`, `max_results`,
+`retry.max_attempts`, `retry.backoff_ms`, and `[audit].max_tool_value_bytes`);
 a declared value above the effective ceiling is refused at validation and at
 execution, never silently clamped. The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a

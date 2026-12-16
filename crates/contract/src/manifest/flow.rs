@@ -87,10 +87,11 @@ struct CheckToolValidationParams {
 
 impl FlowNodeRule {
     pub(crate) fn validate(&self, manifest: &Manifest) -> Result<(), ContractError> {
+        let limits = policy::operational_limits();
         let mut ids = BTreeSet::new();
         let mut errors = Vec::new();
         for node in &manifest.flow {
-            if let Err(error) = self.validate_node(node, manifest, &mut ids) {
+            if let Err(error) = self.validate_node(node, manifest, &mut ids, limits) {
                 errors.push(stripped_error_message(error));
             }
         }
@@ -125,7 +126,7 @@ impl FlowNodeRule {
                     errors.push(stripped_error_message(error));
                 }
                 if node.kind.as_str() == "foreach"
-                    && let Err(error) = validate_foreach_params(&node.id, node, manifest)
+                    && let Err(error) = validate_foreach_params(&node.id, node, manifest, limits)
                 {
                     errors.push(stripped_error_message(error));
                 }
@@ -151,6 +152,7 @@ impl FlowNodeRule {
         node: &NodeDef,
         manifest: &Manifest,
         ids: &mut BTreeSet<String>,
+        limits: &policy::OperationalLimits,
     ) -> Result<(), ContractError> {
         if node.id.trim().is_empty() {
             return Err(ContractError::Invalid("flow node id is required".into()));
@@ -166,7 +168,7 @@ impl FlowNodeRule {
             )));
         }
         if node.kind.as_str() == "foreach" {
-            validate_foreach_params(&node.id, node, manifest)?;
+            validate_foreach_params(&node.id, node, manifest, limits)?;
         }
         if node.kind.as_str() == "check.tool" {
             let params: CheckToolValidationParams = node.deserialize_params().map_err(|error| {
@@ -211,6 +213,7 @@ fn validate_foreach_params(
     node_id: &str,
     node: &NodeDef,
     manifest: &Manifest,
+    limits: &policy::OperationalLimits,
 ) -> Result<(), ContractError> {
     let params: ForeachValidationParams = node.deserialize_params().map_err(|error| {
         ContractError::Invalid(format!(
@@ -239,10 +242,10 @@ fn validate_foreach_params(
             "foreach node `{node_id}` references unknown subflow `{subflow}`"
         )));
     };
-    if !(1..=policy::MAX_FOREACH_ITERATIONS).contains(&max_iterations) {
+    if !(1..=limits.foreach_iterations).contains(&max_iterations) {
         return Err(ContractError::Invalid(format!(
             "foreach node `{node_id}` max_iterations must be from 1 through {}",
-            policy::MAX_FOREACH_ITERATIONS
+            limits.foreach_iterations
         )));
     }
     // No wire-compat default (Q1): `parallel` is required; omission fails
@@ -252,10 +255,10 @@ fn validate_foreach_params(
             "foreach node `{node_id}` must declare `parallel`"
         )));
     };
-    if !(1..=policy::MAX_FOREACH_PARALLELISM).contains(&parallel) {
+    if !(1..=limits.foreach_parallelism).contains(&parallel) {
         return Err(ContractError::Invalid(format!(
             "foreach node `{node_id}` parallel must be from 1 through {}",
-            policy::MAX_FOREACH_PARALLELISM
+            limits.foreach_parallelism
         )));
     }
     let outer_max = node
@@ -697,6 +700,59 @@ type = "write"
             ))
             .expect_err("parallel = 0 must be refused at contract time");
         assert!(error.to_string().contains("parallel"), "{error}");
+
+        let raised = policy::OperationalLimits {
+            foreach_iterations: policy::DEFAULT_FOREACH_ITERATIONS + 1,
+            foreach_parallelism: policy::DEFAULT_FOREACH_PARALLELISM + 1,
+            ..policy::OperationalLimits::default()
+        };
+        let manifest = manifest_with_foreach(
+            Some("inputs.items"),
+            Some("item"),
+            raised.foreach_iterations as i64,
+            raised.foreach_parallelism as i64,
+        );
+        validate_foreach_params("loop", &manifest.flow[0], &manifest, &raised)
+            .expect("values at raised deployment ceilings must validate");
+
+        for (iterations, parallel, field, ceiling) in [
+            (
+                raised.foreach_iterations + 1,
+                raised.foreach_parallelism,
+                "max_iterations",
+                raised.foreach_iterations,
+            ),
+            (
+                raised.foreach_iterations,
+                raised.foreach_parallelism + 1,
+                "parallel",
+                raised.foreach_parallelism,
+            ),
+        ] {
+            let manifest = manifest_with_foreach(
+                Some("inputs.items"),
+                Some("item"),
+                iterations as i64,
+                parallel as i64,
+            );
+            let error = validate_foreach_params("loop", &manifest.flow[0], &manifest, &raised)
+                .expect_err("values above deployment ceilings must fail");
+            assert!(error.to_string().contains(field), "{error}");
+            assert!(error.to_string().contains(&ceiling.to_string()), "{error}");
+        }
+
+        let lowered = policy::OperationalLimits {
+            foreach_iterations: 4,
+            foreach_parallelism: 2,
+            ..policy::OperationalLimits::default()
+        };
+        let manifest = manifest_with_foreach(Some("inputs.items"), Some("item"), 4, 2);
+        validate_foreach_params("loop", &manifest.flow[0], &manifest, &lowered)
+            .expect("values at lowered deployment ceilings must validate");
+        let manifest = manifest_with_foreach(Some("inputs.items"), Some("item"), 5, 2);
+        let error = validate_foreach_params("loop", &manifest.flow[0], &manifest, &lowered)
+            .expect_err("values above a lowered ceiling must fail");
+        assert!(error.to_string().contains("max_iterations"), "{error}");
     }
 
     #[test]

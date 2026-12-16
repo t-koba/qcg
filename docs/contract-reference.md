@@ -1088,8 +1088,11 @@ The response `schema` parameter is available only on `llm.fill` and
 `foreach`
 : Iterate over an array or object at `items` and execute the named `subflow`
   block. Array entries are `item`; object entries expose `item.key` and
-  `item.value`. Requires `max_iterations`. Parallel iterations share the
-  workspace, the journal, and the run-wide budget atomics
+  `item.value`. Requires `max_iterations`; its per-node iteration and parallel
+  values must not exceed the deployment ceilings
+  `[operational_limits].foreach_iterations` (10,000 by default) and
+  `[operational_limits].foreach_parallelism` (256 by default). Parallel iterations
+  share the workspace, the journal, and the run-wide budget atomics
   (shared-budget/shared-journal): there is no per-iteration isolation for
   side effects, only for the variable scope cloned per iteration. Budget
   follows the single-charge rule (outer charged once, children share
