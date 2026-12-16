@@ -252,33 +252,10 @@ pub struct ExternalCatalog {
 
 type ModelErrors = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
-// Old caches grouped advisories by provider; retain their advisories per model.
 fn deserialize_model_errors<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ModelErrors, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Warnings {
-        Current(ModelErrors),
-        Legacy(BTreeMap<String, Vec<String>>),
-    }
-    let mut providers = match Warnings::deserialize(deserializer)? {
-        Warnings::Current(providers) => providers,
-        Warnings::Legacy(providers) => {
-            let mut migrated = ModelErrors::new();
-            for (provider, warnings) in providers {
-                let models = migrated.entry(provider).or_default();
-                for warning in warnings {
-                    let (model, _) = warning
-                        .strip_prefix("model `")
-                        .and_then(|text| text.split_once("`: "))
-                        .ok_or_else(|| serde::de::Error::custom("invalid legacy model advisory"))?;
-                    models.entry(model.to_owned()).or_default().push(warning);
-                }
-            }
-            migrated
-        }
-    };
+    let mut providers = ModelErrors::deserialize(deserializer)?;
     for warning in providers
         .values_mut()
         .flat_map(|models| models.values_mut())
@@ -2828,14 +2805,14 @@ label = "Explicit label"
     }
 
     #[tokio::test]
-    async fn legacy_advisory_cache_survives_an_unavailable_source() {
-        let dir = temp_catalog_dir("legacy-advisory");
+    async fn advisory_cache_survives_an_unavailable_source() {
+        let dir = temp_catalog_dir("advisory");
         let cache = dir.join("cache.json");
         let mut config = file_source_config(&cache, &dir.join("unavailable.json"));
         let warning =
             "model `cached`: its context tier schedule could not be used (a tier qcg cannot read)";
-        let old_warning = format!("{warning}, so its flat rates apply");
-        let old_cache = serde_json::json!({
+        let stored_warning = format!("{warning}, so its flat rates apply");
+        let cache_content = serde_json::json!({
             "fetched_at": (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
             "fingerprint": config_fingerprint(&config),
             "providers": {"openai": {"cached": {
@@ -2845,9 +2822,9 @@ label = "Explicit label"
                 "cache_read_input_cost_per_million_usd": 0.0,
                 "cache_creation_input_cost_per_million_usd": 4.0
             }}},
-            "model_errors": {"openai": [old_warning]}
+            "model_errors": {"openai": {"cached": [stored_warning]}}
         });
-        std::fs::write(&cache, serde_json::to_vec(&old_cache).unwrap()).unwrap();
+        std::fs::write(&cache, serde_json::to_vec(&cache_content).unwrap()).unwrap();
         let file = ProvidersFile::parse(
             r#"
 [[provider]]
@@ -2905,7 +2882,7 @@ base_url = "https://example.test/v1"
         );
         let reloaded: ExternalCatalog = serde_json::from_value(current).unwrap();
         assert_eq!(reloaded.model_errors, loaded.model_errors);
-        // Migration never bypasses verification under different sources.
+        // A stale cache never bypasses verification under different sources.
         config.source[0].sha256 = Some("0".repeat(64));
         let (ignored, error) = load_cached_external(&config);
         assert!(ignored.providers.is_empty());
@@ -2920,18 +2897,14 @@ base_url = "https://example.test/v1"
         let third = "model `one`: another advisory";
         let obsolete = format!("{first}, so its flat rates apply");
         let similar = "model `one`: unchanged, so its flat rates apply here";
-        for errors in [
-            serde_json::json!({"p": [obsolete, second, third, similar], "empty": []}),
-            serde_json::json!({"p": {"one": [obsolete, third, similar], "two": [second]}, "empty": {}}),
-        ] {
-            let loaded: ExternalCatalog = serde_json::from_value(serde_json::json!({
-                "model_errors": errors
-            }))
-            .unwrap();
-            assert_eq!(loaded.model_errors["p"]["one"], [first, third, similar]);
-            assert_eq!(loaded.model_errors["p"]["two"], [second]);
-            assert!(loaded.model_errors["empty"].is_empty());
-        }
+        let errors = serde_json::json!({"p": {"one": [obsolete, third, similar], "two": [second]}, "empty": {}});
+        let loaded: ExternalCatalog = serde_json::from_value(serde_json::json!({
+            "model_errors": errors
+        }))
+        .unwrap();
+        assert_eq!(loaded.model_errors["p"]["one"], [first, third, similar]);
+        assert_eq!(loaded.model_errors["p"]["two"], [second]);
+        assert!(loaded.model_errors["empty"].is_empty());
         for value in [
             serde_json::json!({}),
             serde_json::json!({"model_errors": {}}),
