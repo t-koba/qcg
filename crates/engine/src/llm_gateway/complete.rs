@@ -241,14 +241,10 @@ fn checked_budget_add(resource: &str, left: u64, right: u64) -> Result<u64, Step
 pub struct CompletionOutcome {
     pub response: ChatResponse,
     pub reused: bool,
-    /// Failed-attempt usage settled into the run budget while reaching the
-    /// successful response (stream usage from superseded fallback routes).
-    /// Local per-node token ceilings must count this alongside
-    /// `response.usage`: the provider spent it even though the terminal
-    /// attempt succeeded. `None` means a replayed memo predates the field
-    /// and its charge is unknown — ceilings must fail closed (exhaustion,
-    /// no provider dispatch, no journal double-settle), never count zero.
-    pub failed_usage: Option<TokenUsage>,
+    /// Exact failed-attempt usage settled while reaching the successful
+    /// response (including zero); local token ceilings count it alongside
+    /// `response.usage`.
+    pub failed_usage: TokenUsage,
 }
 
 /// A failed gateway completion plus whether fresh provider exposure
@@ -473,7 +469,7 @@ impl<'a> LlmGateway<'a> {
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
         let mut reused_all = true;
-        let mut failed_usage: Option<TokenUsage> = Some(TokenUsage::default());
+        let mut failed_usage = TokenUsage::default();
         let mut fresh_segment_received = false;
         let mut request = request;
         let mut pinned_route = None;
@@ -492,11 +488,6 @@ impl<'a> LlmGateway<'a> {
         // received the prompt.
         loop {
             let mut received = false;
-            // A replayed memo without `failed_usage` leaves the local
-            // ceiling unknown: the next segment may only proceed as a
-            // dispatch-free memo hit. Pass the poisoned state into the
-            // segment so a fresh dispatch aborts before spending.
-            let failed_usage_unknown = failed_usage.is_none();
             let segment_result = self
                 .complete_segment(
                     node,
@@ -520,7 +511,6 @@ impl<'a> LlmGateway<'a> {
                         event_extra.take().map_or(Value::Null, |f| f(usage))
                     },
                     &mut received,
-                    failed_usage_unknown,
                 )
                 .await;
             // Preserve partial stream output and pre-settlement receipt on error.
@@ -530,17 +520,13 @@ impl<'a> LlmGateway<'a> {
                     error,
                     fresh_segment_received,
                 })?;
-            failed_usage = match (failed_usage, segment_failed) {
-                (Some(known), Some(segment)) => {
-                    Some(known.checked_add(&segment).map_err(|_| CompletionFailure {
+            failed_usage =
+                failed_usage
+                    .checked_add(&segment_failed)
+                    .map_err(|_| CompletionFailure {
                         error: StepError::failed(&node.id, "LLM token accounting overflowed"),
                         fresh_segment_received,
-                    })?)
-                }
-                // An unknown memo charge poisons the whole completion: local
-                // ceilings cannot sum what they cannot see.
-                _ => None,
-            };
+                    })?;
             // A memo hit replays an already-recorded exposure without
             // dispatching, so only a fresh segment marks exposure. `received`
             // above already covers the fresh-segment case, including
@@ -618,8 +604,7 @@ impl<'a> LlmGateway<'a> {
         continuation: bool,
         event_extra: F,
         received: &mut bool,
-        failed_usage_unknown: bool,
-    ) -> Result<(ChatResponse, bool, Option<TokenUsage>), StepError>
+    ) -> Result<(ChatResponse, bool, TokenUsage), StepError>
     where
         F: FnOnce(&ChatResponse) -> Value,
     {
@@ -632,18 +617,6 @@ impl<'a> LlmGateway<'a> {
             && let Some((response, failed_usage)) = self.reuse_response(node, digest)?
         {
             return Ok((response, true, failed_usage));
-        }
-        // Fail closed before any fresh spend: a replayed memo without
-        // `failed_usage` leaves the local ceiling unknown, so a further
-        // fresh segment must not dispatch, reserve, or settle anything.
-        // Memo hits (above) stay dispatch-free and still proceed; only a
-        // miss — or reuse disabled — aborts here, before admission and
-        // before any journal write for the continuation.
-        if failed_usage_unknown {
-            return Err(StepError::failed(
-                &node.id,
-                "replayed memo has unknown failed-attempt usage; refusing fresh continuation dispatch without a known local ceiling",
-            ));
         }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
@@ -671,14 +644,9 @@ impl<'a> LlmGateway<'a> {
                         .provider
                         .hosted_search_dispatch_guard(&request.provider)
                     && response.stop == llm::StopReason::ToolUse);
-            if let Err(error) = self.record_response(
-                node,
-                digest,
-                response,
-                Some(failed_usage),
-                None,
-                continuation,
-            ) {
+            if let Err(error) =
+                self.record_response(node, digest, response, failed_usage, None, continuation)
+            {
                 if continuation {
                     return Err(error);
                 }
@@ -700,7 +668,7 @@ impl<'a> LlmGateway<'a> {
                 );
             }
         }
-        complete_result.map(|(response, failed_usage)| (response, false, Some(failed_usage)))
+        complete_result.map(|(response, failed_usage)| (response, false, failed_usage))
     }
 
     /// Estimated admission for one call: prompt bytes/4 input tokens plus

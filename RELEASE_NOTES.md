@@ -30,13 +30,13 @@ histories without exact ledger proof are refused and stay outside the reader.
 
 ## More accurate replay failures and local diagnostics
 
-Legacy LLM memo replay whose failed-attempt usage was not persisted now returns
-`refused`, stops before another provider dispatch, and reports the total as
-unknown instead of claiming a token overrun; measured overruns still carry exact
-amounts. Selected local cleanup, recovery, file/MCP, container, and metrics
-warnings now include actionable operation, cause, and affected-object context.
-Credential-like paths remain redacted, and caller/model-visible outputs stay
-sanitized.
+LLM memo sidecars must carry exact settled failed-attempt usage, including zero.
+Older sidecars without it are not replayed: ordinary requests call the provider,
+while paused continuations are refused before dispatch to avoid repeating billed
+work. Measured overruns still carry exact amounts. Selected local cleanup,
+recovery, file/MCP, container, and metrics warnings now include actionable
+operation, cause, and affected-object context. Credential-like paths remain
+redacted, and caller/model-visible outputs stay sanitized.
 
 ## Costs now include failed attempts, and estimates are marked
 
