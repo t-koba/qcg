@@ -693,14 +693,11 @@ fn relative_direct_generator_path_reads_from_another_working_directory() {
     );
 
     let runs = fixture.0.join(".data/runs");
-    let id = std::fs::read_dir(&runs)
+    let (summary, _) = service::list_run_summaries(&runs, 100)
         .unwrap()
-        .map(Result::unwrap)
-        .find(|entry| entry.file_type().unwrap().is_dir())
-        .unwrap()
-        .file_name()
-        .into_string()
-        .unwrap();
+        .pop()
+        .expect("the waiting direct run should be listed");
+    let id = summary.run_id;
     let sidecar = std::fs::read(runs.join(&id).join("meta/journal-identity.json")).unwrap();
     let identity: serde_json::Value = serde_json::from_slice(&sidecar).unwrap();
     assert!(Utf8Path::new(identity["generator_path"].as_str().unwrap()).is_absolute());
