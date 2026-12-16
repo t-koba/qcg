@@ -69,23 +69,6 @@ fn test_provider_row(id: &str, api: &str, base_url: &str, extra: &str) -> String
 }
 
 #[test]
-fn parses_chat_completions_text_response() {
-    let response = parse_chat_completions_response(json!({
-        "choices": [{
-            "message": { "content": "hello" },
-            "finish_reason": "stop"
-        }],
-        "usage": { "prompt_tokens": 3, "completion_tokens": 2 }
-    }))
-    .expect("response should parse");
-
-    assert_eq!(response.usage.input, 3);
-    assert_eq!(response.usage.output, 2);
-    assert!(matches!(response.stop, StopReason::EndTurn));
-    assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "hello"));
-}
-
-#[test]
 fn parses_chat_completions_tool_call_response() {
     let response = parse_chat_completions_response(json!({
         "choices": [{
@@ -1119,54 +1102,17 @@ fn parses_responses_function_call() {
 }
 
 #[test]
-fn response_parsers_report_reasoning_tokens_as_output_detail() {
+fn text_responses_preserve_usage_and_token_details() {
     let chat = parse_chat_completions_response(json!({
         "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }],
         "usage": {
-            "prompt_tokens": 3,
+            "prompt_tokens": 100,
+            "prompt_tokens_details": { "cached_tokens": 40 },
             "completion_tokens": 11,
             "completion_tokens_details": { "reasoning_tokens": 7 }
         }
     }))
     .expect("chat response should parse");
-    assert_eq!(chat.usage.output, 11);
-    assert_eq!(chat.usage.reasoning, 7);
-
-    let responses = parse_responses_response(
-        json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "ok" }]
-            }],
-            "usage": {
-                "input_tokens": 3,
-                "output_tokens": 11,
-                "output_tokens_details": { "reasoning_tokens": 7 }
-            }
-        }),
-        false,
-        WebSearchBilling::Unknown,
-    )
-    .expect("Responses API response should parse");
-    assert_eq!(responses.usage.output, 11);
-    assert_eq!(responses.usage.reasoning, 7);
-}
-
-#[test]
-fn response_parsers_report_cached_input_tokens() {
-    let chat = parse_chat_completions_response(json!({
-        "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }],
-        "usage": {
-            "prompt_tokens": 100,
-            "completion_tokens": 10,
-            "prompt_tokens_details": { "cached_tokens": 40 }
-        }
-    }))
-    .expect("chat response should parse");
-    assert_eq!(chat.usage.input, 100);
-    assert_eq!(chat.usage.cached_input, 40);
-
     let responses = parse_responses_response(
         json!({
             "status": "completed",
@@ -1176,31 +1122,39 @@ fn response_parsers_report_cached_input_tokens() {
             }],
             "usage": {
                 "input_tokens": 100,
-                "output_tokens": 10,
-                "input_tokens_details": { "cached_tokens": 25 }
+                "input_tokens_details": { "cached_tokens": 25 },
+                "output_tokens": 11,
+                "output_tokens_details": { "reasoning_tokens": 7 }
             }
         }),
         false,
         WebSearchBilling::Unknown,
     )
     .expect("Responses API response should parse");
-    assert_eq!(responses.usage.input, 100);
-    assert_eq!(responses.usage.cached_input, 25);
-
     let anthropic = parse_anthropic_response(json!({
-        "content": [{ "type": "text", "text": "hello" }],
+        "content": [{ "type": "text", "text": "ok" }],
         "stop_reason": "end_turn",
         "usage": {
             "input_tokens": 100,
-            "output_tokens": 10,
+            "output_tokens": 11,
             "cache_read_input_tokens": 60,
             "cache_creation_input_tokens": 5
         }
     }))
     .expect("Anthropic response should parse");
-    assert_eq!(anthropic.usage.input, 165);
-    assert_eq!(anthropic.usage.cache_creation_input, 5);
-    assert_eq!(anthropic.usage.cached_input, 60);
+    for (response, input, cached, created, reasoning) in [
+        (chat, 100, 40, 0, 7),
+        (responses, 100, 25, 0, 7),
+        (anthropic, 165, 60, 5, 0),
+    ] {
+        assert!(matches!(response.stop, StopReason::EndTurn));
+        assert!(matches!(response.content.as_slice(), [ChatContent::Text(text)] if text == "ok"));
+        assert_eq!(response.usage.input, input);
+        assert_eq!(response.usage.cached_input, cached);
+        assert_eq!(response.usage.cache_creation_input, created);
+        assert_eq!(response.usage.output, 11);
+        assert_eq!(response.usage.reasoning, reasoning);
+    }
 }
 
 #[test]
@@ -1219,21 +1173,6 @@ fn anthropic_payload_forces_response_tool_choice() {
             .iter()
             .any(|tool| tool["name"] == "response")
     );
-}
-
-#[test]
-fn parses_anthropic_text_response() {
-    let response = parse_anthropic_response(json!({
-        "content": [{ "type": "text", "text": "hello" }],
-        "stop_reason": "end_turn",
-        "usage": { "input_tokens": 5, "output_tokens": 2 }
-    }))
-    .expect("response should parse");
-
-    assert_eq!(response.usage.input, 5);
-    assert_eq!(response.usage.output, 2);
-    assert!(matches!(response.stop, StopReason::EndTurn));
-    assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "hello"));
 }
 
 #[test]
@@ -3045,6 +2984,7 @@ base_url = "http://127.0.0.1:9/v1"
 "#;
 
 struct RetryProvider {
+    emit_before_failure: bool,
     calls: AtomicUsize,
 }
 
@@ -3069,42 +3009,15 @@ impl LlmProvider for RetryProvider {
         }
         Ok(ChatResponse {
             content: vec![ChatContent::Text("ok".into())],
-            usage: TokenUsage {
-                input: 1,
-                output: 1,
-                reasoning: 0,
-                cached_input: 0,
-                cache_creation_input: 0,
-                ..Default::default()
-            },
+            usage: TokenUsage::default(),
             stop: StopReason::EndTurn,
             provider_state: None,
             web_search: None,
         })
     }
-}
-
-struct StreamRetryProvider {
-    calls: AtomicUsize,
-    emit_before_failure: bool,
-}
-
-#[async_trait]
-impl LlmProvider for StreamRetryProvider {
-    fn id(&self) -> &str {
-        "stream-retry"
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
-    }
 
     fn stream_retry_attempts(&self) -> usize {
         1
-    }
-
-    async fn complete(&self, _req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        Err(LlmError::new("complete is unused in stream tests"))
     }
 
     async fn stream(
@@ -3138,118 +3051,53 @@ impl LlmProvider for StreamRetryProvider {
 
 fn stream_request() -> ChatRequest {
     ChatRequest {
-        provider: "stream-retry".into(),
+        provider: "retry".into(),
         model: "test".into(),
         system: None,
         messages: vec![],
-        tools: vec![],
-        response_schema: None,
-        structured_output: StructuredOutputMode::Auto,
         temperature: None,
-        top_p: None,
         max_tokens: 8,
-        stop_sequences: vec![],
         seed: None,
-        reasoning_effort: None,
-        tool_choice: None,
-        parallel_tool_calls: None,
-        verbosity: None,
         stream: true,
-        prompt_cache: PromptCache::Off,
-        cache_write: CacheWritePolicy::Allow,
-        cache_retention: None,
-        provider_web_search: None,
+        ..sample_request()
     }
 }
 
-fn stream_router(provider: Arc<StreamRetryProvider>) -> LlmRouter {
-    let mut router = LlmRouter {
-        providers: BTreeMap::new(),
-        default_model: None,
-        search: SearchRuntime::unavailable(),
-        mcp: mcp::McpRuntime::unavailable(),
-        catalog: Arc::new(CatalogService::empty()),
-    };
-    router.register(provider);
-    router
-}
-
-#[tokio::test]
-async fn stream_retries_only_before_the_first_delta() {
-    // A failure before any event is retried within the configured
-    // attempts.
-    let provider = Arc::new(StreamRetryProvider {
-        calls: AtomicUsize::new(0),
-        emit_before_failure: false,
-    });
-    let observed = Arc::clone(&provider);
-    let router = stream_router(provider);
-    let (events, mut receiver) = mpsc::channel(4);
-    router
-        .stream(stream_request(), events)
-        .await
-        .expect("a pre-delta failure must retry");
-    assert_eq!(observed.calls.load(Ordering::SeqCst), 2);
-    let event = receiver.recv().await.expect("a delta should be forwarded");
-    assert!(matches!(event, ChatStreamEvent::TextDelta { text } if text == "recovered"));
-
-    // Once an event is delivered, a retry would interleave two model
-    // responses and is refused.
-    let provider = Arc::new(StreamRetryProvider {
-        calls: AtomicUsize::new(0),
-        emit_before_failure: true,
-    });
-    let observed = Arc::clone(&provider);
-    let router = stream_router(provider);
-    let (events, _receiver) = mpsc::channel(4);
-    router
-        .stream(stream_request(), events)
-        .await
-        .expect_err("a post-delta failure must not retry");
-    assert_eq!(observed.calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn router_retries_retryable_provider_error() {
+fn retry_router(emit_before_failure: bool) -> (LlmRouter, Arc<RetryProvider>) {
     let provider = Arc::new(RetryProvider {
         calls: AtomicUsize::new(0),
+        emit_before_failure,
     });
-    let observed = Arc::clone(&provider);
-    let mut router = LlmRouter {
-        providers: BTreeMap::new(),
-        default_model: None,
-        search: SearchRuntime::unavailable(),
-        mcp: mcp::McpRuntime::unavailable(),
-        catalog: Arc::new(CatalogService::empty()),
-    };
-    router.register(provider);
+    let mut router = LlmRouter::parse_text("").unwrap();
+    router.register(provider.clone());
+    (router, provider)
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_retries_only_before_the_first_delta() {
+    for (emitted, calls, delta) in [(false, 2, "recovered"), (true, 1, "partial")] {
+        let (router, provider) = retry_router(emitted);
+        let (events, mut receiver) = mpsc::channel(4);
+        let result = router.stream(stream_request(), events).await;
+        assert_eq!(result.is_err(), emitted);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+        assert!(
+            matches!(receiver.recv().await, Some(ChatStreamEvent::TextDelta { text }) if text == delta)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn router_retries_retryable_provider_error() {
+    let (router, provider) = retry_router(false);
     let response = router
         .complete(ChatRequest {
             provider: "retry".into(),
-            model: "test".into(),
-            system: None,
-            messages: vec![],
-            tools: vec![],
-            response_schema: None,
-            structured_output: StructuredOutputMode::Auto,
-            temperature: None,
-            top_p: None,
-            max_tokens: 1,
-            stop_sequences: vec![],
-            seed: None,
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_calls: None,
-            verbosity: None,
-            stream: false,
-            prompt_cache: PromptCache::Off,
-            cache_write: CacheWritePolicy::Allow,
-            cache_retention: None,
-            provider_web_search: None,
+            ..sample_request()
         })
         .await
-        .expect("router should retry once and succeed");
-    assert_eq!(observed.calls.load(Ordering::SeqCst), 2);
+        .unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "ok"));
 }
 
@@ -3426,92 +3274,44 @@ fn decision_fixture_answer(model: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn decide_supports_cloudflare_body_style_envelope() {
-    // Cloudflare `POST .../ai/run`: `{"model","input":{...}}` request and a
-    // `{"result":{...}}` response envelope. Pure registry mechanism: the
-    // contract still sends logical `{provider, model, state, questions}`.
-    let answer = decision_fixture_answer("jev-1.13.0");
-    let response_body = serde_json::to_string(&json!({
-        "result": answer, "success": true, "errors": [], "messages": []
-    }))
-    .unwrap();
-    let (base_url, captured, server) = spawn_decision_server(response_body);
-    let router = LlmRouter::parse_text(&format!(
-        r#"
+async fn decide_supports_cloudflare_body_and_path_envelopes() {
+    let request = decision_fixture_request("cf", "typesafe/jev");
+    let input = json!({"state": request.state, "questions": request.questions});
+    for (template, option, path, expected) in [
+        (
+            "run",
+            r#"decision_input_wrapper = "input""#,
+            "/run",
+            json!({"model": request.model, "input": input}),
+        ),
+        (
+            "run/{model}",
+            "decision_model_in_body = false",
+            "/run/typesafe/jev",
+            input,
+        ),
+    ] {
+        let envelope = json!({"result": decision_fixture_answer("jev-1.13.0"), "success": true, "errors": [], "messages": []});
+        let (base_url, captured, server) = spawn_decision_server(envelope.to_string());
+        let router = LlmRouter::parse_text(&format!(
+            r#"
 [[provider]]
-id = "cf-body"
+id = "cf"
 api = "system_one"
 base_url = "{base_url}"
-path_template = "run"
-decision_input_wrapper = "input"
+path_template = "{template}"
+{option}
 "#
-    ))
-    .expect("registry should parse");
-    let provider = router
-        .providers
-        .get("cf-body")
-        .expect("provider should register");
-    let request = decision_fixture_request("cf-body", "typesafe/jev");
-    let response = provider
-        .decide(request.clone())
-        .await
-        .expect("enveloped decision should succeed");
-    response.validate(&request).expect("answer should validate");
-    assert_eq!(response.model, "jev-1.13.0");
-    let (request_line, body) = captured.lock().unwrap().take().expect("request");
-    assert!(request_line.contains("POST /run"), "{request_line}");
-    let sent: serde_json::Value = serde_json::from_slice(&body).expect("body");
-    assert_eq!(sent["model"], json!("typesafe/jev"));
-    assert_eq!(
-        sent["input"]["state"],
-        json!("Help! My payouts have been failing for three days.")
-    );
-    assert!(sent["input"]["questions"]["urgent"].is_object());
-    assert!(sent.get("state").is_none());
-    server.join().expect("server should stop");
-}
-
-#[tokio::test]
-async fn decide_supports_cloudflare_path_style_envelope() {
-    // Cloudflare `POST .../ai/run/{model}`: model in the path only,
-    // bare `{"state","questions"}` body, `result` envelope response.
-    let answer = decision_fixture_answer("jev-1.13.0");
-    let response_body = serde_json::to_string(&json!({
-        "result": answer, "success": true, "errors": [], "messages": []
-    }))
-    .unwrap();
-    let (base_url, captured, server) = spawn_decision_server(response_body);
-    let router = LlmRouter::parse_text(&format!(
-        r#"
-[[provider]]
-id = "cf-path"
-api = "system_one"
-base_url = "{base_url}"
-path_template = "run/{{model}}"
-decision_model_in_body = false
-"#
-    ))
-    .expect("registry should parse");
-    let provider = router
-        .providers
-        .get("cf-path")
-        .expect("provider should register");
-    let request = decision_fixture_request("cf-path", "typesafe/jev");
-    let response = provider
-        .decide(request.clone())
-        .await
-        .expect("path-style decision should succeed");
-    assert_eq!(response.model, "jev-1.13.0");
-    let (request_line, body) = captured.lock().unwrap().take().expect("request");
-    assert!(
-        request_line.contains("POST /run/typesafe/jev"),
-        "{request_line}"
-    );
-    let sent: serde_json::Value = serde_json::from_slice(&body).expect("body");
-    assert!(sent.get("model").is_none());
-    assert!(sent["state"].is_string());
-    assert!(sent["questions"]["urgent"].is_object());
-    server.join().expect("server should stop");
+        ))
+        .unwrap();
+        let response = router.decide(request.clone()).await.unwrap();
+        response.validate(&request).unwrap();
+        assert_eq!(response.model, "jev-1.13.0");
+        server.join().unwrap();
+        let (line, body) = captured.lock().unwrap().take().unwrap();
+        assert!(line.starts_with(&format!("POST {path} ")), "{line}");
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+    }
 }
 
 #[cfg(test)]
@@ -3858,26 +3658,29 @@ async fn anthropic_context_exhaustion_retains_unfinished_tool_json_but_unknown_s
 }
 
 #[tokio::test]
-async fn unsupported_write_disable_fails_before_network() {
-    // Unroutable base: a cache-policy failure must surface instead of a
-    // connection error, proving the check runs before network dispatch.
-    let mut spec = spec_with_base_url("no-explicit", "http://127.0.0.1:9/v1/");
+async fn unsupported_cache_controls_fail_before_network() {
+    let mut spec = spec_with_base_url("openai", "http://127.0.0.1:9/v1/");
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     let provider = HttpProvider::from_spec(spec);
-    let mut request = sample_request();
-    request.provider = "no-explicit".into();
-    request.seed = None;
-    request.prompt_cache = PromptCache::Auto;
-    request.cache_write = CacheWritePolicy::Forbid;
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("forbid without explicit mode must fail");
-    assert!(
-        error.to_string().contains("cannot disable caching"),
-        "unexpected error: {error}"
-    );
+    for (cache_write, cache_retention, reason) in [
+        (CacheWritePolicy::Forbid, None, "cannot disable caching"),
+        (
+            CacheWritePolicy::Allow,
+            Some(CacheRetention::Extended),
+            "does not declare an extended-retention mechanism",
+        ),
+    ] {
+        let request = ChatRequest {
+            seed: None,
+            prompt_cache: PromptCache::Auto,
+            cache_write,
+            cache_retention,
+            ..sample_request()
+        };
+        let error = provider.complete(request).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -3907,65 +3710,35 @@ async fn anthropic_write_disable_fails_before_network_even_without_markers() {
 }
 
 #[tokio::test]
-async fn unsupported_retention_fails_before_network() {
-    let mut spec = spec_with_base_url("no-retention", "http://127.0.0.1:9/v1/");
-    spec.capabilities.prompt_cache = true;
-    spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let provider = HttpProvider::from_spec(spec);
-    let mut request = sample_request();
-    request.provider = "no-retention".into();
-    request.seed = None;
-    request.prompt_cache = PromptCache::Auto;
-    request.cache_write = CacheWritePolicy::Allow;
-    request.cache_retention = Some(CacheRetention::Extended);
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("retention without a declared mechanism must fail");
-    assert!(
-        error
-            .to_string()
-            .contains("does not declare an extended-retention mechanism"),
-        "unexpected error: {error}"
-    );
-}
-
-#[tokio::test]
 async fn retention_requires_auto_and_allow_before_network() {
     let mut spec = spec_with_base_url("retention-combo", "http://127.0.0.1:9/v1/");
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     spec.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
     let provider = HttpProvider::from_spec(spec);
-    // Extended with Off contradicts the combination rule.
-    let mut off = sample_request();
-    off.provider = "retention-combo".into();
-    off.seed = None;
-    off.prompt_cache = PromptCache::Off;
-    off.cache_retention = Some(CacheRetention::Extended);
-    let error = provider
-        .complete(off)
-        .await
-        .expect_err("retention with cache=off must fail");
-    assert!(
-        error.to_string().contains("requires cache ="),
-        "unexpected error: {error}"
-    );
-    // Extended with Forbid contradicts the combination rule.
-    let mut forbid = sample_request();
-    forbid.provider = "retention-combo".into();
-    forbid.seed = None;
-    forbid.prompt_cache = PromptCache::Auto;
-    forbid.cache_write = CacheWritePolicy::Forbid;
-    forbid.cache_retention = Some(CacheRetention::Extended);
-    let error = provider
-        .complete(forbid)
-        .await
-        .expect_err("retention with forbid must fail");
-    assert!(
-        error.to_string().contains("requires cache_write_policy"),
-        "unexpected error: {error}"
-    );
+    for (prompt_cache, cache_write, reason) in [
+        (
+            PromptCache::Off,
+            CacheWritePolicy::Allow,
+            "requires cache =",
+        ),
+        (
+            PromptCache::Auto,
+            CacheWritePolicy::Forbid,
+            "requires cache_write_policy",
+        ),
+    ] {
+        let request = ChatRequest {
+            provider: "retention-combo".into(),
+            seed: None,
+            prompt_cache,
+            cache_write,
+            cache_retention: Some(CacheRetention::Extended),
+            ..sample_request()
+        };
+        let error = provider.complete(request).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
 #[tokio::test]
