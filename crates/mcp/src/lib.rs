@@ -1096,7 +1096,7 @@ mod tests {
         // Entry-creation (open) failures must stay distinct from operation
         // failures, and only operation-phase NoEntry is a clean miss.
         for context in ["open", "load", "clear", "save"] {
-            let message = match keyring_store_error(context, keyring_store::Error::NoEntry) {
+            let message = match keyring_store_error(context, keyring::Error::NoEntry) {
                 rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
                 other => panic!("{context} must use CredentialStoreError: {other:?}"),
             };
@@ -1105,20 +1105,20 @@ mod tests {
             assert!(message.contains("oauth_store"), "{message}");
         }
         // Open-phase NoEntry stays an error (never a clean miss).
-        let open_missing = match keyring_store_error("open", keyring_store::Error::NoEntry) {
+        let open_missing = match keyring_store_error("open", keyring::Error::NoEntry) {
             rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
             other => panic!("open NoEntry must stay an error: {other:?}"),
         };
         assert!(open_missing.contains("(open)"), "{open_missing}");
         // Operation-phase mapping is the shipped mapping under test.
         assert!(
-            decode_load_result(Err(keyring_store::Error::NoEntry))
+            decode_load_result(Err(keyring::Error::NoEntry))
                 .expect("access-phase NoEntry must be clean")
                 .is_none()
         );
-        assert!(decode_clear_result(Err(keyring_store::Error::NoEntry)).is_ok());
+        assert!(decode_clear_result(Err(keyring::Error::NoEntry)).is_ok());
         assert!(decode_clear_result(Ok(())).is_ok());
-        let load_failed = decode_load_result(Err(keyring_store::Error::NoDefaultStore))
+        let load_failed = decode_load_result(Err(keyring::Error::NoDefaultStore))
             .expect_err("store failure must stay an error");
         let load_message = match load_failed {
             rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
@@ -1126,7 +1126,7 @@ mod tests {
         };
         assert!(load_message.contains("(load)"), "{load_message}");
         assert!(!load_message.contains("(open)"), "{load_message}");
-        let clear_failed = decode_clear_result(Err(keyring_store::Error::NoDefaultStore))
+        let clear_failed = decode_clear_result(Err(keyring::Error::NoDefaultStore))
             .expect_err("store failure must stay an error");
         let clear_message = match clear_failed {
             rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
@@ -1153,7 +1153,7 @@ mod tests {
     fn keyring_unavailable_stays_actionable_while_protocol_errors_stay_opaque() {
         // NoDefaultStore is the headless failure: no unlocked default
         // collection exists, so the store is unavailable (not a clean miss).
-        let store_error = keyring_store_error("open", keyring_store::Error::NoDefaultStore);
+        let store_error = keyring_store_error("open", keyring::Error::NoDefaultStore);
         let message = match store_error {
             rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
             other => panic!("keyring unavailable must use CredentialStoreError: {other:?}"),

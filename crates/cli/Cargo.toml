@@ -26,7 +26,7 @@ api = { path = "../api" }
 contract = { path = "../contract" }
 engine = { path = "../engine" }
 files = { path = "../files" }
-keyring-store = { path = "../keyring-store" }
+keyring.workspace = true
 service = { path = "../service" }
 policy = { path = "../policy" }
 server = { path = "../server" }

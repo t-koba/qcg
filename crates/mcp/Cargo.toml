@@ -20,7 +20,7 @@ test-probe = []
 # Shared OAuth issuer/MCP fixture for contract tests; never enabled by
 # production dependencies. Reuses the existing workspace axum version.
 test-support = ["dep:axum", "mcp-oauth"]
-mcp-oauth = ["dep:async-trait", "dep:keyring-store", "dep:oauth2", "rmcp/auth"]
+mcp-oauth = ["dep:async-trait", "dep:keyring", "dep:oauth2", "rmcp/auth"]
 mcp-test-server = [
     "rmcp/server",
     "rmcp/transport-io",
@@ -33,7 +33,7 @@ async-trait = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
-keyring-store = { path = "../keyring-store", optional = true }
+keyring = { workspace = true, optional = true }
 libc.workspace = true
 oauth2 = { workspace = true, optional = true }
 pin-project-lite.workspace = true
