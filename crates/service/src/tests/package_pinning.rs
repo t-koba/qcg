@@ -81,6 +81,31 @@ fn output(runs: &Utf8Path, id: &str) -> String {
     std::fs::read_to_string(runs.join(id).join("workspace/result.txt")).unwrap()
 }
 
+/// Invalid package identity makes validated service snapshots refuse this run;
+/// observe its bounded durable refusal directly until terminal settlement.
+async fn wait_for_failed_journal(runs: &Utf8Path, id: &str) -> Vec<serde_json::Value> {
+    let journal = crate::summaries::run_meta_dir(&runs.join(id)).join("journal.jsonl");
+    for _ in 0..1_000 {
+        if let Ok(scan) = engine::read_journal_values(&journal, engine::JournalLimits::default()) {
+            let events = scan.events;
+            if events.iter().any(|event| event["t"] == "run_error") {
+                let state = engine::RunState::fold_values(&events)
+                    .expect("the bounded refusal journal should fold");
+                assert!(state.terminal.is_some(), "run_error is terminal");
+                // Do not let the temporary run tree disappear before the
+                // execution lease owner has finished its in-memory settlement.
+                wait_for_run_execution_lease(&runs.join(id)).await;
+                return events;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "run {id} did not persist refusal; journal={:?}",
+        engine::read_journal_values(&journal, engine::JournalLimits::default())
+    );
+}
+
 #[tokio::test]
 async fn queued_package_replacement_does_not_change_runtime_bytes_or_identity() {
     let root = temp_run_dir("queued-package-pin");
@@ -149,6 +174,8 @@ async fn queued_missing_or_mismatched_snapshot_refuses_execution() {
         let runs = root.join("runs");
         package(&generators, false);
         let service = test_service(vec![generators], runs.clone());
+        let probe = QueueProbe(runs.clone());
+        let (before_package_load, resume) = probe.gate("package_load");
         let permit = (0..policy::DEFAULT_MAX_ACTIVE_RUNS)
             .map(|_| {
                 crate::queue::PriorityPermits::try_take(
@@ -159,19 +186,18 @@ async fn queued_missing_or_mismatched_snapshot_refuses_execution() {
             })
             .collect::<Vec<_>>();
         let id = start(&service).await;
+        drop(permit);
+        service.inner.queue_notify.notify_one();
+        assert_eq!(before_package_load.await.unwrap(), runs.join(&id));
         let snapshot = runs.join(&id).join("generator-package");
         if missing {
             std::fs::remove_dir_all(snapshot).unwrap();
         } else {
             std::fs::write(snapshot.join("body.j2"), "tampered").unwrap();
         }
-        drop(permit);
-        assert_eq!(
-            wait_for_terminal_snapshot(&service, &id).await.state,
-            RunStatus::Failed
-        );
+        resume.send(()).unwrap();
+        let events = wait_for_failed_journal(&runs, &id).await;
         assert!(!runs.join(&id).join("workspace/result.txt").exists());
-        let events = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();
         assert!(!events.iter().any(|e| e["t"] == "run_started"));
         assert!(events.iter().any(|e| e["t"] == "run_error"));
     }
@@ -433,6 +459,8 @@ async fn queued_package_failure_journals_stable_error_without_manifest_details()
     let runs = root.join("runs");
     package(&generators, false);
     let service = test_service(vec![generators.clone()], runs.clone());
+    let probe = QueueProbe(runs.clone());
+    let (before_package_load, resume) = probe.gate("package_load");
     let permits = (0..policy::DEFAULT_MAX_ACTIVE_RUNS)
         .map(|_| {
             crate::queue::PriorityPermits::try_take(
@@ -443,6 +471,9 @@ async fn queued_package_failure_journals_stable_error_without_manifest_details()
         })
         .collect::<Vec<_>>();
     let id = start(&service).await;
+    drop(permits);
+    service.inner.queue_notify.notify_one();
+    assert_eq!(before_package_load.await.unwrap(), runs.join(&id));
     // Sentinel manifest/parser text plus the snapshot path itself must never
     // reach the public `run_error` payload; the pre-fix branch interpolated
     // the underlying verification error verbatim.
@@ -456,12 +487,8 @@ async fn queued_package_failure_journals_stable_error_without_manifest_details()
         format!("not valid toml [[[ {sentinel}\n"),
     )
     .unwrap();
-    drop(permits);
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Failed
-    );
-    let events = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();
+    resume.send(()).unwrap();
+    let events = wait_for_failed_journal(&runs, &id).await;
     assert!(!events.iter().any(|e| e["t"] == "run_started"));
     let refusal = events
         .iter()

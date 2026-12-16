@@ -2178,6 +2178,8 @@ impl LocalService {
                 service.inner.queue_notify.notify_waiters();
                 // Verify after queue delay and reload only the derived snapshot.
                 // Never execute the installed package, even if the snapshot vanished.
+                #[cfg(test)]
+                crate::tests::support::queue_checkpoint(&run_dir, "package_load").await;
                 let pinned =
                     crate::run_package::load(&run_dir, &package_state).and_then(|pinned| {
                         if pinned.sha256 != contract.sha256 {
