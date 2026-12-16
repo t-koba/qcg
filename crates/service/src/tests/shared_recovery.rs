@@ -74,21 +74,23 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
         crate::summaries::refresh_runs(&runs, 10, 1, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err(),
         "corrupt entries must consume the scan budget"
     );
+    std::fs::remove_dir_all(runs.join("corrupt")).unwrap();
     assert!(
         crate::summaries::refresh_runs(&runs, 0, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err(),
         "the non-terminal run cap must remain a global error"
     );
-    // A valid journal with a broken package still consumes the run cap.
-    let package_meta = crate::summaries::run_meta_dir(&runs.join("missing-package"));
-    std::fs::create_dir_all(&package_meta).unwrap();
-    for file in [identity, "journal.jsonl"] {
-        std::fs::copy(healthy_meta.join(file), package_meta.join(file)).unwrap();
-    }
+    // A valid nonterminal journal with a missing package still consumes the
+    // run cap. Keep its directory/run identity consistent so recovery reaches
+    // package/limit resolution rather than refusing it earlier by run ID.
+    let missing_package = waiting_run(&owner).await;
+    std::fs::remove_dir_all(crate::run_package::package_dir(
+        &runs.join(&missing_package),
+    ))
+    .unwrap();
     assert!(
         crate::summaries::refresh_runs(&runs, 1, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err()
     );
-    std::fs::remove_dir_all(runs.join("corrupt")).unwrap();
-    std::fs::remove_dir_all(runs.join("missing-package")).unwrap();
+    std::fs::remove_dir_all(runs.join(&missing_package)).unwrap();
     peer.refresh_shared_runs().await.unwrap();
     assert_eq!(peer.shared_recovery_status(), SharedRecoveryStatus::Healthy);
 }

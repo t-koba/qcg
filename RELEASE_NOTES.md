@@ -10,7 +10,8 @@ of the reader's working directory; missing identities or unverified contracts
 refuse summary, artifact, and journal reads instead of falling back to default
 limits. Before installing, follow the [offline journal identity
 conversion](docs/operations.md#pre-install-journal-identity-conversion) for
-pre-sidecar and relative direct-path records.
+pre-sidecar and relative direct-path records. Shared recovery conservatively
+reserves tracking capacity for unreadable entries until their state is known.
 
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation

@@ -250,6 +250,7 @@ fn scan_runs(
                 "run store contains more than {max_scan_entries} entries"
             )));
         }
+        let count_before_entry = nonterminal_runs;
         let recovered = Utf8PathBuf::from_path_buf(entry.path())
             .map_err(|path| {
                 ServiceError::Invalid(format!("run path is not valid UTF-8: {}", path.display()))
@@ -268,8 +269,12 @@ fn scan_runs(
                 }
                 recovered
             });
-        // Count validated non-terminal journals even if their package or
-        // manifest could not be loaded; isolation must not bypass the cap.
+        // A failed tolerant recovery may have hidden an active run before its
+        // journal could be validated (for example, a missing pinned package).
+        // Reserve one cap slot unless rehydration already counted it.
+        if tolerate_entry_errors && recovered.is_err() && nonterminal_runs == count_before_entry {
+            nonterminal_runs = nonterminal_runs.saturating_add(1);
+        }
         if nonterminal_runs > max_tracked_runs {
             return Err(ServiceError::Invalid(format!(
                 "run store contains more than {max_tracked_runs} non-terminal runs"
