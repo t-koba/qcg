@@ -905,16 +905,14 @@ async fn snapshot_json_bounds_disk_manifest_and_preserves_absent() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
+async fn bounded_output_run(root: &camino::Utf8Path) -> (crate::LocalService, String) {
     use api::StartRun;
-    use camino::Utf8PathBuf;
     use std::collections::BTreeMap;
-
-    let root = temp_run_dir("snapshot-disk-per-run-bound");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = root.join("generators");
+    let package = generators.join("hello-template");
+    std::fs::create_dir_all(&package).unwrap();
+    let template = include_str!("../../../../fixtures/generators/hello-template/qcg.toml");
+    std::fs::write(package.join(contract::MANIFEST_FILE), format!("{template}\n[runtime]\noutput_file_limit_bytes = 4096\noutput_total_limit_bytes = 1024\noutput_artifact_limit = 1\n")).unwrap();
     let service = test_service(vec![generators], root.join("runs"));
     let id = service
         .start_run(StartRun {
@@ -924,31 +922,22 @@ async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
         })
         .await
         .expect("run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let largest_artifact = terminal
-        .artifacts
-        .as_ref()
-        .expect("terminal run should have a manifest")
-        .artifacts
-        .iter()
-        .map(|artifact| artifact.bytes)
-        .max()
-        .expect("manifest should have an artifact");
+    (service, id)
+}
+
+#[tokio::test]
+async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
+    let root = temp_run_dir("snapshot-disk-per-run-bound");
+    let (service, id) = bounded_output_run(&root).await;
+    wait_for_terminal_snapshot(&service, &id).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     let manifest_path = run_meta_dir(&run_dir).join("outputs.json");
     let mut raw = std::fs::read(&manifest_path).expect("manifest should exist");
-    let limit = raw.len().checked_add(1).expect("manifest size should fit");
-    assert!(
-        largest_artifact <= limit as u64,
-        "test bound must permit existing output artifacts"
-    );
-    raw.extend(std::iter::repeat_n(b' ', 1024 * 1024));
-    std::fs::write(&manifest_path, raw).expect("oversized manifest with trailing whitespace");
-
+    raw.resize(4097, b' ');
+    std::fs::write(&manifest_path, raw).unwrap();
     {
         let mut map = service.inner.runs.write().await;
-        let record = map.get_mut(&id).expect("record should stay cached");
-        record.contract.manifest.runtime.output_file_limit_bytes = Some(limit);
+        let record = map.get_mut(&id).unwrap();
         record.artifacts = None;
     }
 
@@ -959,7 +948,7 @@ async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
     assert!(
         error
             .to_string()
-            .contains(&format!("outputs.json exceeds {limit} bytes")),
+            .contains("outputs.json exceeds 4096 bytes"),
         "unexpected snapshot error: {error}"
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -1055,125 +1044,43 @@ async fn in_memory_manifest_above_per_run_bound_fails_both_snapshots() {
 
 #[tokio::test]
 async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("cached-per-run-manifest-bundle");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let (service, id) = bounded_output_run(&root).await;
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let cached = terminal
-        .artifacts
-        .as_ref()
-        .expect("terminal run should cache manifest");
-    assert!(!cached.artifacts.is_empty());
-    let digest_before = terminal.contract_sha256.clone();
-    let max_bytes = cached.artifacts.iter().map(|a| a.bytes).max().unwrap_or(0);
-    let total_bytes: u64 = cached.artifacts.iter().map(|a| a.bytes).sum();
-    let original_manifest = cached.clone();
-    assert!(
-        max_bytes > 1,
-        "fixture artifact must exceed the 1-byte test bound"
-    );
-    assert!(
-        total_bytes > 1,
-        "fixture total must exceed the 1-byte test bound"
-    );
-    let (contract_digest, run_dir) = {
-        let map = service.inner.runs.read().await;
-        let record = map.get(&id).expect("record should stay cached");
-        (record.contract.sha256.clone(), record.run_dir.clone())
-    };
-    // Add one valid unique path to the durable and cached manifests so the
-    // positive count bound below is genuinely exceeded rather than zero-valued.
-    let mut over_count_manifest = original_manifest.clone();
-    over_count_manifest.artifacts.push(
-        serde_json::from_value(serde_json::json!({
-            "path": "zz-policy-over-count.txt",
-            "sha256": "0".repeat(64),
-            "bytes": 1,
-            "label": "extra",
-            "required": true
-        }))
-        .expect("synthetic manifest artifact should deserialize"),
-    );
-    let count = over_count_manifest.artifacts.len();
-    assert!(count >= 2, "test manifest must have at least two artifacts");
-    let manifest_path = crate::summaries::run_meta_dir(&run_dir).join("outputs.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_vec(&over_count_manifest).expect("encode synthetic manifest"),
-    )
-    .expect("write synthetic manifest");
-    {
-        let mut map = service.inner.runs.write().await;
-        map.get_mut(&id)
-            .expect("record should stay cached")
-            .artifacts = Some(over_count_manifest);
-    }
-    // Each per-run lower bound is tightened in turn; every service
-    // artifact/manifest read with a cached contract must reject while the
-    // contract digest stays stale and unchanged. Route caps stay loose so the
-    // per-run bound is what fails.
-    enum BoundCase {
-        File,
-        Total,
-        Count(usize),
-    }
-    let cases = [
-        ("file", BoundCase::File, "exceeds 1 bytes".to_owned()),
-        (
-            "total",
-            BoundCase::Total,
-            "output bytes exceed 1".to_owned(),
-        ),
-        (
-            "count",
-            BoundCase::Count(count - 1),
-            format!("output artifact count exceeds {}", count - 1),
-        ),
-    ];
-    for (name, bound, needle) in cases {
-        {
-            let mut map = service.inner.runs.write().await;
-            let record = map.get_mut(&id).expect("record should stay cached");
-            match bound {
-                BoundCase::File => {
-                    record.contract.manifest.runtime.output_file_limit_bytes = Some(1);
-                }
-                BoundCase::Total => {
-                    record.contract.manifest.runtime.output_total_limit_bytes = Some(1);
-                }
-                BoundCase::Count(limit) => {
-                    record.contract.manifest.runtime.output_artifact_limit = Some(limit);
-                }
-            }
-            // The digest stays stale on purpose: validators must use the
-            // runtime, never recompute or mutate the digest.
-            assert_eq!(record.contract.sha256, contract_digest, "{name} digest");
-            assert_eq!(
-                record.contract_sha256.as_str(),
-                digest_before.as_deref().unwrap_or(""),
-                "{name} snapshot digest"
-            );
-            assert!(record.artifacts.is_some(), "{name} cache");
+    let original_manifest = terminal.artifacts.unwrap();
+    let digest_before = terminal.contract_sha256;
+    let run_dir = service.run_dir_for(&id).await.unwrap();
+    let manifest_path = run_meta_dir(&run_dir).join("outputs.json");
+    // Change the output, not the contract: disk and cached reads must enforce
+    // the same pinned policy even when the route caps are loose.
+    for (name, bytes, needle) in [
+        ("file", Some(4097), "exceeds 4096 bytes"),
+        ("total", Some(1025), "output bytes exceed 1024"),
+        ("count", None, "output artifact count exceeds 1"),
+    ] {
+        let mut manifest = original_manifest.clone();
+        if let Some(bytes) = bytes {
+            manifest.artifacts[0].bytes = bytes;
+        } else {
+            let mut extra = manifest.artifacts[0].clone();
+            extra.path = "zz-extra.txt".into();
+            manifest.artifacts.push(extra);
         }
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        service
+            .inner
+            .runs
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .artifacts = Some(manifest);
         let manifest_err = service
             .artifact_manifest_with_limits(&id, Some(&ArtifactZipLimits::default()))
             .await
             .expect_err(&format!("{name} manifest with route cap must fail"));
         assert!(
-            manifest_err.to_string().contains(&needle),
+            manifest_err.to_string().contains(needle),
             "{name} unexpected manifest error: {manifest_err}"
         );
         let manifest_unlimited_err = service
@@ -1181,7 +1088,7 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
             .await
             .expect_err(&format!("{name} unlimited manifest must fail"));
         assert!(
-            manifest_unlimited_err.to_string().contains(&needle),
+            manifest_unlimited_err.to_string().contains(needle),
             "{name} unexpected unlimited manifest error: {manifest_unlimited_err}"
         );
         let snapshot_err = service
@@ -1189,7 +1096,7 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
             .await
             .expect_err(&format!("{name} snapshot must fail"));
         assert!(
-            snapshot_err.to_string().contains(&needle),
+            snapshot_err.to_string().contains(needle),
             "{name} unexpected snapshot error: {snapshot_err}"
         );
         let snapshot_limited_err = service
@@ -1197,7 +1104,7 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
             .await
             .expect_err(&format!("{name} limited snapshot must fail"));
         assert!(
-            snapshot_limited_err.to_string().contains(&needle),
+            snapshot_limited_err.to_string().contains(needle),
             "{name} unexpected limited snapshot error: {snapshot_limited_err}"
         );
         let bundle_err = service
@@ -1205,34 +1112,15 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
             .await
             .expect_err(&format!("{name} bundle must fail"));
         assert!(
-            bundle_err.to_string().contains(&needle),
+            bundle_err.to_string().contains(needle),
             "{name} unexpected bundle error: {bundle_err}"
         );
-        // Failed validations must not mutate the contract digest.
-        {
-            let map = service.inner.runs.read().await;
-            let record = map.get(&id).expect("record should stay cached");
-            assert_eq!(
-                record.contract.sha256, contract_digest,
-                "{name} contract digest mutated"
-            );
-            assert_eq!(
-                record.contract_sha256.as_str(),
-                digest_before.as_deref().unwrap_or(""),
-                "{name} snapshot digest mutated"
-            );
-        }
-        // Restore this bound before the next case so each failure is isolated.
-        {
-            let mut map = service.inner.runs.write().await;
-            let record = map.get_mut(&id).expect("record should stay cached");
-            record.contract.manifest.runtime.output_file_limit_bytes = None;
-            record.contract.manifest.runtime.output_total_limit_bytes = None;
-            record.contract.manifest.runtime.output_artifact_limit = None;
-        }
+        let map = service.inner.runs.read().await;
+        let record = map.get(&id).unwrap();
+        assert_eq!(Some(&record.contract.sha256), digest_before.as_ref());
+        assert_eq!(Some(&record.contract_sha256), digest_before.as_ref());
     }
-    // Restore the original manifest as well as the bounds so bundle
-    // verification only sees artifacts produced by the fixture run.
+    // Restore the unmodified outputs for the positive controls.
     std::fs::write(
         &manifest_path,
         serde_json::to_vec(&original_manifest).expect("encode original manifest"),
@@ -1244,27 +1132,27 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
             .expect("record should stay cached")
             .artifacts = Some(original_manifest);
     }
-    // Restored bounds make every read succeed again.
+    // Restored outputs make every read succeed again.
     service
         .artifact_manifest_with_limits(&id, Some(&ArtifactZipLimits::default()))
         .await
-        .expect("manifest should succeed after restoring bounds");
+        .expect("manifest should succeed after restoring outputs");
     service
         .artifact_manifest_with_limits(&id, None)
         .await
-        .expect("unlimited manifest should succeed after restoring bounds");
+        .expect("unlimited manifest should succeed after restoring outputs");
     service
         .snapshot(id.clone())
         .await
-        .expect("snapshot should succeed after restoring bounds");
+        .expect("snapshot should succeed after restoring outputs");
     service
         .snapshot_with_limits(id.clone(), &ArtifactZipLimits::default())
         .await
-        .expect("limited snapshot should succeed after restoring bounds");
+        .expect("limited snapshot should succeed after restoring outputs");
     service
         .run_bundle_parts(&id, &ArtifactZipLimits::default())
         .await
-        .expect("bundle should succeed after restoring bounds");
+        .expect("bundle should succeed after restoring outputs");
     let _ = std::fs::remove_dir_all(&root);
 }
 

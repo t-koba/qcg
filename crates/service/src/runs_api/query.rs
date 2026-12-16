@@ -301,12 +301,6 @@ impl LocalService {
             Some(record) => record.run_dir.clone(),
             None => self.run_dir_for(id).await?,
         };
-        // Resolve the cached run's runtime bounds when present; reads genuinely
-        // lacking a contract stay deployment-bound.
-        let runtime = memory
-            .as_ref()
-            .map(|record| record.contract.manifest.runtime.clone())
-            .unwrap_or_default();
         let directory = run_dir.clone();
         let limits = *limits;
         let (manifest, manifest_len, journal_len, audit_len, disk_state, journal_events, verified) =
@@ -319,8 +313,8 @@ impl LocalService {
                     .map_err(ServiceError::Io)?
                     .len();
                 check_bundle_limits(j_len, 0, &limits)?;
-                let mut journal_limits =
-                    crate::read_store::ReadStore::resolve_journal_limits(&directory)?;
+                let runtime = crate::read_store::ReadStore::resolve_runtime(&directory)?;
+                let mut journal_limits = engine::JournalLimits::from(&runtime);
                 if let Some(cap) = limits.max_bytes {
                     let cap = usize::try_from(cap)
                         .map_err(|_| ServiceError::Invalid("bundle limit overflow".into()))?;
@@ -532,14 +526,9 @@ impl LocalService {
                 Some(artifacts)
             }
             None => {
-                let runtime = memory
-                    .as_ref()
-                    .map(|record| record.contract.manifest.runtime.clone())
-                    .unwrap_or_default();
-                self.blocking_read(move || {
-                    read_optional_output_manifest_with_runtime(&directory, &runtime)
-                })
-                .await?
+                let runtime = view.runtime.clone();
+                self.blocking_read(move || read_optional_output_manifest(&directory, &runtime))
+                    .await?
             }
         };
         #[cfg(test)]

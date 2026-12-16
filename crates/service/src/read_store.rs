@@ -165,7 +165,7 @@ impl Revision {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunReadView {
-    pub limits: engine::JournalLimits,
+    pub runtime: contract::RuntimeLimits,
     count: usize,
     pub last_started: Option<u64>,
     pub last_queued: Option<u64>,
@@ -775,7 +775,7 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
-    /// Resolve the journal limits from the sidecar record. Old form:
+    /// Resolve the runtime limits from the sidecar record. Old form:
     /// `journal.jsonl` only, with the identity only inside the first identity
     /// event. New form: `journal-identity.json` beside `journal.jsonl`,
     /// written atomically by the engine writer before the first append;
@@ -799,10 +799,10 @@ impl ReadStore {
         use sha2::Digest as _;
         sha2::Sha256::digest(bytes).into()
     }
-    fn resolve_journal_limits_from_bytes(
+    fn resolve_runtime_from_bytes(
         run_dir: &Utf8Path,
         bytes: Option<&[u8]>,
-    ) -> Result<engine::JournalLimits, ServiceError> {
+    ) -> Result<contract::RuntimeLimits, ServiceError> {
         let Some(bytes) = bytes else {
             return Err(ServiceError::Invalid(
                 crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into(),
@@ -819,14 +819,21 @@ impl ReadStore {
             None => contract::Contract::load(Utf8Path::new(&identity.generator_path)).ok(),
         };
         Ok(contract
-            .map(|contract| engine::JournalLimits::from(&contract.manifest.runtime))
+            .map(|contract| contract.manifest.runtime)
             .unwrap_or_default())
+    }
+    pub(crate) fn resolve_runtime(
+        run_dir: &Utf8Path,
+    ) -> Result<contract::RuntimeLimits, ServiceError> {
+        let bytes = Self::read_identity_bytes(run_dir);
+        Self::resolve_runtime_from_bytes(run_dir, bytes.as_deref())
     }
     pub(crate) fn resolve_journal_limits(
         run_dir: &Utf8Path,
     ) -> Result<engine::JournalLimits, ServiceError> {
-        let bytes = Self::read_identity_bytes(run_dir);
-        Self::resolve_journal_limits_from_bytes(run_dir, bytes.as_deref())
+        Ok(engine::JournalLimits::from(&Self::resolve_runtime(
+            run_dir,
+        )?))
     }
     fn read_cached_inner(
         &self,
@@ -883,7 +890,8 @@ impl ReadStore {
             }
             entries.remove(&path)
         };
-        let limits = Self::resolve_journal_limits_from_bytes(directory, sidecar.as_deref())?;
+        let runtime = Self::resolve_runtime_from_bytes(directory, sidecar.as_deref())?;
+        let limits = engine::JournalLimits::from(&runtime);
         // Limit resolution succeeded, so the single sidecar read above hit:
         // a stored entry always carries a fingerprint, and only `Some`
         // equals `Some` on the hit path above.
@@ -929,7 +937,7 @@ impl ReadStore {
                 prefix_hash = actual_hash;
             }
         }
-        view.limits = limits;
+        view.runtime = runtime;
         file.seek(std::io::SeekFrom::Start(view.offset))?;
         let mut reader = BufReader::new(file.take(revision.len - view.offset));
         let mut terminated = true;
@@ -1734,6 +1742,41 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
+    #[tokio::test]
+    async fn disk_only_manifest_obeys_stored_contract() {
+        let root = crate::tests::support::temp_run_dir("disk-output-limit");
+        let package = contract_package(&root, "bounded", None);
+        let path = package.join(contract::MANIFEST_FILE);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("\n[runtime]\noutput_file_limit_bytes = 1024\n");
+        std::fs::write(path, text).unwrap();
+        let runs = root.join("runs");
+        let service = crate::tests::support::test_service(vec![], runs.clone());
+        let directory = big_journal(&runs, "stored", &package, 0, false);
+        let mut manifest = br#"{"artifacts":[]}"#.to_vec();
+        manifest.resize(128 * 1024, b' ');
+        std::fs::write(run_meta_dir(&directory).join("outputs.json"), manifest).unwrap();
+        for error in [
+            service
+                .snapshot("stored".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            crate::summaries::run_summary(&directory)
+                .err()
+                .unwrap()
+                .to_string(),
+            service
+                .artifacts("stored".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The padded identity event exceeds both default budgets. Uncached reads,
     /// recovery settlement and the subsequent stored view must all honor the
     /// raised contract without parsing that event to resolve limits.
@@ -2086,8 +2129,10 @@ mod tests {
         let identity = JournalIdentity::parse(&bytes).expect("record bytes must parse");
         assert!(!identity.generator_path.is_empty());
         assert_eq!(
-            ReadStore::resolve_journal_limits_from_bytes(&directory, Some(bytes.as_slice()))
-                .expect("same bytes must resolve"),
+            engine::JournalLimits::from(
+                &ReadStore::resolve_runtime_from_bytes(&directory, Some(bytes.as_slice()))
+                    .expect("same bytes must resolve")
+            ),
             ReadStore::resolve_journal_limits(&directory).expect("single-read wrapper must agree"),
         );
         assert_eq!(ReadStore::identity_fingerprint(&bytes), fingerprint);
@@ -2098,7 +2143,7 @@ mod tests {
             "corrupt bytes must fingerprint differently"
         );
         assert_presidecar_refusal(
-            &ReadStore::resolve_journal_limits_from_bytes(&directory, Some(corrupt))
+            &ReadStore::resolve_runtime_from_bytes(&directory, Some(corrupt))
                 .expect_err("corrupt bytes must refuse"),
         );
         let absent: Option<Vec<u8>> = None;
@@ -2112,7 +2157,7 @@ mod tests {
             "an absent sidecar must never equal a stored fingerprint"
         );
         assert_presidecar_refusal(
-            &ReadStore::resolve_journal_limits_from_bytes(&directory, None)
+            &ReadStore::resolve_runtime_from_bytes(&directory, None)
                 .expect_err("absent bytes must refuse"),
         );
         std::fs::remove_dir_all(directory).unwrap();

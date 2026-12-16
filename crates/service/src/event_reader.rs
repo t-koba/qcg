@@ -665,9 +665,11 @@ impl LocalService {
                 result => result?,
             };
             let meta = run_meta_dir(&directory);
-            let durable =
-                engine::read_last_seq_from_file_tail(&meta.join("journal.jsonl"), view.limits)
-                    .map_err(ServiceError::invalid)?;
+            let durable = engine::read_last_seq_from_file_tail(
+                &meta.join("journal.jsonl"),
+                engine::JournalLimits::from(&view.runtime),
+            )
+            .map_err(ServiceError::invalid)?;
             let audit = engine::read_last_seq_from_file_tail(
                 &meta.join("audit.jsonl"),
                 engine::JournalLimits::default(),
@@ -679,7 +681,7 @@ impl LocalService {
                 last,
                 cursor,
                 view.state.terminal.is_some(),
-                view.limits,
+                engine::JournalLimits::from(&view.runtime),
             )))
         })
         .await

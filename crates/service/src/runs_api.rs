@@ -11,8 +11,8 @@ use crate::artifacts::{
 use crate::lifecycle::{FailureFields, SpawnRun, lifecycle_failure};
 use crate::run_dirs::{is_regular_directory, prepare_api_run_directory, write_run_event};
 use crate::summaries::{
-    poll_journal_events, read_optional_output_manifest_with_runtime, read_run_generator_path,
-    run_meta_dir, run_workspace_dir,
+    poll_journal_events, read_optional_output_manifest, read_run_generator_path, run_meta_dir,
+    run_workspace_dir,
 };
 use crate::types::ServiceError;
 use crate::types::{LocalService, RunBundleParts, RunRecord, RunStoreMode};

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::gc::run_identity_event;
-use super::reads::{journal_values, read_durable_run_events};
+use super::reads::{journal_with_runtime, read_durable_run_events};
 use super::state::read_optional_output_manifest;
 use super::summary::RunSummary;
 use api::RunEvent;
@@ -52,11 +52,11 @@ pub fn run_summary_with_seq(run_dir: &Utf8Path) -> Result<(RunSummary, u64), Ser
 
 /// Return a summary only for a settled run, without probing execution ownership.
 pub fn terminal_run_summary(run_dir: &Utf8Path) -> Result<Option<RunSummary>, ServiceError> {
-    let (events, state) = read_summary_state(run_dir)?;
+    let (events, state, runtime) = read_summary_state(run_dir)?;
     if state.terminal.is_none() {
         return Ok(None);
     }
-    let mut summary = run_summary_from_state(run_dir, &events, &state)?;
+    let mut summary = run_summary_from_state(run_dir, &events, &state, &runtime)?;
     summary.invalidation = crate::invalidation::read_invalidation(run_dir)?;
     Ok(Some(summary))
 }
@@ -66,21 +66,22 @@ pub fn terminal_run_summary(run_dir: &Utf8Path) -> Result<Option<RunSummary>, Se
 pub(super) fn run_summary_core_with_state(
     run_dir: &Utf8Path,
 ) -> Result<(RunSummary, engine::RunState), ServiceError> {
-    let (events, state) = read_summary_state(run_dir)?;
-    let summary = run_summary_from_state(run_dir, &events, &state)?;
+    let (events, state, runtime) = read_summary_state(run_dir)?;
+    let summary = run_summary_from_state(run_dir, &events, &state, &runtime)?;
     Ok((summary, state))
 }
 
 fn read_summary_state(
     run_dir: &Utf8Path,
-) -> Result<(Vec<RunEvent>, engine::RunState), ServiceError> {
-    let values = journal_values(&super::run_meta_dir(run_dir)).map_err(ServiceError::journal)?;
+) -> Result<(Vec<RunEvent>, engine::RunState, contract::RuntimeLimits), ServiceError> {
+    let (values, runtime) =
+        journal_with_runtime(&super::run_meta_dir(run_dir)).map_err(ServiceError::journal)?;
     let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
     let events = values
         .iter()
         .map(|event| RunEvent::from_flat(event).map_err(ServiceError::Invalid))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((events, state))
+    Ok((events, state, runtime))
 }
 
 /// Minimal journal projection for run-reference selector discovery. It does
@@ -91,6 +92,7 @@ pub(crate) struct RunSelectorInfo {
     pub generator: String,
     pub status: String,
     pub started_at: String,
+    pub runtime: contract::RuntimeLimits,
 }
 
 pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, ServiceError> {
@@ -99,13 +101,14 @@ pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, S
             "fork admission is not yet visible".into(),
         ));
     }
-    let (events, state) = read_summary_state(run_dir)?;
+    let (events, state, runtime) = read_summary_state(run_dir)?;
     let (started_event, started) = run_identity_event(run_dir, &events)?;
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid("run directory has no file name".into()))?
         .to_string();
     Ok(RunSelectorInfo {
+        runtime,
         run_id,
         generator: started.generator.clone(),
         status: status_name_from_state(&state).to_string(),
@@ -139,10 +142,11 @@ pub(crate) fn run_summary_from_state(
     run_dir: &Utf8Path,
     events: &[RunEvent],
     state: &engine::RunState,
+    runtime: &contract::RuntimeLimits,
 ) -> Result<RunSummary, ServiceError> {
     let (started_event, started) = run_identity_event(run_dir, events)?;
     let status = status_name_from_state(state);
-    let artifacts = read_optional_output_manifest(run_dir)?
+    let artifacts = read_optional_output_manifest(run_dir, runtime)?
         .map(|manifest| manifest.artifacts)
         .unwrap_or_default();
     let retention_days = started

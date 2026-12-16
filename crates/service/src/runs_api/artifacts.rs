@@ -17,16 +17,10 @@ impl LocalService {
         limits: Option<&crate::package::ArtifactZipLimits>,
     ) -> Result<(OutputManifest, Utf8PathBuf), ApiError> {
         let run_dir = self.run_dir_for(id).await?;
-        // Use the cached run's resolved runtime bounds when present; reads
-        // genuinely lacking a contract stay deployment-bound.
+        let directory = run_dir.clone();
         let runtime = self
-            .inner
-            .runs
-            .read()
-            .await
-            .get(id)
-            .map(|record| record.contract.manifest.runtime.clone())
-            .unwrap_or_default();
+            .blocking_read(move || crate::read_store::ReadStore::resolve_runtime(&directory))
+            .await?;
         let Some(limits) = limits else {
             return Ok((
                 engine::read_output_manifest_with_limits(&run_meta_dir(&run_dir), &runtime)
@@ -86,21 +80,10 @@ impl LocalService {
                     Err(e) => return Err(api_internal(e)),
                     Ok(f) => {
                         let staged = f.metadata().map_err(api_internal)?.len();
-                        // Byte caps stay checked before a single content byte is buffered:
-                        // `staged` is the exact file length and `limit` is always set via
-                        // `effective()`, so `take(limit.saturating_add(1))` below cannot
-                        // overflow and an oversized file is refused before deserialization.
-                        // The single engine reader enforces the cached run's resolved
-                        // runtime bounds plus the route cap; without a record the
-                        // default runtime keeps the deployment-bound read.
                         check_json_size(staged, limit)?;
-                        let runtime = memory
-                            .as_ref()
-                            .map(|record| record.contract.manifest.runtime.clone())
-                            .unwrap_or_default();
                         let manifest = engine::read_output_manifest_file_with_runtime(
                             f,
-                            &runtime,
+                            &view.runtime,
                             Some(limit),
                         )
                         .map_err(api_internal)?;

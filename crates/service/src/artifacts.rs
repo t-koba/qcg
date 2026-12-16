@@ -59,8 +59,18 @@ pub(crate) fn collect_verified_with_limits(
     run_dir: &Utf8Path,
     limits: &ArtifactZipLimits,
 ) -> Result<Vec<VerifiedArtifact>, ServiceError> {
-    let file = File::open(run_meta_dir(run_dir).join("outputs.json"))?;
-    let manifest = engine::read_output_manifest_file(file, limits.max_bytes)?;
+    let meta = run_meta_dir(run_dir);
+    let file = File::open(meta.join("outputs.json"))?;
+    // Standalone workspace exports have no journal or run contract.
+    let runtime = if meta.join(engine::JOURNAL_IDENTITY_FILE).try_exists()?
+        || meta.join("journal.jsonl").try_exists()?
+    {
+        crate::read_store::ReadStore::resolve_runtime(run_dir)?
+    } else {
+        Default::default()
+    };
+    let manifest =
+        engine::read_output_manifest_file_with_runtime(file, &runtime, limits.max_bytes)?;
     if let Some(limit) = limits.max_entries
         && manifest.artifacts.len() > limit
     {

@@ -3232,7 +3232,10 @@ impl LocalService {
                 transition.state = Some(RunStatus::Succeeded);
                 transition.artifacts = match progress {
                     Progress::Done(outputs) => Some(outputs.clone()),
-                    _ => match read_optional_output_manifest(&record.run_dir) {
+                    _ => match read_optional_output_manifest(
+                        &record.run_dir,
+                        &record.contract.manifest.runtime,
+                    ) {
                         Ok(artifacts) => artifacts,
                         Err(error) => {
                             lifecycle_failure!(

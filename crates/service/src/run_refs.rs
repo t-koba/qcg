@@ -192,6 +192,7 @@ pub(crate) fn reuse_source(
 
 #[derive(Debug)]
 struct SourceRun {
+    runtime: contract::RuntimeLimits,
     run_id: String,
     meta_dir: Utf8PathBuf,
 }
@@ -203,6 +204,7 @@ struct SourceArtifact {
 }
 
 struct SourceCandidate {
+    runtime: contract::RuntimeLimits,
     started_at: String,
     run_id: String,
     status: String,
@@ -245,6 +247,7 @@ fn resolve_source_run(
                 ));
             }
             Ok(SourceRun {
+                runtime: summary.runtime,
                 run_id: value.to_string(),
                 meta_dir: crate::summaries::run_meta_dir(&source_dir),
             })
@@ -292,6 +295,7 @@ fn resolve_source_run(
                 };
                 if matched {
                     candidates.push(SourceCandidate {
+                        runtime: summary.runtime,
                         started_at: summary.started_at,
                         run_id: summary.run_id,
                         status: summary.status,
@@ -352,6 +356,7 @@ fn resolve_source_run(
                 ));
             }
             Ok(SourceRun {
+                runtime: candidate.runtime,
                 run_id: candidate.run_id,
                 meta_dir: crate::summaries::run_meta_dir(&candidate.run_dir),
             })
@@ -364,12 +369,13 @@ fn read_source_artifact(
     source: &SourceRun,
     params: &contract::RunRefParams,
 ) -> Result<SourceArtifact, String> {
-    let manifest = engine::read_output_manifest(&source.meta_dir).map_err(|error| {
-        format!(
-            "source run `{}` has no output manifest: {error}",
-            source.run_id
-        )
-    })?;
+    let manifest = engine::read_output_manifest_with_limits(&source.meta_dir, &source.runtime)
+        .map_err(|error| {
+            format!(
+                "source run `{}` has no output manifest: {error}",
+                source.run_id
+            )
+        })?;
     let declared = manifest
         .artifacts
         .iter()
@@ -613,6 +619,7 @@ mod tests {
         )
         .expect("output manifest should be written");
         let source = SourceRun {
+            runtime: Default::default(),
             run_id: "producer-run".into(),
             meta_dir,
         };

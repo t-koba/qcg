@@ -97,12 +97,6 @@ pub(crate) fn audit_raise_from_values(events: &[serde_json::Value]) -> Option<po
 
 pub(crate) fn read_optional_output_manifest(
     run_dir: &Utf8Path,
-) -> Result<Option<OutputManifest>, ServiceError> {
-    read_optional_output_manifest_with_runtime(run_dir, &RuntimeLimits::default())
-}
-
-pub(crate) fn read_optional_output_manifest_with_runtime(
-    run_dir: &Utf8Path,
     runtime: &RuntimeLimits,
 ) -> Result<Option<OutputManifest>, ServiceError> {
     match engine::read_output_manifest_with_limits(&run_meta_dir(run_dir), runtime) {
@@ -380,6 +374,7 @@ fn rehydrate_run(
     Ok(Some((
         run_id,
         RunRecord {
+            artifacts: read_optional_output_manifest(run_dir, &contract.manifest.runtime)?,
             contract_sha256: contract.sha256.clone(),
             package_sha256: state.package_sha256.clone(),
             contract,
@@ -391,7 +386,6 @@ fn rehydrate_run(
             preempted: false,
             state: record_state,
             run_dir: run_dir.to_owned(),
-            artifacts: read_optional_output_manifest(run_dir)?,
             question,
             confirm,
             events,

@@ -201,21 +201,27 @@ pub(crate) fn read_events_from_meta(meta_dir: &Utf8Path) -> Result<Vec<Value>, S
 }
 
 pub(crate) fn journal_values(meta_dir: &Utf8Path) -> Result<Vec<Value>, engine::JournalError> {
+    journal_with_runtime(meta_dir).map(|(values, _)| values)
+}
+
+pub(super) fn journal_with_runtime(
+    meta_dir: &Utf8Path,
+) -> Result<(Vec<Value>, contract::RuntimeLimits), engine::JournalError> {
     let run_dir = meta_dir.parent().ok_or_else(|| {
         engine::JournalError::InvalidEvent(crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into())
     })?;
     let path = meta_dir.join("journal.jsonl");
-    let limits = match crate::read_store::ReadStore::resolve_journal_limits(run_dir) {
+    let runtime = match crate::read_store::ReadStore::resolve_runtime(run_dir) {
         Ok(limits) => limits,
         // Only an openable journal can be pre-sidecar. Preserve the scanner's
         // optional-file semantics and typed open errors without reading unbounded data.
         Err(error) => match std::fs::File::open(&path) {
-            Err(io) if io.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(io) if io.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(io) => return Err(io.into()),
             Ok(_) => return Err(engine::JournalError::InvalidEvent(error.to_string())),
         },
     };
-    read_journal_values(&path, limits).map(|scan| scan.events)
+    read_journal_values(&path, JournalLimits::from(&runtime)).map(|scan| (scan.events, runtime))
 }
 
 /// Merged public record view: durable and observation records share one seq
