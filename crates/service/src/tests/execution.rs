@@ -26,23 +26,28 @@ async fn start_run_rejects_preprovisioned_mcp_url_consent() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once() {
+async fn confirming_run(name: &str) -> (TempGuard, LocalService, String, api::ConfirmSpec) {
+    let runs = TempGuard(temp_run_dir(name));
     let service = test_service(
         vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("confirmation-resume"),
+        runs.0.clone(),
     );
     let id = service
         .start_run(StartRun {
             generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
             ..Default::default()
         })
         .await
         .expect("run should start");
     let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
     let confirm = snapshot.confirm.expect("run should request confirmation");
+    (runs, service, id, confirm)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once() {
+    let (_runs, service, id, confirm) = confirming_run("confirmation-resume").await;
     let confirmation_events = read_journal_string(&service, id.clone())
         .await
         .lines()
@@ -326,22 +331,20 @@ done
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The step-level seam of the agent's write reporting: a file the agent's
-/// own fs.write tool wrote must reach the run's journal as a pin with its
-/// digest, because that pin is what a container-isolated workspace is
-/// rebuilt from and what a resume verifies. A file the step never produced
-/// must not be recorded, so the journal cannot claim an output the
-/// workspace does not hold.
-#[tokio::test]
-async fn an_agents_written_file_is_journaled_as_a_step_output() {
-    let root = temp_run_dir("agent-write-journaled");
-    let _ = std::fs::remove_dir_all(&root);
+async fn start_note_agent(
+    root: &camino::Utf8Path,
+    iterations: u32,
+    tools: &str,
+    permissions: &str,
+    calls: &str,
+) -> (LocalService, String) {
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
     std::fs::write(
         generator.join(contract::MANIFEST_FILE),
-        r#"
+        format!(
+            r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -353,7 +356,7 @@ output = "agent_result"
 type = "llm.agent"
 
 [flow.params]
-max_iterations = 4
+max_iterations = {iterations}
 max_tokens_total = 4096
 prompt = "prompts/agent.j2"
 
@@ -362,6 +365,7 @@ kind = "fs.write"
 name = "write_note"
 path_prefix = "out/"
 
+{tools}
 [llm]
 max_tokens = 256
 temperature = 0.0
@@ -371,271 +375,52 @@ model = "fake"
 provider = "fake"
 
 [permissions]
-fs_read = []
+{permissions}
 network = []
-commands = []
 side_effects = "allowed"
 side_effects_scope = "invocation"
 fs_write = ["workspace"]
 
 [permissions.containers]
-enabled = false"#,
+enabled = false"#
+        ),
     )
     .expect("generator manifest");
     std::fs::write(
         generator.join("prompts/agent.j2"),
-        r#"Write the note, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"written by the agent"}}]
-FAKE_AGENT_FINAL:
-done
-"#,
+        format!("Follow the sequence, then finish.\n\nFAKE_TOOL_SEQUENCE: {calls}\nFAKE_AGENT_FINAL:\ndone\n"),
     )
     .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
+    let service = test_service(vec![root.to_owned()], runs);
     let id = service
         .start_run(StartRun {
             generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
             ..Default::default()
         })
         .await
         .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    let events = read_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "the agent run must succeed: {terminal:?}"
-    );
-    let finished = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .expect("the agent step must journal its files");
-    let pinned = files
-        .iter()
-        .find(|file| file.get("path").and_then(Value::as_str) == Some("out/note.txt"))
-        .expect("the file the agent wrote must be journaled as a step output");
-    assert!(
-        pinned
-            .get("sha256")
-            .and_then(Value::as_str)
-            .is_some_and(|digest| {
-                digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
-            }),
-        "the journaled pin must carry the file's digest: {pinned}"
-    );
-    // The step produced exactly the file it wrote: a file it never produced
-    // must not appear among the journaled outputs.
-    assert_eq!(
-        files.len(),
-        1,
-        "only the file the agent wrote may be journaled: {files:?}"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
+    (service, id)
 }
 
-/// The negative case of the write reporting: a call the model got wrong
-/// is not a write, so the file it names must not be journaled as the
-/// step's output. The journal must not claim an output the workspace
-/// does not hold, because that is what a resume would then fail to
-/// restore.
+fn agent_outputs(events: &[Value]) -> &[Value] {
+    // After suspension only the final attempt carries the outputs.
+    let finished = events
+        .iter()
+        .rfind(|e| e["t"] == "step_finished" && e["node"] == "agent")
+        .expect("agent must finish");
+    finished["files"].as_array().expect("journaled files")
+}
+
 #[tokio::test]
-async fn a_rejected_agent_call_files_no_step_output() {
-    let root = temp_run_dir("agent-write-rejected");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 4
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
+async fn agent_outputs_pin_only_successful_direct_or_delegated_writes() {
+    use sha2::{Digest, Sha256};
+    let patch = r#"
 [[flow.params.tools]]
 kind = "fs.patch"
 name = "patch_note"
 path_prefix = "out/"
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = ["workspace"]
-network = []
-commands = []
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The patch names a file the agent never wrote and an edit the model
-    // got wrong, so the call comes back to the model as a rejection. The
-    // rejection names the file it would have written, which is the case
-    // the old shape-based classification reported as a write. The path is
-    // distinct from the write's, so the absence below is a statement
-    // about that file rather than a count over one path. The anchor is
-    // malformed, so the call is rejected before the file is opened and
-    // the file stays unwritten.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Patch the note, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"written by the agent"}},{"name":"patch_note","args":{"path":"out/never-written.txt","expected_base_sha256":"0000000000000000000000000000000000000000000000000000000000000000","edits":[{"op":"replace","anchor":"not-an-anchor","lines":["x"]}]}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "a rejected call must not fail the run: {terminal:?}"
-    );
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    // The merged view: the rejected call is an observation record, so it
-    // lives in the audit stream beside the durable one.
-    let events =
-        crate::summaries::read_merged_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    let finished = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .expect("the agent step must journal its files");
-    assert_eq!(
-        files.len(),
-        1,
-        "the write produced one file and the rejected patch none: {files:?}"
-    );
-    assert_eq!(
-        files[0].get("path").and_then(Value::as_str),
-        Some("out/note.txt"),
-        "the journaled output is the file the write produced"
-    );
-    assert!(
-        !files
-            .iter()
-            .any(|file| file.get("path").and_then(Value::as_str) == Some("out/never-written.txt")),
-        "the rejected call's file must not be journaled as an output: {files:?}"
-    );
-    // The premise the negative case depends on: the rejected call
-    // happened and came back as a rejection. Without this the test would
-    // pass even if the agent never issued the patch at all.
-    let rejected = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("tool_call")
-                && event.get("tool").and_then(Value::as_str) == Some("patch_note")
-        })
-        .unwrap_or_else(|| {
-            let calls: Vec<Value> = events
-                .iter()
-                .filter(|event| event.get("t").and_then(Value::as_str) == Some("tool_call"))
-                .cloned()
-                .collect();
-            let kinds: Vec<&str> = events
-                .iter()
-                .filter_map(|event| event.get("t").and_then(Value::as_str))
-                .collect();
-            panic!("the rejected patch call must be journaled; calls={calls:?} kinds={kinds:?}");
-        });
-    assert_eq!(
-        rejected
-            .get("result")
-            .and_then(|result| result.get("ok"))
-            .and_then(Value::as_bool),
-        Some(false),
-        "the patch call must have been rejected: {rejected:?}"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// The delegated path reaches the step's outputs through a different
-/// call site than the parent's own tools, so it needs its own regression:
-/// the specialist's file must be journaled as a step output with its
-/// digest, exactly like the parent's write is.
-#[tokio::test]
-async fn a_delegated_specialists_write_is_journaled_as_a_step_output() {
-    let root = temp_run_dir("specialist-write-journaled");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 4
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
+"#;
+    let delegate = r#"
 [[flow.params.tools]]
 kind = "agent"
 name = "helper"
@@ -648,341 +433,150 @@ tools = ["write_note"]
 max_iterations = 4
 max_tokens_total = 4096
 max_tool_calls_total = 4
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The parent delegates to the specialist, and the specialist writes the
-    // file with the parent's own write tool. The specialist is scripted
-    // through its instructions, which reach the model as the system prompt.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Delegate the write to the helper, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"helper","args":{"task":"write the note"}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    let events = read_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    let failure = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("status").and_then(Value::as_str) == Some("failed")
-        })
-        .map(|event| event.get("reason").cloned().unwrap_or(Value::Null));
-    let all: Vec<Value> = events.clone();
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "the delegated run must succeed: {terminal:?} {failure:?} {all:?}"
-    );
-    let finished = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .expect("the agent step must journal its files");
-    let pinned = files
-        .iter()
-        .find(|file| file.get("path").and_then(Value::as_str) == Some("out/note.txt"))
-        .expect("the file the specialist wrote must be journaled as a step output");
-    assert!(
-        pinned
-            .get("sha256")
-            .and_then(Value::as_str)
-            .is_some_and(|digest| {
-                digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
-            }),
-        "the journaled pin must carry the file's digest: {pinned}"
-    );
-    assert_eq!(
-        files.len(),
-        1,
-        "the specialist wrote exactly one file: {files:?}"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
+"#;
+    for (tools, read, calls, content) in [
+        (
+            "",
+            "[]",
+            r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"written by the agent"}}]"#,
+            "written by the agent",
+        ),
+        (
+            delegate,
+            "[]",
+            r#"[{"name":"helper","args":{"task":"write the note"}}]"#,
+            "written by the specialist",
+        ),
+        // The malformed patch names another file; it must never produce a pin.
+        (
+            patch,
+            r#"["workspace"]"#,
+            r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"written by the agent"}},{"name":"patch_note","args":{"path":"out/never-written.txt","expected_base_sha256":"0000000000000000000000000000000000000000000000000000000000000000","edits":[{"op":"replace","anchor":"not-an-anchor","lines":["x"]}]}}]"#,
+            "written by the agent",
+        ),
+    ] {
+        let root = TempGuard(temp_run_dir("agent-write"));
+        let permissions = format!("fs_read = {read}\ncommands = []");
+        let (service, id) = start_note_agent(&root.0, 4, tools, &permissions, calls).await;
+        let terminal = wait_for_terminal_snapshot(&service, &id).await;
+        assert_eq!(
+            terminal.state,
+            RunStatus::Succeeded,
+            "{calls}: {terminal:?}"
+        );
+        let meta = run_meta_dir(&service.run_dir_for(&id).await.unwrap());
+        let events = read_events_from_meta(&meta).unwrap();
+        let files = agent_outputs(&events);
+        assert_eq!(files.len(), 1, "{calls}: {files:?}");
+        assert_eq!(files[0]["path"], "out/note.txt");
+        assert_eq!(files[0]["sha256"], hex::encode(Sha256::digest(content)));
+        if tools == patch {
+            let audit = crate::summaries::read_merged_events_from_meta(&meta).unwrap();
+            let rejected = audit
+                .iter()
+                .find(|e| e["t"] == "tool_call" && e["tool"] == "patch_note")
+                .expect("patch attempted");
+            assert_eq!(rejected["result"]["ok"], false);
+        }
+    }
 }
 
-/// The premise every removal test depends on: the agent wrote the file
-/// and its own command removed it. A test that only asserts the file is
-/// absent would otherwise pass even when no removal ever happened.
-fn assert_the_agent_wrote_and_removed_the_note(events: &[Value]) {
-    let statuses = |tool: &str| -> Vec<String> {
-        events
-            .iter()
-            .filter(|event| {
-                event.get("t").and_then(Value::as_str) == Some("tool_call")
-                    && event.get("tool").and_then(Value::as_str) == Some(tool)
-            })
-            .map(|event| {
-                event
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .collect()
-    };
-    let kinds: Vec<&str> = events
-        .iter()
-        .filter_map(|event| event.get("t").and_then(Value::as_str))
-        .collect();
-    let writes = statuses("write_note");
-    assert!(
-        !writes.is_empty() && writes.iter().all(|status| status == "succeeded"),
-        "the agent must write the file it removes: {writes:?} kinds={kinds:?}"
-    );
-    let removals = statuses("remove_note");
-    assert!(
-        !removals.is_empty() && removals.iter().all(|status| status == "succeeded"),
-        "the agent's own command must remove the file: {removals:?} kinds={kinds:?}"
-    );
-}
-
-/// The agent wrote a scratch file and then removed it again with its own
-/// command tool. The file is not an output of the step: the agent deleted
-/// it, so the step left nothing behind for the engine to pin, and the run
-/// succeeds instead of failing the pin step on a file the agent
-/// deliberately cleaned up.
-#[tokio::test]
-async fn a_file_the_agents_own_command_removed_is_not_a_step_output() {
-    let root = temp_run_dir("agent-removed-file");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 4
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
+const REMOVE_TOOL: &str = r#"
 [[flow.params.tools]]
 kind = "command"
 name = "remove_note"
 command = ["sh", "-c", "rm -f out/note.txt"]
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
+"#;
+const REMOVE_PERMISSIONS: &str = r#"
 fs_read = []
-network = []
 commands = [{ bin = "sh", args = ["-c", "rm -f out/note.txt"], isolation = "trusted_host" }]
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
+"#;
 
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The agent writes the file, then removes it with its own command.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Write the note, then remove it again.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    // The merged view: a tool call is an observation record, so it lives
-    // in the audit stream beside the durable one.
-    let events =
-        crate::summaries::read_merged_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "the run must succeed: {terminal:?}"
-    );
-    let finished = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .expect("the agent step must journal its files");
-    assert!(
-        !files
+fn assert_the_agent_wrote_and_removed_the_note(events: &[Value]) {
+    for tool in ["write_note", "remove_note"] {
+        let calls: Vec<_> = events
             .iter()
-            .any(|file| file.get("path").and_then(Value::as_str) == Some("out/note.txt")),
-        "a file the agent removed is not an output of the step: {files:?}"
-    );
-    // The premise: the agent wrote the file and its own command removed
-    // it, so the absence above is the agent's deliberate cleanup and not
-    // a write that never landed.
-    assert_the_agent_wrote_and_removed_the_note(&events);
-    assert!(
-        !run_workspace_dir(&run_dir).join("out/note.txt").exists(),
-        "the workspace must not hold the file the agent removed"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
+            .filter(|e| e["t"] == "tool_call" && e["tool"] == tool)
+            .collect();
+        assert!(
+            !calls.is_empty() && calls.iter().all(|e| e["status"] == "succeeded"),
+            "{tool}: {calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_removal_outlives_checkpoint_unless_superseded_by_a_write() {
+    for (rewrite, iterations, calls) in [
+        (
+            false,
+            4,
+            r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}}]"#,
+        ),
+        (
+            true,
+            6,
+            r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}},{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}}]"#,
+        ),
+    ] {
+        let root = TempGuard(temp_run_dir("agent-removal"));
+        let (service, id) =
+            start_note_agent(&root.0, iterations, REMOVE_TOOL, REMOVE_PERMISSIONS, calls).await;
+        let terminal = wait_for_terminal_snapshot(&service, &id).await;
+        assert_eq!(
+            terminal.state,
+            RunStatus::Succeeded,
+            "the run must succeed: {terminal:?}"
+        );
+        let run_dir = service.run_dir_for(&id).await.expect("run dir");
+        let state_path = run_meta_dir(&run_dir).join("state.json");
+        // State persistence can lag terminal publication. Wait for both facts together.
+        let deadline = tokio::time::Instant::now() + REMOVAL_STATE_SYNC_BUDGET;
+        loop {
+            let state = std::fs::read(&state_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .unwrap_or(Value::Null);
+            let settled = if rewrite {
+                state["latest_file_pins"].get("out/note.txt").is_some()
+                    && state
+                        .get("removed_files")
+                        .is_none_or(|paths| paths == &json!([]))
+            } else {
+                state["checkpoints"] == json!({})
+                    && state["removed_files"] == json!(["out/note.txt"])
+            };
+            if settled {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{calls}: {state:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let events = crate::summaries::read_merged_events_from_meta(&run_meta_dir(&run_dir))
+            .expect("journal");
+        assert_the_agent_wrote_and_removed_the_note(&events);
+        let files = agent_outputs(&events);
+        if rewrite {
+            assert_eq!(files.len(), 1, "rewritten path must be pinned once");
+            assert_eq!(files[0]["path"], "out/note.txt");
+        } else {
+            assert!(!files.iter().any(|file| file["path"] == "out/note.txt"));
+            assert!(!run_workspace_dir(&run_dir).join("out/note.txt").exists());
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_removal_survives_the_resume_so_a_replayed_write_is_not_reported() {
-    // The agent writes a file, removes it with its own command, asks the
-    // user, and after the answer repeats the write with the same call id.
-    // The guard replays that write, so the file is not written again, and
-    // the removal the earlier attempt recorded must still exclude it from
-    // the step's outputs. Without the removal crossing the checkpoint the
-    // run fails at the pin step with a file the workspace does not hold.
-    let root = temp_run_dir("agent-removed-file-resume");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 6
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
-[[flow.params.tools]]
-kind = "command"
-name = "remove_note"
-command = ["sh", "-c", "rm -f out/note.txt"]
-
+    let root = TempGuard(temp_run_dir("agent-removed-file-resume"));
+    let tools = format!(
+        r#"{REMOVE_TOOL}
 [[flow.params.tools]]
 kind = "ask_user"
 name = "ask_ok"
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-network = []
-commands = [{ bin = "sh", args = ["-c", "rm -f out/note.txt"], isolation = "trusted_host" }]
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The last entry repeats the first call id, the way a model replay
-    // does: the guard replays the recorded write instead of writing the
-    // file again.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Write the note, remove it, ask me, then write it again.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"},{"name":"remove_note","args":{},"id":"call-2"},{"name":"ask_ok","args":{"question":"Continue?","options":["yes"]},"id":"call-3"},{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
+"#
+    );
+    let (service,id) = start_note_agent(&root.0,6,&tools,REMOVE_PERMISSIONS,r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"},{"name":"remove_note","args":{},"id":"call-2"},{"name":"ask_ok","args":{"question":"Continue?","options":["yes"]},"id":"call-3"},{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"}]"#).await;
     let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question = waiting.question.expect("the agent must ask the user");
     service
@@ -1015,26 +609,8 @@ done
                 && event.get("tool").and_then(Value::as_str) == Some("write_note")
         })
         .collect();
-    assert_eq!(
-        writes.len(),
-        2,
-        "the write must be attempted again under the same call id: {writes:?}"
-    );
-    // The step finishes twice: once when it suspends for the answer and
-    // once when the resumed attempt ends. Only the last one carries the
-    // step's outputs.
-    let finished = events
-        .iter()
-        .rfind(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    assert_eq!(writes.len(), 2, "write must be attempted twice: {writes:?}");
+    let files = agent_outputs(&events);
     assert!(
         !files
             .iter()
@@ -1048,8 +624,6 @@ done
         !run_workspace_dir(&run_dir).join("out/note.txt").exists(),
         "the workspace must not hold the file the agent removed"
     );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -1198,148 +772,6 @@ done
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The engine clears a node's checkpoint when the step finishes, but a
-/// removal the agent's own tools made outlives that checkpoint: the run's
-/// own state holds the removal, so the record is still there after the
-/// engine deleted the checkpoint it rode in.
-#[tokio::test]
-async fn a_removal_outlives_the_checkpoint_the_engine_clears() {
-    let root = temp_run_dir("agent-removed-file-outlives-checkpoint");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 4
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
-[[flow.params.tools]]
-kind = "command"
-name = "remove_note"
-command = ["sh", "-c", "rm -f out/note.txt"]
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-network = []
-commands = [{ bin = "sh", args = ["-c", "rm -f out/note.txt"], isolation = "trusted_host" }]
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The agent writes the file, then removes it with its own command.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Write the note, then remove it again.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "the run must succeed: {terminal:?}"
-    );
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    let state_path = run_meta_dir(&run_dir).join("state.json");
-    // The persisted state follows the journal by one append, so the run
-    // being terminal does not mean the state file already carries the
-    // last events. Wait for the state that holds both halves of the
-    // claim, then assert on it.
-    let mut state: Value;
-    let deadline = tokio::time::Instant::now() + REMOVAL_STATE_SYNC_BUDGET;
-    loop {
-        state = std::fs::read(&state_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null);
-        let cleared = state
-            .get("checkpoints")
-            .and_then(Value::as_object)
-            .is_some_and(|checkpoints| checkpoints.is_empty());
-        let recorded = state
-            .get("removed_files")
-            .and_then(Value::as_array)
-            .is_some_and(|removals| {
-                removals
-                    .iter()
-                    .any(|removal| removal.as_str() == Some("out/note.txt"))
-            });
-        if (cleared && recorded) || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        state
-            .get("checkpoints")
-            .and_then(Value::as_object)
-            .is_some_and(|checkpoints| checkpoints.is_empty()),
-        "the engine clears the node's checkpoint when the step finishes: {state:?}"
-    );
-    let removals: Vec<String> = state
-        .get("removed_files")
-        .and_then(Value::as_array)
-        .map(|removals| {
-            removals
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    assert_eq!(
-        removals,
-        vec!["out/note.txt".to_string()],
-        "the removal must outlive the checkpoint the engine cleared: {state:?}"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 #[tokio::test]
 async fn removal_fact_survives_tool_output_guardrail_failure_before_checkpoint() {
     let root = temp_run_dir("agent-removal-before-checkpoint");
@@ -1424,34 +856,19 @@ done
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     let events =
         crate::summaries::read_merged_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    let removal = events
-        .iter()
-        .position(|event| {
-            event.get("t").and_then(Value::as_str) == Some("agent_file_changes")
-                && event
-                    .get("removed_files")
-                    .and_then(Value::as_array)
-                    .is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|path| path.as_str() == Some("out/note.txt"))
-                    })
-        })
-        .expect("removal must be a durable run event");
-    let write = events
-        .iter()
-        .position(|event| {
-            event.get("t").and_then(Value::as_str) == Some("agent_file_changes")
-                && event
-                    .get("written_files")
-                    .and_then(Value::as_array)
-                    .is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|path| path.as_str() == Some("out/note.txt"))
-                    })
-        })
-        .expect("successful fs.write must be a durable file-change event");
+    let change = |field: &str| {
+        events
+            .iter()
+            .position(|event| {
+                event["t"] == "agent_file_changes"
+                    && event[field]
+                        .as_array()
+                        .is_some_and(|paths| paths.iter().any(|p| p == "out/note.txt"))
+            })
+            .expect(field)
+    };
+    let write = change("written_files");
+    let removal = change("removed_files");
     assert!(
         write < removal,
         "write precedes the command removal: {events:?}"
@@ -1485,174 +902,6 @@ done
                 .iter()
                 .any(|path| path.as_str() == Some("out/note.txt"))),
         "the removal must be folded into run state without waiting for a checkpoint: {state}"
-    );
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A file the agent removed and then wrote again is not a removal: the
-/// write supersedes it, so the run's own record must not keep the path
-/// and the rewritten file must still be a pinned output.
-#[tokio::test]
-async fn a_write_after_a_removal_supersedes_the_removal() {
-    let root = temp_run_dir("agent-rewrote-removed-file");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 6
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
-[[flow.params.tools]]
-kind = "command"
-name = "remove_note"
-command = ["sh", "-c", "rm -f out/note.txt"]
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-network = []
-commands = [{ bin = "sh", args = ["-c", "rm -f out/note.txt"], isolation = "trusted_host" }]
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest");
-    // The agent writes the file, removes it, and writes it again: the
-    // last write supersedes the removal, exactly as the agent's own
-    // rule says.
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        r#"Write the note, remove it, then write it again.
-
-FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}},{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(
-        terminal.state,
-        RunStatus::Succeeded,
-        "the run must succeed: {terminal:?}"
-    );
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    let state_path = run_meta_dir(&run_dir).join("state.json");
-    // The persisted state follows the journal by one append, so the run
-    // being terminal does not mean the state file already carries the
-    // last events. Wait for the state that holds both halves of the
-    // claim, then assert on it.
-    let mut state: Value;
-    let deadline = tokio::time::Instant::now() + REMOVAL_STATE_SYNC_BUDGET;
-    loop {
-        state = std::fs::read(&state_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null);
-        let pinned = state
-            .get("latest_file_pins")
-            .and_then(|value| value.get("out/note.txt"))
-            .is_some();
-        let removed = state
-            .get("removed_files")
-            .and_then(Value::as_array)
-            .is_some_and(|removals| {
-                removals
-                    .iter()
-                    .any(|removal| removal.as_str() == Some("out/note.txt"))
-            });
-        if (pinned && !removed) || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        state
-            .get("latest_file_pins")
-            .and_then(|value| value.get("out/note.txt"))
-            .is_some(),
-        "the file the agent wrote again is a pinned output: {state:?}"
-    );
-    let removals: Vec<String> = state
-        .get("removed_files")
-        .and_then(Value::as_array)
-        .map(|removals| {
-            removals
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        removals.is_empty(),
-        "a write supersedes the removal the agent made earlier: {state:?}"
-    );
-    // The premise: the agent really removed the file between the two
-    // writes, so the record had a removal to supersede.
-    let events =
-        crate::summaries::read_merged_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    assert_the_agent_wrote_and_removed_the_note(&events);
-    let finished = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("agent")
-        })
-        .expect("the agent step must finish");
-    let files = finished
-        .get("files")
-        .and_then(Value::as_array)
-        .expect("the agent step must journal its files");
-    assert_eq!(
-        files.len(),
-        1,
-        "the step reports each written path once: {files:?}"
-    );
-    assert_eq!(
-        files[0].get("path").and_then(Value::as_str),
-        Some("out/note.txt"),
-        "the journal records the path written twice exactly once"
     );
     drop(service);
     let _ = std::fs::remove_dir_all(&root);
@@ -2754,7 +2003,15 @@ fn rehydrated_live_events_use_the_configured_channel_capacity() {
     let events = crate::summaries::read_journal_events(&runs_dir.join(&run_id))
         .expect("synthetic journal should be readable");
     let event = api::RunEvent::from_flat(&events[0]).expect("journal event should parse");
-    let assert_capacity = |record: &crate::types::RunRecord, capacity: usize| {
+    for capacity in [configured, policy::LIVE_EVENT_CHANNEL_CAPACITY] {
+        let recovered = rehydrate_runs(
+            &runs_dir,
+            DEFAULT_MAX_TRACKED_RUNS,
+            policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
+            capacity,
+        )
+        .expect("rehydrate should succeed");
+        let record = &recovered[&run_id];
         let mut receiver = record.events.subscribe();
         for _ in 0..=capacity {
             record.events.send(event.clone()).expect("receiver is live");
@@ -2776,24 +2033,7 @@ fn rehydrated_live_events_use_the_configured_channel_capacity() {
             receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-    };
-    let recovered = rehydrate_runs(
-        &runs_dir,
-        DEFAULT_MAX_TRACKED_RUNS,
-        policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
-        configured,
-    )
-    .expect("rehydrate should succeed");
-    assert_capacity(&recovered[&run_id], configured);
-
-    let default = rehydrate_runs(
-        &runs_dir,
-        DEFAULT_MAX_TRACKED_RUNS,
-        policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-    )
-    .expect("rehydrate should succeed");
-    assert_capacity(&default[&run_id], policy::LIVE_EVENT_CHANNEL_CAPACITY);
+    }
 }
 
 #[tokio::test]
@@ -3561,166 +2801,67 @@ enabled = false
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cancel_mailbox_precedes_denial_acceptance() {
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("cancel-denial-order"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            ..Default::default()
-        })
-        .await
+async fn cancel_mailbox_precedes_confirmation_decisions() {
+    for decision in [ConfirmationDecision::Deny, ConfirmationDecision::Approve] {
+        let (_runs, service, id, prompt) = confirming_run("cancel-decision-order").await;
+        let run_dir = service.run_dir_for(&id).await.unwrap();
+        let operation = uuid::Uuid::now_v7().to_string();
+        let limits = engine::JournalLimits::from(
+            &service.inner.runs.read().await[&id]
+                .contract
+                .manifest
+                .runtime,
+        );
+        crate::run_dirs::request_remote_cancel_with_id(
+            &run_dir, &id, "peer", &operation, limits, None, false,
+        )
         .unwrap();
-    let prompt = wait_for_snapshot(&service, &id, RunStatus::Confirming)
-        .await
-        .confirm
-        .unwrap();
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let operation = uuid::Uuid::now_v7().to_string();
-    let limits = engine::JournalLimits::from(
-        &service.inner.runs.read().await[&id]
-            .contract
-            .manifest
-            .runtime,
-    );
-    crate::run_dirs::request_remote_cancel_with_id(
-        &run_dir, &id, "peer", &operation, limits, None, false,
-    )
-    .unwrap();
-    assert!(
+        assert!(
+            service
+                .confirm(id.clone(), prompt.id, ConfirmDecision { decision })
+                .await
+                .is_err()
+        );
         service
-            .confirm(
-                id.clone(),
-                prompt.id,
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Deny,
-                }
-            )
+            .cancel_with_operation_id(id.clone(), operation.clone())
             .await
-            .is_err()
-    );
-    service
-        .cancel_with_operation_id(id.clone(), operation.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Canceled
-    );
-    service
-        .cancel_with_operation_id(id.clone(), operation)
-        .await
-        .unwrap();
-    let events = read_journal_string(&service, id).await;
-    let events: Vec<Value> = events
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert!(!events.iter().any(|event| event["t"] == "user_confirmed"));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "user_cancel_requested")
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "run_canceled")
-            .count(),
-        1
-    );
-    assert!(
-        crate::run_dirs::list_pending_cancel_controls(&run_dir)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn cancel_mailbox_precedes_confirmation_approval() {
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("cancel-approval-order"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let prompt = wait_for_snapshot(&service, &id, RunStatus::Confirming)
-        .await
-        .confirm
-        .unwrap();
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let operation = uuid::Uuid::now_v7().to_string();
-    let limits = engine::JournalLimits::from(
-        &service.inner.runs.read().await[&id]
-            .contract
-            .manifest
-            .runtime,
-    );
-    crate::run_dirs::request_remote_cancel_with_id(
-        &run_dir, &id, "peer", &operation, limits, None, false,
-    )
-    .unwrap();
-    assert!(
+            .unwrap();
+        assert_eq!(
+            wait_for_terminal_snapshot(&service, &id).await.state,
+            RunStatus::Canceled
+        );
         service
-            .confirm(
-                id.clone(),
-                prompt.id,
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Approve,
-                }
-            )
+            .cancel_with_operation_id(id.clone(), operation)
             .await
-            .is_err()
-    );
-    service
-        .cancel_with_operation_id(id.clone(), operation)
-        .await
-        .unwrap();
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Canceled
-    );
-    let events: Vec<Value> = read_journal_string(&service, id)
-        .await
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert!(!events.iter().any(|event| event["t"] == "user_confirmed"));
-    assert!(
-        !events.iter().any(|event| {
+            .unwrap();
+        let events = read_journal_string(&service, id).await;
+        let events: Vec<Value> = events
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!events.iter().any(|event| event["t"] == "user_confirmed"));
+        assert!(!events.iter().any(|event| {
             event["t"] == "side_effect" && event["decision"] == "approved_by_user"
-        })
-    );
+        }));
+        for kind in ["user_cancel_requested", "run_canceled"] {
+            assert_eq!(
+                events.iter().filter(|e| e["t"] == kind).count(),
+                1,
+                "{kind}"
+            );
+        }
+        assert!(
+            crate::run_dirs::list_pending_cancel_controls(&run_dir)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn accepted_approval_is_cancelable_before_side_effect_execution() {
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("accepted-approval-cancel"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let confirm = wait_for_snapshot(&service, &id, RunStatus::Confirming)
-        .await
-        .confirm
-        .expect("run should request confirmation");
+    let (_runs, service, id, confirm) = confirming_run("accepted-approval-cancel").await;
     let run_dir = service.run_dir_for(&id).await.expect("run directory");
     let execution_lease = crate::run_dirs::try_lock_run_execution(&run_dir)
         .expect("lease probe should succeed")
@@ -3972,20 +3113,7 @@ enabled = false"#,
 #[cfg(unix)]
 #[tokio::test]
 async fn accepted_denial_cannot_be_overtaken_by_cancel() {
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denial-cancel-order"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
+    let (_runs, service, id, confirm) = confirming_run("denial-cancel-order").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
     let package = crate::run_package::package_dir(&run_dir);
     let parked = run_dir.join("parked-package");
@@ -4007,10 +3135,9 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
     assert!(accepted.terminal.is_none());
     assert!(service.cancel(id.clone()).await.is_err());
-    assert!(
-        !service.inner.runs.read().await[&id]
-            .cancellation
-            .is_cancelled()
+    assert_eq!(
+        service.snapshot(id.clone()).await.unwrap().state,
+        RunStatus::Queued
     );
     assert!(
         crate::run_dirs::list_pending_cancel_controls(&run_dir)
@@ -4053,380 +3180,129 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
 
 #[tokio::test]
 async fn denial_reconciliation_failure_is_logged_once_at_owner() {
-    // The parked-package fault forces the tracked `verify_run_package` phase
-    // to fail: the owner must emit exactly one typed `denial_reconcile_failed`
-    // diagnostic and return the unchanged internal error.
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denial-reconcile-logged"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let package = crate::run_package::package_dir(&run_dir);
-    let parked = run_dir.join("parked-package");
-    std::fs::rename(&package, &parked).unwrap();
-
-    let logs = super::cancel_observation::ObservationDiagnostics::default();
-    let subscriber = tracing::subscriber::set_default(logs.clone());
-    let denial = service
-        .confirm(
-            id.clone(),
-            confirm.id.clone(),
-            ConfirmDecision {
-                decision: ConfirmationDecision::Deny,
-            },
-        )
-        .await;
-    drop(subscriber);
-    std::fs::rename(&parked, &package).unwrap();
-
-    assert!(
-        matches!(denial, Err(api::ApiError::Internal { .. })),
-        "a package fault must surface as the unchanged internal error"
-    );
-    let events = logs.0.lock().unwrap();
-    let failures: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("denial_reconcile_failed"))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "the owner must log the failure exactly once: {events:?}"
-    );
-    let failure = failures[0];
-    let expected_object = policy::sanitize_diagnostic_value(package.as_str());
-    for field in [
-        id.as_str(),
-        r#"operation="verify_run_package""#,
-        r#"cause="io""#,
-        "failure_kind=Some",
-        "os_code=Some",
-        "generator-package",
+    use std::sync::Arc;
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Package,
+        Journal,
+        ControlFile,
+        #[cfg(unix)]
+        ControlLink,
+    }
+    use Fault::*;
+    for fault in [
+        Package,
+        Journal,
+        ControlFile,
+        #[cfg(unix)]
+        ControlLink,
     ] {
-        assert!(failure.contains(field), "typed field missing: {failure}");
-    }
-    assert!(
-        failure.contains(&format!("object={expected_object:?}")),
-        "the failed object must name the package path: {failure}"
-    );
-    assert!(
-        !failure.contains("journal.jsonl"),
-        "a package-phase failure must not name the journal as the object: {failure}"
-    );
-}
-
-#[tokio::test]
-async fn denial_reconciliation_settle_failure_names_journal_object() {
-    // Corrupting the journal after acceptance forces the tracked
-    // `settle_confirmed_denial` phase to fail: the owner must log the
-    // journal path as the object, exactly once, with the unchanged error.
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denial-reconcile-journal"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let journal = crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl");
-
-    let logs = super::cancel_observation::ObservationDiagnostics::default();
-    let subscriber = tracing::subscriber::set_default(logs.clone());
-    let corrupt: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
-        let journal = journal.clone();
-        move || {
-            std::fs::write(&journal, "not json\n").expect("corrupt journal for settle fault");
-        }
-    });
-    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
-        .scope(
-            Some(corrupt),
-            service.confirm(
-                id.clone(),
-                confirm.id.clone(),
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Deny,
-                },
+        let (_runs, service, id, confirm) = confirming_run("denial-reconcile").await;
+        let run_dir = service.run_dir_for(&id).await.unwrap();
+        let parked = run_dir.join("parked-package");
+        let (object, operation) = match fault {
+            Package => (
+                crate::run_package::package_dir(&run_dir),
+                "verify_run_package",
             ),
-        )
-        .await;
-    drop(subscriber);
-
-    assert!(
-        matches!(denial, Err(api::ApiError::Internal { .. })),
-        "a journal fault must surface as the unchanged internal error"
-    );
-    let events = logs.0.lock().unwrap();
-    let failures: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("denial_reconcile_failed"))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "the owner must log the failure exactly once: {events:?}"
-    );
-    let failure = failures[0];
-    let expected_object = policy::sanitize_diagnostic_value(journal.as_str());
-    // The capture helper records values in debug form, so the escaped path is
-    // only matched by the exact `object={expected_object:?}` assertion below;
-    // the bare display path is not a substring of that on Windows.
-    for field in [id.as_str(), r#"operation="settle_confirmed_denial""#] {
-        assert!(failure.contains(field), "typed field missing: {failure}");
-    }
-    assert!(
-        failure.contains(&format!("object={expected_object:?}")),
-        "the failed object must name the journal path: {failure}"
-    );
-    assert!(
-        !failure.contains("generator-package"),
-        "a journal-phase failure must not name the package as the object: {failure}"
-    );
-}
-
-#[tokio::test]
-async fn denial_reconciliation_cancel_scan_failure_names_control_object() {
-    // A controls-mailbox fault inside `settle_confirmed_denial` (the controls
-    // directory replaced by an ordinary file, so `read_dir` fails) must stay
-    // attributed to the mailbox: the settlement scan stays quiet and the
-    // owner logs exactly one typed `denial_reconcile_failed` naming the
-    // controls path, never the journal, with the unchanged sanitized error.
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denial-reconcile-cancel-scan"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let control = crate::run_dirs::control_dir(&run_dir);
-
-    let logs = super::cancel_observation::ObservationDiagnostics::default();
-    let subscriber = tracing::subscriber::set_default(logs.clone());
-    let plant: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
-        let control = control.clone();
-        move || {
-            let _ = std::fs::remove_dir_all(control.as_std_path());
-            std::fs::write(control.as_std_path(), b"not-a-directory")
-                .expect("plant file at controls path for scan fault");
-        }
-    });
-    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
-        .scope(
-            Some(plant),
-            service.confirm(
-                id.clone(),
-                confirm.id.clone(),
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Deny,
-                },
+            Journal => (
+                run_meta_dir(&run_dir).join("journal.jsonl"),
+                "settle_confirmed_denial",
             ),
-        )
-        .await;
-    drop(subscriber);
-
-    assert!(
-        matches!(denial, Err(api::ApiError::Internal { .. })),
-        "a controls fault must surface as the unchanged internal error"
-    );
-    let events = logs.0.lock().unwrap();
-    let scan_failures: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("cancel_control_scan_failed"))
-        .collect();
-    assert!(
-        scan_failures.is_empty(),
-        "the quiet settlement scan must not log itself: {events:?}"
-    );
-    assert!(
-        !events.iter().any(|event| event.contains("journal.jsonl")),
-        "no log line for this fault may name the journal: {events:?}"
-    );
-    let failures: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("denial_reconcile_failed"))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "the owner must log the failure exactly once: {events:?}"
-    );
-    let failure = failures[0];
-    let expected_object = policy::sanitize_diagnostic_value(control.as_str());
-    // The capture helper records values in debug form, so the escaped path is
-    // only matched by the exact `object={expected_object:?}` assertion below;
-    // the bare display path is not a substring of that on Windows.
-    for field in [
-        id.as_str(),
-        r#"operation="cancel_scan_directory""#,
-        r#"cause="io""#,
-        "failure_kind=Some",
-        "os_code=Some",
-    ] {
-        assert!(failure.contains(field), "typed field missing: {failure}");
-    }
-    assert!(
-        failure.contains(&format!("object={expected_object:?}")),
-        "the failed object must name the controls path: {failure}"
-    );
-    assert!(
-        !failure.contains("journal.jsonl"),
-        "a controls-phase failure must not name the journal as the object: {failure}"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn denial_reconciliation_cancel_symlink_failure_names_control_object() {
-    // A symlinked controls directory inside `settle_confirmed_denial` is a
-    // structural scan refusal (no OS error to carry the scan target): the
-    // quiet settlement scan stays quiet and the owner logs exactly one typed
-    // `denial_reconcile_failed` naming the controls path, never the journal,
-    // with the unchanged sanitized error.
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denial-reconcile-cancel-symlink"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let control = crate::run_dirs::control_dir(&run_dir);
-
-    let logs = super::cancel_observation::ObservationDiagnostics::default();
-    let subscriber = tracing::subscriber::set_default(logs.clone());
-    let plant: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
-        let control = control.clone();
-        let run_dir = run_dir.clone();
-        move || {
-            let _ = std::fs::remove_dir_all(control.as_std_path());
-            let _ = std::fs::remove_file(control.as_std_path());
-            let target = run_dir.join("symlink-target");
-            std::fs::create_dir_all(target.as_std_path())
-                .expect("symlink target should be created");
-            std::os::unix::fs::symlink(target.as_std_path(), control.as_std_path())
-                .expect("symlink should plant at controls path");
-        }
-    });
-    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
-        .scope(
-            Some(plant),
-            service.confirm(
-                id.clone(),
-                confirm.id.clone(),
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Deny,
-                },
+            _ => (
+                crate::run_dirs::control_dir(&run_dir),
+                "cancel_scan_directory",
             ),
-        )
-        .await;
-    drop(subscriber);
-
-    assert!(
-        matches!(denial, Err(api::ApiError::Internal { .. })),
-        "a controls fault must surface as the unchanged internal error"
-    );
-    let events = logs.0.lock().unwrap();
-    let scan_warnings: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.contains("cancel_control_scan_failed")
-                || event.contains("cancel_control_directory_symlink")
-        })
-        .collect();
-    assert!(
-        scan_warnings.is_empty(),
-        "the quiet settlement scan must not log itself: {events:?}"
-    );
-    assert!(
-        !events.iter().any(|event| event.contains("journal.jsonl")),
-        "no log line for this fault may name the journal: {events:?}"
-    );
-    let failures: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("denial_reconcile_failed"))
-        .collect();
-    assert_eq!(
-        failures.len(),
-        1,
-        "the owner must log the failure exactly once: {events:?}"
-    );
-    let failure = failures[0];
-    let expected_object = policy::sanitize_diagnostic_value(control.as_str());
-    // The capture helper records values in debug form, so the escaped path is
-    // only matched by the exact `object={expected_object:?}` assertion below;
-    // the bare display path is not a substring of that on Windows. The
-    // structural refusal carries no OS code, so only the I/O cause and kind
-    // are asserted alongside the scan operation, mirroring the scan-fault
-    // test above.
-    for field in [
-        id.as_str(),
-        r#"operation="cancel_scan_directory""#,
-        r#"cause="io""#,
-        "failure_kind=Some",
-    ] {
-        assert!(failure.contains(field), "typed field missing: {failure}");
+        };
+        // Package verification precedes settlement. Inject the other faults only after acceptance.
+        let path = object.clone();
+        let hook: Option<Arc<dyn Fn() + Send + Sync>> = match fault {
+            Package => {
+                std::fs::rename(path, &parked).unwrap();
+                None
+            }
+            Journal => Some(Arc::new(move || {
+                std::fs::write(&path, "not json\n").unwrap()
+            })),
+            ControlFile => Some(Arc::new(move || {
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::write(&path, b"not-a-directory").unwrap();
+            })),
+            #[cfg(unix)]
+            ControlLink => Some(Arc::new(move || {
+                let _ = std::fs::remove_dir_all(&path);
+                let target = run_dir.join("symlink-target");
+                std::fs::create_dir_all(&target).unwrap();
+                std::os::unix::fs::symlink(target, &path).unwrap();
+            })),
+        };
+        let logs = super::cancel_observation::ObservationDiagnostics::default();
+        let subscriber = tracing::subscriber::set_default(logs.clone());
+        let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
+            .scope(
+                hook,
+                service.confirm(
+                    id.clone(),
+                    confirm.id,
+                    ConfirmDecision {
+                        decision: ConfirmationDecision::Deny,
+                    },
+                ),
+            )
+            .await;
+        drop(subscriber);
+        if matches!(fault, Package) {
+            std::fs::rename(parked, &object).unwrap();
+        }
+        assert!(
+            matches!(denial, Err(api::ApiError::Internal { .. })),
+            "{operation}"
+        );
+        let events = logs.0.lock().unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|e| e.contains("denial_reconcile_failed"))
+            .collect();
+        assert_eq!(failures.len(), 1, "{operation}: {events:?}");
+        let failure = failures[0];
+        let expected = policy::sanitize_diagnostic_value(object.as_str());
+        for field in [
+            id,
+            format!("operation={operation:?}"),
+            format!("object={expected:?}"),
+        ] {
+            assert!(failure.contains(&field), "missing {field}: {failure}");
+        }
+        if matches!(fault, Journal) {
+            assert!(!failure.contains("generator-package"));
+            continue;
+        }
+        for field in [r#"cause="io""#, "failure_kind=Some"] {
+            assert!(failure.contains(field), "missing {field}: {failure}");
+        }
+        if matches!(fault, Package | ControlFile) {
+            assert!(failure.contains("os_code=Some"), "{failure}");
+        }
+        if matches!(fault, Package) {
+            assert!(failure.contains("generator-package") && !failure.contains("journal.jsonl"));
+        } else {
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.contains("cancel_control_scan_failed")
+                        || e.contains("cancel_control_directory_symlink")
+                        || e.contains("journal.jsonl")),
+                "quiet scan must only report at owner: {events:?}"
+            );
+        }
     }
-    assert!(
-        failure.contains(&format!("object={expected_object:?}")),
-        "the failed object must name the controls path: {failure}"
-    );
-    assert!(
-        !failure.contains("journal.jsonl"),
-        "a controls-phase failure must not name the journal as the object: {failure}"
-    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
     for legacy_conflict in [false, true] {
-        let service = test_service(
-            vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-            temp_run_dir("shutdown-denial-order"),
-        );
-        let id = service
-            .start_run(StartRun {
-                generator_id: "side-effect-confirm".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let prompt = wait_for_snapshot(&service, &id, RunStatus::Confirming)
-            .await
-            .confirm
-            .unwrap();
+        let (_runs, service, id, prompt) = confirming_run("shutdown-denial-order").await;
         let run_dir = service.run_dir_for(&id).await.unwrap();
         let package = crate::run_package::package_dir(&run_dir);
         let parked = run_dir.join("parked-package");
@@ -4465,21 +3341,15 @@ async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
             assert!(service.shutdown_active_runs().await.is_err());
             assert_eq!(std::fs::read(&mailbox).unwrap(), bytes);
             assert_eq!(read_journal_string(&service, id.clone()).await, before);
-            assert!(
-                !service.inner.runs.read().await[&id]
-                    .cancellation
-                    .is_cancelled()
+            assert_eq!(
+                service.snapshot(id.clone()).await.unwrap().state,
+                RunStatus::Queued
             );
         } else {
             service.shutdown_active_runs().await.unwrap();
             assert_eq!(
                 service.snapshot(id.clone()).await.unwrap().state,
                 RunStatus::Failed
-            );
-            assert!(
-                !service.inner.runs.read().await[&id]
-                    .cancellation
-                    .is_cancelled()
             );
             assert!(
                 crate::run_dirs::list_pending_cancel_controls(&run_dir)
@@ -4496,20 +3366,7 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
     // Force a settlement failure after durable acceptance without adding a
     // production fault seam: admission uses the already loaded record, while
     // reconciliation must verify the pinned package before writing settlement.
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        temp_run_dir("denied-confirmation"),
-    );
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
+    let (_runs, service, id, confirm) = confirming_run("denied-confirmation").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
     let package = crate::run_package::package_dir(&run_dir);
     let parked = run_dir.join("parked-package");
@@ -4529,11 +3386,18 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
         accepted.terminal.is_none(),
         "failure must not fake settlement"
     );
-    assert_eq!(
-        service.inner.runs.read().await[&id]
-            .confirmations
-            .get(&confirm.id),
-        Some(&false)
+    assert!(
+        service
+            .confirm(
+                id.clone(),
+                confirm.id.clone(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Approve
+                }
+            )
+            .await
+            .is_err(),
+        "accepted denial must reject conflicting approval"
     );
     assert_eq!(
         service.snapshot(id.clone()).await.unwrap().state,
@@ -4822,10 +3686,6 @@ async fn suspension_publication_cannot_overwrite_an_accepted_answer() {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            service.inner.runs.try_write().is_err(),
-            "suspension must serialize with local acceptance through its memory commit"
-        );
         let run_dir = runs.join(&id);
         let journal_path = run_meta_dir(&run_dir).join("journal.jsonl");
         let state = engine::RunState::fold_journal(&journal_path).unwrap();
@@ -4851,21 +3711,20 @@ async fn suspension_publication_cannot_overwrite_an_accepted_answer() {
             .unwrap();
             release.send(()).unwrap();
         } else {
-            let answering_service = service.clone();
-            let answering_id = id.clone();
-            let answer = tokio::spawn(async move {
-                answering_service
-                    .answer(
-                        answering_id,
-                        question.id,
-                        AnswerPayload {
-                            values: BTreeMap::from([("answer".into(), json!("brief"))]),
-                        },
-                    )
-                    .await
-            });
+            let answer = service.answer(
+                id.clone(),
+                question.id,
+                AnswerPayload {
+                    values: BTreeMap::from([("answer".into(), json!("brief"))]),
+                },
+            );
+            tokio::pin!(answer);
+            assert!(
+                futures_util::poll!(answer.as_mut()).is_pending(),
+                "local answer must wait for suspension publication"
+            );
             release.send(()).unwrap();
-            answer.await.unwrap().unwrap();
+            answer.await.unwrap();
         }
         assert_eq!(
             wait_for_terminal_snapshot(&service, &id).await.state,
