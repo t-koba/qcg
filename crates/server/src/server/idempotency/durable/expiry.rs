@@ -620,6 +620,7 @@ mod tests {
             let pending = pending_path(&runs, field);
             let mut record = serde_json::json!({
                 "key": field, "digest": "digest", "run_id": "run",
+                "operation_id": "00000000-0000-0000-0000-000000000000",
                 "owner": "owner", "generation": 1, "created_at_unix": 1
             });
             if !["exact", "corrupt", "unreadable"].contains(&field) {
@@ -661,7 +662,7 @@ mod tests {
             .pop()
             .unwrap();
         let pending = pending_path(&runs, "key");
-        let bytes = br#"{"key":"key","digest":"digest","run_id":"run","owner":"owner","generation":1,"created_at_unix":1}"#;
+        let bytes = br#"{"key":"key","digest":"digest","run_id":"run","operation_id":"00000000-0000-0000-0000-000000000000","owner":"owner","generation":1,"created_at_unix":1}"#;
         fs::write(&pending, bytes).unwrap();
         let ttl = Duration::from_secs(10);
         assert!(reap(&runs, &work, 10, ttl).is_err());
@@ -1024,7 +1025,7 @@ mod tests {
             let key = format!("pending-{created}");
             let record = DurablePendingRecord {
                 binding: None,
-                operation_id: Some(uuid::Uuid::now_v7().to_string()),
+                operation_id: uuid::Uuid::now_v7().to_string(),
                 key: key.clone(),
                 digest: "digest".into(),
                 run_id: Some("reserved".into()),

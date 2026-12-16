@@ -595,9 +595,8 @@ struct DurablePendingRecord {
     digest: String,
     /// Adoption retains the reserved run across the execution/Ready crash gap.
     run_id: Option<String>,
-    /// Missing only in legacy claims, which cannot be adopted after expiry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation_id: Option<String>,
+    /// Required operation identity; missing is corrupt, never defaulted.
+    operation_id: String,
     owner: String,
     created_at_unix: u64,
     /// Required generation; a superseded committer cannot replace a successor.
@@ -715,19 +714,13 @@ pub(crate) fn claim_pending_bound(
             {
                 return Ok(ClaimOutcome::Conflict);
             }
-            let accepted_id = record.operation_id.as_deref().ok_or_else(|| {
-                StoreError::invalid(
-                    "validate_pending",
-                    &path,
-                    "expired legacy claim lacks operation identity; quiesce before reconciliation",
-                )
-                .http("idempotency_reconciliation_required")
-            })?;
-            if !uuid::Uuid::parse_str(accepted_id).is_ok_and(|id| id.to_string() == accepted_id) {
+            if !uuid::Uuid::parse_str(&record.operation_id)
+                .is_ok_and(|id| id.to_string() == record.operation_id)
+            {
                 return Err(invalid("invalid idempotency operation identity"));
             }
             let generation = record.generation;
-            operation_id = accepted_id.to_string();
+            operation_id = record.operation_id.clone();
             adopted = record.run_id.clone();
             adopted_binding = record.binding.clone();
             generation
@@ -771,7 +764,7 @@ pub(crate) fn claim_pending_bound(
         key: key.to_string(),
         digest: digest.to_string(),
         run_id: run_id.clone(),
-        operation_id: Some(operation_id.clone()),
+        operation_id: operation_id.clone(),
         owner: owner.clone(),
         created_at_unix: store_time(&path).map_err(StoreError::internal_http)?,
         generation,
@@ -878,8 +871,8 @@ pub(crate) fn release_durable_pending_gated(
         BoundedRead::Absent => return Ok(()),
         BoundedRead::Unreadable(error) => return Err(error),
     };
-    let current: DurablePendingRecord =
-        serde_json::from_slice(&bytes).map_err(|e| StoreError::json("parse_pending", &path, e))?;
+    let current: DurablePendingRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| pending_parse_error(&path, &bytes, error))?;
     // A foreign-key file must survive for operator reconciliation.
     if current.key != key {
         return Err(StoreError::invalid(
@@ -1229,6 +1222,29 @@ pub(crate) fn load_durable_pending_digest_result(
         PendingRead::Unusable(detail) => Err(detail),
     }
 }
+/// Missing (or null) operation identity is the pre-operation-id form, not a
+/// generic JSON failure: name it so reconciliation never adopts it silently.
+fn pending_parse_error(
+    path: &camino::Utf8Path,
+    bytes: &[u8],
+    error: serde_json::Error,
+) -> StoreError {
+    let pre_operation_id = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|value| {
+            value
+                .get("operation_id")
+                .is_none_or(|identity| identity.is_null())
+        });
+    if pre_operation_id {
+        return StoreError::invalid(
+            "parse_pending",
+            path,
+            "pre-operation-id pending record lacks operation identity",
+        );
+    }
+    StoreError::json("parse_pending", path, error)
+}
 /// Shared pending classifier for claim snapshots and waiter observations.
 fn parse_pending_bytes(
     runs_dir: &Utf8PathBuf,
@@ -1245,11 +1261,11 @@ fn parse_pending_bytes(
     };
     let record = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
         Ok(record) => record,
-        Err(e) => {
-            return PendingRead::Unusable(StoreError::json(
-                "parse_pending",
+        Err(error) => {
+            return PendingRead::Unusable(pending_parse_error(
                 &pending_path(runs_dir, key),
-                e,
+                bytes,
+                error,
             ));
         }
     };
@@ -2337,7 +2353,7 @@ mod tests {
         ));
         let claim = |owner: &str, generation: u64| DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "d".into(),
             run_id: None,
@@ -2407,7 +2423,7 @@ mod tests {
         // Foreign-key file: key field differs from the lookup key.
         let foreign = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: "other".into(),
             digest: "d".into(),
             run_id: None,
@@ -2434,7 +2450,7 @@ mod tests {
         // exact holder cannot have been replaced between aging and recheck.
         let expired = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "d".into(),
             run_id: Some("run-A".into()),
@@ -2649,7 +2665,11 @@ mod tests {
         let key = "PRIVATE_KEY";
         let path = pending_path(&root.0, key);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, br#"{"generation":"PRIVATE_VALUE"}"#).unwrap();
+        std::fs::write(
+            &path,
+            br#"{"generation":"PRIVATE_VALUE","operation_id":"00000000-0000-0000-0000-000000000000"}"#,
+        )
+        .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -2787,7 +2807,7 @@ mod tests {
             .expect("idempotency dir should be created");
         let foreign = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: "other".into(),
             digest: "d".into(),
             run_id: None,
@@ -2825,7 +2845,7 @@ mod tests {
             .expect("idempotency dir should be created");
         let claim = |owner: &str, generation: u64| DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "d".into(),
             run_id: None,
@@ -3023,7 +3043,7 @@ mod tests {
         };
         let pending = DurablePendingRecord {
             binding: Some(binding),
-            operation_id: Some("operation".into()),
+            operation_id: "operation".into(),
             key: key.into(),
             digest: "digest".into(),
             run_id: Some("run".into()),
@@ -3180,12 +3200,25 @@ mod tests {
             "key": "k",
             "digest": "d",
             "run_id": "run-1",
+            "operation_id": uuid::Uuid::now_v7().to_string(),
             "owner": "owner-1",
             "created_at_unix": 1,
         });
         assert!(
             serde_json::from_value::<DurablePendingRecord>(pending_without_generation).is_err(),
             "pending without generation must be corrupt"
+        );
+        let pending_without_operation_id = serde_json::json!({
+            "key": "k",
+            "digest": "d",
+            "run_id": "run-1",
+            "owner": "owner-1",
+            "created_at_unix": 1,
+            "generation": 1,
+        });
+        assert!(
+            serde_json::from_value::<DurablePendingRecord>(pending_without_operation_id).is_err(),
+            "pending without operation identity must be corrupt"
         );
         let ready_without_generation = serde_json::json!({
             "key": "k",
@@ -3551,37 +3584,47 @@ mod tests {
     }
 
     #[test]
-    fn expired_legacy_or_invalid_operation_identity_is_retained_not_adopted() {
-        let runs_dir = temp_runs_dir("legacy-operation-id");
-        let key = "legacy";
+    fn expired_pre_operation_id_or_invalid_operation_identity_is_retained_not_adopted() {
+        // E02: operation identity is required. A pre-operation-id record
+        // (missing or null) fails closed at parse with a named diagnostic;
+        // an invalid identity fails closed at validation. Neither is adopted
+        // nor deleted, regardless of age.
+        let runs_dir = temp_runs_dir("pre-operation-id");
+        let key = "pre-operation-id";
         claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
         expire_pending_claim(&runs_dir, key);
         let path = pending_path(&runs_dir, key);
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for invalid in [
-            None,
-            Some(serde_json::json!(null)),
-            Some(serde_json::json!("not-an-id")),
-            Some(serde_json::json!(7)),
+        for (invalid, expected) in [
+            (None, "pre-operation-id"),
+            (Some(serde_json::json!(null)), "pre-operation-id"),
+            (
+                Some(serde_json::json!("not-an-id")),
+                "invalid idempotency operation identity",
+            ),
+            (Some(serde_json::json!(7)), "json_"),
         ] {
             record.as_object_mut().unwrap().remove("operation_id");
-            let legacy = invalid.is_none();
             if let Some(invalid) = invalid {
                 record["operation_id"] = invalid;
             }
             let bytes = serde_json::to_vec(&record).unwrap();
             std::fs::write(&path, &bytes).unwrap();
             let (result, logs) = capture_logs(|| claim_pending(&runs_dir, key, "digest", "run-2"));
-            assert!(result.is_err());
-            if legacy {
-                assert_eq!(
-                    logs.matches("idempotency_reconciliation_required").count(),
-                    1,
-                    "{logs}"
-                );
-            }
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(
+                result.is_err(),
+                "missing/invalid operation identity must fail closed"
+            );
+            assert!(
+                logs.contains(expected),
+                "expected {expected} diagnostic in logs: {logs}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "ambiguous ownership must be retained, never adopted or deleted"
+            );
         }
         std::fs::remove_dir_all(&runs_dir).unwrap();
     }
@@ -3601,7 +3644,7 @@ mod tests {
         assert_eq!(gen1, 1, "fresh chain starts at generation 1");
         let original: DurablePendingRecord =
             serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap()).unwrap();
-        let operation_id = original.operation_id.unwrap();
+        let operation_id = original.operation_id.clone();
         assert!(uuid::Uuid::parse_str(&operation_id).is_ok());
         // Age the claim past its TTL without touching anything else.
         expire_pending_claim(&runs_dir, key);
@@ -3618,7 +3661,7 @@ mod tests {
                 let adopted: DurablePendingRecord =
                     serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap())
                         .unwrap();
-                assert_eq!(adopted.operation_id.as_ref(), Some(&operation_id));
+                assert_eq!(adopted.operation_id, operation_id);
                 assert_eq!(
                     run_id.as_deref(),
                     Some("run-1"),
@@ -3681,7 +3724,7 @@ mod tests {
             .expect("idempotency dir should be created");
         let predecessor = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "digest".into(),
             run_id: Some("run-A".into()),
@@ -3697,7 +3740,7 @@ mod tests {
         .expect("predecessor claim should be written");
         let successor = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "digest".into(),
             run_id: Some("run-A".into()),
@@ -3849,7 +3892,7 @@ mod tests {
             .expect("idempotency dir should be created");
         let reservationless = DurablePendingRecord {
             binding: None,
-            operation_id: Some(uuid::Uuid::now_v7().to_string()),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "digest".into(),
             run_id: None,
