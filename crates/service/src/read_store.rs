@@ -165,6 +165,7 @@ impl Revision {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunReadView {
+    pub limits: engine::JournalLimits,
     count: usize,
     pub last_started: Option<u64>,
     pub last_queued: Option<u64>,
@@ -928,6 +929,7 @@ impl ReadStore {
                 prefix_hash = actual_hash;
             }
         }
+        view.limits = limits;
         file.seek(std::io::SeekFrom::Start(view.offset))?;
         let mut reader = BufReader::new(file.take(revision.len - view.offset));
         let mut terminated = true;
@@ -1767,6 +1769,27 @@ mod tests {
             .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
         assert_eq!(resolved.max_event_bytes, Some(RAISED_BYTES));
+        use futures_util::StreamExt as _;
+        // Disk-only: the third event must come through the shared poller,
+        // not the initial replay or an in-memory writer broadcast.
+        let mut stream = service.subscribe("big".into()).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().kind, "run_started");
+        assert_eq!(stream.next().await.unwrap().kind, "audit_degraded");
+        engine::JournalWriter::append_single_event(
+            &path,
+            "big",
+            "audit_degraded",
+            serde_json::json!({"reason":"limit","record":"live"}),
+            resolved,
+            None,
+        )
+        .unwrap();
+        let live = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((live.seq, live.kind.as_str()), (3, "audit_degraded"));
+        drop(stream);
         service.shutdown_active_runs().await.unwrap();
         crate::run_dirs::settle_unresolved_effect(&directory)
             .expect("settlement must fold with the same raised journal limits");
@@ -1779,7 +1802,7 @@ mod tests {
             Some(engine::TerminalState::Interrupted)
         ));
         assert!(view.state.has_unresolved_effect_diagnostic());
-        assert_eq!(view.state.last_seq, 4);
+        assert_eq!(view.state.last_seq, 5);
         std::fs::remove_dir_all(root).unwrap();
     }
     /// Without a raised limit for the run, a journal past the default total

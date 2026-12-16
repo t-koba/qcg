@@ -109,23 +109,6 @@ fn live_metrics(state: &engine::RunState) -> RunMetrics {
     }
 }
 
-pub(crate) fn poll_journal_events(
-    run_dir: Utf8PathBuf,
-    run_id: String,
-    delivered_seq: u64,
-    poll_interval_millis: u64,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> BoxStream<'static, RunEvent> {
-    poll_journal_events_with_limits(
-        run_dir,
-        run_id,
-        delivered_seq,
-        JournalLimits::default(),
-        poll_interval_millis,
-        shutdown,
-    )
-}
-
 /// Failure-close marker for the shared journal poller. Every poll failure
 /// ends the stream with this event first, so consumers distinguish a
 /// failure-close from a terminal-close (terminal kinds) and from a
@@ -157,7 +140,7 @@ pub(crate) fn stream_error_event(run_id: &str, seq: u64, detail: String) -> RunE
     }
 }
 
-pub(crate) fn poll_journal_events_with_limits(
+pub(crate) fn poll_journal_events(
     run_dir: Utf8PathBuf,
     run_id: String,
     mut delivered_seq: u64,
@@ -260,6 +243,7 @@ mod tests {
             dir.clone(),
             "run".into(),
             0,
+            JournalLimits::default(),
             policy::JOURNAL_POLL_INTERVAL_MILLIS,
             shutdown,
         );
@@ -303,8 +287,14 @@ mod tests {
         )
         .unwrap();
         let token = tokio_util::sync::CancellationToken::new();
-        let mut stream =
-            poll_journal_events(directory.clone(), "resumed".into(), 2, 10, token.clone());
+        let mut stream = poll_journal_events(
+            directory.clone(),
+            "resumed".into(),
+            2,
+            JournalLimits::default(),
+            10,
+            token.clone(),
+        );
         // Let the initial batch be consumed, then append a new durable event.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), stream.next())
@@ -357,6 +347,7 @@ mod tests {
             dir.clone(),
             "corrupt-run".into(),
             0,
+            JournalLimits::default(),
             policy::JOURNAL_POLL_INTERVAL_MILLIS,
             tokio_util::sync::CancellationToken::new(),
         );

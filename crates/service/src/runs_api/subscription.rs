@@ -29,6 +29,7 @@ impl LocalService {
         run_dir: Utf8PathBuf,
         run_id: String,
         start_seq: u64,
+        limits: engine::JournalLimits,
     ) -> broadcast::Receiver<RunEvent> {
         let (sender, receiver) = self.new_live_event_channel();
         {
@@ -56,6 +57,7 @@ impl LocalService {
                 run_dir,
                 run_id.to_string(),
                 start_seq,
+                limits,
                 poll_interval_millis,
                 shutdown,
             );
@@ -266,12 +268,21 @@ impl LocalService {
         } else {
             None
         };
-        let (history_last_seq, cursor, settled) =
-            self.prepare_replay(run_dir.clone(), after_seq).await?;
+        let Some((history_last_seq, cursor, settled, limits)) =
+            self.prepare_replay(run_dir.clone(), after_seq).await?
+        else {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        };
         if settled {
             // Settled up front: history only, and no poller is ever created.
             let history_settled = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            return Ok(self.replay_stream(run_dir, cursor, history_last_seq, history_settled));
+            return Ok(self.replay_stream(
+                run_dir,
+                cursor,
+                history_last_seq,
+                limits,
+                history_settled,
+            ));
         }
         let lag_id = id.clone();
         // The shared poller is created AFTER the terminal check above with
@@ -289,20 +300,26 @@ impl LocalService {
         }
         let receiver = match live_receiver {
             Some(receiver) => receiver,
-            None => self.shared_poll_receiver(run_dir.clone(), id.clone(), history_last_seq),
+            None => {
+                self.shared_poll_receiver(run_dir.clone(), id.clone(), history_last_seq, limits)
+            }
         };
         // Refresh the durable boundary AFTER the live receiver is attached.
         // A shared poller may broadcast an event in the window between the
         // first history read and the attach; a fresh broadcast receiver never
         // sees that send, but the event is in the journal, so replaying it as
         // history is the only way to avoid a silent gap (E12a).
-        let (history_last_seq, cursor, settled) =
-            self.prepare_replay(run_dir.clone(), after_seq).await?;
+        let Some((history_last_seq, cursor, settled, limits)) =
+            self.prepare_replay(run_dir.clone(), after_seq).await?
+        else {
+            return Ok(Box::pin(futures_util::stream::empty()));
+        };
         let history_settled = Arc::new(std::sync::atomic::AtomicBool::new(settled));
         let history_stream = self.replay_stream(
             run_dir.clone(),
             cursor,
             history_last_seq,
+            limits,
             history_settled.clone(),
         );
         if settled {

@@ -266,7 +266,7 @@ async fn shared_journal_poll_rejects_event_body_above_limit_with_newline() {
     std::fs::write(meta_dir.join("journal.jsonl"), oversized)
         .expect("oversized journal event should be written");
 
-    let mut events = poll_journal_events_with_limits(
+    let mut events = poll_journal_events(
         run_dir.clone(),
         "oversized-run".into(),
         0,

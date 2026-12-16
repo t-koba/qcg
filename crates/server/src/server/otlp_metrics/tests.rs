@@ -1,7 +1,7 @@
 use super::*;
 use crate::server::otlp::{
     export_cycle,
-    tests::{genai_trace, serve_collector, serve_collector_once},
+    tests::{genai_trace, observation_identity, serve_collector, serve_collector_once},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use std::fs;
@@ -240,19 +240,22 @@ impl Store {
     }
 
     fn writer(&self, id: &str) -> engine::JournalWriter {
-        engine::JournalWriter::create(
+        let writer = engine::JournalWriter::create(
             &self.runs().join(id).join("meta/journal.jsonl"),
             id,
             false,
             None,
         )
-        .unwrap()
+        .unwrap();
+        observation_identity(&self.runs().join(id).join("meta"));
+        writer
     }
 
     fn journal(&self, run_id: &str, events: &[Value]) -> Utf8PathBuf {
         let meta = self.runs().join(run_id).join("meta");
         fs::create_dir_all(&meta).unwrap();
         fs::write(meta.join(".journal.lock"), []).unwrap();
+        observation_identity(&meta);
         let journal = meta.join("journal.jsonl");
         let mut content = String::new();
         for event in events {

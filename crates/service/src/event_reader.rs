@@ -1,5 +1,5 @@
 //! Incremental, bounded merge of the durable and observation journals.
-use crate::{LocalService, ServiceError, run_meta_dir};
+use crate::{LocalService, ServiceError, read_store::ReadStore, run_meta_dir};
 use api::{ApiError, RunEvent};
 use camino::Utf8Path;
 use engine::metrics_index as index;
@@ -62,7 +62,8 @@ fn validate_metrics_event(event: &mut Value) -> Result<(), String> {
 }
 
 impl EventCursor {
-    pub fn read(&self, directory: &Utf8Path) -> Result<EventBatch, ServiceError> {
+    #[cfg(test)]
+    fn read(&self, directory: &Utf8Path) -> Result<EventBatch, ServiceError> {
         self.read_with_limits(directory, engine::JournalLimits::default())
     }
     pub(crate) fn read_with_limits(
@@ -555,12 +556,9 @@ fn read_pending(
             ));
         }
     }
-    let mut batch = cursor.read_boundary(
-        &directory,
-        engine::JournalLimits::default(),
-        Some(*range.end()),
-        at,
-    )?;
+    let limits = ReadStore::resolve_journal_limits(&directory)
+        .map_err(|e| at("resolve_journal_limits", &meta, e))?;
+    let mut batch = cursor.read_boundary(&directory, limits, Some(*range.end()), at)?;
     batch.events.retain(|event| {
         range.contains(&event["seq"].as_u64().unwrap())
             && index::relevant(event["t"].as_str().unwrap())
@@ -655,22 +653,36 @@ impl LocalService {
         &self,
         directory: camino::Utf8PathBuf,
         after: u64,
-    ) -> Result<(u64, u64, bool), ApiError> {
-        let view = self.read_view(directory.clone()).await?;
-        let settled = view.state.terminal.is_some();
-        let last = self
-            .blocking_read(move || {
-                let meta = run_meta_dir(&directory);
-                let limits = engine::JournalLimits::default();
-                let durable =
-                    engine::read_last_seq_from_file_tail(&meta.join("journal.jsonl"), limits)
-                        .map_err(ServiceError::invalid)?;
-                let audit = engine::read_last_seq_from_file_tail(&meta.join("audit.jsonl"), limits)
+    ) -> Result<Option<(u64, u64, bool, engine::JournalLimits)>, ApiError> {
+        let store = self.inner.read_store.clone();
+        self.blocking_read(move || {
+            // Open before requiring an identity: an absent journal has no
+            // tail, whereas an existing pre-sidecar journal is invalid.
+            let view = match store.read(&directory) {
+                Err(ServiceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                result => result?,
+            };
+            let meta = run_meta_dir(&directory);
+            let durable =
+                engine::read_last_seq_from_file_tail(&meta.join("journal.jsonl"), view.limits)
                     .map_err(ServiceError::invalid)?;
-                Ok(durable.max(audit))
-            })
-            .await?;
-        Ok((last, if after > last { 0 } else { after }, settled))
+            let audit = engine::read_last_seq_from_file_tail(
+                &meta.join("audit.jsonl"),
+                engine::JournalLimits::default(),
+            )
+            .map_err(ServiceError::invalid)?;
+            let last = durable.max(audit);
+            let cursor = if after > last { 0 } else { after };
+            Ok(Some((
+                last,
+                cursor,
+                view.state.terminal.is_some(),
+                view.limits,
+            )))
+        })
+        .await
     }
     /// Bounded history-only replay, including during server drain. No live
     /// poller or background writer is started.
@@ -687,12 +699,17 @@ impl LocalService {
         ApiError,
     > {
         let directory = self.run_dir_for(id).await?;
-        let (last, cursor, settled) = self.prepare_replay(directory.clone(), after).await?;
+        let Some((last, cursor, settled, limits)) =
+            self.prepare_replay(directory.clone(), after).await?
+        else {
+            return Ok((Box::pin(futures_util::stream::empty()), false, 0));
+        };
         Ok((
             self.replay_stream(
                 directory,
                 cursor,
                 last,
+                limits,
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(settled)),
             ),
             settled,
@@ -704,6 +721,7 @@ impl LocalService {
         directory: camino::Utf8PathBuf,
         after: u64,
         through: u64,
+        limits: engine::JournalLimits,
         settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> futures_util::stream::BoxStream<'static, RunEvent> {
         use futures_util::StreamExt;
@@ -741,7 +759,10 @@ impl LocalService {
                         }
                         let current = cursor.clone();
                         let path = directory.clone();
-                        match service.blocking_read(move || current.read(&path)).await {
+                        match service
+                            .blocking_read(move || current.read_with_limits(&path, limits))
+                            .await
+                        {
                             Ok(batch) => {
                                 done = batch.exhausted
                                     || batch.events.iter().any(|event| {
@@ -781,7 +802,25 @@ impl LocalService {
         cursor: EventCursor,
     ) -> Result<EventBatch, ApiError> {
         let directory = self.run_dir_for(id).await?;
-        self.blocking_read(move || cursor.read(&directory)).await
+        self.blocking_read(move || {
+            let limits = match ReadStore::resolve_journal_limits(&directory) {
+                Ok(limits) => limits,
+                Err(error) => match File::open(run_meta_dir(&directory).join("journal.jsonl")) {
+                    Err(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(EventBatch {
+                            events: Vec::new(),
+                            cursor,
+                            exhausted: true,
+                            recovering_metrics: false,
+                        });
+                    }
+                    Err(io) => return Err(io.into()),
+                    Ok(_) => return Err(error),
+                },
+            };
+            cursor.read_with_limits(&directory, limits)
+        })
+        .await
     }
 }
 

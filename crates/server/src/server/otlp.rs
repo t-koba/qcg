@@ -689,6 +689,16 @@ pub(super) fn parse_rejections(
 
 #[cfg(test)]
 pub(super) mod tests {
+    // Synthetic observation journals omit the admission event that normally
+    // publishes the identity before any durable append.
+    pub(crate) fn observation_identity(meta: &camino::Utf8Path) {
+        std::fs::write(
+            meta.join("journal-identity.json"),
+            r#"{"generator_path":"test","contract_sha256":"test"}"#,
+        )
+        .unwrap();
+    }
+
     use super::*;
     use tracing::instrument::WithSubscriber;
 
@@ -1240,6 +1250,7 @@ pub(super) mod tests {
                 // the observation path must not fold execution state.
                 event["t"] = json!("budget_charged");
                 event["amount"] = json!(0);
+                observation_identity(&meta);
                 let journal = meta.join("journal.jsonl");
                 std::fs::write(&journal, format!("{event}\n")).unwrap();
                 // EventCursor readers require the writer-shared run lock file.
@@ -1338,6 +1349,7 @@ pub(super) mod tests {
             None,
         )
         .unwrap();
+        observation_identity(&root.join("runs/run-1/meta"));
         journal
             .event("budget_charged", json!({"amount": 1}))
             .unwrap();
@@ -1425,6 +1437,7 @@ pub(super) mod tests {
         let bad = "bad-read";
         let meta = root.join("runs").join(bad).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
+        observation_identity(&meta);
         std::fs::write(meta.join("journal.jsonl"), format!("{sentinel} not json\n")).unwrap();
         std::fs::write(meta.join(".journal.lock"), b"").unwrap();
         assert!(
@@ -1495,6 +1508,7 @@ pub(super) mod tests {
             None,
         )
         .unwrap();
+        observation_identity(&root.join("runs/good-export/meta"));
         journal
             .event("budget_charged", json!({"amount": 1}))
             .unwrap();
