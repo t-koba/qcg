@@ -725,6 +725,7 @@
         "type": "object"
       },
       "ContainerRuntime": {
+        "description": "Runtimes qcg can drive. A manifest selects a runtime, not an arbitrary client.",
         "enum": [
           "docker",
           "podman",

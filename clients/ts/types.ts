@@ -235,6 +235,9 @@ type QcgModel26 = {
     tmpfs_size: string;
 };
 
+/**
+ * Runtimes qcg can drive. A manifest selects a runtime, not an arbitrary client.
+ */
 type QcgModel27 = 'docker' | 'podman' | 'docker_runsc' | 'incus' | 'lxd';
 
 /**
