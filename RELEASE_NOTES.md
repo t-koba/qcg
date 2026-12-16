@@ -1,13 +1,17 @@
 # Release notes
 
-## Reads now require the journal identity sidecar
+## Stored records use current identity formats
 
-Reads resolve journal limits only from `meta/journal-identity.json` beside
-`meta/journal.jsonl`. A run without a valid record is the pre-sidecar form
-(`journal.jsonl` only) and is refused by name instead of being read under
-default limits. Before installing, follow the [offline journal identity
-conversion](docs/operations.md#pre-install-journal-identity-conversion) for
-pre-sidecar runs.
+Run reads resolve journal limits only from `meta/journal-identity.json` beside
+`meta/journal.jsonl`. A run without a valid record is refused by name instead
+of being read under default limits. Before installing, follow the [offline
+journal identity conversion](docs/operations.md#pre-install-journal-identity-conversion)
+for pre-sidecar runs.
+
+Catalog warning caches use the current provider/model form; older provider-wide
+entries are not migrated. Durable idempotency claims require an operation
+identity; pre-identity records are refused and retained for explicit
+reconciliation, never adopted automatically.
 
 ## More accurate replay failures and local diagnostics
 
