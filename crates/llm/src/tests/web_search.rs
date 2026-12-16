@@ -572,11 +572,16 @@ fn hosted_search_billing_config_is_explicit_and_api_specific() {
             "anthropic_messages",
             "system_one",
         ] {
+            let version = if api == "anthropic_messages" {
+                "api_version = '2023-06-01'\n"
+            } else {
+                ""
+            };
             let row = test_provider_row(
                 "arbitrary-id",
                 api,
                 "https://example.invalid",
-                &format!("web_search_billing = \"{name}\"\n"),
+                &format!("{version}web_search_billing = \"{name}\"\n"),
             );
             if (api == "responses" && mode != WebSearchBilling::AnthropicWebSearchRequests)
                 || (api == "anthropic_messages"
@@ -656,7 +661,7 @@ async fn anthropic_web_search_requires_registry_capability_and_rejects_options()
         "claude",
         "anthropic_messages",
         "https://example.invalid/v1",
-        "[[provider.models]]\nid = 'with-search'\ncapabilities = { web_search = true }\n[[provider.models]]\nid = 'without-search'\n",
+        "api_version = '2023-06-01'\n[[provider.models]]\nid = 'with-search'\ncapabilities = { web_search = true }\n[[provider.models]]\nid = 'without-search'\n",
     );
     let router = LlmRouter::parse_text(&registry).unwrap();
     let provider = &router.providers["claude"];

@@ -27,7 +27,7 @@ pub const DEFAULT_RETRY_RATE_LIMIT_FLOOR_MS: u64 = 5000;
 /// Default cap on the exponential retry-backoff exponent. Provider rows may
 /// set any cap within the mechanistic range 1..=16.
 pub const DEFAULT_RETRY_BACKOFF_EXPONENT_CAP: u32 = 8;
-const DEFAULT_ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
 fn is_anthropic_version(version: &str) -> bool {
     version.len() == 10 && chrono::NaiveDate::parse_from_str(version, "%Y-%m-%d").is_ok()
 }
@@ -556,7 +556,7 @@ pub struct ProviderSpec {
     /// Cap on the exponential retry-backoff exponent (default 8).
     pub retry_backoff_exponent_cap: Option<u32>,
     pub chat_token_limit_field: Option<ChatTokenLimitField>,
-    /// Anthropic API version (`YYYY-MM-DD`, default `2023-06-01`); only for `anthropic_messages`.
+    /// Anthropic API version (`YYYY-MM-DD`); required only for `anthropic_messages`.
     pub api_version: Option<String>,
     /// First `YYYY-MM-DD` API version whose rows remove `temperature` and
     /// `top_p`; only for `anthropic_messages`. Omitting the key imposes no
@@ -668,11 +668,21 @@ impl std::fmt::Debug for ProviderSpec {
 const MAX_STREAM_RETRY_ATTEMPTS: u32 = 3;
 
 impl ProviderSpec {
-    /// Resolved `anthropic-version` header value: the row value or the default.
-    pub fn anthropic_api_version(&self) -> &str {
-        self.api_version
-            .as_deref()
-            .unwrap_or(DEFAULT_ANTHROPIC_API_VERSION)
+    /// Required `anthropic-version` header value for Anthropic Messages.
+    pub fn anthropic_api_version(&self) -> Result<&str, String> {
+        let version = self.api_version.as_deref().ok_or_else(|| {
+            format!(
+                "provider `{}` must set `api_version` for anthropic_messages",
+                self.id
+            )
+        })?;
+        if !is_anthropic_version(version) {
+            return Err(format!(
+                "provider `{}` declares an invalid `api_version` `{version}`: must be `YYYY-MM-DD`",
+                self.id
+            ));
+        }
+        Ok(version)
     }
 
     /// Date-keyed sampling cutoff configured by this row, if any. Omission
@@ -682,11 +692,14 @@ impl ProviderSpec {
         self.sampling_removed_api_version.as_deref()
     }
 
+    fn sampling_removal(&self) -> Option<(&str, &str)> {
+        let version = self.api_version.as_deref()?;
+        let cutoff = self.anthropic_sampling_removed_version()?;
+        (self.api == ApiFlavor::AnthropicMessages && version >= cutoff).then_some((version, cutoff))
+    }
+
     pub(crate) fn sampling_removed(&self) -> bool {
-        self.api == ApiFlavor::AnthropicMessages
-            && self
-                .anthropic_sampling_removed_version()
-                .is_some_and(|cutoff| self.anthropic_api_version() >= cutoff)
+        self.sampling_removal().is_some()
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -838,16 +851,10 @@ impl ProviderSpec {
             self.chat_token_limit_field.is_some() && self.api != ApiFlavor::ChatCompletions,
             "may only set `chat_token_limit_field` for chat_completions",
         )?;
-        let version = self.anthropic_api_version();
-        if let Some(configured) = self.api_version.as_deref() {
-            if self.api != ApiFlavor::AnthropicMessages {
-                return Err(invalid("may only set `api_version` for anthropic_messages"));
-            }
-            if !is_anthropic_version(configured) {
-                return Err(invalid(&format!(
-                    "declares an invalid `api_version` `{configured}`: must be `YYYY-MM-DD`"
-                )));
-            }
+        if self.api == ApiFlavor::AnthropicMessages {
+            self.anthropic_api_version()?;
+        } else if self.api_version.is_some() {
+            return Err(invalid("may only set `api_version` for anthropic_messages"));
         }
         if let Some(configured) = self.sampling_removed_api_version.as_deref() {
             if self.api != ApiFlavor::AnthropicMessages {
@@ -861,9 +868,8 @@ impl ProviderSpec {
                 )));
             }
         }
-        if self.sampling_removed()
+        if let Some((version, removed_at)) = self.sampling_removal()
             && (self.capabilities.temperature || self.capabilities.top_p)
-            && let Some(removed_at) = self.anthropic_sampling_removed_version()
         {
             return Err(invalid(&format!(
                 "with `api_version` `{version}` may not advertise `temperature` or `top_p`: version `{removed_at}` or later removes sampling parameters, so set both capabilities false"
@@ -939,10 +945,9 @@ impl ProviderSpec {
         let mut model_ids = BTreeMap::new();
         for model in &self.models {
             model.validate(&self.id, self.api)?;
-            if self.sampling_removed()
+            if let Some((version, removed_at)) = self.sampling_removal()
                 && let Some(capabilities) = &model.capabilities
                 && (capabilities.temperature || capabilities.top_p)
-                && let Some(removed_at) = self.anthropic_sampling_removed_version()
             {
                 let model_id = &model.id;
                 return Err(invalid(&format!(

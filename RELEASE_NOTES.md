@@ -1,5 +1,10 @@
 # Release notes
 
+## Provider configuration
+
+Every `anthropic_messages` provider row must explicitly set `api_version` in
+`YYYY-MM-DD` form. Rows no longer silently inherit a built-in API version.
+
 ## Bounded file operations
 
 Deployment policy sets maximum patch hunks and payload size, defaulting to 128

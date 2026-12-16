@@ -96,12 +96,12 @@ Fields:
   field and `api_key_env` may be set; the file is read for every request.
 - `auth_header`: header name carrying the credential. Omit to use standard
   Bearer authorization.
-- `api_version`: Anthropic `anthropic-version` header value (`YYYY-MM-DD`,
-  default `2023-06-01`). Valid only for `anthropic_messages`; it is rejected
-  for other APIs and when empty or malformed. Rows that configure
-  `sampling_removed_api_version` and reach it remove `temperature` and `top_p`,
-  so such rows must set both capabilities false; earlier versions and rows
-  without a cutoff keep the current capability rules. Catalog metadata cannot
+- `api_version`: explicit Anthropic `anthropic-version` header value
+  (`YYYY-MM-DD`). Required for `anthropic_messages`; there is no implicit
+  version. Other APIs, empty values, and malformed dates are rejected. Rows that
+  configure `sampling_removed_api_version` and reach it remove `temperature` and
+  `top_p`, so those rows must set both capabilities false. Earlier versions and
+  rows without a cutoff keep the current capability rules. Catalog metadata cannot
   re-enable them: merged model capabilities are clamped for such rows. The
   version selects only the header value; response and streaming shapes are
   unchanged.

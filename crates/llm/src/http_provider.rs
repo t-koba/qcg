@@ -647,7 +647,10 @@ impl HttpProvider {
             };
         }
         if self.spec.api == ApiFlavor::AnthropicMessages {
-            builder = builder.header("anthropic-version", self.spec.anthropic_api_version());
+            builder = builder.header(
+                "anthropic-version",
+                self.spec.anthropic_api_version().map_err(LlmError::new)?,
+            );
         }
         let response = builder.send().await.map_err(llm_http_error)?;
         let status = response.status();
@@ -1180,6 +1183,7 @@ mod loopback_stream_tests {
         let spec: ProviderSpec = serde_json::from_value(json!({
             "id": "loopback",
             "api": "anthropic_messages",
+            "api_version": "2023-06-01",
             "base_url": base_url,
             "capabilities": {"web_search": true},
             "retry_attempts": 1,

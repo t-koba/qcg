@@ -861,6 +861,7 @@ fn anthropic_http_fixture(
 [[provider]]
 id = "search-metered"
 api = "anthropic_messages"
+api_version = "2023-06-01"
 base_url = "http://{}"
 web_search_billing = "anthropic_web_search_requests"
 capabilities = {{ web_search = true }}

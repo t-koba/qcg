@@ -2042,7 +2042,7 @@ fn providers_file_rejects_invalid_capability_and_transport_combinations() {
                 "anthropic-reasoning",
                 "anthropic_messages",
                 "https://example.invalid",
-                "capabilities = { reasoning_effort = [\"high\"] }\n",
+                "api_version = '2023-06-01'\ncapabilities = { reasoning_effort = [\"high\"] }\n",
             ),
             "anthropic_messages",
         ),
@@ -2051,7 +2051,7 @@ fn providers_file_rejects_invalid_capability_and_transport_combinations() {
                 "anthropic-combined",
                 "anthropic_messages",
                 "https://example.invalid",
-                "capabilities = { tool_use = true, json_schema = true, structured_output_with_tools = true }\n",
+                "api_version = '2023-06-01'\ncapabilities = { tool_use = true, json_schema = true, structured_output_with_tools = true }\n",
             ),
             "structured_output_with_tools",
         ),
@@ -2146,15 +2146,15 @@ fn system_one_decision_transports_validate_without_network() {
 }
 
 #[test]
-fn anthropic_api_version_defaults_and_resolves() {
-    let file = ProvidersFile::parse(&test_provider_row(
-        "anthropic-default",
+fn anthropic_api_version_is_required_and_resolves() {
+    let error = ProvidersFile::parse(&test_provider_row(
+        "anthropic-missing",
         "anthropic_messages",
         "https://example.invalid",
         "",
     ))
-    .expect("default anthropic row must validate");
-    assert_eq!(file.provider[0].anthropic_api_version(), "2023-06-01");
+    .expect_err("version is required");
+    assert!(error.contains("must set `api_version`"), "{error}");
 
     let file = ProvidersFile::parse(&test_provider_row(
         "anthropic-pinned",
@@ -2163,7 +2163,10 @@ fn anthropic_api_version_defaults_and_resolves() {
         "api_version = \"2025-01-01\"\n",
     ))
     .expect("configured anthropic row must validate");
-    assert_eq!(file.provider[0].anthropic_api_version(), "2025-01-01");
+    assert_eq!(
+        file.provider[0].anthropic_api_version().unwrap(),
+        "2025-01-01"
+    );
 }
 
 #[test]
@@ -2195,20 +2198,18 @@ fn anthropic_api_version_changeover_rejects_sampling_capabilities() {
         "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n",
     ))
     .expect("disabled sampling must load on removed versions");
-    assert_eq!(file.provider[0].anthropic_api_version(), "2026-10-21");
+    assert_eq!(
+        file.provider[0].anthropic_api_version().unwrap(),
+        "2026-10-21"
+    );
     // Versions before the changeover keep the current capability rules.
-    for extra in [
-        "sampling_removed_api_version = \"2026-10-21\"\ncapabilities = { temperature = true, top_p = true }\n",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n",
-    ] {
-        ProvidersFile::parse(&test_provider_row(
+    ProvidersFile::parse(&test_provider_row(
             "anthropic-old",
             "anthropic_messages",
             "https://example.invalid",
-            extra,
+        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n",
         ))
         .expect("sampling stays valid before the changeover");
-    }
     // A new-version row cannot smuggle sampling through a model override.
     let error = ProvidersFile::parse(&test_provider_row(
         "anthropic-model",
@@ -2271,9 +2272,9 @@ fn anthropic_sampling_removal_version_is_read_from_the_provider_row() {
         "anthropic-shipped",
         "anthropic_messages",
         "https://example.invalid",
-        "",
+        "api_version = '2023-06-01'\n",
     ))
-    .expect("default row must validate");
+    .expect("row without cutoff must validate");
     assert_eq!(file.provider[0].anthropic_sampling_removed_version(), None);
     assert!(!file.provider[0].sampling_removed());
 
@@ -2304,7 +2305,7 @@ fn anthropic_sampling_removal_version_is_read_from_the_provider_row() {
         Some("2030-01-01")
     );
     assert!(!spec.sampling_removed());
-    assert_eq!(spec.anthropic_api_version(), "2026-10-21");
+    assert_eq!(spec.anthropic_api_version().unwrap(), "2026-10-21");
 
     // Model overrides follow the row's rule rather than a built-in date.
     let error = ProvidersFile::parse(&test_provider_row(
@@ -2334,7 +2335,7 @@ fn anthropic_row_without_cutoff_keeps_sampling_parameters() {
         ))
         .unwrap_or_else(|error| panic!("row without a cutoff must validate: {error}"));
         let spec = &file.provider[0];
-        assert_eq!(spec.anthropic_api_version(), api_version);
+        assert_eq!(spec.anthropic_api_version().unwrap(), api_version);
         assert_eq!(spec.anthropic_sampling_removed_version(), None);
         assert!(!spec.sampling_removed());
         assert!(spec.capabilities.temperature);
@@ -2363,7 +2364,8 @@ fn anthropic_sampling_removal_version_rejects_invalid_rows() {
     );
 
     for version in ["", "2026-1-1", "not-a-date", "2026-02-30", "2026-10-211"] {
-        let extra = format!("sampling_removed_api_version = \"{version}\"\n");
+        let extra =
+            format!("api_version = '2023-06-01'\nsampling_removed_api_version = \"{version}\"\n");
         let error = ProvidersFile::parse(&test_provider_row(
             "anthropic-bad-rule",
             "anthropic_messages",
@@ -2454,13 +2456,10 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
         "usage": {"input_tokens": 5, "output_tokens": 2},
     }))
     .expect("fixture should serialize");
-    for (extra, expected) in [
-        ("".to_owned(), "2023-06-01"),
-        ("api_version = \"2026-10-21\"\n".to_owned(), "2026-10-21"),
-    ] {
+    for expected in ["2023-06-01", "2026-10-21"] {
         let (base_url, captured, server) = spawn_header_server(body.clone());
         let source = format!(
-            "\n[[provider]]\nid = \"anthropic-wire\"\napi = \"anthropic_messages\"\nbase_url = \"{base_url}\"\n{extra}"
+            "\n[[provider]]\nid = \"anthropic-wire\"\napi = \"anthropic_messages\"\nbase_url = \"{base_url}\"\napi_version = \"{expected}\"\n"
         );
         let file = ProvidersFile::parse(&source).expect("wire row must validate");
         let provider = HttpProvider::from_spec(file.provider.into_iter().next().expect("row"));
@@ -3688,6 +3687,7 @@ async fn unsupported_cache_controls_fail_before_network() {
 async fn anthropic_write_disable_fails_before_network_even_without_markers() {
     let mut spec = spec_with_base_url("anthropic", "http://127.0.0.1:9/v1/");
     spec.api = ApiFlavor::AnthropicMessages;
+    spec.api_version = Some("2023-06-01".into());
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::CacheControlAuto);
     let provider = HttpProvider::from_spec(spec);

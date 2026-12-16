@@ -2154,6 +2154,7 @@ fn structured_output_with_tools_respects_the_provider_capability() {
 [[provider]]
 id = "limited"
 api = "anthropic_messages"
+api_version = "2023-06-01"
 base_url = "https://api.example.test"
 capabilities = { tool_use = true, json_schema = true }
 
