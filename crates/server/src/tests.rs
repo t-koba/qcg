@@ -1855,6 +1855,24 @@ async fn idempotent_start_reuses_run_after_restart() {
             }
         }
     };
+    let marker = runs.join("idempotency/.expiry-complete");
+    std::fs::remove_file(&marker).expect("new stores initialize the index");
+    let error = start_run(
+        State(Arc::clone(&restarted)),
+        headers.clone(),
+        Json(request.clone()),
+    )
+    .await
+    .expect_err("unmarked stores cannot replay Ready");
+    assert_eq!(error.problem.status, 503);
+    assert!(
+        error
+            .problem
+            .detail
+            .contains("qcg runs migrate-idempotency-index")
+    );
+    assert!(!marker.exists());
+    assert!(crate::migrate_idempotency_index(&runs).unwrap());
     let retry = start_run(
         State(Arc::clone(&restarted)),
         headers.clone(),

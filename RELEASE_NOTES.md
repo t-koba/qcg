@@ -13,6 +13,11 @@ conversion](docs/operations.md#pre-install-journal-identity-conversion) for
 pre-sidecar and relative direct-path records. Shared recovery conservatively
 reserves tracking capacity for unreadable entries until their state is known.
 
+For existing stores without `idempotency/.expiry-complete`, stop all peers and
+run `qcg runs migrate-idempotency-index --runs-dir <path>` before serving.
+Conversion is no longer automatic; keyed requests return 503 until it succeeds.
+New empty stores initialize automatically.
+
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation
 identity; pre-identity records are refused and retained for explicit

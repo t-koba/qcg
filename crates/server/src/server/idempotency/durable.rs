@@ -788,6 +788,8 @@ pub(super) use diagnostic::StoreError;
 use diagnostic::{InvalidFile, StoreIo};
 mod expiry;
 pub(crate) use expiry::IdempotencySweep;
+pub(super) use expiry::ensure_current;
+pub use expiry::migrate_idempotency_index;
 fn canonical_key_hash(name: &str) -> bool {
     name.len() == 64
         && name

@@ -142,6 +142,7 @@ where
     let Some(key) = idempotency_key(call.headers)? else {
         return Ok(StartIdempotencyLookup::Absent);
     };
+    require_current_index(call.state, false).await?;
     let digest = request_digest(call.scope, call.target, call.body, call.digest_context);
     let memory_pending = {
         let entries = call.state.idempotency.lock().await;
@@ -252,6 +253,7 @@ where
         .map_err(|e| ApiHttpError::from_api("execute_mutation", e))?;
         return snapshot_response(state, run_id, created).await;
     };
+    require_current_index(state, true).await?;
     // Use only boot-frozen policy, never per-request environment reads.
     let policy_ttl = state.idempotency_ttl;
     let policy_max_entries = state.idempotency_max_entries;
@@ -1025,6 +1027,18 @@ async fn claim_durable_pending_async(
     })
     .await
     .map_err(|error| ApiHttpError::internal("claim_pending", error))?
+}
+
+async fn require_current_index(state: &AppState, initialize: bool) -> Result<(), ApiHttpError> {
+    let runs = state.runs_dir.clone();
+    storage("check_idempotency_index", move || {
+        durable::ensure_current(&runs, initialize)
+    })
+    .await
+    .map_err(|error| match error.operation {
+        "require_index" => ApiHttpError::service_unavailable(error.to_string()),
+        _ => error.internal_http(),
+    })
 }
 
 async fn load_pending_digest_async(

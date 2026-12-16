@@ -382,7 +382,7 @@ result run's admission from before Ready publication through snapshot reads, so
 physical record expiry cannot strand a response between commit and reading.
 These guards do not change ordinary public read semantics or add mixed-version
 fencing or a power-loss guarantee. Shutdown requests cancellation and joins the resident task. Checks
-between lock polls, discovery entries, migration attempts, radix steps and temp
+between lock polls, radix steps and temp
 entries are cooperative; filesystem calls already in progress are not
 interruptible. If shutdown grace expires, aborting the async resident can detach
 its in-flight blocking pass; joining that wrapper does not prove the pass ended.
@@ -390,19 +390,12 @@ its in-flight blocking pass; joining that wrapper does not prove the pass ended.
 Each Ready publication first persists an expiry-index entry under that lock.
 The index identifies the exact publication, including a fresh publication UUID,
 so obsolete work cannot delete a replacement even if its generation restarts.
-While the completion marker is absent, each owner streams legacy directory
-entries under the lock, inspecting at most `IDEMPOTENCY_SWEEP_MAX_ENTRIES`
-entries per pass (including ignored names), independently of expiry and temp
-cleanup. The directory cursor resumes across passes with constant-size retry
-state, rather than collecting paths. A failed entry ends that pass; later passes
-resume at the next entry so corrupt records cannot starve healthy ones. At EOF
-following a failure, discovery restarts to retry unresolved obligations. A restart
-before completion also begins a bounded traversal from the start.
-The marker is published only after a full successful traversal; observing a valid
-peer marker or publishing it releases the cursor. Errors are warned for
-retry; corrupt or foreign records require operator repair, never speculative
-deletion. With the marker present, maintenance traverses only bounded due index
-work, not all Ready files, including after restart. Retirement attempts are
+New empty stores initialize automatically. Without `idempotency/.expiry-complete`,
+existing stores refuse keyed requests (503) and maintenance. Stop all peers and
+run `qcg runs migrate-idempotency-index --runs-dir <path>` offline. Repair any
+corrupt or misplaced Ready records and retry before restarting. Maintenance
+traverses only bounded due index work, not all Ready files, even after restart.
+Retirement attempts are
 bounded at twice the entry budget, and radix traversal/pruning at 256 steps per
 budget slot (the u64 index has sixteen hex levels). Cursors resume across passes.
 Empty index paths, including those left by a failed publication, are pruned by

@@ -4,6 +4,7 @@ mod error;
 mod generators;
 mod idempotency;
 pub use idempotency::config::IdempotencyTiming;
+pub use idempotency::durable::migrate_idempotency_index;
 mod mcp;
 mod middleware;
 mod otlp;

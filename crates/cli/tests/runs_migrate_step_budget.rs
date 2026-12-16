@@ -95,6 +95,17 @@ fn migrate(runs: &Utf8PathBuf, id: &str) -> std::process::Output {
         .unwrap()
 }
 
+fn migrate_idempotency_index(runs: &Utf8PathBuf) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "migrate-idempotency-index", "--runs-dir"])
+        .arg(runs)
+        .arg("--json")
+        .env("PROVIDERS", runs.join("missing-providers.toml"))
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap()
+}
+
 fn read_journal(path: &Utf8PathBuf) -> Vec<Value> {
     engine::read_journal_values(path, engine::JournalLimits::default())
         .unwrap()
@@ -179,5 +190,41 @@ fn refuses_ambiguous_history_without_file_modification() {
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&journal).unwrap(), before);
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn idempotency_index_command_reports_conversion_and_noop() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-migrate-idempotency-{}", uuid::Uuid::now_v7()));
+    let runs = root.join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+
+    let first = migrate_idempotency_index(&runs);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout).unwrap(),
+        json!({"converted": true})
+    );
+    assert_eq!(
+        std::fs::read(runs.join("idempotency/.expiry-complete")).unwrap(),
+        b"1"
+    );
+
+    let again = migrate_idempotency_index(&runs);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&again.stdout).unwrap(),
+        json!({"converted": false})
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

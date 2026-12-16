@@ -600,6 +600,16 @@ async fn run_async() -> Result<std::process::ExitCode> {
                     println!("deleted {id}");
                 }
             }
+            RunsCommand::MigrateIdempotencyIndex { runs_dir, json } => {
+                let converted = server::migrate_idempotency_index(&runs_dir)?;
+                if json {
+                    println!("{}", serde_json::json!({"converted": converted}));
+                } else if converted {
+                    println!("converted idempotency index");
+                } else {
+                    println!("unchanged: idempotency index already current");
+                }
+            }
             RunsCommand::MigrateStepBudget { id, runs_dir, json } => {
                 migrate_step_budget(&runs_dir, &id, json)?
             }

@@ -10,7 +10,6 @@ pub(crate) struct IdempotencySweep {
     max_entries: usize,
     temps: Mutex<Option<fs::ReadDir>>,
     gates: Mutex<Option<fs::ReadDir>>,
-    migration: Mutex<Option<MigrationCursor>>,
     due: Mutex<DueCursor>,
 }
 impl Default for IdempotencySweep {
@@ -28,7 +27,6 @@ impl IdempotencySweep {
             max_entries,
             temps: Default::default(),
             gates: Default::default(),
-            migration: Default::default(),
             due: Default::default(),
         }
     }
@@ -66,7 +64,7 @@ impl IdempotencySweep {
             }
         }
     }
-    // Independent bounded migration, retirement, traversal, temp and gate work (see server guide).
+    // Independent bounded retirement, traversal, temp and gate work (see server guide).
     fn pass_at(
         &self,
         runs: &Utf8PathBuf,
@@ -76,17 +74,12 @@ impl IdempotencySweep {
     ) -> Result<usize, StoreError> {
         let _lock = acquire_maintenance_lock(runs, stop)?;
         check_stop(stop, &idempotency_dir(runs))?;
+        ensure_current_locked(runs)?;
         let now = unix().map_err(|_| {
             StoreError::invalid("read_clock", &idempotency_dir(runs), "before_unix_epoch")
         })?;
         let root = idempotency_dir(runs).join(".expiry");
         let mut consumed = 0;
-        let mut pending = self
-            .migration
-            .lock()
-            .map_err(|_| StoreError::invalid("lock_migration", &root, "poisoned"))?;
-        let migration = migrate(runs, stop, &mut pending, self.max_entries);
-        // Report failed retirements even while migration is still in progress.
         let mut failure = None;
         let mut cursor = self
             .due
@@ -133,7 +126,7 @@ impl IdempotencySweep {
         result
             .and(temp_result)
             .and(gate_result)
-            .and(failure.map_or(migration, Err))
+            .and(failure.map_or(Ok(()), Err))
             .map(|()| consumed)
     }
     fn clean_files(
@@ -228,67 +221,79 @@ fn required_bytes(path: &camino::Utf8Path) -> Result<Vec<u8>, StoreError> {
         BoundedRead::Unreadable(e) => Err(e),
     }
 }
-#[derive(Debug)]
-struct MigrationCursor {
-    entries: fs::ReadDir,
-    failed: bool,
-}
-fn migrate(
-    runs: &Utf8PathBuf,
-    stop: &CancellationToken,
-    pending: &mut Option<MigrationCursor>,
-    budget: usize,
-) -> Result<(), StoreError> {
-    let dir = idempotency_dir(runs);
-    let marker = dir.join(".expiry-complete");
+const MIGRATION_REQUIRED: &str = concat!(
+    "offline conversion required: stop all qcg writers, then run ",
+    "qcg runs migrate-idempotency-index --runs-dir <runs-dir>"
+);
+
+fn complete(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
+    let marker = idempotency_dir(runs).join(".expiry-complete");
     match read_bounded_idempotency_file(&marker) {
-        BoundedRead::Present(bytes) if bytes == b"1" => {
-            *pending = None;
-            return Ok(());
-        }
-        BoundedRead::Present(_) => {
+        BoundedRead::Present(bytes) if bytes == b"1" => Ok(true),
+        BoundedRead::Present(_) => Err(StoreError::invalid(
+            "validate_marker",
+            &marker,
+            "invalid_migration_marker",
+        )),
+        BoundedRead::Unreadable(e) => Err(e),
+        BoundedRead::Absent => Ok(false),
+    }
+}
+
+pub(in crate::server::idempotency) fn ensure_current(
+    runs: &Utf8PathBuf,
+    initialize: bool,
+) -> Result<(), StoreError> {
+    if complete(runs)? {
+        return Ok(());
+    }
+    // Start preflight may look for replays, but must not create a store.
+    let dir = idempotency_dir(runs);
+    if !initialize && !dir.try_exists().at("check_directory", &dir)? {
+        return Ok(());
+    }
+    let _lock = acquire_idempotency_lock(runs)?;
+    ensure_current_locked(runs)
+}
+
+fn ensure_current_locked(runs: &Utf8PathBuf) -> Result<(), StoreError> {
+    if complete(runs)? {
+        return Ok(());
+    }
+    let dir = idempotency_dir(runs);
+    // Prove emptiness under the metadata lock, not from a racy pre-create check.
+    // At most two entries: the lock itself and the first sign of existing state.
+    for entry in fs::read_dir(&dir).at("read_dir", &dir)? {
+        if entry.at("read_entry", &dir)?.file_name() != ".idempotency.lock" {
             return Err(StoreError::invalid(
-                "validate_marker",
-                &marker,
-                "invalid_migration_marker",
+                "require_index",
+                &dir,
+                MIGRATION_REQUIRED,
             ));
         }
-        BoundedRead::Unreadable(e) => return Err(e),
-        BoundedRead::Absent => {}
     }
+    publish(runs, &dir.join(".expiry-complete"), b"1")
+}
+
+/// Offline conversion. Returns false if the store was already current.
+pub fn migrate_idempotency_index(runs: &Utf8Path) -> anyhow::Result<bool> {
+    migrate(&runs.to_owned()).map_err(|e| anyhow::anyhow!("{} at {}: {e}", e.operation, e.path))
+}
+
+fn migrate(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
+    let _lock = acquire_idempotency_lock(runs)?;
+    if complete(runs)? {
+        return Ok(false);
+    }
+    let dir = idempotency_dir(runs);
     let temps = temp_dir(runs)?;
-    if pending.is_none() {
-        *pending = Some(MigrationCursor {
-            entries: fs::read_dir(&dir).at("read_dir", &dir)?,
-            failed: false,
-        });
-    }
-    let cursor = pending.as_mut().unwrap();
-    for _ in 0..budget {
-        check_stop(stop, &marker)?;
-        let Some(entry) = cursor.entries.next() else {
-            if cursor.failed {
-                *pending = None;
-                return Err(StoreError::invalid("migrate", &dir, "migration_traversal"));
-            }
-            publish(runs, &marker, b"1")?;
-            *pending = None;
-            return Ok(());
-        };
-        #[cfg(test)]
-        tests::count_scanned_entry();
-        let result = entry.at("read_entry", &dir).and_then(|entry| {
-            Utf8PathBuf::from_path_buf(entry.path())
-                .ok()
-                .map_or(Ok(()), |path| discover(runs, &temps, &path))
-        });
-        if let Err(error) = result {
-            cursor.failed = true;
-            return Err(error);
+    for entry in fs::read_dir(&dir).at("read_dir", &dir)? {
+        if let Ok(path) = Utf8PathBuf::from_path_buf(entry.at("read_entry", &dir)?.path()) {
+            discover(runs, &temps, &path)?;
         }
     }
-    // Yield without probing past the budget. Only EOF can certify completion.
-    Ok(())
+    publish(runs, &dir.join(".expiry-complete"), b"1")?;
+    Ok(true)
 }
 fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
     let name = path.file_name().unwrap();
@@ -479,42 +484,10 @@ fn reap(runs: &Utf8PathBuf, work: &Utf8PathBuf, now: u64, ttl: Duration) -> Resu
 mod tests {
     use super::*;
 
-    thread_local! { static SCANNED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    pub(super) fn count_scanned_entry() {
-        SCANNED_ENTRIES.with(|n| n.set(n.get() + 1));
-    }
-    fn reset_scanned_entries() {
-        SCANNED_ENTRIES.with(|n| n.set(0));
-    }
-    fn scanned_entries() -> usize {
-        SCANNED_ENTRIES.with(std::cell::Cell::get)
-    }
-
-    fn migrate(runs: &Utf8PathBuf, stop: &CancellationToken) -> Result<(), StoreError> {
-        super::migrate(runs, stop, &mut None, usize::MAX)
-    }
-
-    fn finish_migration(sweep: &IdempotencySweep, runs: &Utf8PathBuf, now: u64) {
-        // Enough for the current traversal and one retry after a repaired error.
-        let passes = fs::read_dir(idempotency_dir(runs)).unwrap().count() * 3 + 4;
-        for _ in 0..passes {
-            let _ = sweep.pass_at(
-                runs,
-                Duration::from_secs(10),
-                || Ok(now),
-                &CancellationToken::new(),
-            );
-            if idempotency_dir(runs).join(".expiry-complete").exists() {
-                return;
-            }
-        }
-        panic!("migration did not finish after repair");
-    }
-
     fn runs() -> Utf8PathBuf {
         let dir = std::env::temp_dir().join(format!("qcg-expiry-{}", uuid::Uuid::now_v7()));
         let runs = Utf8PathBuf::from_path_buf(dir).unwrap();
-        drop(acquire_idempotency_lock(&runs).unwrap());
+        ensure_current(&runs, true).unwrap();
         runs
     }
 
@@ -557,6 +530,7 @@ mod tests {
         let runs = runs();
         let dir = idempotency_dir(&runs);
         let private = "PRIVATE_REQUEST_CONTENT";
+        fs::remove_dir(dir.join(".temps")).unwrap();
         for name in [".temps", ".execution"] {
             let path = dir.join(name);
             fs::write(&path, private).unwrap();
@@ -588,11 +562,7 @@ mod tests {
             format!(r#"{{"generation":"{private}"}}"#),
         )
         .unwrap();
-        let (_, logs) = capture_logs(|| {
-            migrate(&runs, &CancellationToken::new())
-                .unwrap_err()
-                .warn_maintenance()
-        });
+        let (_, logs) = capture_logs(|| migrate(&runs).unwrap_err().warn_maintenance());
         assert!(
             logs.contains("parse_record") && !logs.contains(private),
             "{logs}"
@@ -789,28 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_budget_yields_until_the_next_pass_observes_eof() {
-        let runs = runs();
-        temp_dir(&runs).unwrap();
-        let dir = idempotency_dir(&runs);
-        let budget = fs::read_dir(&dir).unwrap().count();
-        let marker = dir.join(".expiry-complete");
-        let stop = CancellationToken::new();
-        let mut cursor = None;
-        reset_scanned_entries();
-        super::migrate(&runs, &stop, &mut cursor, budget).unwrap();
-        assert_eq!(scanned_entries(), budget);
-        assert!(cursor.is_some());
-        assert!(!marker.exists());
-        super::migrate(&runs, &stop, &mut cursor, budget).unwrap();
-        assert_eq!(scanned_entries(), budget);
-        assert!(cursor.is_none());
-        assert_eq!(fs::read(marker).unwrap(), b"1");
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[test]
-    fn bounded_idle_passes_migrate_once_and_recover_after_restart() {
+    fn offline_conversion_preserves_bytes_and_bounded_expiry_after_restart() {
         let runs = runs();
         let ttl = Duration::from_secs(10);
         let old: Vec<_> = (0..5)
@@ -821,23 +770,18 @@ mod tests {
         let stop = CancellationToken::new();
         let root = idempotency_dir(&runs).join(".expiry");
         let marker = idempotency_dir(&runs).join(".expiry-complete");
-        let mut indexed = 0;
-        for _ in 0..10 {
-            assert_eq!(sweep.pass_at(&runs, ttl, || Ok(90), &stop).unwrap(), 0);
-            let next = index_files(&root).len();
-            assert!(
-                next - indexed <= 2,
-                "registration shares the discovery bound"
-            );
-            indexed = next;
-            assert!(old.iter().all(|p| p.exists()));
-            if marker.exists() {
-                break;
-            }
-            assert!(sweep.migration.lock().unwrap().is_some());
-        }
-        assert!(marker.exists());
-        assert_eq!(indexed, 6);
+        fs::remove_file(&marker).unwrap();
+        let bytes = fs::read(&live).unwrap();
+        assert_eq!(
+            ensure_current(&runs, true).unwrap_err().to_string(),
+            MIGRATION_REQUIRED
+        );
+        assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
+        assert!(!marker.exists() && !root.exists());
+        assert!(migrate_idempotency_index(&runs).unwrap());
+        assert!(!migrate_idempotency_index(&runs).unwrap());
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        assert_eq!(index_files(&root).len(), 6);
         // A completed migration never re-reads unrelated Ready keys.
         let foreign = idempotency_dir(&runs).join(format!("{}.json", "a".repeat(64)));
         fs::write(&foreign, b"not json").unwrap();
@@ -863,71 +807,6 @@ mod tests {
         );
         assert!(index_files(&root).is_empty());
         assert_eq!(fs::read(&foreign).unwrap(), b"not json");
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[test]
-    fn large_legacy_directory_streams_one_entry_and_releases_admission_lock_per_pass() {
-        let runs = runs();
-        for i in 0..1024 {
-            fs::write(idempotency_dir(&runs).join(format!("ignored-{i}")), b"keep").unwrap();
-        }
-        for i in 0..3 {
-            ready(&runs, &format!("legacy-{i}"), 90, false);
-        }
-        let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let stop = CancellationToken::new();
-        reset_scanned_entries();
-        for scanned in 1..=32 {
-            assert_eq!(
-                sweep
-                    .pass_at(&runs, Duration::from_secs(10), || Ok(90), &stop)
-                    .unwrap(),
-                0
-            );
-            // Instrument actual yielded entries, not just successful registrations:
-            // ignored files must consume budget too, with no eager enumeration.
-            assert_eq!(scanned_entries(), scanned);
-            assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
-            let lock = open_no_follow(
-                &idempotency_dir(&runs).join(".idempotency.lock"),
-                true,
-                true,
-                false,
-                false,
-            )
-            .unwrap();
-            lock.try_lock()
-                .expect("incomplete pass must release the shared lock");
-            drop(lock);
-            if scanned == 1 {
-                assert!(matches!(
-                    claim_durable_pending(
-                        &runs,
-                        "admission",
-                        "digest",
-                        Some("reserved".into()),
-                        Duration::from_secs(10),
-                        &sweep
-                    )
-                    .unwrap(),
-                    ClaimOutcome::Owner { .. }
-                ));
-            }
-        }
-        // A fresh peer/restarted owner rediscovers legacy work. Its successful
-        // traversal publishes the marker and releases the first owner's cursor.
-        let peer = IdempotencySweep::new(Duration::from_secs(60), 256);
-        finish_migration(&peer, &runs, 90);
-        sweep
-            .pass_at(&runs, Duration::from_secs(10), || Ok(90), &stop)
-            .unwrap();
-        assert!(sweep.migration.lock().unwrap().is_none());
-        assert_eq!(
-            index_files(&idempotency_dir(&runs).join(".expiry")).len(),
-            3
-        );
-        assert!(pending_path(&runs, "admission").exists());
         fs::remove_dir_all(runs).unwrap();
     }
 
@@ -963,7 +842,6 @@ mod tests {
     #[test]
     fn stale_work_cannot_delete_replacement_even_with_generation_and_time_reuse() {
         let runs = runs();
-        migrate(&runs, &CancellationToken::new()).unwrap();
         let path = ready(&runs, "key", 90, true);
         let old_bytes = fs::read(&path).unwrap();
         let root = idempotency_dir(&runs).join(".expiry");
@@ -980,22 +858,6 @@ mod tests {
         fs::remove_dir_all(runs).unwrap();
     }
 
-    fn scan_damaged(sweep: &IdempotencySweep, runs: &Utf8PathBuf, ttl: Duration, passes: usize) {
-        let stop = CancellationToken::new();
-        let mut corrupt = false;
-        let mut traversal_failed = false;
-        for _ in 0..passes {
-            if let Err(error) = sweep.pass_at(runs, ttl, || Ok(100), &stop) {
-                match error.to_string().as_str() {
-                    "invalid_json_record" => corrupt = true,
-                    "migration_traversal" => traversal_failed = true,
-                    _ => panic!("unexpected maintenance error: {error}"),
-                }
-            }
-        }
-        assert!(corrupt && traversal_failed);
-    }
-
     #[test]
     fn pending_evidence_and_corrupt_or_foreign_ready_survive_errors_and_retry() {
         let runs = runs();
@@ -1003,18 +865,14 @@ mod tests {
         let ttl = Duration::from_secs(10);
         let bad = idempotency_path(&runs, "bad");
         fs::write(&bad, b"broken").unwrap();
-        let valid = ready(&runs, "valid", 90, false);
-        scan_damaged(&sweep, &runs, ttl, 8);
-        assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
-        assert!(
-            !valid.exists(),
-            "damage must not prevent safe indexed progress"
-        );
-        fs::remove_file(&bad).unwrap();
         let ready_path = ready(&runs, "old", 90, false);
-        // Migration failure followed by retry is idempotent.
-        migrate(&runs, &CancellationToken::new()).unwrap();
-        migrate(&runs, &CancellationToken::new()).unwrap();
+        let marker = idempotency_dir(&runs).join(".expiry-complete");
+        fs::remove_file(&marker).unwrap();
+        assert!(migrate_idempotency_index(&runs).is_err());
+        assert!(!marker.exists());
+        assert_eq!(fs::read(&bad).unwrap(), b"broken");
+        fs::remove_file(&bad).unwrap();
+        assert!(migrate_idempotency_index(&runs).unwrap());
         assert_eq!(
             index_files(&idempotency_dir(&runs).join(".expiry")).len(),
             1
@@ -1090,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn peers_serialize_publication_migration_and_expiry() {
+    fn peers_serialize_publication_and_expiry() {
         let runs = runs();
         let ttl = Duration::from_secs(100);
         let key = "peer";
@@ -1168,6 +1026,8 @@ mod tests {
                 )
                 .is_err()
         );
+        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
+        assert!(migrate_idempotency_index(&runs).is_err());
         assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
         assert_eq!(fs::read(&target).unwrap(), bytes);
         assert!(
@@ -1183,18 +1043,9 @@ mod tests {
         // Repair and retry complete discovery and expiry without lost work.
         fs::remove_file(&path).unwrap();
         fs::rename(target, &path).unwrap();
-        assert!(
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(100),
-                    &CancellationToken::new()
-                )
-                .is_err()
-        );
+        assert!(migrate_idempotency_index(&runs).unwrap());
         assert_eq!(
-            sweep
+            IdempotencySweep::default()
                 .pass_at(
                     &runs,
                     Duration::from_secs(1),
@@ -1202,7 +1053,7 @@ mod tests {
                     &CancellationToken::new()
                 )
                 .unwrap(),
-            0
+            1
         );
         assert!(!path.exists());
         fs::remove_dir_all(runs).unwrap();
@@ -1231,13 +1082,14 @@ mod tests {
     #[test]
     fn temp_cleanup_has_its_own_bound_and_preserves_unverified_names_and_age() {
         let runs = runs();
+        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
         let legacy_name = format!("{}.pending.tmp-{}", "a".repeat(64), uuid::Uuid::now_v7());
         fs::write(idempotency_dir(&runs).join(&legacy_name), b"old").unwrap();
         for i in 0..9 {
             ready(&runs, &format!("old-{i}"), 1, true);
         }
-        migrate(&runs, &CancellationToken::new()).unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
+        assert!(migrate_idempotency_index(&runs).unwrap());
         // Controlled time relative to filesystem mtime, no real ageing sleep.
         let now = now_unix().unwrap();
         assert_eq!(
@@ -1305,7 +1157,6 @@ mod tests {
         for stamps in [[70, 70], [70, 71]] {
             let runs = runs();
             let ttl = Duration::from_secs(10);
-            migrate(&runs, &CancellationToken::new()).unwrap();
             let root = idempotency_dir(&runs).join(".expiry");
             let corrupt: Vec<_> = stamps
                 .into_iter()
@@ -1368,114 +1219,9 @@ mod tests {
     }
 
     #[test]
-    fn same_owner_retries_failed_legacy_registration_after_index_obstruction_repair() {
-        let runs = runs();
-        let ttl = Duration::from_secs(10);
-        let legacy: Vec<_> = (0..3)
-            .map(|i| ready(&runs, &format!("legacy-{i}"), 90, false))
-            .collect();
-        let root = idempotency_dir(&runs).join(".expiry");
-        let marker = idempotency_dir(&runs).join(".expiry-complete");
-        fs::write(&root, b"blocked").unwrap();
-        let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let stop = CancellationToken::new();
-        // Cross the entire directory, not just ignored names, while index
-        // registration is obstructed. Retry must rediscover failed records.
-        for _ in 0..fs::read_dir(idempotency_dir(&runs)).unwrap().count() + 2 {
-            assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        }
-        assert!(!marker.exists());
-        assert!(legacy.iter().all(|p| p.exists()));
-        fs::remove_file(&root).unwrap();
-        finish_migration(&sweep, &runs, 100);
-        assert!(marker.exists());
-        for _ in 0..3 {
-            sweep.pass_at(&runs, ttl, || Ok(100), &stop).unwrap();
-        }
-        assert!(legacy.iter().all(|p| !p.exists()));
-        assert!(index_files(&root).is_empty());
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[test]
-    fn persistent_migration_damage_rescans_without_starving_legacy_or_indexed_work() {
-        let runs = runs();
-        let ttl = Duration::from_secs(10);
-        let bad: Vec<_> = ["bad-legacy-1", "bad-legacy-2"]
-            .into_iter()
-            .map(|key| {
-                let path = idempotency_path(&runs, key);
-                fs::write(&path, b"broken").unwrap();
-                path
-            })
-            .collect();
-        let old = ready(&runs, "old-legacy", 90, false);
-        let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let scan_damaged = |passes| scan_damaged(&sweep, &runs, ttl, passes);
-        scan_damaged(16);
-        assert!(!old.exists(), "failed paths must not monopolize discovery");
-        let fresh = ready(&runs, "fresh-indexed", 90, true);
-        scan_damaged(16);
-        assert!(
-            !fresh.exists(),
-            "indexed expiry is independent of migration errors"
-        );
-        for path in &bad {
-            assert_eq!(fs::read(path).unwrap(), b"broken");
-        }
-        assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
-        // Repair one obligation; the other must still prevent completion across
-        // multiple traversals, then both must resolve without restarting the owner.
-        ready(&runs, "bad-legacy-1", 90, false);
-        scan_damaged(24);
-        assert!(!bad[0].exists());
-        assert_eq!(fs::read(&bad[1]).unwrap(), b"broken");
-        assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
-        ready(&runs, "bad-legacy-2", 90, false);
-        finish_migration(&sweep, &runs, 100);
-        assert!(bad.iter().all(|p| !p.exists()));
-        fs::remove_dir_all(runs).unwrap();
-    }
-    #[test]
-    fn peer_completion_releases_retained_failed_migration_state() {
-        let runs = runs();
-        let ttl = Duration::from_secs(10);
-        let bad = idempotency_path(&runs, "legacy");
-        fs::write(&bad, b"broken").unwrap();
-        let a = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let b = IdempotencySweep::new(Duration::from_secs(60), 1);
-        let stop = CancellationToken::new();
-        let mut saw_damage = false;
-        for _ in 0..8 {
-            if let Err(error) = a.pass_at(&runs, ttl, || Ok(100), &stop) {
-                assert_eq!(error.to_string(), "invalid_json_record");
-                saw_damage = true;
-                break;
-            }
-        }
-        assert!(saw_damage, "owner must have visited the corrupt obligation");
-        assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
-        let marker = idempotency_dir(&runs).join(".expiry-complete");
-        // An invalid marker is not permission to discard retry evidence.
-        fs::write(&marker, b"invalid").unwrap();
-        assert!(a.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        assert!(a.migration.lock().unwrap().is_some());
-        fs::remove_file(&marker).unwrap();
-        ready(&runs, "legacy", 90, false);
-        finish_migration(&b, &runs, 100);
-        assert!(!bad.exists());
-        assert!(b.migration.lock().unwrap().is_none());
-        assert_eq!(fs::read(&marker).unwrap(), b"1");
-        assert_eq!(a.pass_at(&runs, ttl, || Ok(100), &stop).unwrap(), 0);
-        assert!(a.migration.lock().unwrap().is_none());
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[test]
     fn failed_registration_empty_radix_branches_are_eventually_pruned() {
         let runs = runs();
         let stop = CancellationToken::new();
-        migrate(&runs, &stop).unwrap();
         let root = idempotency_dir(&runs).join(".expiry");
         let temps = temp_dir(&runs).unwrap();
         fs::remove_dir(&temps).unwrap();
@@ -1575,9 +1321,8 @@ mod tests {
             // Ordinary record opens still refuse reparse leaves.
             assert!(open_no_follow(&link, true, false, false, false).is_err());
         }
-        let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        finish_migration(&sweep, &runs, 100);
-        assert!(sweep.migration.lock().unwrap().is_none());
+        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
+        assert!(migrate_idempotency_index(&runs).unwrap());
         assert_eq!(
             fs::read(idempotency_dir(&runs).join(".expiry-complete")).unwrap(),
             b"1"
