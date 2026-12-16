@@ -26,7 +26,7 @@ test exists under that path — not the substance of its assertions.
 | F10b | Rate-limit capacity denials answer 429 without Retry-After while refillable exhaustion still carries it | `server::rate_limit::tests::capacity_denial_has_no_retry_after_but_exhaustion_does` |
 | F11 | OTLP spans export durable failures, cancels and interrupts as ERROR with cause; partial_success is reported, not full success; retryable failures retain the batch, non-retryable responses discard it | `server::otlp::tests::failed_outcomes_export_as_error_not_ok` `server::otlp::tests::cancel_and_interrupt_export_as_error_with_cause` `server::otlp::tests::partial_success_is_observed_not_full_success` `server::otlp::tests::collector_http_errors_follow_otlp_retry_statuses` `server::otlp::tests::trace_cursor_retries_transient_batch_and_skips_permanent_rejection` |
 | F12 | Parallel HITL interruption resumes siblings | `engine::tests::parallel_hitl_interruption_resumes_siblings` |
-| F13a | Budget charges match attempts live and after fold | `engine::tests::budget_charges_match_attempts_live_and_after_fold` |
+| F13a | Budget charges match attempts live and after fold | `engine::tests::retry_attempts_match_journal_and_folded_budget` |
 | F13b | Foreach single charge matches live and fold | `engine::tests::foreach_single_charge_matches_live_and_fold` |
 | F13c | Budget boundary exact succeeds and over fails | `engine::tests::budget_boundary_exact_succeeds_and_over_fails` |
 | F14a | Backup with missing target recovers before sweep | `cli::install::tests::backup_with_missing_target_recovers_before_sweep` |
