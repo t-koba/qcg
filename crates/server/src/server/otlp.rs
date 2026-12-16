@@ -869,6 +869,7 @@ pub(super) mod tests {
                 "run_id": "run-1",
                 "trace_id": "ab".repeat(16),
                 "span_id": "12".repeat(8),
+                "node": "ask",
                 "question": {"mcp_urls":[{"url":"https://example.test/interaction?token=private"}]},
             }),
         ];

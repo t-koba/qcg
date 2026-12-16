@@ -42,7 +42,7 @@ fn save_prompt(journal: &JournalWriter, owner: &str, confirm: bool, id: &str) {
         journal
             .event(
                 "run_waiting",
-                json!({"question_id": id, "question": question(id)}),
+                json!({"node": owner, "question_id": id, "question": question(id)}),
             )
             .unwrap();
     }
@@ -308,7 +308,7 @@ fn saved_interactions_survive_fold_and_both_restart_paths() {
             .event(
                 "run_waiting",
                 json!({
-                    "question_id": "q-z", "question": question("q-z")
+                    "node": "z-owner", "question_id": "q-z", "question": question("q-z")
                 }),
             )
             .unwrap();
@@ -400,7 +400,7 @@ fn saved_interactions_answers_remove_only_matching_type_and_id() {
                 .event(
                     "run_waiting",
                     json!({
-                        "question_id": "shared", "question": question("shared")
+                        "node": "question-owner", "question_id": "shared", "question": question("shared")
                     }),
                 )
                 .unwrap();

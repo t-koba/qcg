@@ -1953,7 +1953,7 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
     write_run_event(
         &record,
         "run_waiting",
-        json!({ "question_id": "q1", "question": question }),
+        json!({ "node": "ask", "question_id": "q1", "question": question }),
     )
     .expect("waiting event should append");
     let runs_dir = root.join("runs");
@@ -3714,6 +3714,11 @@ async fn suspension_publication_cannot_overwrite_an_accepted_answer() {
             panic!("question expected")
         };
         let generation = state.pending_seq.unwrap();
+        let waiting_before = read_events_from_meta(&run_meta_dir(&run_dir))
+            .unwrap()
+            .iter()
+            .filter(|event| event["t"] == "run_waiting")
+            .count();
         if peer_answer {
             // A different process does not share our map lock. Its acceptance
             // wins under the journal lock, without changing the generation.
@@ -3752,6 +3757,19 @@ async fn suspension_publication_cannot_overwrite_an_accepted_answer() {
             RunStatus::Succeeded
         );
         let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
+        let waiting: Vec<_> = events
+            .iter()
+            .filter(|event| event["t"] == "run_waiting")
+            .collect();
+        assert_eq!(
+            waiting.len(),
+            waiting_before + usize::from(!peer_answer),
+            "only the unanswered local suspension publishes a new waiting event"
+        );
+        assert!(
+            waiting.iter().all(|event| event["node"].is_string()),
+            "every current waiting event identifies its owning node"
+        );
         let answered = events
             .iter()
             .position(|e| e["t"] == "user_answered")

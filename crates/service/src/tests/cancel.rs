@@ -1306,6 +1306,7 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
             .event(
                 "run_waiting",
                 json!({
+                    "node": "ask",
                     "question_id": "q1",
                     "question": {"id": "q1", "title": "Question", "fields": []},
                 }),

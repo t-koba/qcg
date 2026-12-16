@@ -528,6 +528,13 @@ impl RunState {
         }
     }
 
+    /// Find the owner of a pending interaction for a journal publication.
+    pub fn pending_interaction_owner(&self, interaction: &Interaction) -> Option<&NodePath> {
+        self.pending_interactions.iter().find_map(|(owner, saved)| {
+            (saved.response_identity() == interaction.response_identity()).then_some(owner)
+        })
+    }
+
     /// Full bounded fold for recovery, fork, and resume; capped callers use `fold_journal_with_limits`.
     pub fn fold_journal(path: &Utf8Path) -> Result<Self, crate::JournalError> {
         Self::fold_journal_through(path, None)
@@ -1792,25 +1799,16 @@ impl RunState {
             .get("node")
             .and_then(Value::as_str)
             .map(NodePath::root)
-            .or_else(|| {
-                self.pending_interactions
-                    .iter()
-                    .find(|(_, saved)| saved.response_identity() == interaction.response_identity())
-                    .map(|(owner, _)| owner.clone())
-            });
+            .ok_or_else(|| {
+                crate::JournalError::InvalidEvent("interaction node is required".into())
+            })?;
         let seq = event.get("seq").and_then(Value::as_u64);
-        if let Some(owner) = owner {
-            self.interaction_seqs.remove(&owner);
-            if let Some(seq) = seq {
-                self.interaction_seqs.insert(owner.clone(), seq);
-            }
-            self.pending_interactions.insert(owner, interaction);
-            self.project_interaction();
-        } else {
-            // Ownerless legacy requests still carry only their recorded generation.
-            self.pending = Some(interaction);
-            self.pending_seq = seq;
+        self.interaction_seqs.remove(&owner);
+        if let Some(seq) = seq {
+            self.interaction_seqs.insert(owner.clone(), seq);
         }
+        self.pending_interactions.insert(owner, interaction);
+        self.project_interaction();
         Ok(())
     }
 
@@ -2450,12 +2448,75 @@ mod tests {
 
     #[test]
     fn pending_seq_tracks_prompt_generation() {
+        for ownerless in [
+            json!({
+                "t": "run_waiting",
+                "seq": 1,
+                "question": {"id": "q1", "title": "first", "fields": []},
+            }),
+            json!({
+                "t": "confirm_request",
+                "seq": 1,
+                "confirm": {"id": "c1", "title": "go", "kind": "k", "target": "t", "dry_run": false, "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scope": "invocation"},
+            }),
+        ] {
+            let mut unowned = RunState::default();
+            let error = unowned
+                .apply(&ownerless)
+                .expect_err("ownerless legacy interaction must be refused");
+            assert!(matches!(error, crate::JournalError::InvalidEvent(_)));
+            assert!(unowned.pending.is_none());
+            assert!(unowned.pending_interactions.is_empty());
+        }
+
+        let mut existing = RunState::default();
+        existing
+            .apply(&json!({
+                "t": "run_waiting",
+                "seq": 1,
+                "node": "ask",
+                "question": {"id": "q1", "title": "first", "fields": []},
+            }))
+            .expect("waiting should fold");
+        // An ownerless update cannot be attached to a matching prompt identity.
+        let prior_identity = existing
+            .pending
+            .as_ref()
+            .unwrap()
+            .response_identity()
+            .2
+            .to_owned();
+        let prior_seq = existing.pending_seq;
+        let prior_sequences = existing.interaction_seqs.clone();
+        let error = existing
+            .apply(&json!({
+                "t": "run_waiting",
+                "seq": 2,
+                "question": {"id": "q1", "title": "second", "fields": []},
+            }))
+            .expect_err("matching identity does not replace the required owner");
+        assert!(matches!(error, crate::JournalError::InvalidEvent(_)));
+        assert!(matches!(
+            existing.pending.as_ref(),
+            Some(Interaction::Question { question }) if question.title == "first"
+        ));
+        assert_eq!(
+            existing
+                .pending
+                .as_ref()
+                .map(|pending| pending.response_identity().2),
+            Some(prior_identity.as_str())
+        );
+        assert_eq!(existing.pending_seq, prior_seq);
+        assert_eq!(existing.interaction_seqs, prior_sequences);
+
         let mut state = RunState::default();
         assert_eq!(state.pending_seq, None);
         state
             .apply(&json!({
                 "t": "run_waiting",
                 "seq": 1,
+                "node": "ask",
                 "question": {"id": "q1", "title": "first", "fields": []},
             }))
             .expect("waiting should fold");
@@ -2465,6 +2526,7 @@ mod tests {
             .apply(&json!({
                 "t": "run_waiting",
                 "seq": 2,
+                "node": "ask",
                 "question": {"id": "q1", "title": "second", "fields": []},
             }))
             .expect("regenerated waiting should fold");
@@ -2482,6 +2544,7 @@ mod tests {
             .apply(&json!({
                 "t": "confirm_request",
                 "seq": 4,
+                "node": "publish",
                 "confirm": {"id": "c1", "title": "go", "kind": "k", "target": "t", "dry_run": false, "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scope": "invocation"},
             }))
             .expect("confirm request should fold");

@@ -1607,6 +1607,12 @@ with its recorded sequence, not a newly generated confirmation request. Merely
 observing a saved prompt through the engine neither dispatches its executor nor
 appends a request or resume event. Recorded answers remain intact.
 
+Current `run_waiting` and `confirm_request` journal events require the owning
+`node`; this binds a prompt to the step that can resume it. Ownerless requests
+from older qcg journals are refused rather than inferred by question ID or
+projected globally. Finish or abandon those runs before upgrading; start a new
+run if their pending interaction cannot be resolved.
+
 Suspension publication and its local waiting-state commit serialize with answer
 and confirmation acceptance. An answer accepted during suspension wins over the
 old waiting transition; a peer-accepted answer also prevents a late `run_waiting`

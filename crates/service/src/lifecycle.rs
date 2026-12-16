@@ -2924,16 +2924,25 @@ impl LocalService {
         if record.state.is_terminal() {
             return true;
         }
-        let answered = match self.authoritative_state(&record.run_dir).await {
-            Ok(state) => match interaction {
-                Interaction::Question { question } => state.answers.contains_key(&question.id),
-                Interaction::Confirmation { confirm } => {
-                    state.confirmations.contains_key(&confirm.id)
-                }
-            },
+        let (answered, owner) = match self.authoritative_state(&record.run_dir).await {
+            Ok(state) => {
+                let answered = match interaction {
+                    Interaction::Question { question } => state.answers.contains_key(&question.id),
+                    Interaction::Confirmation { confirm } => {
+                        state.confirmations.contains_key(&confirm.id)
+                    }
+                };
+                let owner = match interaction {
+                    Interaction::Question { .. } => state
+                        .pending_interaction_owner(interaction)
+                        .map(|owner| owner.as_str().to_owned()),
+                    Interaction::Confirmation { .. } => None,
+                };
+                (answered, owner)
+            }
             Err(error) => {
-                // No evidence to requeue: preserve the suspension. A question's
-                // conditional append below rechecks under the journal lock.
+                // No evidence to requeue or identify the pending owner:
+                // preserve the suspension and refuse to publish an unbound event.
                 lifecycle_failure!(
                     warn,
                     "suspension_race_state_observation_failed",
@@ -2943,7 +2952,7 @@ impl LocalService {
                     "suspend race check failed; keeping suspension",
                     object = "journal.jsonl"
                 );
-                false
+                (false, None)
             }
         };
         let publication = if answered {
@@ -2952,20 +2961,37 @@ impl LocalService {
             #[cfg(test)]
             crate::tests::support::pause_suspension_commit(&record.run_dir).await;
             match interaction {
-                Interaction::Question { question } => crate::run_dirs::write_run_event_if(
-                    record,
-                    "run_waiting",
-                    json!({"question_id": question.id, "question": engine::journal_question(question)}),
-                    |state| {
-                        if state.answers.contains_key(&question.id) {
-                            Err(engine::JournalError::PreconditionFailed(
-                                "question already answered".into(),
-                            ))
-                        } else {
-                            Ok(())
-                        }
-                    },
-                ).map(drop),
+                Interaction::Question { question } => match owner.as_deref() {
+                    Some(owner) => crate::run_dirs::write_run_event_if(
+                        record,
+                        "run_waiting",
+                        json!({
+                            "node": owner,
+                            "question_id": question.id,
+                            "question": engine::journal_question(question),
+                        }),
+                        |state| {
+                            if state.answers.contains_key(&question.id) {
+                                Err(engine::JournalError::PreconditionFailed(
+                                    "question already answered".into(),
+                                ))
+                            } else if state
+                                .pending_interaction_owner(interaction)
+                                .is_some_and(|current| current.as_str() == owner)
+                            {
+                                Ok(())
+                            } else {
+                                Err(engine::JournalError::PreconditionFailed(
+                                    "question owner changed".into(),
+                                ))
+                            }
+                        },
+                    )
+                    .map(drop),
+                    None => Err(ServiceError::invalid(
+                        "suspended question has no journaled owner",
+                    )),
+                },
                 // The engine already journaled the confirmation and its pins.
                 Interaction::Confirmation { .. } => Ok(()),
             }
@@ -2978,7 +3004,7 @@ impl LocalService {
             lifecycle_failure!(
                 error,
                 "suspension_event_publication_failed",
-                "write_run_event_if",
+                "publish_suspension",
                 run_id = run_id,
                 error.diagnostic_fields(),
                 "suspension publication failed; memory stays unadvanced"
