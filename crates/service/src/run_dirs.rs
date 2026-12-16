@@ -2176,9 +2176,29 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
         Ok(_) => {}
         Err(error) => return Err(ServiceError::Io(error)),
     }
+    let admission_pending = fork_admission_pending(run_dir)?;
+    if admission_pending {
+        // Fork admission copies its pinned package before appending the child
+        // `run_queued`. A marker with no package is therefore incomplete;
+        // clean it without resolving journal limits from missing state.
+        let package_dir = crate::run_package::package_dir(run_dir);
+        match std::fs::symlink_metadata(&package_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
+                return Ok(AdoptSnapshot::cleaned(cleanup_failures));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(ServiceError::Invalid(
+                    "fork generator package is not a plain directory; refusing adoption".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(ServiceError::Io(error)),
+        }
+    }
     // Reuse one read for folding and admission identity.
     let events = read_events_from_meta(&run_meta_dir(run_dir))?;
-    let state = if fork_admission_pending(run_dir)? {
+    let state = if admission_pending {
         RunState::fold_admission_values(&events)
     } else {
         RunState::fold_values(&events)
