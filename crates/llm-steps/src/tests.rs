@@ -856,6 +856,7 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
             "question": "city?",
             "SENTINEL_UNTRUSTED_ARGUMENT_FIELD": "value"
         }),
+        None,
     )
     .expect_err("unexpected tool argument must fail schema validation")
     .to_string();
@@ -1093,6 +1094,7 @@ fn agent_http_tool_schema_accepts_sensitive_query_declarations() {
             "url": "https://example.test/search?q=x",
             "sensitive_query": ["q"],
         }),
+        None,
     )
     .expect("sensitive_query declarations must validate");
 }
@@ -1110,6 +1112,7 @@ fn agent_tool_schema_rejects_wrong_argument_type() {
         &node,
         &tool,
         &json!({ "path": "out/result.txt", "content": 42 }),
+        None,
     )
     .expect_err("content must be a string");
     assert!(
@@ -1507,7 +1510,7 @@ fn specialist_agents_are_bounded_and_inherit_delegated_side_effects() {
     assert_eq!(limits.max_calls, 3);
     assert_eq!(tools[1].kind(), "agent");
     assert!(
-        agent_tool_schema(&tools[1])
+        agent_tool_schema(&tools[1], None)
             .expect("agent schema")
             .is_object()
     );
@@ -1731,15 +1734,17 @@ fn command_guardrail_protocol_is_closed_and_typed() {
 fn web_search_tool_schema_bounds_model_control() {
     let tool = web_search_tool(None);
     let node = agent_node();
-    assert!(validate_agent_tool_args(&node, &tool, &json!({ "query": "test" })).is_ok());
+    assert!(validate_agent_tool_args(&node, &tool, &json!({ "query": "test" }), None).is_ok());
     assert!(
-        validate_agent_tool_args(&node, &tool, &json!({ "query": "test", "limit": 4 })).is_err()
+        validate_agent_tool_args(&node, &tool, &json!({ "query": "test", "limit": 4 }), None,)
+            .is_err()
     );
     assert!(
         validate_agent_tool_args(
             &node,
             &tool,
-            &json!({ "query": "test", "url": "https://example.test" })
+            &json!({ "query": "test", "url": "https://example.test" }),
+            None,
         )
         .is_err()
     );

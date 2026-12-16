@@ -1721,6 +1721,7 @@ pub(crate) fn validate_agent_tool_call_args(
     mcp: &McpAgentTools,
     tools: &[ToolDecl],
     call: &ChatToolCall,
+    patch_hunks_limit: Option<usize>,
 ) -> Result<(), StepError> {
     let tool = tools
         .iter()
@@ -1731,7 +1732,7 @@ pub(crate) fn validate_agent_tool_call_args(
     if matches!(tool, ToolDecl::Mcp { .. }) {
         mcp.validate_args(node, &call.name, &call.args)
     } else {
-        validate_agent_tool_args(node, tool, &call.args)
+        validate_agent_tool_args(node, tool, &call.args, patch_hunks_limit)
     }
 }
 

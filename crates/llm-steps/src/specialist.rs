@@ -353,7 +353,13 @@ pub(crate) async fn execute_specialist_agent(
                 continue;
             }
             if !dispatched
-                && let Err(error) = validate_agent_tool_call_args(node, mcp, all_tools, &call)
+                && let Err(error) = validate_agent_tool_call_args(
+                    node,
+                    mcp,
+                    all_tools,
+                    &call,
+                    ctx.run.contract.manifest.runtime.patch_hunks_limit,
+                )
             {
                 record_tool_call_failure(
                     ctx,

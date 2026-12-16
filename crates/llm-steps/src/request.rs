@@ -425,6 +425,6 @@ fn local_tool_spec(ctx: &StepContext<'_>, tool: &ToolDecl) -> Result<ToolSpec, S
             .description()
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("agent tool kind={}", tool.kind())),
-        input_schema: agent_tool_schema(tool)?,
+        input_schema: agent_tool_schema(tool, ctx.run.contract.manifest.runtime.patch_hunks_limit)?,
     })
 }

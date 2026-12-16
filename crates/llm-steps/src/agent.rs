@@ -1211,7 +1211,13 @@ impl StepExecutor for LlmAgentStep {
                 }
                 if !dispatched
                     && let Err(error) =
-                        validate_agent_tool_call_args(node, &mcp_tools, &params.tools, &call)
+                        validate_agent_tool_call_args(
+                            node,
+                            &mcp_tools,
+                            &params.tools,
+                            &call,
+                            ctx.run.contract.manifest.runtime.patch_hunks_limit,
+                        )
                 {
                     if let Some(message) = recover_agent_tool_call_failure(
                         ctx,

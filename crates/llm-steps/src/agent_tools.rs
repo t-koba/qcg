@@ -560,8 +560,9 @@ pub(crate) fn validate_agent_tool_args(
     node: &NodeDef,
     tool: &ToolDecl,
     args: &Value,
+    patch_hunks_limit: Option<usize>,
 ) -> Result<(), StepError> {
-    let schema = agent_tool_schema(tool)?;
+    let schema = agent_tool_schema(tool, patch_hunks_limit)?;
     validate_json_schema_step(&node.id, &schema, args, "tool arguments").map_err(|_| {
         StepError::failed(
             &node.id,
@@ -594,7 +595,18 @@ pub(crate) fn validate_agent_tool_args(
     Ok(())
 }
 
-pub(crate) fn agent_tool_schema(tool: &ToolDecl) -> Result<Value, StepError> {
+pub(crate) fn agent_tool_schema(
+    tool: &ToolDecl,
+    patch_hunks_limit: Option<usize>,
+) -> Result<Value, StepError> {
+    agent_tool_schema_with_limits(tool, patch_hunks_limit, policy::operational_limits())
+}
+
+fn agent_tool_schema_with_limits(
+    tool: &ToolDecl,
+    patch_hunks_limit: Option<usize>,
+    limits: &policy::OperationalLimits,
+) -> Result<Value, StepError> {
     if let Some(schema) = tool.input_schema() {
         return Ok(schema.clone());
     }
@@ -618,30 +630,35 @@ pub(crate) fn agent_tool_schema(tool: &ToolDecl) -> Result<Value, StepError> {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
             }
         }),
-        ToolDecl::FsPatch { .. } => json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["path", "expected_base_sha256", "edits"],
-            "properties": {
-                "path": { "type": "string" },
-                "expected_base_sha256": { "type": "string" },
-                "edits": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 128,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["op", "anchor", "lines"],
-                        "properties": {
-                            "op": { "type": "string", "enum": ["replace", "append", "prepend"] },
-                            "anchor": { "type": "string" },
-                            "lines": { "type": "array", "items": { "type": "string" } }
+        ToolDecl::FsPatch { .. } => {
+            let max_items = limits
+                .resolve_patch_hunks_limit(patch_hunks_limit)
+                .map_err(|error| StepError::failed(tool.name(), error))?;
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "expected_base_sha256", "edits"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "expected_base_sha256": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": max_items,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["op", "anchor", "lines"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["replace", "append", "prepend"] },
+                                "anchor": { "type": "string" },
+                                "lines": { "type": "array", "items": { "type": "string" } }
+                            }
                         }
                     }
                 }
-            }
-        }),
+            })
+        }
         ToolDecl::Command { .. } => json!({
             // Call args are intentionally empty: the executed argv comes
             // from the declared tool plan, never from model-supplied args,
@@ -793,6 +810,74 @@ mod tests {
         }
     }
 
+    fn fs_patch_tool() -> ToolDecl {
+        ToolDecl::FsPatch {
+            name: "patch".into(),
+            description: None,
+            input_schema: None,
+            path_prefix: "out/".into(),
+        }
+    }
+
+    fn patch_args(edits: usize) -> Value {
+        json!({
+            "path": "out/result.txt",
+            "expected_base_sha256": "base",
+            "edits": (0..edits)
+                .map(|index| json!({
+                    "op": "replace",
+                    "anchor": format!("line-{index}"),
+                    "lines": ["updated"],
+                }))
+                .collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn fs_patch_schema_and_validation_use_effective_hunk_limit() {
+        let tool = fs_patch_tool();
+        let default_limits = policy::OperationalLimits::default();
+        let default_schema = agent_tool_schema_with_limits(&tool, None, &default_limits)
+            .expect("default patch schema");
+        assert_eq!(
+            default_schema["properties"]["edits"]["maxItems"],
+            default_limits
+                .resolve_patch_hunks_limit(None)
+                .expect("default patch hunk limit")
+        );
+
+        let tightened = policy::OperationalLimits {
+            patch_hunks_limit: 8,
+            ..policy::OperationalLimits::default()
+        };
+        let tightened_schema =
+            agent_tool_schema_with_limits(&tool, None, &tightened).expect("tightened patch schema");
+        assert_eq!(tightened_schema["properties"]["edits"]["maxItems"], 8);
+
+        let raised = policy::OperationalLimits {
+            patch_hunks_limit: 160,
+            ..policy::OperationalLimits::default()
+        };
+        let raised_schema =
+            agent_tool_schema_with_limits(&tool, Some(160), &raised).expect("raised patch schema");
+        assert_eq!(raised_schema["properties"]["edits"]["maxItems"], 160);
+        let contract_tightened = agent_tool_schema_with_limits(&tool, Some(4), &raised)
+            .expect("contract-limited patch schema");
+        assert_eq!(contract_tightened["properties"]["edits"]["maxItems"], 4);
+        assert!(
+            agent_tool_schema_with_limits(&tool, Some(161), &raised).is_err(),
+            "contract values above deployment ceiling must be refused"
+        );
+
+        let node = agent_node();
+        validate_agent_tool_args(&node, &tool, &patch_args(2), Some(2))
+            .expect("calls at the effective contract limit must validate");
+        assert!(
+            validate_agent_tool_args(&node, &tool, &patch_args(3), Some(2)).is_err(),
+            "calls above the effective contract limit must fail schema validation"
+        );
+    }
+
     #[test]
     fn ask_user_schema_accepts_notes_through_real_validation_and_id_path() {
         // Gap 1 (real bug): the minimized identity binds `notes`, so the
@@ -805,7 +890,7 @@ mod tests {
         let node = agent_node();
         let tool = ask_user_tool();
         let args = json!({"question": "city?", "notes": "billing"});
-        validate_agent_tool_args(&node, &tool, &args)
+        validate_agent_tool_args(&node, &tool, &args, None)
             .expect("notes-carrying call must pass real schema validation");
         // The identity path binds notes: different notes separate.
         let canonical = crate::agent_runtime::canonical_agent_registry_args(
@@ -841,17 +926,27 @@ mod tests {
         .expect("question id should build");
         assert_ne!(first, second, "notes change must alter the question id");
         // No-notes calls still validate, and unknown fields still fail.
-        validate_agent_tool_args(&node, &tool, &json!({"question": "city?"}))
+        validate_agent_tool_args(&node, &tool, &json!({"question": "city?"}), None)
             .expect("no-notes call must still validate");
         assert!(
-            validate_agent_tool_args(&node, &tool, &json!({"question": "city?", "bogus": 1}))
-                .is_err(),
+            validate_agent_tool_args(
+                &node,
+                &tool,
+                &json!({"question": "city?", "bogus": 1}),
+                None
+            )
+            .is_err(),
             "unknown fields must still be rejected"
         );
         // Non-string notes fail closed.
         assert!(
-            validate_agent_tool_args(&node, &tool, &json!({"question": "city?", "notes": 42}))
-                .is_err(),
+            validate_agent_tool_args(
+                &node,
+                &tool,
+                &json!({"question": "city?", "notes": 42}),
+                None
+            )
+            .is_err(),
             "non-string notes must fail schema validation"
         );
     }
