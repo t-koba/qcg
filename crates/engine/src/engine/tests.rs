@@ -1515,15 +1515,8 @@ impl StepExecutor for SlowCancellableStep {
         ctx: &mut StepContext<'_>,
         _node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                Ok(StepOutcome::Success {
-                    output: None,
-                    files: vec![],
-                })
-            }
-            _ = ctx.run.cancellation.cancelled() => Err(StepError::Cancelled),
-        }
+        ctx.run.cancellation.cancelled().await;
+        Err(StepError::Cancelled)
     }
 }
 
@@ -2658,7 +2651,7 @@ async fn foreach_nested_parallel_runs_every_leaf() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn foreach_child_timeouts_fit_one_charge() {
     // Exercise both cancellation acknowledgement and expiry past the grace period.
     async fn check(parallel: i64, step: impl StepExecutor + 'static, items: Value) {
@@ -2678,14 +2671,11 @@ async fn foreach_child_timeouts_fit_one_charge() {
             "{kind} parallel={parallel}: {error}"
         );
     }
-    let slow = || FlakyStep {
-        slow_secs: 7,
-        ..Default::default()
-    };
+    // A finite sleep can settle successfully during grace if the timeout is polled late.
     tokio::join!(
         check(1, SlowCancellableStep, json!(["a"])),
-        check(1, slow(), json!(["a"])),
-        check(2, slow(), json!(["a", "b"]))
+        check(1, ParallelPendingStep, json!(["a"])),
+        check(2, ParallelPendingStep, json!(["a", "b"]))
     );
 }
 
