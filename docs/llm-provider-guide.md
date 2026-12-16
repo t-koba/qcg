@@ -230,11 +230,12 @@ Fields:
   `prompt_cache_retention` requires `capabilities.prompt_cache` on the
   effective row/model. A cache write is priced by the lifetime qcg requests:
   a default-lifetime write bills at the model's
-  `cache_creation_input_cost_per_million_usd`, while an `extended` request
-  bills writes at the selected context tier's ordinary input rate times the
-  provider's long-lifetime multiplier (`ttl_1h` 2x, `ttl_12h` 2.5x);
-  `retention_24h` is a retention policy, so it keeps the selected row's
-  resolved cache-write rate. Azure GPT-5.6+ supports only
+  `cache_creation_input_cost_per_million_usd`, while an `extended` request on
+  a TTL mechanism bills writes at the selected context tier's ordinary input
+  rate times the configured `prompt_cache_ttl_write_multiplier` (finite,
+  non-negative; model entry overrides the row, absent means no TTL-derived
+  price); `retention_24h` is a retention policy, so it keeps the selected
+  row's resolved cache-write rate. Azure GPT-5.6+ supports only
   `prompt_cache_options.ttl: "30m"`, not an `extended` tier; older Azure models
   use the separate `prompt_cache_retention` control. These are cache-lifetime
   controls, not data-retention policies or deletion guarantees. Official
@@ -245,6 +246,15 @@ Fields:
   https://developers.openai.com/api/docs/guides/prompt-caching, Azure
   https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/prompt-caching,
   Anthropic https://platform.claude.com/docs/en/build-with-claude/prompt-caching.
+- `prompt_cache_ttl_write_multiplier`: extended-TTL cache-write multiplier
+  applied to the selected context tier's ordinary input rate for `extended`
+  requests on TTL mechanisms (`ttl_1h`, `ttl_12h`). Optional; absent means the
+  route names no TTL-derived price. A `[[provider.models]]` entry may override
+  the row value for that model only; `retention_24h` never uses it. Must be
+  finite and non-negative. An `extended` TTL request without a multiplier is
+  refused before dispatch when required pricing is enabled; with optional
+  pricing the settlement keeps the configured cache-write rate and marks any
+  billed creation share estimated.
 - `prompt_cache_explicit_mode`: when `true`, the row/model claims that the exact
   API/model/deployment disables reads and writes with
   `prompt_cache_options: {"mode": "explicit"}` and no qcg breakpoints. OpenAI
@@ -1727,26 +1737,26 @@ cache buckets. Anthropic can also report TTL-specific 5m/1h write subcounters;
 qcg currently consumes the aggregate only. Streaming uses the same normalization;
 cumulative delta counters replace earlier counters.
 Without explicit extended retention, Anthropic cache markers use the default
-five-minute lifetime. Default Anthropic writes cost 1.25x ordinary input;
-extended `ttl_1h` writes cost 2x. OpenAI GPT-5.6+ Responses default 30-minute writes cost
-1.25x ordinary input; Responses extended `ttl_12h` writes cost 2.5x. Default
-write rates remain supplied by the selected pricing row; qcg does not infer
-prices from model names or default markers. Older OpenAI/Azure
-`retention_24h` policies do not change the selected row's resolved
-cache-write rate.
+five-minute lifetime. Default write rates come from the selected pricing row;
+qcg does not infer prices from model names or default markers. Older OpenAI/Azure
+`retention_24h` policies do not change the selected row's resolved cache-write
+rate.
 
-When `cache_retention = "extended"` requests `ttl_1h` or `ttl_12h`, the cost
-meter replaces only the `cache_creation_input` rate with the corresponding
-multiplier of the selected context tier's ordinary input rate. Read, ordinary
-input and output prices, usage normalization, and context-tier selection are
-unchanged. qcg prices aggregate cache writes at the requested TTL multiplier,
-not provider-specific TTL subcounters; streaming usage may omit the breakdown.
-Anthropic may create default 5m writes during tool/thinking continuations even
-when qcg requested 1h markers, so extended write-cost estimates can differ from
-provider charges. Pre-call max-cost admission includes the multiplier at the
-dearest possible tier's input rate; if an ordinary input rate needed for a
-possible tier is unavailable, dispatch fails closed. This is still an
-estimated reservation,
+When `cache_retention = "extended"` selects `ttl_1h` or `ttl_12h`, the
+provider/model configuration may set `prompt_cache_ttl_write_multiplier`; qcg
+prices aggregate cache writes at the selected context tier's ordinary input
+rate times that multiplier. There is no built-in TTL multiplier. With required
+pricing, an extended TTL without a multiplier is refused before dispatch; with
+optional pricing, qcg falls back to the selected row's resolved cache-write
+rate and marks billed creation as estimated. Read, ordinary input and output
+prices, usage normalization, and context-tier selection are otherwise
+unchanged. qcg prices aggregate cache writes rather than provider-specific TTL
+subcounters; streaming usage may omit the breakdown. Anthropic may create
+default 5m writes during tool/thinking continuations even when qcg requested 1h
+markers, so extended write-cost estimates can differ from provider charges.
+Pre-call max-cost admission includes a configured multiplier at the dearest
+possible tier's input rate; if an ordinary input rate needed for a possible tier
+is unavailable, dispatch fails closed. This is still an estimated reservation,
 not a bound on provider spend or a redesign of fallback-route reservations.
 Missing optional counters are zero; present invalid counts, subset overflow,
 and cache sums exceeding total input fail closed instead of being clamped.

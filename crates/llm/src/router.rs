@@ -320,6 +320,12 @@ impl LlmProvider for LlmRouter {
             .and_then(|entry| entry.prompt_cache_retention_for(provider, model))
     }
 
+    fn prompt_cache_ttl_write_multiplier_for(&self, provider: &str, model: &str) -> Option<f64> {
+        self.providers
+            .get(provider)
+            .and_then(|entry| entry.prompt_cache_ttl_write_multiplier_for(provider, model))
+    }
+
     fn hosted_search_dispatch_guard(&self, provider: &str) -> bool {
         self.providers
             .get(provider)

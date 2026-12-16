@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct RetentionProvider {
     mechanism: PromptCacheRetention,
+    multiplier: Option<f64>,
     calls: AtomicUsize,
 }
 
@@ -17,6 +18,13 @@ impl LlmProvider for RetentionProvider {
     }
     fn prompt_cache_retention_for(&self, provider: &str, _: &str) -> Option<PromptCacheRetention> {
         (provider == self.id()).then_some(self.mechanism)
+    }
+    fn prompt_cache_ttl_write_multiplier_for(&self, provider: &str, _: &str) -> Option<f64> {
+        if provider == self.id() {
+            self.multiplier
+        } else {
+            None
+        }
     }
     async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -85,6 +93,11 @@ async fn requested_ttl_prices_only_writes_at_the_selected_context_tier() {
                 let secrets = SecretStore::default();
                 let provider = Arc::new(RetentionProvider {
                     mechanism,
+                    multiplier: match mechanism {
+                        PromptCacheRetention::Ttl1h => Some(2.0),
+                        PromptCacheRetention::Ttl12h => Some(2.5),
+                        PromptCacheRetention::Retention24h => None,
+                    },
                     calls: AtomicUsize::new(0),
                 });
                 let gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -145,6 +158,11 @@ async fn reservations_include_the_requested_ttl_at_the_dearest_context_rate() {
         let secrets = SecretStore::default();
         let provider = Arc::new(RetentionProvider {
             mechanism,
+            multiplier: match mechanism {
+                PromptCacheRetention::Ttl1h => Some(2.0),
+                PromptCacheRetention::Ttl12h => Some(2.5),
+                PromptCacheRetention::Retention24h => None,
+            },
             calls: AtomicUsize::new(0),
         });
         let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -181,6 +199,11 @@ async fn an_unpriced_ttl_input_rate_refuses_dispatch_even_with_priced_cache_rate
             let secrets = SecretStore::default();
             let provider = Arc::new(RetentionProvider {
                 mechanism,
+                multiplier: match mechanism {
+                    PromptCacheRetention::Ttl1h => Some(2.0),
+                    PromptCacheRetention::Ttl12h => Some(2.5),
+                    PromptCacheRetention::Retention24h => None,
+                },
                 calls: AtomicUsize::new(0),
             });
             let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -245,6 +268,11 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                 let secrets = SecretStore::default();
                 let provider = Arc::new(RetentionProvider {
                     mechanism,
+                    multiplier: match mechanism {
+                        PromptCacheRetention::Ttl1h => Some(2.0),
+                        PromptCacheRetention::Ttl12h => Some(2.5),
+                        PromptCacheRetention::Retention24h => None,
+                    },
                     calls: AtomicUsize::new(0),
                 });
                 let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -286,6 +314,11 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                 let secrets = SecretStore::default();
                 let provider = Arc::new(RetentionProvider {
                     mechanism,
+                    multiplier: match mechanism {
+                        PromptCacheRetention::Ttl1h => Some(2.0),
+                        PromptCacheRetention::Ttl12h => Some(2.5),
+                        PromptCacheRetention::Retention24h => None,
+                    },
                     calls: AtomicUsize::new(0),
                 });
                 let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -309,6 +342,7 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
         let secrets = SecretStore::default();
         let provider = Arc::new(RetentionProvider {
             mechanism: PromptCacheRetention::Ttl1h,
+            multiplier: Some(2.0),
             calls: AtomicUsize::new(0),
         });
         let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -369,6 +403,11 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
         let secrets = SecretStore::default();
         let provider = Arc::new(RetentionProvider {
             mechanism,
+            multiplier: match mechanism {
+                PromptCacheRetention::Ttl1h => Some(2.0),
+                PromptCacheRetention::Ttl12h => Some(2.5),
+                PromptCacheRetention::Retention24h => None,
+            },
             calls: AtomicUsize::new(0),
         });
         let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
@@ -392,6 +431,135 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
     }
 }
 
+#[tokio::test]
+async fn extended_ttl_without_multiplier_is_refused_under_required_pricing() {
+    for mechanism in [PromptCacheRetention::Ttl1h, PromptCacheRetention::Ttl12h] {
+        for cap in [None, Some(u64::MAX)] {
+            let dir = test_dir("retention-missing-multiplier");
+            let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+            let secrets = SecretStore::default();
+            let provider = Arc::new(RetentionProvider {
+                mechanism,
+                multiplier: None,
+                calls: AtomicUsize::new(0),
+            });
+            let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
+            gateway.budget.require_pricing = true;
+            gateway.budget.max_cost_microusd = cap;
+            let result = gateway
+                .complete(&test_node(), request(true), &[pricing()], |_| json!({}))
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("TTL write multiplier"),
+                "{mechanism:?}, cap={cap:?}"
+            );
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(journal.state().budget.llm_calls, 0);
+            // Direct settlement refuses as well: there is no default multiplier.
+            let usage = TokenUsage {
+                input: 1_000_000,
+                cached_input: 400_000,
+                cache_creation_input: 200_000,
+                output: 10,
+                reasoning: 0,
+                ..Default::default()
+            };
+            assert!(
+                gateway
+                    .cost_microusd(
+                        &test_node(),
+                        &[pricing()],
+                        "tier",
+                        "test",
+                        &usage,
+                        Some(CacheRetention::Extended),
+                        None,
+                    )
+                    .is_err(),
+                "{mechanism:?}, cap={cap:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_ttl_multiplier_falls_back_estimated_under_optional_pricing() {
+    // Without a multiplier the settlement keeps the configured cache-write
+    // rate (the conservative fallback) but marks any billed creation share
+    // estimated, since the provider's actual TTL charge is unknown.
+    let dir = test_dir("retention-missing-fallback");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let provider = Arc::new(RetentionProvider {
+        mechanism: PromptCacheRetention::Ttl1h,
+        multiplier: None,
+        calls: AtomicUsize::new(0),
+    });
+    let gateway = test_gateway(provider.clone(), &secrets, &journal);
+    let mut route = pricing();
+    route.cost_tiers.clear();
+    let usage = TokenUsage {
+        input: 1_000_000,
+        cached_input: 400_000,
+        cache_creation_input: 200_000,
+        output: 10,
+        reasoning: 0,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(
+            &test_node(),
+            &[route.clone()],
+            "tier",
+            "test",
+            &usage,
+            Some(CacheRetention::Extended),
+            None,
+        )
+        .expect("optional pricing keeps the fallback price");
+    assert!(settled.estimated);
+    assert_eq!(settled.microusd, 1_700_030);
+    gateway
+        .complete(&test_node(), request(true), &[route], |_| json!({}))
+        .await
+        .expect("optional pricing without a cap keeps dispatching");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.state().budget.cost_microusd, 1_700_030);
+    let _ = std::fs::remove_dir_all(dir);
+    // No billed creation share means the missing multiplier cannot affect
+    // the charge, so the settlement stays exact.
+    let dir = test_dir("retention-missing-no-creation");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let gateway = test_gateway(provider.clone(), &secrets, &journal);
+    let mut route = pricing();
+    route.cost_tiers.clear();
+    let usage = TokenUsage {
+        input: 1_000_000,
+        cached_input: 400_000,
+        cache_creation_input: 0,
+        output: 10,
+        reasoning: 0,
+        ..Default::default()
+    };
+    let settled = gateway
+        .cost_microusd(
+            &test_node(),
+            &[route],
+            "tier",
+            "test",
+            &usage,
+            Some(CacheRetention::Extended),
+            None,
+        )
+        .expect("unbilled creation needs no multiplier");
+    assert!(!settled.estimated);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn billing_metadata_follows_the_router_and_model_override() {
     let router = llm::LlmRouter::parse_text(
@@ -402,11 +570,13 @@ api = "responses"
 base_url = "http://127.0.0.1:9/v1"
 prompt_cache_field = "prompt_cache_key"
 prompt_cache_retention = "retention_24h"
+prompt_cache_ttl_write_multiplier = 2.0
 [provider.capabilities]
 prompt_cache = true
 [[provider.models]]
 id = "new"
 prompt_cache_retention = "ttl_12h"
+prompt_cache_ttl_write_multiplier = 2.5
 "#,
     )
     .unwrap();
@@ -419,6 +589,18 @@ prompt_cache_retention = "ttl_12h"
         Some(PromptCacheRetention::Retention24h)
     );
     assert_eq!(router.prompt_cache_retention_for("unknown", "new"), None);
+    assert_eq!(
+        router.prompt_cache_ttl_write_multiplier_for("ttl", "new"),
+        Some(2.5)
+    );
+    assert_eq!(
+        router.prompt_cache_ttl_write_multiplier_for("ttl", "old"),
+        Some(2.0)
+    );
+    assert_eq!(
+        router.prompt_cache_ttl_write_multiplier_for("unknown", "new"),
+        None
+    );
 }
 
 /// The journaled `llm_call` event of the run.
@@ -433,13 +615,15 @@ fn llm_call_event(dir: &camino::Utf8PathBuf) -> serde_json::Value {
 #[tokio::test]
 async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
     use llm::CacheWritePolicy;
-    // Extended TTL requests record the requested tier so the 2x/2.5x write
-    // basis stays inspectable even when usage omits the TTL breakdown.
+    // Extended TTL requests record the requested tier so the configured
+    // multiplier write basis stays inspectable even when usage omits the
+    // TTL breakdown.
     let dir = test_dir("retention-event");
     let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
     let secrets = SecretStore::default();
     let provider = std::sync::Arc::new(RetentionProvider {
         mechanism: PromptCacheRetention::Ttl1h,
+        multiplier: Some(2.0),
         calls: AtomicUsize::new(0),
     });
     let gateway = test_gateway(provider, &secrets, &journal);
@@ -463,6 +647,7 @@ async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
     let gateway = test_gateway(
         std::sync::Arc::new(RetentionProvider {
             mechanism: PromptCacheRetention::Ttl1h,
+            multiplier: Some(2.0),
             calls: AtomicUsize::new(0),
         }),
         &secrets,
@@ -488,6 +673,7 @@ async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
     let gateway = test_gateway(
         std::sync::Arc::new(RetentionProvider {
             mechanism: PromptCacheRetention::Ttl1h,
+            multiplier: Some(2.0),
             calls: AtomicUsize::new(0),
         }),
         &secrets,

@@ -1011,6 +1011,12 @@ impl LlmProvider for HttpProvider {
             .flatten()
     }
 
+    fn prompt_cache_ttl_write_multiplier_for(&self, provider: &str, model: &str) -> Option<f64> {
+        (provider == self.spec.id)
+            .then(|| self.spec.ttl_write_multiplier_for_model(model))
+            .flatten()
+    }
+
     fn configuration_error_for(&self, provider: &str) -> Option<String> {
         if provider != self.id() {
             return None;

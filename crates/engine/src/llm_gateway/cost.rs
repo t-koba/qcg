@@ -62,7 +62,10 @@ pub(super) fn checked_microusd(
 }
 
 impl<'a> LlmGateway<'a> {
-    /// Price the requested TTL; streaming usage may omit its breakdown.
+    /// Price the requested TTL from provider/model configuration; streaming
+    /// usage may omit its breakdown. `PromptCacheRetention` stays
+    /// protocol/request metadata: only the configured multiplier prices TTL
+    /// writes, and `retention_24h` keeps the configured cache-write rate.
     pub(super) fn cache_write_multiplier(
         &self,
         provider: &str,
@@ -73,10 +76,35 @@ impl<'a> LlmGateway<'a> {
             return None;
         }
         match self.provider.prompt_cache_retention_for(provider, model)? {
-            PromptCacheRetention::Ttl1h => Some(2.0),
-            PromptCacheRetention::Ttl12h => Some(2.5),
+            PromptCacheRetention::Ttl1h | PromptCacheRetention::Ttl12h => self
+                .provider
+                .prompt_cache_ttl_write_multiplier_for(provider, model),
             PromptCacheRetention::Retention24h => None,
         }
+    }
+
+    /// True when an `extended` request selects a TTL mechanism but the
+    /// provider/model row names no write multiplier. There is no default:
+    /// callers refuse under required pricing and settle conservatively as
+    /// estimated under optional pricing.
+    pub(super) fn extended_ttl_multiplier_missing(
+        &self,
+        provider: &str,
+        model: &str,
+        retention: Option<CacheRetention>,
+    ) -> bool {
+        if retention != Some(CacheRetention::Extended) {
+            return false;
+        }
+        if !matches!(
+            self.provider.prompt_cache_retention_for(provider, model),
+            Some(PromptCacheRetention::Ttl1h | PromptCacheRetention::Ttl12h)
+        ) {
+            return false;
+        }
+        self.provider
+            .prompt_cache_ttl_write_multiplier_for(provider, model)
+            .is_none()
     }
 
     /// The route that bills this call: the contract's routes first, then
@@ -167,10 +195,25 @@ impl<'a> LlmGateway<'a> {
         let tier = policy::select_cost_tier(&route.cost_tiers, prompt_input);
         let base = route.rates();
         let mut rates = base.resolve(tier);
-        // Extended TTL uses the tier's input rate, never the cache-write rate.
+        // Extended TTL uses the tier's input rate times the configured
+        // multiplier, never the cache-write rate.
         let ttl_factor = self.cache_write_multiplier(provider, model, retention);
         if let Some(factor) = ttl_factor {
+            if !factor.is_finite() || factor < 0.0 {
+                return Err(StepError::failed(&node.id, "invalid model pricing").into());
+            }
             rates.cache_creation = rates.input.map(|rate| rate * factor);
+        }
+        let ttl_multiplier_missing =
+            self.extended_ttl_multiplier_missing(provider, model, retention);
+        if self.budget.require_pricing && ttl_multiplier_missing {
+            return Err(StepError::failed(
+                &node.id,
+                format!(
+                    "model `{provider}/{model}` lacks an extended cache TTL write multiplier for the run cost budget"
+                ),
+            )
+            .into());
         }
         // An omitted split still needs its rate under required pricing: the
         // unattributed residual may be billed at that rate, so settling
@@ -261,11 +304,18 @@ impl<'a> LlmGateway<'a> {
                 .or(base.cache_creation)
                 .is_some()
         };
-        let estimated = residual > 0
+        let estimated = (residual > 0
             && ((usage.cached_input_omitted
                 && (read != input || input_unconfigured || !read_configured))
                 || (usage.cache_creation_input_omitted
-                    && (creation != input || input_unconfigured || !creation_configured)));
+                    && (creation != input || input_unconfigured || !creation_configured))))
+            // Without a TTL multiplier the fallback write price may differ
+            // from the provider's actual TTL charge: any billed creation
+            // share (explicit or omitted inside a non-empty residual) stays
+            // estimated under optional pricing.
+            || (ttl_multiplier_missing
+                && (creation_billed > 0
+                    || (usage.cache_creation_input_omitted && residual > 0)));
         let mut microusd = cached_billed as f64 * read
             + creation_billed as f64 * creation
             + residual as f64 * candidate

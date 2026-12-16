@@ -1499,6 +1499,7 @@ fn spec_with_base_url(id: &str, base_url: &str) -> ProviderSpec {
         chat_token_limit_field: None,
         prompt_cache_field: None,
         prompt_cache_retention: None,
+        prompt_cache_ttl_write_multiplier: None,
         prompt_cache_explicit_mode: false,
         decision_input_wrapper: DecisionInputWrapper::None,
         decision_model_in_body: true,
@@ -3846,6 +3847,49 @@ fn supported_forbid_and_retention_validate_per_route() {
         .expect("declared retention must validate");
     assert_eq!(retention, Some(PromptCacheRetention::Retention24h));
     assert!(!explicit);
+}
+
+#[test]
+fn ttl_write_multiplier_validates_like_pricing_and_overrides_per_model() {
+    // Row-level multiplier applies unless the model overrides it.
+    let mut spec = spec_with_base_url("ttl-price", "http://127.0.0.1:9/v1/");
+    spec.prompt_cache_ttl_write_multiplier = Some(2.0);
+    spec.models.push(crate::provider::ModelSpec {
+        id: "over".into(),
+        prompt_cache_ttl_write_multiplier: Some(2.5),
+        ..Default::default()
+    });
+    spec.validate()
+        .expect("finite non-negative multipliers must validate");
+    assert_eq!(spec.ttl_write_multiplier_for_model("over"), Some(2.5));
+    assert_eq!(spec.ttl_write_multiplier_for_model("other"), Some(2.0));
+    // Malformed values use the pricing validation convention.
+    for bad in [f64::NAN, f64::INFINITY, -1.0] {
+        let mut spec = spec_with_base_url("ttl-bad", "http://127.0.0.1:9/v1/");
+        spec.prompt_cache_ttl_write_multiplier = Some(bad);
+        let error = spec
+            .validate()
+            .expect_err("non-finite or negative multiplier must be rejected");
+        assert!(
+            error.contains("prompt_cache_ttl_write_multiplier")
+                && error.contains("finite and non-negative"),
+            "{error}"
+        );
+        let mut model_spec = spec_with_base_url("ttl-bad-model", "http://127.0.0.1:9/v1/");
+        model_spec.models.push(crate::provider::ModelSpec {
+            id: "m".into(),
+            prompt_cache_ttl_write_multiplier: Some(bad),
+            ..Default::default()
+        });
+        let error = model_spec
+            .validate()
+            .expect_err("model multiplier must validate like pricing");
+        assert!(
+            error.contains("prompt_cache_ttl_write_multiplier")
+                && error.contains("finite and non-negative"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

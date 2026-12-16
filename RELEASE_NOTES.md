@@ -53,4 +53,8 @@ not an exact total. Providers that report the split, or configurations
 where the candidate prices are equal, settle exactly as before.
 
 Cost per success and the other `runs costs` figures use these totals:
-the numerator covers every settled attempt, successful or not.
+the numerator covers every settled attempt, successful or not. Extended
+prompt-cache TTL write prices are configured per provider or model with
+`prompt_cache_ttl_write_multiplier`, rather than assumed from the TTL name.
+Required-pricing calls refuse an extended TTL without a multiplier; optional
+pricing uses the resolved cache-write rate and marks billed creation estimated.

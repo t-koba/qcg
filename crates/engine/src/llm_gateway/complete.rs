@@ -749,6 +749,11 @@ impl<'a> LlmGateway<'a> {
             // Reserve at the dearest rate: tier and cache split are unknown.
             let base = route.rates();
             let ttl = self.cache_write_multiplier(provider, model, request.cache_retention);
+            if self.budget.require_pricing
+                && self.extended_ttl_multiplier_missing(provider, model, request.cache_retention)
+            {
+                return Err(unpriced("lacks extended cache TTL write multiplier"));
+            }
             for tier in std::iter::once(None).chain(route.cost_tiers.iter().map(Some)) {
                 let row = base.resolve(tier);
                 if self.budget.require_pricing
@@ -758,6 +763,9 @@ impl<'a> LlmGateway<'a> {
                 }
                 // TTL writes require ordinary input in each row, not a cache price.
                 if let Some(multiplier) = ttl {
+                    if !multiplier.is_finite() || multiplier < 0.0 {
+                        return Err(StepError::failed(&node.id, "invalid model pricing"));
+                    }
                     let input = row.input.ok_or_else(|| {
                         unpriced("lacks ordinary input pricing for extended cache TTL")
                     })?;

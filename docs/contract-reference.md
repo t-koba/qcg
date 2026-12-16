@@ -90,8 +90,8 @@ Fields:
   use the catalog's matching model price. `require_pricing` requires ordinary
   input/output prices and resolved cache prices for any nonzero cache usage;
   an Extended TTL derives the creation price from the selected context tier's
-  ordinary input rate times the provider's long-lifetime multiplier (`ttl_1h`
-  2x, `ttl_12h` 2.5x; a `retention_24h` row is a retention policy and keeps the
+  ordinary input rate times the configured `prompt_cache_ttl_write_multiplier`
+  (a `retention_24h` row is a retention policy and keeps the
   selected row's resolved cache-write rate),
   so that derived price satisfies the requirement. Before dispatch, even without a cost
   cap or known cache usage, required pricing checks resolved cache reads and
@@ -176,16 +176,21 @@ Fields:
   extended-retention choice, so no `extended` mechanism is declared for them.
   These provider cache-lifetime/retention controls do not state a data-retention
   policy or guarantee deletion at any time. Usage normalization is unchanged.
-  With `extended`, qcg estimates aggregate `cache_creation_input` at 2x the
-  selected context tier's ordinary input rate for requested `ttl_1h`, and 2.5x
-  for requested `ttl_12h`; `retention_24h` keeps the selected row's resolved cache-write
-  rate. The meter does not use provider-specific TTL subcounters, which may be
-  absent from streaming usage. Anthropic may also create default 5m writes
-  during tool/thinking continuations alongside requested 1h markers, so the
-  extended write-cost estimate can differ from provider charges.
-  A max-cost budget reserves with the extended multiplier at the dearest
-  context-tier input rate and refuses dispatch if the ordinary input rate
-  needed for a possible tier is missing.
+  With `extended` on a TTL mechanism, qcg prices aggregate
+  `cache_creation_input` at the selected context tier's ordinary input rate
+  times the configured `prompt_cache_ttl_write_multiplier` (model entry
+  overrides the row; absent means no TTL-derived price); `retention_24h`
+  keeps the selected row's resolved cache-write rate. The meter does not use
+  provider-specific TTL subcounters, which may be absent from streaming usage.
+  Anthropic may also create default 5m writes during tool/thinking
+  continuations alongside requested 1h markers, so the extended write-cost
+  estimate can differ from provider charges. A max-cost budget reserves with
+  the configured multiplier at the dearest context-tier input rate and refuses
+  dispatch if the ordinary input rate needed for a possible tier is missing;
+  an `extended` TTL without a multiplier is refused before dispatch when
+  required pricing is enabled, and with optional pricing the settlement keeps
+  the resolved cache-write rate while marking any billed creation share
+  estimated.
 - `context_overflow`: `error` by default, or explicitly `truncate_head` /
   `truncate_tail`. Truncation is UTF-8 safe, visibly marked, deterministic,
   and recorded as `context_compacted`; no silent compaction occurs.

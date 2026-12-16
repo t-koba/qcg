@@ -60,6 +60,11 @@ pub trait LlmProvider: Send + Sync {
     ) -> Option<PromptCacheRetention> {
         None
     }
+    /// Declared TTL cache-write multiplier for billing the requested tier.
+    /// This is route/model metadata, never inferred from usage or model names.
+    fn prompt_cache_ttl_write_multiplier_for(&self, _provider: &str, _model: &str) -> Option<f64> {
+        None
+    }
     /// Whether a hosted-search dispatch with no response must not be retried.
     fn hosted_search_dispatch_guard(&self, _provider: &str) -> bool {
         false
@@ -383,6 +388,11 @@ pub struct ModelSpec {
     /// Extended-retention mechanism for this model only. Overrides the
     /// provider row when set; `None` inherits the row value.
     pub prompt_cache_retention: Option<PromptCacheRetention>,
+    /// Extended-TTL cache-write multiplier applied to the selected context
+    /// tier's ordinary input rate for `extended` requests on TTL mechanisms.
+    /// Overrides the provider row when set; `None` inherits the row value.
+    /// `None` means no TTL-derived price; `retention_24h` never uses it.
+    pub prompt_cache_ttl_write_multiplier: Option<f64>,
     /// When true, this model honors a write-disable via
     /// `prompt_cache_options: {"mode": "explicit"}` with no qcg explicit
     /// breakpoints (so no cache read/write). Overrides the provider row.
@@ -461,6 +471,13 @@ impl ModelSpec {
                     "may only set `prompt_cache_retention` when prompt caching is enabled",
                 ));
             }
+        }
+        if let Some(multiplier) = self.prompt_cache_ttl_write_multiplier
+            && (!multiplier.is_finite() || multiplier < 0.0)
+        {
+            return Err(invalid(
+                "`prompt_cache_ttl_write_multiplier` must be finite and non-negative",
+            ));
         }
         if self.prompt_cache_explicit_mode == Some(true)
             && !matches!(api, ApiFlavor::ChatCompletions | ApiFlavor::Responses)
@@ -552,6 +569,11 @@ pub struct ProviderSpec {
     /// Model entries may override per model. A provider-level value is an
     /// operator claim that every model on the row honors the mechanism.
     pub prompt_cache_retention: Option<PromptCacheRetention>,
+    /// Extended-TTL cache-write multiplier applied to the selected context
+    /// tier's ordinary input rate for `extended` requests on TTL mechanisms
+    /// (`ttl_1h`, `ttl_12h`). Model entries may override per model. `None`
+    /// means no TTL-derived price; `retention_24h` never uses it.
+    pub prompt_cache_ttl_write_multiplier: Option<f64>,
     /// When true, models on this row honor `cache_write_policy = "forbid"`
     /// via `prompt_cache_options: {"mode": "explicit"}` with no qcg
     /// explicit breakpoints (so no cache read/write). Valid only for
@@ -620,6 +642,10 @@ impl std::fmt::Debug for ProviderSpec {
             )
             .field("prompt_cache_field", &self.prompt_cache_field)
             .field("prompt_cache_retention", &self.prompt_cache_retention)
+            .field(
+                "prompt_cache_ttl_write_multiplier",
+                &self.prompt_cache_ttl_write_multiplier,
+            )
             .field(
                 "prompt_cache_explicit_mode",
                 &self.prompt_cache_explicit_mode,
@@ -892,6 +918,13 @@ impl ProviderSpec {
             self.prompt_cache_retention.is_some() && !self.capabilities.prompt_cache,
             "may only set `prompt_cache_retention` when `capabilities.prompt_cache` is enabled",
         )?;
+        if let Some(multiplier) = self.prompt_cache_ttl_write_multiplier
+            && (!multiplier.is_finite() || multiplier < 0.0)
+        {
+            return Err(invalid(
+                "declares an invalid `prompt_cache_ttl_write_multiplier`: must be finite and non-negative",
+            ));
+        }
         reject(
             self.prompt_cache_explicit_mode
                 && !matches!(self.api, ApiFlavor::ChatCompletions | ApiFlavor::Responses),
@@ -989,6 +1022,14 @@ impl ProviderSpec {
         self.model(id)
             .and_then(|model| model.prompt_cache_retention)
             .or(self.prompt_cache_retention)
+    }
+
+    /// Effective TTL write multiplier for one model: the model entry
+    /// overrides the row when set, otherwise the row value applies.
+    pub fn ttl_write_multiplier_for_model(&self, id: &str) -> Option<f64> {
+        self.model(id)
+            .and_then(|model| model.prompt_cache_ttl_write_multiplier)
+            .or(self.prompt_cache_ttl_write_multiplier)
     }
 
     /// Effective write-disable mechanism for one model: the model entry
