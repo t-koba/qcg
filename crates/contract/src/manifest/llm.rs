@@ -398,12 +398,12 @@ pub struct RuntimeLimits {
     /// Explicit max only. `None` means no mechanistic limit.
     #[serde(default)]
     pub template_output_limit_bytes: Option<usize>,
-    /// Explicit max only for hash-anchored patch edits per call.
-    /// `None` falls back to the policy default.
+    /// Hash-anchored patch edits per call. `None` uses the shipped default,
+    /// reduced to the deployment ceiling when the deployment tightens it.
     #[serde(default)]
     pub patch_hunks_limit: Option<usize>,
-    /// Explicit max only for hash-anchored patch payload bytes.
-    /// `None` falls back to the policy default.
+    /// Hash-anchored patch payload bytes. `None` uses the shipped default,
+    /// reduced to the deployment ceiling when the deployment tightens it.
     #[serde(default)]
     pub patch_bytes_limit: Option<usize>,
     #[serde(default = "default_template_fuel")]

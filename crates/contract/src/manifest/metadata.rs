@@ -2,6 +2,7 @@ use model::ToolChoice;
 use std::collections::BTreeSet;
 
 use super::contract::ContractError;
+use super::llm::RuntimeLimits;
 use super::validate::Manifest;
 
 pub(crate) struct GeneratorMetadataRule;
@@ -345,26 +346,22 @@ impl GeneratorMetadataRule {
                 policy::MAX_JOURNAL_SCAN_WINDOW_BYTES
             )));
         }
-        if let Some(limit) = manifest.runtime.patch_hunks_limit
-            && !(policy::MIN_PATCH_EDITS..=policy::MAX_PATCH_EDITS).contains(&limit)
-        {
-            return Err(ContractError::Invalid(format!(
-                "runtime.patch_hunks_limit must be between {} and {}",
-                policy::MIN_PATCH_EDITS,
-                policy::MAX_PATCH_EDITS
-            )));
-        }
-        if let Some(limit) = manifest.runtime.patch_bytes_limit
-            && !(policy::MIN_PATCH_BYTES..=policy::MAX_PATCH_BYTES).contains(&limit)
-        {
-            return Err(ContractError::Invalid(format!(
-                "runtime.patch_bytes_limit must be between {} and {}",
-                policy::MIN_PATCH_BYTES,
-                policy::MAX_PATCH_BYTES
-            )));
-        }
+        validate_patch_limits(&manifest.runtime, policy::operational_limits())?;
         Ok(())
     }
+}
+
+fn validate_patch_limits(
+    runtime: &RuntimeLimits,
+    limits: &policy::OperationalLimits,
+) -> Result<(), ContractError> {
+    limits
+        .resolve_patch_hunks_limit(runtime.patch_hunks_limit)
+        .map_err(ContractError::Invalid)?;
+    limits
+        .resolve_patch_bytes_limit(runtime.patch_bytes_limit)
+        .map_err(ContractError::Invalid)?;
+    Ok(())
 }
 
 fn is_environment_variable_name(name: &str) -> bool {
@@ -372,4 +369,59 @@ fn is_environment_variable_name(name: &str) -> bool {
         && name.bytes().enumerate().all(|(index, byte)| {
             byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_runtime_limits_follow_deployment_ceilings() {
+        let defaults = policy::OperationalLimits::default();
+        let within_defaults = RuntimeLimits {
+            patch_hunks_limit: Some(defaults.patch_hunks_limit),
+            patch_bytes_limit: Some(defaults.patch_bytes_limit),
+            ..RuntimeLimits::default()
+        };
+        validate_patch_limits(&within_defaults, &defaults)
+            .expect("the default deployment ceilings must accept their boundary values");
+
+        let tightened = policy::OperationalLimits {
+            patch_hunks_limit: 8,
+            patch_bytes_limit: 4096,
+            ..defaults
+        };
+        validate_patch_limits(&RuntimeLimits::default(), &tightened)
+            .expect("omitted runtime values resolve within tightened ceilings");
+        let above_tightened = RuntimeLimits {
+            patch_hunks_limit: Some(9),
+            patch_bytes_limit: Some(4097),
+            ..RuntimeLimits::default()
+        };
+        let error = validate_patch_limits(&above_tightened, &tightened)
+            .expect_err("explicit runtime values above deployment policy must fail");
+        assert!(error.to_string().contains("patch_hunks_limit"), "{error}");
+        assert!(error.to_string().contains("and 8"), "{error}");
+        let above_tightened_bytes = RuntimeLimits {
+            patch_bytes_limit: Some(4097),
+            ..RuntimeLimits::default()
+        };
+        let error = validate_patch_limits(&above_tightened_bytes, &tightened)
+            .expect_err("patch payload above the deployment ceiling must fail");
+        assert!(error.to_string().contains("patch_bytes_limit"), "{error}");
+        assert!(error.to_string().contains("and 4096"), "{error}");
+
+        let raised = policy::OperationalLimits {
+            patch_hunks_limit: defaults.patch_hunks_limit + 32,
+            patch_bytes_limit: defaults.patch_bytes_limit * 2,
+            ..defaults
+        };
+        let raised_contract = RuntimeLimits {
+            patch_hunks_limit: Some(160),
+            patch_bytes_limit: Some(raised.patch_bytes_limit),
+            ..RuntimeLimits::default()
+        };
+        validate_patch_limits(&raised_contract, &raised)
+            .expect("raised deployment ceilings must admit larger contract limits");
+    }
 }

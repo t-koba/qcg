@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use contract::{Contract, NodeDef};
 use engine::{StepContext, StepError, StepExecutor, StepOutcome};
-use policy::{params_schema, string_schema};
+use policy::{OperationalLimits, params_schema, string_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -129,28 +129,7 @@ impl StepExecutor for PatchStep {
     engine::step_type_id!("patch");
 
     fn params_schema(&self) -> Option<Value> {
-        Some(params_schema(
-            &["target", "expected_base_sha256", "edits"],
-            json!({
-                "target": string_schema(),
-                "expected_base_sha256": string_schema(),
-                "edits": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 128,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["op", "anchor"],
-                        "properties": {
-                            "op": { "type": "string", "enum": ["replace", "append", "prepend"] },
-                            "anchor": string_schema(),
-                            "lines": { "type": "array", "items": { "type": "string" } },
-                        }
-                    }
-                },
-            }),
-        ))
+        Some(patch_params_schema(policy::operational_limits()))
     }
 
     engine::parallel_step_traits!();
@@ -181,13 +160,13 @@ impl StepExecutor for PatchStep {
                 "patch requires permissions.fs_write to include workspace",
             ));
         }
-        if params.edits.is_empty() || params.edits.len() > policy::MAX_PATCH_EDITS {
+        let max_edits = policy::operational_limits()
+            .resolve_patch_hunks_limit(contract.manifest.runtime.patch_hunks_limit)
+            .map_err(|error| StepError::failed(&node.id, error))?;
+        if params.edits.len() > max_edits {
             return Err(StepError::failed(
                 &node.id,
-                format!(
-                    "patch edits must contain from 1 through {} items",
-                    policy::MAX_PATCH_EDITS
-                ),
+                format!("patch edits must contain from 1 through {max_edits} items"),
             ));
         }
         for edit in &params.edits {
@@ -257,6 +236,31 @@ impl StepExecutor for PatchStep {
     }
 }
 
+fn patch_params_schema(limits: &OperationalLimits) -> Value {
+    params_schema(
+        &["target", "expected_base_sha256", "edits"],
+        json!({
+            "target": string_schema(),
+            "expected_base_sha256": string_schema(),
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": limits.patch_hunks_limit,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["op", "anchor"],
+                    "properties": {
+                        "op": { "type": "string", "enum": ["replace", "append", "prepend"] },
+                        "anchor": string_schema(),
+                        "lines": { "type": "array", "items": { "type": "string" } },
+                    }
+                }
+            },
+        }),
+    )
+}
+
 fn patch_params(node: &NodeDef) -> Result<PatchParams, StepError> {
     let params: PatchParams = engine::step_params(node, "patch")?;
     require(node, Some(&params.target), "target")?;
@@ -276,14 +280,17 @@ fn patch_params(node: &NodeDef) -> Result<PatchParams, StepError> {
 
 fn patch_limits(ctx: &StepContext<'_>, node: &NodeDef) -> Result<files::PatchLimits, StepError> {
     let runtime = &ctx.run.contract.manifest.runtime;
+    let deployment_limits = policy::operational_limits();
+    let max_edits = deployment_limits
+        .resolve_patch_hunks_limit(runtime.patch_hunks_limit)
+        .map_err(|error| StepError::failed(&node.id, error))?;
+    let max_patch_bytes = deployment_limits
+        .resolve_patch_bytes_limit(runtime.patch_bytes_limit)
+        .map_err(|error| StepError::failed(&node.id, error))?;
     let limits = ctx.collection_limits(node)?;
     Ok(files::PatchLimits {
-        max_edits: runtime
-            .patch_hunks_limit
-            .unwrap_or(policy::DEFAULT_PATCH_EDITS),
-        max_patch_bytes: runtime
-            .patch_bytes_limit
-            .unwrap_or(policy::DEFAULT_PATCH_BYTES),
+        max_edits,
+        max_patch_bytes,
         max_result_bytes: limits
             .output_file_limit_bytes
             .or(limits.output_total_limit_bytes)
@@ -293,4 +300,71 @@ fn patch_limits(ctx: &StepContext<'_>, node: &NodeDef) -> Result<files::PatchLim
 
 fn patch_error_message(error: &files::AnchoredPatchError) -> String {
     engine::anchored_patch_error_message(error, "patch")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::test_helpers::{package_node, test_contract};
+
+    #[test]
+    fn patch_schema_and_validation_follow_effective_limits() {
+        let defaults = OperationalLimits::default();
+        let schema = patch_params_schema(&defaults);
+        assert_eq!(
+            schema["properties"]["edits"]["maxItems"],
+            defaults.patch_hunks_limit
+        );
+        let lowered = OperationalLimits {
+            patch_hunks_limit: 8,
+            ..defaults
+        };
+        assert_eq!(
+            patch_params_schema(&lowered)["properties"]["edits"]["maxItems"],
+            8
+        );
+        let raised = OperationalLimits {
+            patch_hunks_limit: defaults.patch_hunks_limit + 32,
+            ..defaults
+        };
+        let schema = patch_params_schema(&raised);
+        assert_eq!(
+            schema["properties"]["edits"]["maxItems"],
+            raised.patch_hunks_limit
+        );
+
+        let (mut contract, root) = test_contract("patch-effective-hunk-limit");
+        contract.manifest.permissions.fs_read = vec!["workspace".into()];
+        contract.manifest.permissions.fs_write = vec!["workspace".into()];
+        contract.manifest.runtime.patch_hunks_limit = Some(2);
+        let at_limit = package_node(
+            "patch-at-limit",
+            "patch",
+            r#"target = "out.txt"
+expected_base_sha256 = "digest"
+edits = [
+ { op = "replace", anchor = "a", lines = ["one"] },
+ { op = "append", anchor = "b", lines = ["two"] },
+]"#,
+        );
+        PatchStep
+            .validate(&at_limit, &contract)
+            .expect("a patch within the contract limit must validate");
+
+        let above_limit = package_node(
+            "patch-above-limit",
+            "patch",
+            r#"target = "out.txt"
+expected_base_sha256 = "digest"
+edits = [
+ { op = "replace", anchor = "a", lines = ["one"] },
+ { op = "append", anchor = "b", lines = ["two"] },
+ { op = "prepend", anchor = "c", lines = ["three"] },
+]"#,
+        );
+        let error = PatchStep
+            .validate(&above_limit, &contract)
+            .expect_err("a node above its contract runtime limit must fail validation");
+        assert!(error.to_string().contains("through 2"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

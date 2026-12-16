@@ -561,24 +561,13 @@ pub(crate) fn resolve_patch_limits(
     node: &NodeDef,
 ) -> Result<files::PatchLimits, StepError> {
     let runtime = &ctx.run.contract.manifest.runtime;
-    let max_edits = runtime
-        .patch_hunks_limit
-        .unwrap_or(policy::DEFAULT_PATCH_EDITS);
-    if !(policy::MIN_PATCH_EDITS..=policy::MAX_PATCH_EDITS).contains(&max_edits) {
-        return Err(StepError::failed(
-            &node.id,
-            format!("resolved patch_hunks_limit {max_edits} is outside mechanism bounds"),
-        ));
-    }
-    let max_patch_bytes = runtime
-        .patch_bytes_limit
-        .unwrap_or(policy::DEFAULT_PATCH_BYTES);
-    if !(policy::MIN_PATCH_BYTES..=policy::MAX_PATCH_BYTES).contains(&max_patch_bytes) {
-        return Err(StepError::failed(
-            &node.id,
-            format!("resolved patch_bytes_limit {max_patch_bytes} is outside mechanism bounds"),
-        ));
-    }
+    let deployment_limits = policy::operational_limits();
+    let max_edits = deployment_limits
+        .resolve_patch_hunks_limit(runtime.patch_hunks_limit)
+        .map_err(|error| StepError::failed(&node.id, error))?;
+    let max_patch_bytes = deployment_limits
+        .resolve_patch_bytes_limit(runtime.patch_bytes_limit)
+        .map_err(|error| StepError::failed(&node.id, error))?;
     let limits = ctx.collection_limits(node)?;
     let max_result_bytes = limits
         .output_file_limit_bytes

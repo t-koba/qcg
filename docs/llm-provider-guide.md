@@ -309,7 +309,7 @@ URL is a registry field.
 ## Operational limits
 
 The same registry carries the deployment ceilings and timeout defaults for
-the fourteen operational limits shared by contract validation and execution:
+the sixteen operational limits shared by contract validation and execution:
 
 ```toml
 [operational_limits]
@@ -324,7 +324,9 @@ retry_attempts = 16
 retry_backoff_ms = 60000
 provider_request_timeout_seconds = 120  # rows omitting timeout_seconds
 catalog_fetch_timeout_seconds = 30      # catalog fetch and model discovery
-patch_target_bytes = 8388608  # 8 MiB
+patch_hunks_limit = 128      # max edits per patch call
+patch_bytes_limit = 262144   # replacement payload bytes per patch call
+patch_target_bytes = 8388608  # 8 MiB target file ceiling
 audit_tool_value_bytes = 32768  # 32 KiB general tool-call detail ceiling
 direct_mcp_tool_value_bytes = 65536  # 64 KiB direct mcp.call detail ceiling
 ```
@@ -339,9 +341,12 @@ defaults rather than ceilings: an explicit provider row `timeout_seconds`
 always wins, and both catalog network paths use the one configured value.
 Contracts declare their own values (`max_calls`, agent `max_iterations`,
 `foreach.max_iterations`, `foreach.parallel`, `fallback_models`, `max_results`,
-`retry.max_attempts`, `retry.backoff_ms`, and `[audit].max_tool_value_bytes`);
-a declared value above the effective ceiling is refused at validation and at
-execution, never silently clamped. The skill library ceiling differs: it
+`retry.max_attempts`, `retry.backoff_ms`, `patch_hunks_limit`,
+`patch_bytes_limit`, and `[audit].max_tool_value_bytes`); a declared value above
+the effective ceiling is refused at validation and at execution, never silently
+clamped. Omitted patch runtime limits use the shipped defaults (32 edits and
+64 KiB) unless a tighter deployment ceiling applies, in which case the
+deployment ceiling is the effective default. The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a
 resource can only tighten that scan further. The ceiling is installed before
 contracts are validated (CLI local runs preload it before `Contract::load`;

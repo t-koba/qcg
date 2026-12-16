@@ -173,16 +173,20 @@ pub const MAX_INTERACTIVE_INPUT_BYTES: usize = 64 * 1024;
 /// Maximum result files collected from a single command execution.
 pub const MAX_COMMAND_RESULT_FILES: usize = 1024;
 
-/// Inclusive mechanism bounds for hash-anchored patch edits per call.
-/// The policy layer resolves a contract value within these bounds and
-/// passes a plain number to the mechanism.
+/// Minimum number of hash-anchored patch edits per call.
 pub const MIN_PATCH_EDITS: usize = 1;
-pub const MAX_PATCH_EDITS: usize = 128;
 
-/// Inclusive mechanism bounds for hash-anchored patch payload bytes
-/// (sum of replacement line bytes, excluding file content).
+/// Shipped deployment ceiling for hash-anchored patch edits per call. The
+/// effective ceiling is `OperationalLimits::patch_hunks_limit`.
+pub const DEFAULT_PATCH_HUNKS_CEILING: usize = 128;
+
+/// Minimum hash-anchored patch payload size, in bytes.
 pub const MIN_PATCH_BYTES: usize = 1;
-pub const MAX_PATCH_BYTES: usize = 256 * 1024;
+
+/// Shipped deployment ceiling for hash-anchored patch payload bytes (sum of
+/// replacement line bytes, excluding file content). The effective ceiling is
+/// `OperationalLimits::patch_bytes_limit`.
+pub const DEFAULT_PATCH_BYTES_CEILING: usize = 256 * 1024;
 
 /// Inclusive mechanism bound for anchored read windows.
 /// The lower bound is structural (line numbers start at 1) and enforced at
@@ -260,6 +264,12 @@ pub struct OperationalLimits {
     /// model discovery. Both paths use the same resolved value.
     #[serde(default = "default_catalog_fetch_timeout_seconds")]
     pub catalog_fetch_timeout_seconds: u64,
+    /// Deployment ceiling for `[runtime].patch_hunks_limit`.
+    #[serde(default = "default_patch_hunks_limit")]
+    pub patch_hunks_limit: usize,
+    /// Deployment ceiling for `[runtime].patch_bytes_limit`.
+    #[serde(default = "default_patch_bytes_limit")]
+    pub patch_bytes_limit: usize,
     /// Effective hash-anchored patch target ceiling, in bytes (Q01).
     #[serde(default = "default_patch_target_bytes")]
     pub patch_target_bytes: usize,
@@ -318,6 +328,12 @@ const fn default_provider_request_timeout_seconds() -> u64 {
 const fn default_catalog_fetch_timeout_seconds() -> u64 {
     DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS
 }
+const fn default_patch_hunks_limit() -> usize {
+    DEFAULT_PATCH_HUNKS_CEILING
+}
+const fn default_patch_bytes_limit() -> usize {
+    DEFAULT_PATCH_BYTES_CEILING
+}
 const fn default_patch_target_bytes() -> usize {
     MAX_PATCH_TARGET_BYTES
 }
@@ -335,6 +351,32 @@ impl Default for OperationalLimits {
 }
 
 impl OperationalLimits {
+    /// Resolve a contract's patch hunk limit against this deployment ceiling.
+    /// An omitted value keeps the shipped default when possible, or uses the
+    /// lower deployment ceiling when the deployment tightens it.
+    pub fn resolve_patch_hunks_limit(&self, configured: Option<usize>) -> Result<usize, String> {
+        resolve_patch_limit(
+            "runtime.patch_hunks_limit",
+            configured,
+            DEFAULT_PATCH_EDITS,
+            MIN_PATCH_EDITS,
+            self.patch_hunks_limit,
+        )
+    }
+
+    /// Resolve a contract's patch payload limit against this deployment ceiling.
+    /// An omitted value keeps the shipped default when possible, or uses the
+    /// lower deployment ceiling when the deployment tightens it.
+    pub fn resolve_patch_bytes_limit(&self, configured: Option<usize>) -> Result<usize, String> {
+        resolve_patch_limit(
+            "runtime.patch_bytes_limit",
+            configured,
+            DEFAULT_PATCH_BYTES,
+            MIN_PATCH_BYTES,
+            self.patch_bytes_limit,
+        )
+    }
+
     /// Refuse only intrinsic ill-formedness: every count, byte target and
     /// timeout must be nonzero when configured; any `retry_backoff_ms` is
     /// valid (zero means no delay). There is no legacy upper bound: a
@@ -357,6 +399,8 @@ impl OperationalLimits {
                 "catalog_fetch_timeout_seconds",
                 self.catalog_fetch_timeout_seconds as usize,
             ),
+            ("patch_hunks_limit", self.patch_hunks_limit),
+            ("patch_bytes_limit", self.patch_bytes_limit),
             ("patch_target_bytes", self.patch_target_bytes),
             ("audit_tool_value_bytes", self.audit_tool_value_bytes),
             (
@@ -383,6 +427,23 @@ impl OperationalLimits {
     }
 }
 
+fn resolve_patch_limit(
+    name: &str,
+    configured: Option<usize>,
+    default: usize,
+    minimum: usize,
+    ceiling: usize,
+) -> Result<usize, String> {
+    let value = configured.unwrap_or(default.min(ceiling));
+    if (minimum..=ceiling).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "{name} must be between {minimum} and {ceiling}, got {value}"
+        ))
+    }
+}
+
 /// Default deployment ceiling, used until a registry installs its own.
 /// Preserves today's values; kept as a `const` so reads never freeze the
 /// process-wide installation (see `operational_limits`).
@@ -398,6 +459,8 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     retry_backoff_ms: default_retry_backoff_ms(),
     provider_request_timeout_seconds: default_provider_request_timeout_seconds(),
     catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
+    patch_hunks_limit: default_patch_hunks_limit(),
+    patch_bytes_limit: default_patch_bytes_limit(),
     patch_target_bytes: default_patch_target_bytes(),
     audit_tool_value_bytes: default_audit_tool_value_bytes(),
     direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
@@ -594,6 +657,8 @@ mod operational_limits_tests {
                 retry_backoff_ms: 60_000,
                 provider_request_timeout_seconds: 120,
                 catalog_fetch_timeout_seconds: 30,
+                patch_hunks_limit: DEFAULT_PATCH_HUNKS_CEILING,
+                patch_bytes_limit: DEFAULT_PATCH_BYTES_CEILING,
                 patch_target_bytes: 8 * 1024 * 1024,
                 audit_tool_value_bytes: 32 * 1024,
                 direct_mcp_tool_value_bytes: 64 * 1024,
@@ -632,6 +697,60 @@ mod operational_limits_tests {
                 serde_json::from_str(&format!(r#"{{"{field}":0}}"#)).unwrap();
             assert!(limits.validate().is_err(), "zero {field} must be refused");
         }
+    }
+
+    #[test]
+    fn patch_runtime_limits_resolve_against_deployment_ceilings() {
+        let defaults = OperationalLimits::default();
+        assert_eq!(defaults.patch_hunks_limit, DEFAULT_PATCH_HUNKS_CEILING);
+        assert_eq!(defaults.patch_bytes_limit, DEFAULT_PATCH_BYTES_CEILING);
+        assert_eq!(
+            defaults.resolve_patch_hunks_limit(None),
+            Ok(DEFAULT_PATCH_EDITS)
+        );
+        assert_eq!(
+            defaults.resolve_patch_bytes_limit(None),
+            Ok(DEFAULT_PATCH_BYTES)
+        );
+        assert_eq!(
+            defaults.resolve_patch_hunks_limit(Some(DEFAULT_PATCH_HUNKS_CEILING)),
+            Ok(DEFAULT_PATCH_HUNKS_CEILING)
+        );
+        assert_eq!(
+            defaults.resolve_patch_bytes_limit(Some(DEFAULT_PATCH_BYTES_CEILING)),
+            Ok(DEFAULT_PATCH_BYTES_CEILING)
+        );
+        assert!(
+            defaults
+                .resolve_patch_hunks_limit(Some(DEFAULT_PATCH_HUNKS_CEILING + 1))
+                .is_err()
+        );
+        assert!(
+            defaults
+                .resolve_patch_bytes_limit(Some(DEFAULT_PATCH_BYTES_CEILING + 1))
+                .is_err()
+        );
+
+        let tightened = OperationalLimits {
+            patch_hunks_limit: 8,
+            patch_bytes_limit: 4096,
+            ..defaults
+        };
+        assert_eq!(tightened.resolve_patch_hunks_limit(None), Ok(8));
+        assert_eq!(tightened.resolve_patch_bytes_limit(None), Ok(4096));
+        assert!(tightened.resolve_patch_hunks_limit(Some(9)).is_err());
+        assert!(tightened.resolve_patch_bytes_limit(Some(4097)).is_err());
+
+        let raised = OperationalLimits {
+            patch_hunks_limit: DEFAULT_PATCH_HUNKS_CEILING + 32,
+            patch_bytes_limit: DEFAULT_PATCH_BYTES_CEILING * 2,
+            ..defaults
+        };
+        assert_eq!(raised.resolve_patch_hunks_limit(Some(160)), Ok(160));
+        assert_eq!(
+            raised.resolve_patch_bytes_limit(Some(DEFAULT_PATCH_BYTES_CEILING * 2)),
+            Ok(DEFAULT_PATCH_BYTES_CEILING * 2)
+        );
     }
 
     #[test]
@@ -720,6 +839,8 @@ mod operational_limits_tests {
     fn values_may_narrow_or_raise_but_not_disable() {
         let narrowed = OperationalLimits {
             agent_tool_calls: 2,
+            patch_hunks_limit: 8,
+            patch_bytes_limit: 4096,
             patch_target_bytes: 1024,
             audit_tool_value_bytes: 1024,
             direct_mcp_tool_value_bytes: 1024,
@@ -740,6 +861,8 @@ mod operational_limits_tests {
             r#"{"retry_backoff_ms": 120000}"#,
             r#"{"provider_request_timeout_seconds": 600}"#,
             r#"{"catalog_fetch_timeout_seconds": 120}"#,
+            r#"{"patch_hunks_limit": 256}"#,
+            r#"{"patch_bytes_limit": 524288}"#,
             r#"{"patch_target_bytes": 16777216}"#,
             r#"{"audit_tool_value_bytes": 65536}"#,
             r#"{"direct_mcp_tool_value_bytes": 131072}"#,
@@ -761,6 +884,8 @@ mod operational_limits_tests {
             "retry_attempts",
             "provider_request_timeout_seconds",
             "catalog_fetch_timeout_seconds",
+            "patch_hunks_limit",
+            "patch_bytes_limit",
             "patch_target_bytes",
             "audit_tool_value_bytes",
             "direct_mcp_tool_value_bytes",

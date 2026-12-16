@@ -3938,7 +3938,7 @@ fn subscription_auth_section_is_strict_and_keeps_shipped_defaults() {
 #[test]
 fn operational_limits_section_is_strict_and_preserves_defaults() {
     let file = ProvidersFile::parse(
-        "[operational_limits]\nagent_tool_calls = 4\nforeach_iterations = 12\nforeach_parallelism = 3\nretry_backoff_ms = 100\n",
+        "[operational_limits]\nagent_tool_calls = 4\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",
     )
     .expect("a narrowed deployment ceiling must parse");
     let limits = file
@@ -3950,6 +3950,8 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
             agent_tool_calls: 4,
             foreach_iterations: 12,
             foreach_parallelism: 3,
+            patch_hunks_limit: 12,
+            patch_bytes_limit: 8192,
             retry_backoff_ms: 100,
             ..Default::default()
         }
@@ -3966,7 +3968,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
     // defaults parses and validates so a deployment can raise its tool-call,
     // foreach, and skill-library ceilings.
     let raised = ProvidersFile::parse(
-        "[operational_limits]\nagent_tool_calls = 11\nmax_skill_library_entries = 8192\nforeach_iterations = 20000\nforeach_parallelism = 512\npatch_target_bytes = 16777216\naudit_tool_value_bytes = 65536\ndirect_mcp_tool_value_bytes = 131072\nprovider_request_timeout_seconds = 600\ncatalog_fetch_timeout_seconds = 120\n",
+        "[operational_limits]\nagent_tool_calls = 11\nmax_skill_library_entries = 8192\nforeach_iterations = 20000\nforeach_parallelism = 512\npatch_hunks_limit = 256\npatch_bytes_limit = 524288\npatch_target_bytes = 16777216\naudit_tool_value_bytes = 65536\ndirect_mcp_tool_value_bytes = 131072\nprovider_request_timeout_seconds = 600\ncatalog_fetch_timeout_seconds = 120\n",
     )
     .expect("a raised deployment ceiling must parse");
     let limits = raised
@@ -3976,6 +3978,8 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
     assert_eq!(limits.max_skill_library_entries, 8192);
     assert_eq!(limits.foreach_iterations, 20_000);
     assert_eq!(limits.foreach_parallelism, 512);
+    assert_eq!(limits.patch_hunks_limit, 256);
+    assert_eq!(limits.patch_bytes_limit, 512 * 1024);
     assert_eq!(limits.patch_target_bytes, 16 * 1024 * 1024);
     assert_eq!(limits.audit_tool_value_bytes, 64 * 1024);
     assert_eq!(limits.direct_mcp_tool_value_bytes, 128 * 1024);
@@ -3994,7 +3998,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         .expect("raising above the defaults must validate");
 
     let tightened = ProvidersFile::parse(
-        "[operational_limits]\nprovider_request_timeout_seconds = 45\ncatalog_fetch_timeout_seconds = 5\n",
+        "[operational_limits]\nprovider_request_timeout_seconds = 45\ncatalog_fetch_timeout_seconds = 5\npatch_hunks_limit = 8\npatch_bytes_limit = 4096\n",
     )
     .expect("a tightened timeout must parse");
     let limits = tightened
@@ -4008,6 +4012,8 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         policy::catalog_fetch_timeout(&limits),
         Duration::from_secs(5)
     );
+    assert_eq!(limits.resolve_patch_hunks_limit(None), Ok(8));
+    assert_eq!(limits.resolve_patch_bytes_limit(None), Ok(4096));
     // Row-level values still win over the deployment default.
     assert_eq!(
         policy::effective_provider_timeout_seconds(Some(3), &limits),
@@ -4022,6 +4028,8 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         "max_skill_library_entries",
         "foreach_iterations",
         "foreach_parallelism",
+        "patch_hunks_limit",
+        "patch_bytes_limit",
         "output_artifact_limit",
     ] {
         let text = format!("[operational_limits]\n{key} = 0\n");

@@ -5108,9 +5108,13 @@ fields are rejected when their structs define a closed schema.
    for the run journal. Omitted uses 1048576 bytes (1 MiB); explicit values
    must be between 4096 and 67108864 bytes (inclusive). It bounds repair
    memory; total journal size remains governed by the `journal_*` limits.
-   `patch_hunks_limit` defaults to 32 edits per call and accepts 1 through 128.
+   `patch_hunks_limit` defaults to 32 edits per call and accepts 1 through the
+   deployment ceiling `[operational_limits].patch_hunks_limit` (128 by default).
    `patch_bytes_limit` defaults to 65536 bytes of replacement-line payload
-   (excluding file content) and accepts 1 through 262144.
+   (excluding file content) and accepts 1 through the deployment ceiling
+   `[operational_limits].patch_bytes_limit` (262144 by default). If a deployment
+   ceiling is lower than the shipped runtime default, omission uses the lower
+   deployment value; an explicit value above the ceiling is refused.
    `journal_event_limit_bytes` defaults to 8388608 bytes (8 MiB), and
    `journal_total_limit_bytes` to 67108864 bytes (64 MiB).
    The event byte limit also bounds charged in-memory read-trace metadata
