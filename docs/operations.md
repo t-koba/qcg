@@ -104,17 +104,28 @@ Reads require a valid `journal-identity.json` beside `journal.jsonl`. The
 reader refuses the `pre-sidecar` form by name rather than scanning the journal.
 Limit resolution then verifies the stored contract through that record: a
 pinned run verifies its `generator-package` copy and digest, while a direct
-run (`package_sha256: null`) loads the recorded `generator_path` and requires
-its digest to equal `contract_sha256`. A missing, changed, or invalid contract
-refuses summary, artifact, and journal reads instead of falling back to default
-limits. This offline conversion is the only permitted manual store edit.
+run (`package_sha256: null`) requires an absolute `generator_path`, loads that
+path, and requires its digest to equal `contract_sha256`. New direct runs
+resolve relative command-line paths against the admission working directory
+before recording them. A missing, changed, or invalid contract refuses
+summary, artifact, and journal reads instead of falling back to default limits.
+
+Before installing, normalize every direct sidecar with a relative path using
+the working directory from that run's admission; verify the contract digest and
+atomically replace the sidecar with the absolute path. Apply the same rule
+while creating a sidecar for a pre-sidecar direct run. If the original working
+directory cannot be established or the digest does not match, stop and do not
+guess: that run remains unreadable. This offline conversion is the only
+permitted manual store edit.
 
 1. Stop all writers to the store, including every service, server and direct
    engine process on every host. Keep them stopped through installation.
-2. For each run missing the sidecar, read `meta/journal.jsonl` in file order.
-   Use the first event whose `t` is `run_queued` or `run_started`. Copy its
-   top-level fields into a JSON object with exactly these three keys:
-   - `generator_path`: nonempty string.
+2. For each run missing the sidecar or having a relative direct path, read
+   `meta/journal.jsonl` in file order. Use the first event whose `t` is
+   `run_queued` or `run_started`. Copy its top-level fields into a JSON object
+   with exactly these three keys:
+   - `generator_path`: nonempty string; for a direct run, make it absolute by
+     resolving a relative event path against the original admission directory.
    - `package_sha256`: string or `null`. The parser also accepts an omitted
      key and ignores extra keys, but match the writer: use `null` for an
      absent or null package digest and include no extra keys.
@@ -123,10 +134,11 @@ limits. This offline conversion is the only permitted manual store edit.
    that run's `meta/` directory. Close it and atomically rename it to
    `journal-identity.json` in the same directory. Leave the journal unchanged.
 4. Reopen and parse each new sidecar. Check the exact keys and types above
-   and compare all three values with the first identity event, treating an
-   absent package digest as `null`. If the event is missing or any check
-   fails, stop; do not guess values. Install the sidecar-only build only
-   after every run passes.
+   and compare its package and contract digests with the first identity event,
+   treating an absent package digest as `null`. For a direct run, compare
+   `generator_path` with the event path after resolving it against the original
+   admission directory. If the event is missing or any check fails, stop; do
+   not guess values. Install the sidecar-only build only after every run passes.
 
 ## Pre-install step-budget baseline conversion
 

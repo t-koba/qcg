@@ -2467,7 +2467,19 @@ impl LocalService {
         crate::runs_api::reject_preprovisioned_mcp_url_answers(&run.answers)?;
         self.inner.read_store.disable_index();
         self.ensure_running()?;
-        let mut contract = crate::catalog::load_contract(&run.generator_path)?;
+        // Direct-run identities outlive this process invocation. Persist an
+        // absolute source path so later readers resolve the same contract
+        // from any working directory.
+        let generator_path = if run.generator_path.is_absolute() {
+            run.generator_path.clone()
+        } else {
+            let current_dir = std::env::current_dir().map_err(api_internal)?;
+            let current_dir = Utf8PathBuf::from_path_buf(current_dir).map_err(|_| {
+                api_internal("current working directory is not valid UTF-8 for direct-run identity")
+            })?;
+            current_dir.join(&run.generator_path)
+        };
+        let mut contract = crate::catalog::load_contract(&generator_path)?;
         contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
         // Admission canonicalization matches the API path so memory records
         // and journal execution observe identical inputs.
@@ -2663,7 +2675,7 @@ impl LocalService {
             let inputs_for_admission = canonical_direct_inputs.clone();
             let answers_for_admission = run.answers.clone();
             let confirmations_for_admission = run.confirmations.clone();
-            let generator_path_for_admission = run.generator_path.clone();
+            let generator_path_for_admission = generator_path.clone();
             let elapsed_for_admission = self.inner.deployment_policy.elapsed_budget_mode;
             let retention_for_admission = contract.manifest.retention.days;
             let max_steps_for_admission = policy.max_total_steps;

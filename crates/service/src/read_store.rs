@@ -817,12 +817,17 @@ impl ReadStore {
                 Some(identity.contract_sha256.as_str()),
             )?,
             None => {
-                let contract = contract::Contract::load(Utf8Path::new(&identity.generator_path))
-                    .map_err(|error| {
-                        ServiceError::Invalid(format!(
-                            "recorded generator contract is missing or invalid: {error}"
-                        ))
-                    })?;
+                let generator_path = Utf8Path::new(&identity.generator_path);
+                if !generator_path.is_absolute() {
+                    return Err(ServiceError::Invalid(
+                        "recorded direct generator contract path is not absolute; refusing read under default limits".into(),
+                    ));
+                }
+                let contract = contract::Contract::load(generator_path).map_err(|error| {
+                    ServiceError::Invalid(format!(
+                        "recorded generator contract is missing or invalid: {error}"
+                    ))
+                })?;
                 if contract.sha256 != identity.contract_sha256 {
                     return Err(ServiceError::Invalid(
                         "recorded generator contract changed: digest mismatch; refusing read under default limits".into(),
@@ -2097,11 +2102,10 @@ enabled = false"#,
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// A valid direct record whose contract no longer verifies is refused:
-    /// pinned-package failures propagate, and a missing, changed, or invalid
-    /// recorded contract never falls back to default limits.
+    /// Direct records need an absolute source path and a matching contract;
+    /// a missing, changed, or invalid contract never falls back to defaults.
     #[test]
-    fn resolve_journal_limits_refuses_when_direct_contract_missing_or_changed() {
+    fn resolve_journal_limits_refuses_invalid_direct_contract_identity() {
         let (directory, writer) = journal();
         drop(writer);
         assert_eq!(
@@ -2110,8 +2114,19 @@ enabled = false"#,
             engine::JournalLimits::default()
         );
         let record = run_meta_dir(&directory).join("journal-identity.json");
-        let identity: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let original_identity = std::fs::read(&record).unwrap();
+        let mut relative_identity: serde_json::Value =
+            serde_json::from_slice(&original_identity).unwrap();
+        relative_identity["generator_path"] = serde_json::Value::String("generator".into());
+        std::fs::write(&record, serde_json::to_vec(&relative_identity).unwrap()).unwrap();
+        let error = ReadStore::resolve_journal_limits(&directory)
+            .expect_err("relative direct paths depend on the reader working directory");
+        assert!(
+            matches!(&error, ServiceError::Invalid(message) if message.contains("path is not absolute")),
+            "relative identity path must be refused, got: {error:?}"
+        );
+        std::fs::write(&record, &original_identity).unwrap();
+        let identity: serde_json::Value = serde_json::from_slice(&original_identity).unwrap();
         let generator_path =
             Utf8PathBuf::from(identity["generator_path"].as_str().unwrap().to_owned());
         let manifest = generator_path.join(contract::MANIFEST_FILE);

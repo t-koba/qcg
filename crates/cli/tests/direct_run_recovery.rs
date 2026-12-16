@@ -20,8 +20,12 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_from(&self.0, args)
+    }
+
+    fn run_from(&self, current_dir: &Utf8Path, args: &[&str]) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qcg"))
-            .current_dir(&self.0)
+            .current_dir(current_dir)
             .args(args)
             .env("AUTO_GC", "0")
             .env_remove("PROVIDERS")
@@ -677,4 +681,37 @@ command = ["sh", "-c", "cat /proc/self/cgroup > membership; echo $$ > pids; exec
     fn sigterm_settles_direct_runs_and_reaps_descendants() {
         check_signal(libc::SIGTERM);
     }
+}
+
+#[test]
+fn relative_direct_generator_path_reads_from_another_working_directory() {
+    let fixture = Fixture::new("ask-user");
+    let admitted = fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+    assert!(
+        !admitted.status.success(),
+        "ask-user should remain waiting: {admitted:?}"
+    );
+
+    let runs = fixture.0.join(".data/runs");
+    let id = std::fs::read_dir(&runs)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let sidecar = std::fs::read(runs.join(&id).join("meta/journal-identity.json")).unwrap();
+    let identity: serde_json::Value = serde_json::from_slice(&sidecar).unwrap();
+    assert!(Utf8Path::new(identity["generator_path"].as_str().unwrap()).is_absolute());
+
+    let other_cwd = Utf8PathBuf::from_path_buf(std::env::temp_dir()).unwrap();
+    assert_ne!(fixture.0, other_cwd);
+    let shown = fixture.run_from(
+        &other_cwd,
+        &["runs", "show", &id, "--runs-dir", runs.as_str(), "--json"],
+    );
+    assert!(shown.status.success(), "{shown:?}");
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["status"], "waiting");
 }

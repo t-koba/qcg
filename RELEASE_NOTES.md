@@ -4,12 +4,13 @@
 
 Run reads require `meta/journal-identity.json` beside `meta/journal.jsonl`
 and verify the recorded contract before using its limits: pinned runs verify
-their package copy, while direct runs require the recorded contract path and
-digest to match. Missing identities or unverified contracts refuse summary,
-artifact, and journal reads instead of falling back to default limits. Before
-installing, follow the [offline
-journal identity conversion](docs/operations.md#pre-install-journal-identity-conversion)
-for pre-sidecar runs.
+their package copy, while direct runs record an absolute generator path and
+verify its contract digest. Reads therefore use the admission source regardless
+of the reader's working directory; missing identities or unverified contracts
+refuse summary, artifact, and journal reads instead of falling back to default
+limits. Before installing, follow the [offline journal identity
+conversion](docs/operations.md#pre-install-journal-identity-conversion) for
+pre-sidecar and relative direct-path records.
 
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation
