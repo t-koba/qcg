@@ -75,9 +75,9 @@ impl Drop for Fixture {
 
 #[test]
 fn declared_parallel_command_foreach_is_rejected_before_side_effects() {
-    let fixture = Fixture::new();
     // Even zero/one eventual iterations cannot make an unsafe declaration valid.
     for items in ["['a', 'b']", "['a']", "[]"] {
+        let fixture = Fixture::new();
         fixture.manifest(2, items);
         let package = fixture.cli(&["package", "generator", "--output", "./generator.pkg"]);
         assert!(package.status.success(), "{package:?}");
