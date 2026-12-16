@@ -332,6 +332,12 @@ JSON event output go to stdout.
   Exact retries return the original record; changed values conflict. `show`,
   `list`, and JSON summaries expose invalidation; `export` includes it in the
   bundle snapshot. There is no un-invalidate. See [operations](operations.md#run-invalidation).
+- `qcg runs migrate-step-budget <id> [--runs-dir dir] [--json]` is an
+  offline, pre-install conversion for run journals missing the required
+  versioned `step_budget_baseline`. Stop qcg first and create any missing
+  journal-identity sidecars before running it. Conversion is atomic; histories
+  without exact ledger proof are refused unchanged and must stay outside the
+  strict reader. See [operations](operations.md#pre-install-step-budget-baseline-conversion).
 - `qcg runs delete <id> [--runs-dir dir] [--json]` deletes a terminal run
   directory, or discards an inactive direct run paused for input/confirmation.
   It refuses a still-active direct execution owner, including one in another
@@ -605,9 +611,11 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   operation budgets in seconds, each in `1..=3600`. Unset selects the default;
   malformed, zero, overflowing, or out-of-range values refuse server startup
   before bind and CLI execution. The CLI resolves the bundle for `run` except
-  `--plan`, `eval`, `runs replay/fork/continue`, and `serve`/`dev`. `models` and the
-  non-executing `runs invalidate`, `runs delete`, and `runs export` commands do
-  not consume daemon policy; service construction uses defaults. Unrelated
+  `--plan`, `eval`, `runs replay/fork/continue`, and `serve`/`dev`. `models` and
+  the
+  non-executing `runs invalidate`, `runs delete`, `runs export`, and
+  `runs migrate-step-budget` commands do not consume daemon policy; service
+  construction uses defaults. Unrelated
   commands such as `new` are unaffected. All execution paths receive one
   frozen deployment bundle for engine/MCP execution and cleanup. Create covers
   managed create/init, start covers start/readiness, admin

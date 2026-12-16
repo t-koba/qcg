@@ -45,8 +45,9 @@ takes one directory lock. `shared-filesystem` enables active-active services
 when the underlying storage provides coherent file reads and reliable shared
 and exclusive advisory locks. The runs directory is QCG-managed: use QCG
 commands and APIs for changes, not manual additions, edits, or removals (including
-hidden coordination files). The only exception is the offline
-[journal identity conversion](#pre-install-journal-identity-conversion).
+hidden coordination files). The only exceptions are the offline
+[journal identity conversion](#pre-install-journal-identity-conversion) and
+the offline [step-budget baseline conversion](#pre-install-step-budget-baseline-conversion).
 Stop all peers before restoring a store from backup
 or upgrading from a version that does not maintain the membership generation.
 Shared-mode startup fails if its coordination metadata cannot be initialized.
@@ -121,6 +122,37 @@ This offline conversion is the only permitted manual store edit.
    absent package digest as `null`. If the event is missing or any check
    fails, stop; do not guess values. Install the sidecar-only build only
    after every run passes.
+
+## Pre-install step-budget baseline conversion
+
+`run_started` and `run_resumed` records require a versioned
+`step_budget_baseline`. The reader refuses pre-baseline or ambiguous
+histories without estimating usage from step counts. Convert each affected
+run journal offline with the owned qcg command before installing or starting
+the strict reader:
+
+1. Stop all writers to the store, including every service, server and direct
+   engine process on every host. Keep them stopped through conversion.
+2. If an affected run lacks `meta/journal-identity.json`, complete the
+   [journal identity conversion](#pre-install-journal-identity-conversion)
+   first; the command resolves that run's bounded journal limits from its
+   current identity and contract.
+3. For each affected run, convert its journal in place:
+   ```bash
+   qcg runs migrate-step-budget --runs-dir /var/lib/qcg/runs <run-id>
+   ```
+   The command holds the run's exclusive journal lock, fills only the entry
+   records that lack the baseline, validates the complete converted journal
+   through the typed fold, and publishes it with the atomic file writer.
+4. The command refuses histories without exact ledger proof and leaves them
+   byte-for-byte unchanged: a legacy `run-entry` interval whose
+   `budget_charged` total differs from its `step_started` count, and any
+   `step_retry` or `foreach_iteration` before the first present baseline.
+   Conversion is atomic but never reconstructs retry or foreach charges, so
+   a refused journal must be retained and handled manually outside the new
+   reader; do not edit it by hand. Install or start the strict reader only
+   after every retained run either converts cleanly or is accounted for
+   outside the reader.
 
 ## Host-process crash containment configuration
 

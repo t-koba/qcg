@@ -137,6 +137,34 @@ pub(crate) fn show_run(
     Ok(())
 }
 
+/// Offline-converts one run journal missing `step_budget_baseline` in place.
+/// Holds the exclusive journal lock, fills only entry records that lack the
+/// baseline under the run's own bounded limits, validates the transformed
+/// journal through the typed fold before any write, and publishes atomically:
+/// any failure leaves the journal byte-for-byte unchanged. Histories without
+/// exact ledger proof are refused and stay outside the new reader.
+pub(crate) fn migrate_step_budget(runs_dir: &Utf8Path, id: &str, json_output: bool) -> Result<()> {
+    let run_dir = resolve_run_dir(runs_dir, id)?;
+    // The same bounded limits the current readers resolve: never defaults.
+    let limits = service::run_journal_limits(&run_dir).map_err(|error| {
+        anyhow::anyhow!("cannot resolve journal limits for run {id:?}: {error}")
+    })?;
+    let journal = service::run_meta_dir(&run_dir).join("journal.jsonl");
+    let converted = engine::migrate_step_budget_baselines(&journal, limits)
+        .map_err(|error| anyhow::anyhow!("cannot convert run {id:?}: {error}"))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"id": id, "converted": converted}))?
+        );
+    } else if converted {
+        println!("converted {id}: step_budget_baseline added");
+    } else {
+        println!("unchanged {id}: step_budget_baseline already present");
+    }
+    Ok(())
+}
+
 pub(crate) fn compare_runs(
     runs_dir: &Utf8Path,
     reference_id: &str,

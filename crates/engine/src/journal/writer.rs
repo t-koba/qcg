@@ -251,7 +251,7 @@ fn sync_journal(file: &File, journal_path: &Utf8Path) -> Result<(), JournalError
     sync_parent_dir(journal_path)
 }
 
-fn acquire_journal_lock(journal_path: &Utf8Path) -> Result<File, JournalError> {
+pub(crate) fn acquire_journal_lock(journal_path: &Utf8Path) -> Result<File, JournalError> {
     let path = journal_lock_path(journal_path);
     let file = OpenOptions::new()
         .create(true)

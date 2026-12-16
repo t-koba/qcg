@@ -1,5 +1,6 @@
 mod counters;
 pub mod metrics_index;
+mod migrate;
 mod read;
 mod serialize;
 pub(crate) mod traces;
@@ -11,6 +12,7 @@ pub const JOURNAL_IDENTITY_FILE: &str = "journal-identity.json";
 pub const JOURNAL_IDENTITY_MAX_BYTES: usize = 1024 * 1024;
 
 pub use counters::{select_series, with_selected_generator_counts};
+pub use migrate::migrate_step_budget_baselines;
 pub use read::*;
 pub use serialize::*;
 #[doc(hidden)] // Service-only bridge; not part of the public continuation API.

@@ -24,7 +24,8 @@ use cli::package_cmd::{package, sha256_file};
 use cli::plan::print_run_plan;
 use cli::replay::{ReplayRequest, export_run_trace, replay_run};
 use cli::runs_cli::{
-    compare_run_set, compare_runs, directory_scan_limit, list_runs, show_costs, show_run,
+    compare_run_set, compare_runs, directory_scan_limit, list_runs, migrate_step_budget,
+    show_costs, show_run,
 };
 use cli::setup::{bundled_generators_root, init_tracing};
 use service::app_registry_with_providers as app_registry;
@@ -598,6 +599,9 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 } else {
                     println!("deleted {id}");
                 }
+            }
+            RunsCommand::MigrateStepBudget { id, runs_dir, json } => {
+                migrate_step_budget(&runs_dir, &id, json)?
             }
             RunsCommand::Export {
                 id,

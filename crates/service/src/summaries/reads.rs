@@ -23,6 +23,15 @@ pub fn resolve_run_dir(runs_dir: &Utf8Path, id: &str) -> Result<Utf8PathBuf, Ser
     Ok(run_dir)
 }
 
+/// Bounded journal limits for one run, resolved through the current
+/// identity/contract path without folding the journal. Offline conversions
+/// use this so reads and rewrites observe identical bounds.
+pub fn run_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
+    Ok(engine::JournalLimits::from(
+        &crate::read_store::ReadStore::resolve_runtime(run_dir)?,
+    ))
+}
+
 pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceError> {
     read_events_from_meta(&run_meta_dir(run_dir))
 }

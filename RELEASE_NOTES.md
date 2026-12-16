@@ -17,7 +17,10 @@ records are refused; current fork commit metadata is required.
 `run_started` and `run_resumed` require `step_budget_baseline` version 1.
 Both `used` and `charged` must match the journal. The engine rebuilds older
 state caches and refuses pre-baseline or ambiguous histories before provider
-execution, without estimating usage from step counts.
+execution, without estimating usage from step counts. Convert affected runs
+offline with `qcg runs migrate-step-budget` before installing (see
+[operations](docs/operations.md#pre-install-step-budget-baseline-conversion));
+histories without exact ledger proof are refused and stay outside the reader.
 
 ## More accurate replay failures and local diagnostics
 
