@@ -1743,8 +1743,8 @@ params = { content = "x", output_file = "x.txt" }
                     "run_started",
                     json!({
                         "generator": "gc-fixture",
-                        "generator_path": "gc-fixture",
-                        "contract_sha256": "fixture",
+                        "generator_path": service::DIRECT_FIXTURE.root,
+                        "contract_sha256": service::DIRECT_FIXTURE.sha256,
                         "inputs": {},
                         "resource_hashes": [],
                         "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,

@@ -2728,7 +2728,7 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
         let common = json!({"run_id": "success", "trace_id": "ab".repeat(16), "span_id": "cd01", "ts": "2026-01-01T00:00:00Z"});
         let mut start = common.clone();
         start.as_object_mut().unwrap().extend(json!({"t": "run_started", "seq": 1,
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test", "inputs": {},
+            "generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {},
             "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
             "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": "wall_clock"}).as_object().unwrap().clone());
@@ -2742,7 +2742,7 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             runs.join("success/meta/journal-identity.json"),
-            serde_json::json!({"generator_path": "demo", "contract_sha256": "test"}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
         )
         .unwrap();
         // Generated test-only credential, never an operator credential.

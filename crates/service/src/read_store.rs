@@ -782,7 +782,8 @@ impl ReadStore {
     /// operations add the record to existing runs from the first identity
     /// event before installing this build. A run without a valid record is
     /// the pre-sidecar form and is refused by name. A valid record whose
-    /// contract no longer resolves keeps the default limits, as before.
+    /// pinned package or recorded contract no longer verifies is refused as
+    /// well: reads never fall back to default limits.
     /// One bounded nofollow read of the sidecar per cached read feeds both
     /// the cache fingerprint and limit resolution, so the two can never
     /// observe different sidecar states. The read uses the same 1MiB bound
@@ -814,13 +815,23 @@ impl ReadStore {
                 run_dir,
                 Some(package),
                 Some(identity.contract_sha256.as_str()),
-            )
-            .ok(),
-            None => contract::Contract::load(Utf8Path::new(&identity.generator_path)).ok(),
+            )?,
+            None => {
+                let contract = contract::Contract::load(Utf8Path::new(&identity.generator_path))
+                    .map_err(|error| {
+                        ServiceError::Invalid(format!(
+                            "recorded generator contract is missing or invalid: {error}"
+                        ))
+                    })?;
+                if contract.sha256 != identity.contract_sha256 {
+                    return Err(ServiceError::Invalid(
+                        "recorded generator contract changed: digest mismatch; refusing read under default limits".into(),
+                    ));
+                }
+                contract
+            }
         };
-        Ok(contract
-            .map(|contract| contract.manifest.runtime)
-            .unwrap_or_default())
+        Ok(contract.manifest.runtime)
     }
     pub(crate) fn resolve_runtime(
         run_dir: &Utf8Path,
@@ -1281,8 +1292,47 @@ mod tests {
             .join(format!("qcg-read-{}", uuid::Uuid::now_v7()));
         journal_at(directory)
     }
+    /// Direct-identity fixture: the sidecar records a real generator package
+    /// with a matching digest, so limit resolution loads that contract. The
+    /// package lives inside the run directory and is cleaned with it.
+    fn direct_fixture_generator(run_dir: &Utf8Path) -> (Utf8PathBuf, String) {
+        let dir = run_dir.join("direct-generator");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(contract::MANIFEST_FILE),
+            r#"
+[generator]
+id = "test"
+name = "test"
+version = "0.1.0"
+
+[[inputs.stages]]
+id = "basic"
+
+[[inputs.stages.fields]]
+id = "name"
+required = true
+type = "string"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+
+[permissions.containers]
+enabled = false"#,
+        )
+        .unwrap();
+        let contract = contract::Contract::load(&dir).expect("fixture package must load");
+        let sha256 = contract.sha256.clone();
+        (dir, sha256)
+    }
     fn journal_at(directory: Utf8PathBuf) -> (Utf8PathBuf, engine::JournalWriter) {
         std::fs::create_dir_all(run_meta_dir(&directory)).unwrap();
+        let (generator_path, contract_sha256) = direct_fixture_generator(&directory);
         let writer = engine::JournalWriter::create(
             &run_meta_dir(&directory).join("journal.jsonl"),
             "test",
@@ -1291,7 +1341,7 @@ mod tests {
         )
         .unwrap();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":generator_path.as_str(),"contract_sha256":contract_sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
             .unwrap();
         (directory, writer)
     }
@@ -1774,6 +1824,107 @@ mod tests {
         ] {
             assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
         }
+        // Direct run: the same stored-contract bound applies through the
+        // recorded generator path, with no pinned package to verify.
+        let direct_package = contract_package(&root, "direct-bounded", None);
+        let direct_manifest = direct_package.join(contract::MANIFEST_FILE);
+        let mut direct_text = std::fs::read_to_string(&direct_manifest).unwrap();
+        direct_text.push_str("\n[runtime]\noutput_file_limit_bytes = 1024\n");
+        std::fs::write(&direct_manifest, direct_text).unwrap();
+        let direct_contract = contract::Contract::load(&direct_package).unwrap();
+        let direct_dir = runs.join("direct");
+        std::fs::create_dir_all(run_meta_dir(&direct_dir)).unwrap();
+        let direct_writer = engine::JournalWriter::create(
+            &run_meta_dir(&direct_dir).join("journal.jsonl"),
+            "direct",
+            false,
+            None,
+        )
+        .unwrap();
+        direct_writer
+            .event(
+                "run_started",
+                serde_json::json!({"generator":"test","generator_path":direct_package.as_str(),"contract_sha256":direct_contract.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":1}),
+            )
+            .unwrap();
+        drop(direct_writer);
+        let mut direct_bytes = br#"{"artifacts":[]}"#.to_vec();
+        direct_bytes.resize(128 * 1024, b' ');
+        std::fs::write(run_meta_dir(&direct_dir).join("outputs.json"), direct_bytes).unwrap();
+        for error in [
+            service
+                .snapshot("direct".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            crate::summaries::run_summary(&direct_dir)
+                .err()
+                .unwrap()
+                .to_string(),
+            service
+                .artifacts("direct".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
+        }
+        // After the recorded generator contract is changed, reads must refuse
+        // through the same single owner instead of falling back to default
+        // limits and accepting the oversized manifest.
+        let recorded = std::fs::read_to_string(&direct_manifest).unwrap();
+        std::fs::write(&direct_manifest, format!("{recorded}\n# changed\n")).unwrap();
+        // Fresh journal reader: the cached view from the valid-source check
+        // above still carries the old runtime, so re-read through a new
+        // store that must re-resolve instead of serving the warm view.
+        // Summary and artifact reads resolve through the single owner on
+        // every call, so they refuse through the same service.
+        let fresh_store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        for error in [
+            crate::summaries::run_summary(&direct_dir)
+                .err()
+                .unwrap()
+                .to_string(),
+            service
+                .artifacts("direct".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            fresh_store.read(&direct_dir).unwrap_err().to_string(),
+        ] {
+            assert!(
+                error.contains("recorded generator contract"),
+                "changed direct contract must refuse, got: {error}"
+            );
+            assert!(
+                !error.contains("outputs.json exceeds"),
+                "changed direct contract must not fall back to a limit check, got: {error}"
+            );
+        }
+        // A lost contract refuses the same way.
+        std::fs::remove_file(&direct_manifest).unwrap();
+        let lost_store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        for error in [
+            crate::summaries::run_summary(&direct_dir)
+                .err()
+                .unwrap()
+                .to_string(),
+            service
+                .artifacts("direct".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            lost_store.read(&direct_dir).unwrap_err().to_string(),
+        ] {
+            assert!(
+                error.contains("recorded generator contract"),
+                "missing direct contract must refuse, got: {error}"
+            );
+            assert!(
+                !error.contains("outputs.json exceeds"),
+                "missing direct contract must not fall back to a limit check, got: {error}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1946,20 +2097,104 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// A valid record whose contract no longer resolves keeps the default
-    /// limits, as before: only the missing/corrupt-record branch refuses.
-    /// (The small fixtures carry a generator path that is not a package, so
-    /// the engine record resolves but the contract load fails.)
+    /// A valid direct record whose contract no longer verifies is refused:
+    /// pinned-package failures propagate, and a missing, changed, or invalid
+    /// recorded contract never falls back to default limits.
     #[test]
-    fn resolve_journal_limits_keeps_default_for_unresolvable_contract() {
+    fn resolve_journal_limits_refuses_when_direct_contract_missing_or_changed() {
         let (directory, writer) = journal();
         drop(writer);
         assert_eq!(
             ReadStore::resolve_journal_limits(&directory)
-                .expect("valid record with an unresolvable contract keeps defaults"),
+                .expect("valid direct record must resolve"),
             engine::JournalLimits::default()
         );
+        let record = run_meta_dir(&directory).join("journal-identity.json");
+        let identity: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let generator_path =
+            Utf8PathBuf::from(identity["generator_path"].as_str().unwrap().to_owned());
+        let manifest = generator_path.join(contract::MANIFEST_FILE);
+        assert!(manifest.is_file());
+        // Changed contract: any byte change alters the digest, so the stale
+        // record no longer matches and limit resolution must refuse.
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{original}\n# changed\n")).unwrap();
+        for error in [
+            ReadStore::resolve_journal_limits(&directory).unwrap_err(),
+            ReadStore::resolve_runtime(&directory).unwrap_err(),
+        ] {
+            let message = match &error {
+                ServiceError::Invalid(message) => message,
+                other => panic!("expected direct-contract refusal, got {other:?}"),
+            };
+            assert!(
+                message.contains("recorded generator contract"),
+                "changed contract must name the recorded contract, got: {message}"
+            );
+        }
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let error = store
+            .read(&directory)
+            .expect_err("changed direct contract must refuse reads");
+        let message = match &error {
+            ServiceError::Invalid(message) => message,
+            other => panic!("expected direct-contract refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("recorded generator contract"),
+            "changed contract must refuse reads by name, got: {message}"
+        );
+        // Lost contract: removing the manifest (and then the package dir)
+        // must refuse the same way, not read under default limits.
+        std::fs::remove_file(&manifest).unwrap();
+        let error = ReadStore::resolve_journal_limits(&directory)
+            .expect_err("missing direct contract must refuse");
+        let message = match &error {
+            ServiceError::Invalid(message) => message,
+            other => panic!("expected direct-contract refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("recorded generator contract"),
+            "missing contract must name the recorded contract, got: {message}"
+        );
+        std::fs::remove_dir_all(&generator_path).unwrap();
+        assert!(
+            matches!(
+                ReadStore::resolve_journal_limits(&directory),
+                Err(ServiceError::Invalid(_))
+            ),
+            "removed direct package must still refuse"
+        );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    /// A pinned record whose package no longer verifies propagates the
+    /// verification failure instead of falling back to default limits.
+    #[test]
+    fn resolve_journal_limits_refuses_when_pinned_package_mismatch() {
+        let root = crate::tests::support::temp_run_dir("pinned-mismatch");
+        let package = contract_package(&root, "pinned", None);
+        let contract = contract::Contract::load(&package).unwrap();
+        let directory = big_journal(&root, "run", &package, 0, false);
+        // Corrupt one pinned byte in place: the recorded package digest no
+        // longer matches, so limit resolution must propagate the mismatch.
+        std::fs::write(
+            crate::run_package::package_dir(&directory).join(contract::MANIFEST_FILE),
+            "invalid toml [[",
+        )
+        .unwrap();
+        let error = ReadStore::resolve_journal_limits(&directory)
+            .expect_err("pinned mismatch must refuse, not fall back to defaults");
+        let message = match &error {
+            ServiceError::Invalid(message) => message,
+            other => panic!("expected pinned refusal, got {other:?}"),
+        };
+        assert!(
+            message.contains("pinned generator"),
+            "pinned failure must name the pinned package, got: {message}"
+        );
+        let _ = contract;
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// Refusal detail for a run without a usable sidecar record. One stable
     /// string; assert the `journal-identity.json` and `pre-sidecar` markers.
@@ -2154,9 +2389,7 @@ mod tests {
         assert_eq!(store.read(&directory).unwrap().state.last_seq, 1);
         assert_eq!(store.applied.load(Ordering::Relaxed), applied);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
-        // Swap in a valid record resolving to the default limits: a small
-        // run's engine record has no pinned package, so its contract load
-        // fails and limits fall back to the default.
+        // Swap in a valid direct record resolving to the default limits.
         let (other, other_writer) = journal();
         drop(other_writer);
         std::fs::copy(
@@ -2658,7 +2891,7 @@ mod benchmarks {
                     None,
                 )
                 .unwrap();
-                writer.event("run_started",serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1})).unwrap();
+                writer.event("run_started",serde_json::json!({"generator":"test","generator_path":crate::DIRECT_FIXTURE.root,"contract_sha256":crate::DIRECT_FIXTURE.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1})).unwrap();
             }
             for journal_mib in [1, 16, 64] {
                 let path = run_meta_dir(&directories[0]).join("journal.jsonl");

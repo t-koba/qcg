@@ -549,8 +549,8 @@ mod tests {
                 "run_started",
                 json!({
                     "generator": format!("{generator_id}@1.0.0"),
-                    "generator_path": "generator",
-                    "contract_sha256": "test-digest",
+                    "generator_path": crate::DIRECT_FIXTURE.root,
+                    "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                     "inputs": {},
                     "resource_hashes": [],
                     "step_budget_baseline": api::StepBudgetBaseline::INITIAL,

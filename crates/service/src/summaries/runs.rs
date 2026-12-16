@@ -299,20 +299,22 @@ params = {{ content = "x", output_file = "x.txt" }}
     }
 
     #[test]
-    fn legacy_run_falls_back_to_the_recorded_path() {
+    fn direct_run_requires_the_recorded_contract_at_its_path() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
-            .join(format!("qcg-load-contract-legacy-{}", uuid::Uuid::now_v7()));
+            .join(format!("qcg-load-contract-direct-{}", uuid::Uuid::now_v7()));
         let source = root.join("source");
         write_contract(&source, 2.0);
         let original = Contract::load(&source).unwrap();
         let run = root.join("run");
         write_run(&run, &source, None, &original.sha256);
 
-        write_contract(&source, 5.0);
-        let loaded = load_run_contract(&run).unwrap();
-        assert_eq!(input_rate(&loaded), Some(5.0));
+        assert_eq!(input_rate(&load_run_contract(&run).unwrap()), Some(2.0));
         assert_eq!(run_generator_root(&run).unwrap(), source);
+
+        write_contract(&source, 5.0);
+        let error = load_run_contract(&run).unwrap_err();
+        assert!(error.to_string().contains("digest mismatch"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
 

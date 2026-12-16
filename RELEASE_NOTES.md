@@ -2,9 +2,12 @@
 
 ## Stored runs and caches use current formats
 
-Run reads resolve journal limits only from `meta/journal-identity.json` beside
-`meta/journal.jsonl`. A run without a valid record is refused by name instead
-of being read under default limits. Before installing, follow the [offline
+Run reads require `meta/journal-identity.json` beside `meta/journal.jsonl`
+and verify the recorded contract before using its limits: pinned runs verify
+their package copy, while direct runs require the recorded contract path and
+digest to match. Missing identities or unverified contracts refuse summary,
+artifact, and journal reads instead of falling back to default limits. Before
+installing, follow the [offline
 journal identity conversion](docs/operations.md#pre-install-journal-identity-conversion)
 for pre-sidecar runs.
 

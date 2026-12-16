@@ -27,6 +27,16 @@ impl Runs {
     fn seed(&self, id: &str, mut identity: Value, events: &[Event], terminal: Option<&str>) {
         let meta = self.0.join(id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
+        if identity["package_sha256"].is_string() {
+            let package = self.0.join(id).join("generator-package");
+            std::fs::create_dir(&package).unwrap();
+            service::package::copy_dir_all(
+                camino::Utf8Path::new(identity["generator_path"].as_str().unwrap()),
+                &package,
+                &Default::default(),
+            )
+            .unwrap();
+        }
         let journal = JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
         // Real service journals can have a queued identity before resources are resolved.
         journal.event("run_queued", &identity).unwrap();
@@ -105,11 +115,15 @@ impl Drop for Runs {
 }
 
 fn identity() -> Value {
+    package_identity(&service::DIRECT_FIXTURE)
+}
+
+fn package_identity(contract: &contract::Contract) -> Value {
     json!({
         "generator": "demo@1.0.0",
-        "generator_path": "/unused/generator",
-        "contract_sha256": "a".repeat(64),
-        "package_sha256": "b".repeat(64),
+        "generator_path": contract.root,
+        "contract_sha256": contract.sha256,
+        "package_sha256": service::package::package_identity_sha256(&contract.root, &Default::default()).unwrap(),
         "inputs": {"source": INPUT},
         "answers": {"preset": ANSWER},
         "confirmations": {"preset": true},
@@ -314,11 +328,9 @@ fn reports_earliest_observation_and_payload_change_without_values() {
 fn compares_variants_only_with_opt_in_and_redacts_the_report() {
     let runs = Runs::new();
     let pins = ["0137", "9126"];
-    let mut variant = identity();
+    let path = service::DIRECT_FIXTURE.root.with_file_name("ask-user");
+    let mut variant = package_identity(&contract::Contract::load(&path).unwrap());
     variant["generator"] = json!("demo@2.0.0");
-    variant["generator_path"] = json!("/unused/variant");
-    variant["contract_sha256"] = json!("c".repeat(64));
-    variant["package_sha256"] = json!("d".repeat(64));
     let mut other_task = variant.clone();
     other_task["inputs"]["source"] = json!(PRIVATE);
     for (id, start, pin) in [
@@ -371,7 +383,7 @@ fn compares_variants_only_with_opt_in_and_redacts_the_report() {
                 assert!(!hex_digest.is_match(stream), "leaked a hash or fingerprint");
                 for hidden in pins
                     .into_iter()
-                    .chain(["/unused/", "demo@2.0.0", runs.0.as_str()])
+                    .chain([path.as_str(), "demo@2.0.0", runs.0.as_str()])
                 {
                     assert!(!stream.contains(hidden), "leaked {hidden}");
                 }
@@ -596,12 +608,6 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
             "Package identity is unknown (missing SHA-256).",
         ),
         (
-            "package_sha256",
-            json!(""),
-            "Package identity is invalid (expected a SHA-256).",
-            "Package identity is invalid (expected a SHA-256).",
-        ),
-        (
             "inputs",
             json!({"source": "other"}),
             "Recorded inputs differ.",
@@ -664,22 +670,24 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
 
 #[test]
 fn refuses_equal_invalid_package_identities() {
-    let runs = Runs::new();
-    let mut invalid = identity();
-    invalid["package_sha256"] = json!("not-a-sha256");
-    for id in [REFERENCE, CANDIDATE] {
-        runs.seed(id, invalid.clone(), &[], Some("failed"));
+    for digest in ["", "not-a-sha256"] {
+        let runs = Runs::new();
+        let mut invalid = identity();
+        invalid["package_sha256"] = json!(digest);
+        for id in [REFERENCE, CANDIDATE] {
+            runs.seed(id, invalid.clone(), &[], Some("failed"));
+        }
+        // The pinned contract must verify before either comparison can read the journal.
+        for allow_variant in [false, true] {
+            let output = runs.run_compare("compare", &[CANDIDATE], allow_variant, true);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("cannot read reference run journal")
+            );
+        }
     }
-    let reason = "Package identity is invalid (expected a SHA-256).";
-    assert_incomparable(&runs.report(CANDIDATE), reason);
-    let variant: Value = serde_json::from_str(&safe_report(runs.run_compare(
-        "compare",
-        &[CANDIDATE],
-        true,
-        true,
-    )))
-    .unwrap();
-    assert_incomparable(&variant, reason);
 }
 
 fn assert_incomparable(report: &Value, reason: &str) {

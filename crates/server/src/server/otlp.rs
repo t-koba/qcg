@@ -694,7 +694,7 @@ pub(super) mod tests {
     pub(crate) fn observation_identity(meta: &camino::Utf8Path) {
         std::fs::write(
             meta.join("journal-identity.json"),
-            r#"{"generator_path":"test","contract_sha256":"test"}"#,
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
         )
         .unwrap();
     }

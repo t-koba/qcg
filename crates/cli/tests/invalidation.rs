@@ -23,8 +23,8 @@ fn invalidation_cli_round_trip_conflict_status_delete_and_gc_lock() {
     std::fs::create_dir_all(&meta).unwrap();
     let journal =
         engine::JournalWriter::create(&meta.join("journal.jsonl"), "success", false, None).unwrap();
-    journal.event("run_started", json!({"generator": "demo@1.0.0", "generator_path": "demo",
-        "contract_sha256": "test", "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
+    journal.event("run_started", json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+        "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
         "elapsed_budget_mode": "wall_clock", "retention_days": 10 })).unwrap();
     journal
         .event("run_finished", json!({"status": "success"}))

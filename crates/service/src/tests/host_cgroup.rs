@@ -24,7 +24,7 @@ fn write_started_journal(meta: &camino::Utf8Path, run_id: &str) {
         .event(
             "run_started",
             json!({
-                "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                 "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
@@ -372,7 +372,7 @@ fn retention_gc_reconciles_host_tree_before_removing_terminal_run() {
         .event(
             "run_started",
             json!({
-                "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                 "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
@@ -454,7 +454,7 @@ fn retention_gc_preview_leaves_selected_and_retained_host_trees_untouched() {
             .event(
                 "run_started",
                 json!({
-                    "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                     "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),

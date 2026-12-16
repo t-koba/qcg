@@ -44,6 +44,16 @@ pub use run_dirs::*;
 pub use summaries::*;
 pub use types::*;
 
+/// Verified direct identity for synthetic journals in service and consumer tests.
+#[cfg(any(test, feature = "test-hooks", feature = "test-probe"))]
+#[doc(hidden)]
+pub static DIRECT_FIXTURE: std::sync::LazyLock<contract::Contract> =
+    std::sync::LazyLock::new(|| {
+        let path = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generators/hello-template");
+        contract::Contract::load(&path).expect("hello-template contract")
+    });
+
 /// Whole-store reads that production never makes (it reads bounded pages and
 /// size-capped bodies); tests use them as oracles.
 #[cfg(any(test, feature = "test-hooks"))]

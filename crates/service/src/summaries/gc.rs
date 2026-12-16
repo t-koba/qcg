@@ -276,15 +276,24 @@ mod tests {
 
     fn write_run(run_dir: &Utf8Path, status: &str, started_at: &str, retention_days: Option<u32>) {
         std::fs::create_dir_all(run_meta_dir(run_dir)).expect("meta dir should be created");
-        let retain = retention_days
-            .map(|days| format!(",\"retention_days\":{days}"))
-            .unwrap_or_default();
+        let id = run_dir.file_name().unwrap();
         let trace = "ab".repeat(16);
-        let lines = format!(
-            "{{\"t\":\"run_started\",\"seq\":1,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd01\",\"generator\":\"gc@0.1.0\",\"generator_path\":\"gc\",\"contract_sha256\":\"abc\",\"inputs\":{{}},\"resource_hashes\":[],\"step_budget_baseline\":{{\"version\":1,\"used\":0,\"charged\":0}},\"schema_version\":1{retain}}}\n{{\"t\":\"run_finished\",\"seq\":2,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd02\",\"status\":\"{status}\",\"failures\":[],\"metrics\":{{}}}}\n",
-            run_dir.file_name().unwrap_or("run"),
-            run_dir.file_name().unwrap_or("run"),
-        );
+        let mut started = serde_json::json!({
+            "t": "run_started", "seq": 1, "ts": started_at, "run_id": id,
+            "trace_id": trace, "span_id": "cd01", "generator": "gc@0.1.0",
+            "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+        });
+        if let Some(days) = retention_days {
+            started["retention_days"] = days.into();
+        }
+        let finished = serde_json::json!({
+            "t": "run_finished", "seq": 2, "ts": started_at, "run_id": id,
+            "trace_id": trace, "span_id": "cd02", "status": status, "failures": [], "metrics": {},
+        });
+        let lines = format!("{started}\n{finished}\n");
         crate::tests::support::write_fixture_journal(&run_meta_dir(run_dir), &lines);
     }
 

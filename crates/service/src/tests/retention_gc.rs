@@ -40,7 +40,7 @@ fn write_finished_run(runs: &Utf8Path, id: &str) {
         .event(
             "run_started",
             json!({
-                "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                 "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
@@ -333,7 +333,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         let journal =
             engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
         journal.event("run_started", json!({
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+            "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
             "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,
@@ -369,7 +369,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         )
         .unwrap();
         journal.event("run_started", json!({
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+            "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
             "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,
@@ -425,7 +425,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         )
         .unwrap();
         journal.event("run_started", json!({
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+            "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
             "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,

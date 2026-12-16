@@ -6,7 +6,7 @@ fn write_cost_run(
     root: &Utf8PathBuf,
     name: &str,
     cost_microusd: u64,
-    generator_path: &str,
+    contract: &contract::Contract,
     search: bool,
     route_failed: bool,
 ) -> Utf8PathBuf {
@@ -18,8 +18,8 @@ fn write_cost_run(
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": generator_path,
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": contract.root,
+                "contract_sha256": contract.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -50,7 +50,7 @@ fn write_cost_run(
     runs
 }
 
-fn write_contract(dir: &Utf8PathBuf, input: f64, output: f64) -> Utf8PathBuf {
+fn write_contract(dir: &Utf8PathBuf, input: f64, output: f64) -> contract::Contract {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join(contract::MANIFEST_FILE),
@@ -77,7 +77,7 @@ params = {{ content = "x", output_file = "x.txt" }}
         ),
     )
     .unwrap();
-    dir.clone()
+    contract::Contract::load(dir).unwrap()
 }
 
 fn costs(runs: &Utf8PathBuf, by_model: bool) -> Value {
@@ -105,7 +105,14 @@ fn by_model_json_carries_the_breakdown_and_only_with_the_flag() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
         .join(format!("runs-costs-json-{}", uuid::Uuid::now_v7()));
-    let runs = write_cost_run(&root, "cost-run", 42, "demo", false, false);
+    let runs = write_cost_run(
+        &root,
+        "cost-run",
+        42,
+        &service::DIRECT_FIXTURE,
+        false,
+        false,
+    );
 
     let value = costs(&runs, true);
     let models = value["models"].as_array().expect("models array");
@@ -130,7 +137,14 @@ fn by_model_text_header_names_the_contract_base_rates() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
         .join(format!("runs-costs-text-{}", uuid::Uuid::now_v7()));
-    let runs = write_cost_run(&root, "cost-run", 42, "demo", false, false);
+    let runs = write_cost_run(
+        &root,
+        "cost-run",
+        42,
+        &service::DIRECT_FIXTURE,
+        false,
+        false,
+    );
 
     let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
         .args(["runs", "costs", "--runs-dir"])
@@ -181,7 +195,14 @@ fn unpriced_is_flagged_without_by_model() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
         .join(format!("runs-costs-unpriced-{}", uuid::Uuid::now_v7()));
-    let runs = write_cost_run(&root, "unpriced-run", 0, "missing-contract", false, false);
+    let runs = write_cost_run(
+        &root,
+        "unpriced-run",
+        0,
+        &service::DIRECT_FIXTURE,
+        false,
+        false,
+    );
 
     let plain = costs(&runs, false);
     assert_eq!(plain["runs"][0]["unpriced"], true);
@@ -201,8 +222,8 @@ fn by_model_rates_require_one_base_row() {
         .join(format!("runs-costs-mixed-{}", uuid::Uuid::now_v7()));
     let contract_a = write_contract(&root.join("contract-a"), 2.0, 10.0);
     let contract_b = write_contract(&root.join("contract-b"), 5.0, 20.0);
-    write_cost_run(&root, "run-a", 10, contract_a.as_str(), false, false);
-    let runs = write_cost_run(&root, "run-b", 20, contract_b.as_str(), false, false);
+    write_cost_run(&root, "run-a", 10, &contract_a, false, false);
+    let runs = write_cost_run(&root, "run-b", 20, &contract_b, false, false);
 
     let mixed = costs(&runs, true);
     let models = mixed["models"].as_array().unwrap();
@@ -216,7 +237,7 @@ fn by_model_rates_require_one_base_row() {
         .unwrap()
         .join(format!("runs-costs-single-{}", uuid::Uuid::now_v7()));
     let contract = write_contract(&single_root.join("contract"), 2.0, 10.0);
-    let single_runs = write_cost_run(&single_root, "run", 10, contract.as_str(), false, false);
+    let single_runs = write_cost_run(&single_root, "run", 10, &contract, false, false);
     let single = costs(&single_runs, true);
     assert_eq!(single["models"][0]["base_input_rate"], 2.0);
     assert_eq!(single["models"][0]["base_output_rate"], 10.0);
@@ -235,7 +256,14 @@ fn unmetered_search_is_flagged_in_both_modes() {
                 search,
                 uuid::Uuid::now_v7()
             ));
-        let runs = write_cost_run(&root, "run", 42, "demo", search, route_failed);
+        let runs = write_cost_run(
+            &root,
+            "run",
+            42,
+            &service::DIRECT_FIXTURE,
+            search,
+            route_failed,
+        );
 
         let plain = costs(&runs, false);
         assert_eq!(
@@ -262,8 +290,8 @@ fn write_failed_charge_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -306,8 +334,8 @@ fn write_unresolved_failed_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -406,8 +434,8 @@ fn write_omitted_split_run(root: &Utf8PathBuf, name: &str, estimated: bool) -> U
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -475,8 +503,8 @@ fn cheaper_estimated_settlement_is_still_flagged() {
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -536,8 +564,8 @@ fn write_liability_two_record_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
@@ -587,8 +615,8 @@ fn write_liability_prefix_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
     journal
         .event(
             "run_started",
-            json!({"generator": "demo@1.0.0", "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),

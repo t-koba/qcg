@@ -43,6 +43,17 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
 
+    // The parent reads the recorded contract from a different working directory.
+    fn generate(&self, output: &str) -> Output {
+        self.run(&[
+            "run",
+            self.0.join("generator").as_str(),
+            "--output",
+            output,
+            "--yes",
+        ])
+    }
+
     fn show(&self, id: &str) -> Value {
         let output = self.run(&["runs", "show", id, "--json"]);
         assert!(output.status.success(), "{output:?}");
@@ -62,7 +73,7 @@ async fn paused_direct_journals_coexist_resume_and_can_be_discarded() {
         ("side-effect-confirm", "confirming"),
     ] {
         let fixture = Fixture::new(generator);
-        let first = fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+        let first = fixture.generate("out");
         assert!(!first.status.success(), "{first:?}");
         let runs = fixture.0.join(".data/runs");
         let (summary, _) = service::list_run_summaries(&runs, 100)
@@ -92,7 +103,7 @@ async fn paused_direct_journals_coexist_resume_and_can_be_discarded() {
         assert_eq!(shown["finished_at"], Value::Null);
 
         // This used to fail at construction with "no pinned generator package identity".
-        let second = fixture.run(&["run", "generator", "--output", "second", "--yes"]);
+        let second = fixture.generate("second");
         assert!(!second.status.success());
         assert!(!String::from_utf8_lossy(&second.stderr).contains("no pinned generator"));
         let summaries = service::list_run_summaries(&runs, 100).unwrap();
@@ -161,7 +172,7 @@ async fn paused_direct_journals_coexist_resume_and_can_be_discarded() {
 
         let continued = fixture.run(&[
             "run",
-            "generator",
+            fixture.0.join("generator").as_str(),
             "--output",
             "out",
             "--yes",
@@ -185,9 +196,9 @@ async fn paused_direct_journals_coexist_resume_and_can_be_discarded() {
 }
 
 #[test]
-fn changed_direct_contract_has_actionable_recovery_without_poisoning_store() {
+fn changed_direct_contract_blocks_reads_until_restored() {
     let fixture = Fixture::new("ask-user");
-    fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+    fixture.generate("out");
     let runs = fixture.0.join(".data/runs");
     let id = service::list_run_summaries(&runs, 100)
         .unwrap()
@@ -198,15 +209,19 @@ fn changed_direct_contract_has_actionable_recovery_without_poisoning_store() {
     let manifest = fixture.0.join("generator").join(contract::MANIFEST_FILE);
     let source = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(
-        manifest,
+        &manifest,
         source.replace("Choose the output mode", "Changed question"),
     )
     .unwrap();
-    let resumed = fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+    let resumed = fixture.generate("out");
     assert!(!resumed.status.success());
     let error = String::from_utf8_lossy(&resumed.stderr);
     assert!(error.contains("contract changed"), "{error}");
-    assert!(error.contains(&format!("qcg runs delete {id}")), "{error}");
+    let show = fixture.run(&["runs", "show", &id, "--json"]);
+    assert!(!show.status.success());
+    assert!(String::from_utf8_lossy(&show.stderr).contains("digest mismatch"));
+
+    std::fs::write(manifest, source).unwrap();
     assert_eq!(fixture.show(&id)["status"], "waiting");
     assert!(fixture.run(&["runs", "delete", &id]).status.success());
 }
@@ -214,7 +229,7 @@ fn changed_direct_contract_has_actionable_recovery_without_poisoning_store() {
 #[test]
 fn inactive_direct_owner_does_not_make_unsettled_execution_terminal_or_deletable() {
     let fixture = Fixture::new("ask-user");
-    fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+    fixture.generate("out");
     let runs = fixture.0.join(".data/runs");
     let id = service::list_run_summaries(&runs, 100)
         .unwrap()
@@ -321,7 +336,13 @@ command = ["sh", "-c", "sleep 60 & echo $$ $! > pids; wait"]
             let mut command = Command::new(env!("CARGO_BIN_EXE_qcg"));
             command
                 .current_dir(&fixture.0)
-                .args(["run", "generator", "--output", "out", "--yes"])
+                .args([
+                    "run",
+                    fixture.0.join("generator").as_str(),
+                    "--output",
+                    "out",
+                    "--yes",
+                ])
                 .env("AUTO_GC", "0")
                 .env_remove("PROVIDERS")
                 .stdin(Stdio::null())
@@ -410,12 +431,16 @@ command = ["sh", "-c", "sleep 60 & echo $$ $! > pids; wait"]
             let source = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fixtures/generators/ask-user")
                 .join(contract::MANIFEST_FILE);
-            std::fs::copy(
-                source,
-                fixture.0.join("generator").join(contract::MANIFEST_FILE),
-            )
-            .unwrap();
-            let second = fixture.run(&["run", "generator", "--output", "second", "--yes"]);
+            let other_generator = fixture.0.join("other");
+            std::fs::create_dir(&other_generator).unwrap();
+            std::fs::copy(source, other_generator.join(contract::MANIFEST_FILE)).unwrap();
+            let second = fixture.run(&[
+                "run",
+                other_generator.as_str(),
+                "--output",
+                "second",
+                "--yes",
+            ]);
             assert!(!second.status.success(), "{second:?}");
             let other = service::list_run_summaries(&runs, 100)
                 .unwrap()
@@ -471,7 +496,13 @@ command = ["sh", "-c", "cat /proc/self/cgroup > membership; echo $$ > pids; exec
             child: Some(
                 Command::new(env!("CARGO_BIN_EXE_qcg"))
                     .current_dir(&fixture.0)
-                    .args(["run", "generator", "--output", "out", "--yes"])
+                    .args([
+                        "run",
+                        fixture.0.join("generator").as_str(),
+                        "--output",
+                        "out",
+                        "--yes",
+                    ])
                     .env("AUTO_GC", "0")
                     .env_remove("PROVIDERS")
                     .stdin(Stdio::null())
@@ -550,7 +581,7 @@ command = ["sh", "-c", "cat /proc/self/cgroup > membership; echo $$ > pids; exec
         // SAFETY: signal zero only observes the fixture process; no claim of cleanup.
         assert_eq!(unsafe { libc::kill(effect_pid, 0) }, 0);
         std::fs::remove_file(fixture.0.join("out/earlier.txt")).unwrap();
-        let resumed = fixture.run(&["run", "generator", "--output", "out", "--yes"]);
+        let resumed = fixture.generate("out");
         assert!(!resumed.status.success());
         let detail = String::from_utf8_lossy(&resumed.stderr);
         assert!(
@@ -617,7 +648,13 @@ command = ["sh", "-c", "cat /proc/self/cgroup > membership; echo $$ > pids; exec
             fixture.0.join("other").join(contract::MANIFEST_FILE),
         )
         .unwrap();
-        let other = fixture.run(&["run", "other", "--output", "other-out", "--yes"]);
+        let other = fixture.run(&[
+            "run",
+            fixture.0.join("other").as_str(),
+            "--output",
+            "other-out",
+            "--yes",
+        ]);
         assert!(!other.status.success()); // Truthful waiting state, not a crash.
         let other_id = service::list_run_summaries(&runs, 100)
             .unwrap()

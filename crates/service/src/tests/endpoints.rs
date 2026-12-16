@@ -118,8 +118,8 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
             .event(
                 "run_started",
                 json!({"generator": "recovery-fixture@0.1.0",
-                    "generator_path": root.as_str(),
-                    "contract_sha256": "test", "inputs": {},
+                    "generator_path": crate::DIRECT_FIXTURE.root,
+                    "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {},
                     "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock"}),
@@ -387,7 +387,7 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
             .event(
                 "run_started",
                 json!({
-                    "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                     "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),
@@ -477,7 +477,7 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
             .event(
                 "run_started",
                 json!({
-                    "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                     "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),
@@ -537,7 +537,7 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let generator_path = contract_dir.as_str();
+    let contract = contract::Contract::load(&contract_dir).unwrap();
     let meta = root.join("search-call").join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     let journal =
@@ -547,8 +547,8 @@ params = { content = "x", output_file = "x.txt" }
         .event(
             "run_started",
             json!({"generator": "search-fixture@0.1.0",
-                "generator_path": generator_path,
-                "contract_sha256": "test", "inputs": {},
+                "generator_path": contract.root,
+                "contract_sha256": contract.sha256, "inputs": {},
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
@@ -590,8 +590,8 @@ params = { content = "x", output_file = "x.txt" }
         .event(
             "run_started",
             json!({"generator": "search-fixture@0.1.0",
-                "generator_path": generator_path,
-                "contract_sha256": "test", "inputs": {},
+                "generator_path": contract.root,
+                "contract_sha256": contract.sha256, "inputs": {},
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
@@ -677,7 +677,7 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let generator_path = contract_dir.as_str();
+    let contract = contract::Contract::load(&contract_dir).unwrap();
     let meta = root.join("llm-liability").join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     let journal =
@@ -687,8 +687,8 @@ params = { content = "x", output_file = "x.txt" }
         .event(
             "run_started",
             json!({"generator": "llm-liability-fixture@0.1.0",
-                "generator_path": generator_path,
-                "contract_sha256": "test", "inputs": {},
+                "generator_path": contract.root,
+                "contract_sha256": contract.sha256, "inputs": {},
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
@@ -788,7 +788,7 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let generator_path = contract_dir.as_str();
+    let contract = contract::Contract::load(&contract_dir).unwrap();
     for (id, estimated) in [("cache-estimated", true), ("cache-exact", false)] {
         let meta = root.join(id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
@@ -798,8 +798,8 @@ params = { content = "x", output_file = "x.txt" }
             .event(
                 "run_started",
                 json!({"generator": "cache-fixture@0.1.0",
-                    "generator_path": generator_path,
-                    "contract_sha256": "test", "inputs": {},
+                    "generator_path": contract.root,
+                    "contract_sha256": contract.sha256, "inputs": {},
                     "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock"}),

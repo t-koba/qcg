@@ -694,7 +694,7 @@ async fn shutdown_closes_disk_only_active_ledger_before_interruption() {
     let path = run_meta_dir(&run_dir).join("journal.jsonl");
     let journal = engine::JournalWriter::create(&path, run_id, false, None).unwrap();
     let identity = json!({
-        "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
+        "generator": "test@1", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
         "inputs": {}, "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
         "elapsed_budget_mode": "active_execution"
     });
@@ -1621,8 +1621,8 @@ async fn shutdown_settlement_failure_is_logged_before_conversion() {
             "run_started",
             json!({
                 "generator": "test@1",
-                "generator_path": "test",
-                "contract_sha256": "test",
+                "generator_path": crate::DIRECT_FIXTURE.root,
+                "contract_sha256": crate::DIRECT_FIXTURE.sha256,
                 "inputs": {},
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,

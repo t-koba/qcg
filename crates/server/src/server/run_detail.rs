@@ -2931,8 +2931,8 @@ mod tests {
                 "trace_id": api::trace_id_for_run(&run_id),
                 "span_id": api::span_id_for_seq(seq),
                 "generator": "test",
-                "generator_path": "test",
-                "contract_sha256": "abc",
+                "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256,
                 "inputs": {},
                 "resource_hashes": [],
                 "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
@@ -2944,7 +2944,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             journal.with_file_name("journal-identity.json"),
-            serde_json::json!({"generator_path": "test", "contract_sha256": "abc"}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
         )
         .expect("identity sidecar fixture should be written");
         let shutdown_marker = shutdown_marker_body(41).await;
@@ -3068,8 +3068,8 @@ mod tests {
                 "trace_id": api::trace_id_for_run(&handler_run_id),
                 "span_id": api::span_id_for_seq(seq),
                 "generator": "test",
-                "generator_path": "test",
-                "contract_sha256": "abc",
+                "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256,
                 "inputs": {},
                 "resource_hashes": [],
                 "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
@@ -3085,7 +3085,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             handler_journal.with_file_name("journal-identity.json"),
-            serde_json::json!({"generator_path": "test", "contract_sha256": "abc"}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
         )
         .expect("identity sidecar fixture should be written");
         std::fs::write(
@@ -3469,11 +3469,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&runs);
     }
 
-    fn write_started_journal(
-        runs: &camino::Utf8Path,
-        run_id: &str,
-        generators: &camino::Utf8Path,
-    ) -> Vec<u8> {
+    fn write_started_journal(runs: &camino::Utf8Path, run_id: &str) -> Vec<u8> {
         let meta = runs.join(run_id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
         let started = serde_json::json!({
@@ -3484,8 +3480,8 @@ mod tests {
             "span_id": "cd01",
             "ts": "2099-01-01T00:00:00Z",
             "generator": "hello-template@1.0.0",
-            "generator_path": generators.join("hello-template").as_str(),
-            "contract_sha256": "test",
+            "generator_path": service::DIRECT_FIXTURE.root,
+            "contract_sha256": service::DIRECT_FIXTURE.sha256,
             "inputs": {},
             "resource_hashes": [],
             "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
@@ -3551,7 +3547,7 @@ mod tests {
             ),
         ] {
             let root = runs.join(id);
-            write_started_journal(&runs, id, &generators);
+            write_started_journal(&runs, id);
             let file = root.join("workspace").join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             let mut artifact = artifact_for(b"original");
@@ -4321,7 +4317,7 @@ mod tests {
         let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
         let run_id = "budget-journal";
         let run_dir = runs.join(run_id);
-        let journal = write_started_journal(&runs, run_id, &generators);
+        let journal = write_started_journal(&runs, run_id);
         let mut state = Arc::new(crate::test_state(
             service,
             runs.clone(),
@@ -4903,7 +4899,7 @@ mod tests {
         std::fs::create_dir_all(run_dir.join("workspace")).unwrap();
         let started = serde_json::json!({"t": "run_started", "seq": 1, "run_id": "budget-run",
             "trace_id": "ab".repeat(16), "span_id": "cd01", "ts": "2099-01-01T00:00:00Z",
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test", "inputs": {},
+            "generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {},
             "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
             "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
             // A future start keeps the display-only live duration at zero.
@@ -4912,7 +4908,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             run_dir.join("meta/journal-identity.json"),
-            serde_json::json!({"generator_path": "demo", "contract_sha256": "test"}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
         )
         .unwrap();
         std::fs::write(run_dir.join("workspace/a.bin"), b"data").unwrap();
@@ -5087,7 +5083,7 @@ mod tests {
                 .expect("service");
         let run_id = "bounds-run".to_string();
         let run_dir = runs.join(&run_id);
-        write_started_journal(&runs, &run_id, &workspace.join("fixtures/generators"));
+        write_started_journal(&runs, &run_id);
         std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
         let payload = vec![b'y'; 2048];
         std::fs::write(run_dir.join("workspace/large.bin"), &payload).expect("artifact file");
@@ -5543,7 +5539,7 @@ mod tests {
                 .expect("service");
         let run_id = "zip-stream-run".to_string();
         let run_dir = runs.join(&run_id);
-        write_started_journal(&runs, &run_id, &workspace.join("fixtures/generators"));
+        write_started_journal(&runs, &run_id);
         std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
         let mut payload = vec![0u8; 4096];
         let mut st: u32 = 0x9e3779b9;

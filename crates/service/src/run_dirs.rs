@@ -5269,7 +5269,7 @@ mod tests {
         let journal =
             JournalWriter::create(&meta.join("journal.jsonl"), "run-1", false, None).unwrap();
         journal.event("run_queued", json!({
-            "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
+            "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
             "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
         })).unwrap();

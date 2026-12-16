@@ -23,8 +23,8 @@ fn write_run(
         .event(
             "run_started",
             json!({
-                "generator": format!("{generator}@1.0.0"), "generator_path": "demo",
-                "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "generator": format!("{generator}@1.0.0"), "generator_path": crate::DIRECT_FIXTURE.root,
+                "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                 "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
@@ -105,8 +105,8 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
             .event(
                 "run_started",
                 json!({
-                    "generator": "demo@1.0.0", "generator_path": "demo",
-                    "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root,
+                    "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
                     "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
@@ -135,8 +135,8 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
                 .event(
                     "run_queued",
                     json!({
-                        "generator": "demo@1.0.0", "generator_path": "demo",
-                        "contract_sha256": "test", "inputs": {},
+                        "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root,
+                        "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {},
                         "schema_version": api::JOURNAL_SCHEMA_VERSION,
                         "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                         "priority": 0, "parent_run_id": "source",

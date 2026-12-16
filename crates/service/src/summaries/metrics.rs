@@ -265,7 +265,7 @@ mod tests {
         let writer = engine::JournalWriter::create(&path, "resumed", false, None).unwrap();
         let baseline = serde_json::json!(api::StepBudgetBaseline::INITIAL);
         writer.event("run_started", serde_json::json!({
-            "generator":"test", "generator_path":"test", "contract_sha256":"test", "inputs":{},
+            "generator":"test", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs":{},
             "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
             "step_budget_baseline":baseline
         })).unwrap();

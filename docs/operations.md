@@ -102,7 +102,12 @@ limits](host-process-crash-recovery.md).
 
 Reads require a valid `journal-identity.json` beside `journal.jsonl`. The
 reader refuses the `pre-sidecar` form by name rather than scanning the journal.
-This offline conversion is the only permitted manual store edit.
+Limit resolution then verifies the stored contract through that record: a
+pinned run verifies its `generator-package` copy and digest, while a direct
+run (`package_sha256: null`) loads the recorded `generator_path` and requires
+its digest to equal `contract_sha256`. A missing, changed, or invalid contract
+refuses summary, artifact, and journal reads instead of falling back to default
+limits. This offline conversion is the only permitted manual store edit.
 
 1. Stop all writers to the store, including every service, server and direct
    engine process on every host. Keep them stopped through installation.
