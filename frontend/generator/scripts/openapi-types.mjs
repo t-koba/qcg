@@ -1,5 +1,5 @@
-// Hey API owns schema translation. This adapter retains qcg's public indexed
-// OpenAPI types and its defaulted-property requiredness; it is not an SDK runtime.
+// Hey API owns schema translation. This adapter preserves qcg's public indexed
+// OpenAPI types and defaulted-property requiredness; it is not an SDK runtime.
 import { createClient } from '@hey-api/openapi-ts';
 import ts from 'typescript';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -44,7 +44,7 @@ export async function openapiTypes(spec) {
       return { ...schema, $ref: `#/components/schemas/${models.get(ref(schema.$ref, 'schemas').name)}` };
     }
     const copy = { ...schema };
-    // The legacy declarations use string for binary, not a browser Blob union.
+    // Public declarations represent binary content as string, not a browser Blob union.
     if (schema.format === 'binary') delete copy.format;
     // These validation-only constraints were never representable in the public
     // TS types. Accept only the existing FileValue negated-required shape.
