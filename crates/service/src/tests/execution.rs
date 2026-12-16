@@ -2357,7 +2357,7 @@ async fn mcp_pending_continuation_roundtrips_through_journal() {
             "call_id": "call-1",
             "arguments": { "q": "x" },
             "request_state": "state-1",
-            "input_requests": {},
+            "input_requests": [],
         }),
     )
     .expect("pending event should append");

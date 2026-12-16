@@ -987,9 +987,7 @@ mod tests {
             "call_id": call_id,
             "arguments": args,
             "request_state": "state-1",
-            "input_requests": {
-                "only": {"method": "elicitation/create"},
-            },
+            "input_requests": [["only", "form"]],
         });
         if let Some(question_id) = question_id {
             descriptor["question_id"] = json!(question_id);
@@ -1068,9 +1066,7 @@ mod tests {
             "arguments": redacted_copy,
             "question_id": "q-9",
             "request_state": "state-1",
-            "input_requests": {
-                "only": {"method": "elicitation/create"},
-            },
+            "input_requests": [["only", "form"]],
         });
         let state = state_with(&key, descriptor);
         let answers = BTreeMap::from([("q-9".to_string(), json!({"response_0": "go"}))]);
@@ -1180,6 +1176,23 @@ mod tests {
             }
             other => panic!("expected resume, got {other:?}"),
         }
+
+        let mut old_raw_requests = state.clone();
+        old_raw_requests.mcp_pending.get_mut(&key).unwrap()["input_requests"] = json!({
+            "only": {"method": "elicitation/create"}
+        });
+        assert!(
+            decide(
+                &old_raw_requests,
+                &answers,
+                "node",
+                "server",
+                "alias",
+                &args,
+                "call-1"
+            )
+            .is_err()
+        );
     }
 
     #[test]

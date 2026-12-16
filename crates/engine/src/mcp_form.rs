@@ -562,22 +562,8 @@ pub fn mcp_resume_input(
         let stored = pending
             .get("input_requests")
             .ok_or("stored MCP continuation has no input requests")?;
-        let requests = if let Some(legacy) = stored.as_object() {
-            // Older descriptors stored raw requests and resumed them in key order.
-            let mut entries: Vec<_> = legacy.iter().collect();
-            entries.sort_by_key(|(id, _)| *id);
-            entries
-                .into_iter()
-                .map(|(id, request)| {
-                    let mode =
-                        mcp_input_mode("mcp", id, request).map_err(|error| error.to_string())?;
-                    Ok::<_, String>((id.clone(), mode))
-                })
-                .collect::<Result<_, _>>()?
-        } else {
-            serde_json::from_value(stored.clone())
-                .map_err(|_| "stored MCP continuation has invalid input requests")?
-        };
+        let requests = serde_json::from_value(stored.clone())
+            .map_err(|_| "stored MCP continuation has invalid input requests")?;
         (request_state, requests, BTreeSet::new(), public_answer)
     };
     if !url_consent

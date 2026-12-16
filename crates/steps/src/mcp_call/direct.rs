@@ -893,10 +893,7 @@ mod tests {
             "tool": tool,
             "arguments": arguments,
             "request_state": "state-1",
-            "input_requests": {
-                "b": {"method": "elicitation/create"},
-                "a": {"method": "elicitation/create"},
-            },
+            "input_requests": [["a", "form"], ["b", "form"]],
         });
         if let Some(question_id) = question_id {
             descriptor["question_id"] = json!(question_id);

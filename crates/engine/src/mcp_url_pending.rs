@@ -381,25 +381,15 @@ fn form_only_pending(descriptor: &Value, operation_id: &str, state: &RunState) -
     let Some(stored) = descriptor.get("input_requests") else {
         return false;
     };
-    if stored.is_array() {
-        let Ok(requests) =
-            serde_json::from_value::<Vec<(String, crate::mcp_form::McpInputMode)>>(stored.clone())
-        else {
-            return false;
-        };
-        return !requests.is_empty()
-            && requests
-                .iter()
-                .all(|(_, mode)| matches!(mode, crate::mcp_form::McpInputMode::Form));
-    }
-    let Some(requests) = stored.as_object() else {
+    let Ok(requests) =
+        serde_json::from_value::<Vec<(String, crate::mcp_form::McpInputMode)>>(stored.clone())
+    else {
         return false;
     };
     !requests.is_empty()
-        && requests.iter().all(|(id, request)| {
-            crate::mcp_form::mcp_input_mode("mcp", id, request)
-                .is_ok_and(|mode| matches!(mode, crate::mcp_form::McpInputMode::Form))
-        })
+        && requests
+            .iter()
+            .all(|(_, mode)| matches!(mode, crate::mcp_form::McpInputMode::Form))
 }
 
 pub(crate) fn validate_task_private_pending(
@@ -607,6 +597,16 @@ mod tests {
             json!([["external", "url"]]);
         assert!(
             url_without_pin
+                .ensure_resumable_operations(metadata)
+                .is_err()
+        );
+
+        let mut old_raw_requests = state.clone();
+        old_raw_requests.mcp_pending.get_mut("pending-key").unwrap()["input_requests"] = json!({
+            "profile": {"method":"elicitation/create", "params":{"message":"Name"}}
+        });
+        assert!(
+            old_raw_requests
                 .ensure_resumable_operations(metadata)
                 .is_err()
         );

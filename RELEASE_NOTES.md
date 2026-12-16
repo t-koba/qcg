@@ -15,8 +15,10 @@ pre-sidecar and relative direct-path records.
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation
 identity; pre-identity records are refused and retained for explicit
-reconciliation, never adopted automatically. Unversioned `run_forked`
-records are refused; current fork commit metadata is required.
+reconciliation, never adopted automatically. MCP form continuations use
+compact request/mode bindings; older object-map descriptors are not resumed.
+Unversioned `run_forked` records are refused; current fork commit metadata is
+required.
 
 `run_started` and `run_resumed` require `step_budget_baseline` version 1.
 Both `used` and `charged` must match the journal. The engine rebuilds older
