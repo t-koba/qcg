@@ -134,6 +134,7 @@ content = "resumed""#,
                 "resource_hashes": [],
 
                 "elapsed_budget_mode": "wall_clock",
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
             }),
         )
@@ -243,6 +244,7 @@ content = "resumed""#,
             "resource_hashes": [],
 
             "elapsed_budget_mode": "wall_clock",
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
         }),
     )
@@ -323,6 +325,7 @@ content = "resumed""#,
             "resource_hashes": [],
 
             "elapsed_budget_mode": "wall_clock",
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
         }),
     )
@@ -408,6 +411,7 @@ content = "resumed""#,
             "resource_hashes": [],
 
             "elapsed_budget_mode": "wall_clock",
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
         }),
     )
@@ -517,7 +521,7 @@ content = "done""#,
                 "inputs": {},
                 "resource_hashes": [],
 
-                "schema_version": 1,
+                "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
             }),
         )
         .unwrap();

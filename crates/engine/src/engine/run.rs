@@ -529,25 +529,11 @@ impl Engine {
                 ));
             }
         }
-        if replay.state.budget.legacy_step_budget_unknown
-            || (replay.state.execution_started
-                && replay.state.budget.step_budget_seed.is_none()
-                && replay.state.budget.has_budget_charges
-                && !replay.state.budget.legacy_budget_resume_pending)
-        {
-            return Err(EngineError::Failed(format!(
-                "cannot safely resume run `{requested_run_id}`: ambiguous legacy step-budget history has no exact charge proof"
-            )));
-        }
-        let inherited_steps = replay
-            .state
-            .budget
-            .step_budget_consumed()
-            .map_err(|error| {
-                EngineError::Failed(format!(
-                    "cannot safely resume run `{requested_run_id}`: {error}"
-                ))
-            })?;
+        let inherited_steps = replay.state.entry_step_usage().map_err(|error| {
+            EngineError::Failed(format!(
+                "cannot safely resume run `{requested_run_id}`: {error}"
+            ))
+        })?;
         let step_budget_used = u64::try_from(inherited_steps).map_err(|_| {
             EngineError::Failed("step-budget usage is not representable in the journal".into())
         })?;

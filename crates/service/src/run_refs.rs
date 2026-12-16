@@ -553,6 +553,7 @@ mod tests {
                     "contract_sha256": "test-digest",
                     "inputs": {},
                     "resource_hashes": [],
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),

@@ -20,6 +20,7 @@ fn write_cost_run(
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": generator_path,
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -263,6 +264,7 @@ fn write_failed_charge_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -306,6 +308,7 @@ fn write_unresolved_failed_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -405,6 +408,7 @@ fn write_omitted_split_run(root: &Utf8PathBuf, name: &str, estimated: bool) -> U
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -473,6 +477,7 @@ fn cheaper_estimated_settlement_is_still_flagged() {
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -533,6 +538,7 @@ fn write_liability_two_record_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )
@@ -583,6 +589,7 @@ fn write_liability_prefix_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
             "run_started",
             json!({"generator": "demo@1.0.0", "generator_path": "demo",
                 "contract_sha256": "test", "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
         )

@@ -287,8 +287,6 @@ pub fn run_event_reference_markdown() -> String {
             );
         } else if matches!(event, "run_canceled" | "run_interrupted" | "step_skipped") {
             markdown.push_str("; optional: `metrics`");
-        } else if matches!(event, "run_started" | "run_resumed") {
-            markdown.push_str("; optional: `step_budget_baseline` (`version`, `used`, `charged`)");
         }
         markdown.push_str(" |\n");
     }
@@ -296,7 +294,7 @@ pub fn run_event_reference_markdown() -> String {
         "\n`run_error.run_reference` is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.\n",
     );
     markdown.push_str(
-        "\nEngine-written `run_started` and `run_resumed` events may carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Historical records omit it; their `run_resumed` markers are not treated as budget boundaries. The fold validates each baseline against prior history and fails closed when legacy usage is ambiguous.\n",
+        "\nEngine-written `run_started` (journal schema 3) and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.\n",
     );
     markdown
 }

@@ -160,6 +160,7 @@ async fn gc_first_preemption_cannot_recreate_deleted_metadata() {
                 "contract_sha256": record.contract_sha256,
                 "inputs": {},
                 "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 "retention_days": 0,

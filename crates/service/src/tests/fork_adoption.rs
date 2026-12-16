@@ -1824,6 +1824,8 @@ fn ordinary_crash_recovery_does_not_require_a_queue_marker() {
     // not a service admission. The fork-only gate must not wipe or reject it.
     let mut started = read_journal_events(&record.run_dir).unwrap().remove(0);
     started["t"] = json!("run_started");
+    // An engine-initialized start anchors a zero boundary even without steps.
+    started["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
     std::fs::write(
         run_meta_dir(&record.run_dir).join("journal.jsonl"),
         format!("{started}\n"),

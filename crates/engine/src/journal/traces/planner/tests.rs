@@ -1466,8 +1466,6 @@ async fn unsupported_state_budget_and_limits_refuse() {
         assert_eq!(f.analyze().unwrap_err(), Refusal::UnsupportedState);
     }
     let changes: &[fn(&mut BudgetState)] = &[
-        |b| b.legacy_step_budget_unknown = true,
-        |b| b.legacy_budget_resume_pending = true,
         |b| b.unresolved_llm_cost = true,
         |b| b.unresolved_search_cost = true,
         |b| b.step_budget_seed = None,

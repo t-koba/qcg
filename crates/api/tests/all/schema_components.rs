@@ -418,14 +418,15 @@ fn elapsed_event_schema_is_required_and_nullable_and_wire_values_validate() {
 }
 
 #[test]
-fn current_run_identity_requires_elapsed_mode_and_keeps_budget_baseline_optional() {
+fn run_entry_schemas_require_budget_baselines() {
     let schema = &api::openapi_components()["schemas"]["RunStartedEventData"];
     let required = schema["required"].as_array().expect("required properties");
     assert!(required.iter().any(|name| name == "elapsed_budget_mode"));
     assert_eq!(api::JOURNAL_SCHEMA_VERSION, 3);
-    assert!(
-        !required.iter().any(|name| name == "step_budget_baseline"),
-        "legacy identity records remain parseable without a baseline"
+    assert!(required.iter().any(|name| name == "step_budget_baseline"));
+    assert_eq!(
+        api::openapi_components()["schemas"]["RunResumedEventData"]["required"],
+        serde_json::json!(["step_budget_baseline"])
     );
 }
 
@@ -458,7 +459,7 @@ fn generator_detail_and_start_document_the_package_identity_precondition() {
 
 #[test]
 fn run_identity_parallel_compatibility_is_optional_and_roundtrips() {
-    let old: api::RunStartedEventData = serde_json::from_value(serde_json::json!({
+    let old: api::RunIdentityEventData = serde_json::from_value(serde_json::json!({
         "generator": "g@1",
         "generator_path": "g",
         "contract_sha256": "abc",
@@ -469,7 +470,7 @@ fn run_identity_parallel_compatibility_is_optional_and_roundtrips() {
     .expect("old identity without compat fields must parse");
     assert!(old.parallel_compatibility.is_none());
     assert!(old.parallel_compatibility_origin.is_none());
-    let new: api::RunStartedEventData = serde_json::from_value(serde_json::json!({
+    let new: api::RunIdentityEventData = serde_json::from_value(serde_json::json!({
         "generator": "g@1",
         "generator_path": "g",
         "contract_sha256": "abc",
@@ -488,7 +489,7 @@ fn run_identity_parallel_compatibility_is_optional_and_roundtrips() {
         new.parallel_compatibility_origin.as_deref(),
         Some("deployment_policy")
     );
-    let schema = &api::openapi_components()["schemas"]["RunStartedEventData"];
+    let schema = &api::openapi_components()["schemas"]["RunIdentityEventData"];
     let required = schema["required"].as_array().expect("required");
     assert!(!required.iter().any(|name| name == "parallel_compatibility"));
     assert!(

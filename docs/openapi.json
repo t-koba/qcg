@@ -3560,7 +3560,7 @@
             "$ref": "#/components/schemas/ElapsedAccountedEventData"
           },
           {
-            "$ref": "#/components/schemas/RunStartedEventData"
+            "$ref": "#/components/schemas/RunIdentityEventData"
           },
           {
             "$ref": "#/components/schemas/RunStartedEventData"
@@ -3744,6 +3744,172 @@
         },
         "required": [
           "status"
+        ],
+        "type": "object"
+      },
+      "RunIdentityEventData": {
+        "additionalProperties": false,
+        "properties": {
+          "answers": {
+            "additionalProperties": true,
+            "default": {},
+            "type": "object"
+          },
+          "audit_raise": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuditLevel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Per-run audit level raise recorded at admission; it can only raise\nobservation persistence."
+          },
+          "confirmations": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "contract_sha256": {
+            "type": "string"
+          },
+          "effective_max_total_steps": {
+            "default": null,
+            "description": "Effective step budget after resolving the deployment ceiling.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_policy_origin": {
+            "default": null,
+            "description": "Origin of the effective budget for audit display.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsed_budget_mode": {
+            "description": "Schema-1 absence means historical wall-clock accounting.",
+            "enum": [
+              "wall_clock",
+              "active_execution"
+            ],
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "generator_path": {
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Free-form run metadata admitted with the run. Metadata only: the runtime\nnever reads identity or enforces authorization from labels.",
+            "type": "object"
+          },
+          "package_sha256": {
+            "default": null,
+            "description": "Full package identity for API runs. Absent on legacy/direct runs;\nthose runs cannot be recovered or forked by the service.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parallel_compatibility": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParallelCompatibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Deployment-owned parallel compatibility; only fail-fast exists."
+          },
+          "parallel_compatibility_origin": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_run_id": {
+            "default": null,
+            "description": "Parent run id for runs created by fork.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "default": 0,
+            "description": "Scheduling priority recorded when the run was (re)queued.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "queued_at": {
+            "default": null,
+            "description": "Durable FIFO ordering key. Scheduler preemption may preserve the\nprior key; fresh/fork admissions establish a new one. Absent entries\nuse the actual event timestamp (C04), which is never backdated.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_hashes": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ResourceEventData"
+            },
+            "type": "array"
+          },
+          "retention_days": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reuse": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ForkReuse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set on a continuation: the parent's recorded model responses serve identical requests."
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "generator",
+          "generator_path",
+          "contract_sha256",
+          "inputs",
+          "schema_version",
+          "elapsed_budget_mode"
         ],
         "type": "object"
       },
@@ -4041,17 +4207,12 @@
         "additionalProperties": false,
         "properties": {
           "step_budget_baseline": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/StepBudgetBaseline"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Absent on historical `run_resumed` records; present on new engine entries."
+            "$ref": "#/components/schemas/StepBudgetBaseline"
           }
         },
+        "required": [
+          "step_budget_baseline"
+        ],
         "type": "object"
       },
       "RunSnapshot": {
@@ -4355,15 +4516,7 @@
             "type": "integer"
           },
           "step_budget_baseline": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/StepBudgetBaseline"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Versioned step-budget checkpoint emitted by the engine at a durable\nrun-entry boundary. Older identity events omit it."
+            "$ref": "#/components/schemas/StepBudgetBaseline"
           }
         },
         "required": [
@@ -4372,7 +4525,8 @@
           "contract_sha256",
           "inputs",
           "schema_version",
-          "elapsed_budget_mode"
+          "elapsed_budget_mode",
+          "step_budget_baseline"
         ],
         "type": "object"
       },
@@ -4615,7 +4769,8 @@
           },
           "version": {
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 1,
+            "minimum": 1,
             "type": "integer"
           }
         },

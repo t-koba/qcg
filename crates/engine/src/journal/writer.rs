@@ -1769,7 +1769,7 @@ mod tests {
         let started = |generator_path: &str| {
             json!({
                 "generator":"test", "generator_path":generator_path, "contract_sha256":"abc",
-                "inputs":{}, "resource_hashes":[], "schema_version":1
+                "inputs":{}, "resource_hashes":[], "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1
             })
         };
         let journal = JournalWriter::create(&path, "test", false, None).unwrap();
@@ -1872,6 +1872,7 @@ mod tests {
                         "inputs": {},
                         "resource_hashes": [],
 
+                        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                         "schema_version": api::JOURNAL_SCHEMA_VERSION,
                         "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                     }),
@@ -2058,6 +2059,7 @@ mod tests {
                     "inputs": {},
                     "resource_hashes": [],
 
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),
@@ -2261,6 +2263,7 @@ mod tests {
                 "contract_sha256": "abc",
                 "inputs": {},
                 "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
@@ -2677,6 +2680,7 @@ mod tests {
                 "inputs": {},
                 "resource_hashes": [],
 
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),

@@ -24,12 +24,13 @@ impl Runs {
         Self(Utf8PathBuf::from_path_buf(root).unwrap())
     }
 
-    fn seed(&self, id: &str, identity: Value, events: &[Event], terminal: Option<&str>) {
+    fn seed(&self, id: &str, mut identity: Value, events: &[Event], terminal: Option<&str>) {
         let meta = self.0.join(id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
         let journal = JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
         // Real service journals can have a queued identity before resources are resolved.
         journal.event("run_queued", &identity).unwrap();
+        identity["step_budget_baseline"] = serde_json::json!(api::StepBudgetBaseline::INITIAL);
         journal.event("run_started", &identity).unwrap();
         for (kind, data) in events {
             journal.event(kind, data).unwrap();

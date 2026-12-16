@@ -55,6 +55,7 @@ fn start_run(journal: &JournalWriter, contract: &Contract, root: &Utf8Path) {
             json!({
                 "generator": "scheduler-test@0.1.0", "generator_path": root,
                 "contract_sha256": contract.sha256, "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock"
             }),
         )

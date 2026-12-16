@@ -195,6 +195,7 @@ async fn queue_position_read_tracks_peer_moves_without_target_events() {
             "contract_sha256": contract.sha256,
             "inputs": {},
             "resource_hashes": [],
+            "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
             "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
         }),

@@ -1078,6 +1078,10 @@ mod tests {
         verify(f.dir(), "child", &events).unwrap();
         let mut payload = f.events.last().unwrap().clone();
         payload.as_object_mut().unwrap().remove("seq");
+        // The forged start still anchors a versioned zero boundary: the child
+        // journal holds no steps or charges, so the tamper under test stays
+        // the tree contents, not the budget marker.
+        payload["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
         run_dirs::write_run_event(&f.child, "run_started", payload).unwrap();
         let events = read_journal_events(f.dir()).unwrap();
         std::fs::write(&file, b"ordinary execution output").unwrap();

@@ -167,8 +167,8 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 |---|---|
 | `elapsed_accounted` | `active_nanoseconds`, `active_started_at` |
 | `run_queued` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode` |
-| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`; optional: `step_budget_baseline` (`version`, `used`, `charged`) |
-| `run_resumed` | none; optional: `step_budget_baseline` (`version`, `used`, `charged`) |
+| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`, `step_budget_baseline` |
+| `run_resumed` | `step_budget_baseline` |
 | `graph_resolved` | `nodes` |
 | `resource` | `name`, `type`, `source`, `sha256`, `bytes`, `cache`, `trust`, `llm_visible` |
 | `skill_read` | `resource`, `skill`, `selector`, `already_active`, `exposure` |
@@ -217,7 +217,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 
 `run_error.run_reference` is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.
 
-Engine-written `run_started` and `run_resumed` events may carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Historical records omit it; their `run_resumed` markers are not treated as budget boundaries. The fold validates each baseline against prior history and fails closed when legacy usage is ambiguous.
+Engine-written `run_started` (journal schema 3) and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.
 <!-- run-events:end -->
 
 ## Durability records

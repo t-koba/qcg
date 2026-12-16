@@ -80,7 +80,7 @@ mod tests {
             "inputs": {},
             "resource_hashes": [],
 
-            "schema_version": 1,
+            "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
         })
     }
 
@@ -490,7 +490,7 @@ mod tests {
         std::fs::write(
             &path,
             concat!(
-                "{\"t\":\"run_started\",\"run_id\":\"tail-test\",\"trace_id\":\"trace\",\"span_id\":\"span\",\"ts\":\"2026-01-01T00:00:00Z\",\"generator\":\"test@1\",\"generator_path\":\"test\",\"contract_sha256\":\"abc\",\"inputs\":{},\"resource_hashes\":[],\"schema_version\":1,\"seq\":1}\n",
+                "{\"t\":\"run_started\",\"run_id\":\"tail-test\",\"trace_id\":\"trace\",\"span_id\":\"span\",\"ts\":\"2026-01-01T00:00:00Z\",\"generator\":\"test@1\",\"generator_path\":\"test\",\"contract_sha256\":\"abc\",\"inputs\":{},\"resource_hashes\":[],\"step_budget_baseline\":{\"version\":1,\"used\":0,\"charged\":0},\"schema_version\":1,\"seq\":1}\n",
                 "{\"t\":\"step_started\",\"seq\":"
             ),
         )
@@ -629,19 +629,7 @@ mod tests {
             let journal = JournalWriter::create(&path, "budget-run", false, None)
                 .expect("first journal round should open");
             journal
-                .event(
-                    "run_started",
-                    json!({
-                        "run_id": "budget-run",
-                        "generator": "budget@1.0.0",
-                        "generator_path": "budget",
-                        "contract_sha256": "abc",
-                        "inputs": {},
-                        "resource_hashes": [],
-
-                        "schema_version": 1,
-                    }),
-                )
+                .event("run_started", run_started_event("budget-run"))
                 .expect("run should start");
             journal
                 .event("step_started", step_started_event("first"))
@@ -657,7 +645,10 @@ mod tests {
         let journal = JournalWriter::create(&path, "budget-run", false, None)
             .expect("second journal round should open");
         journal
-            .event("run_resumed", json!({ "run_id": "budget-run" }))
+            .event(
+                "run_resumed",
+                json!({ "run_id": "budget-run", "step_budget_baseline": api::StepBudgetBaseline::INITIAL }),
+            )
             .expect("run should resume");
         journal
             .event("step_started", step_started_event("second"))

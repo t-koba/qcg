@@ -14,7 +14,7 @@ pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 pub const STEP_BUDGET_BASELINE_VERSION: u32 = 1;
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RunStartedEventData {
+pub struct RunIdentityEventData {
     pub generator: String,
     pub generator_path: String,
     pub contract_sha256: String,
@@ -68,25 +68,44 @@ pub struct RunStartedEventData {
     /// use the actual event timestamp (C04), which is never backdated.
     #[serde(default)]
     pub queued_at: Option<String>,
-    /// Versioned step-budget checkpoint emitted by the engine at a durable
-    /// run-entry boundary. Older identity events omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_budget_baseline: Option<StepBudgetBaseline>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunStartedEventData {
+    #[serde(flatten)]
+    pub identity: RunIdentityEventData,
+    pub step_budget_baseline: StepBudgetBaseline,
 }
 /// Exact cumulative step usage and charge-ledger position at a run-entry boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepBudgetBaseline {
+    #[serde(deserialize_with = "baseline_version")]
+    #[schemars(range(min = STEP_BUDGET_BASELINE_VERSION, max = STEP_BUDGET_BASELINE_VERSION))]
     pub version: u32,
     pub used: u64,
     pub charged: u64,
 }
+impl StepBudgetBaseline {
+    /// Start of a fresh run, never a fallback for missing history.
+    pub const INITIAL: Self = Self {
+        version: STEP_BUDGET_BASELINE_VERSION,
+        used: 0,
+        charged: 0,
+    };
+}
+fn baseline_version<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<u32, D::Error> {
+    match u32::deserialize(decoder)? {
+        STEP_BUDGET_BASELINE_VERSION => Ok(STEP_BUDGET_BASELINE_VERSION),
+        _ => Err(serde::de::Error::custom(
+            "unsupported step_budget_baseline version",
+        )),
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunResumedEventData {
-    /// Absent on historical `run_resumed` records; present on new engine entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_budget_baseline: Option<StepBudgetBaseline>,
+    pub step_budget_baseline: StepBudgetBaseline,
 }
 #[derive(Debug, Clone, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

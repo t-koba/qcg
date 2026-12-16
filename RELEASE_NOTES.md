@@ -14,6 +14,11 @@ identity; pre-identity records are refused and retained for explicit
 reconciliation, never adopted automatically. Unversioned `run_forked`
 records are refused; current fork commit metadata is required.
 
+`run_started` and `run_resumed` require `step_budget_baseline` version 1.
+Both `used` and `charged` must match the journal. The engine rebuilds older
+state caches and refuses pre-baseline or ambiguous histories before provider
+execution, without estimating usage from step counts.
+
 ## More accurate replay failures and local diagnostics
 
 Legacy LLM memo replay whose failed-attempt usage was not persisted now returns

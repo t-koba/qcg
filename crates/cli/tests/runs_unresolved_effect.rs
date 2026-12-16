@@ -31,7 +31,7 @@ fn write_run(runs: &Utf8PathBuf, id: &str, include_diagnostic: bool) {
             "run_started",
             json!({
                 "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-                "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock", "retention_days": 10,
             }),
         )

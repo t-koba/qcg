@@ -262,32 +262,31 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(run_meta_dir(&directory)).unwrap();
         let path = run_meta_dir(&directory).join("journal.jsonl");
-        std::fs::File::create(engine::journal_lock_path(&path)).unwrap();
-        let record = |seq, kind| {
-            let mut value = serde_json::json!({
-                "seq": seq, "run_id": "resumed", "t": kind,
-                "ts": "2026-01-01T00:00:00Z",
-                "trace_id": api::trace_id_for_run("resumed"), "span_id": api::span_id_for_seq(seq)
-            });
-            if kind == "run_interrupted" {
-                value["reason"] = serde_json::json!({"code":"interrupted", "message":"test"});
-            }
-            format!("{}\n", value)
-        };
-        std::fs::write(
-            &path,
-            format!(
-                "{}{}",
-                record(1, "run_interrupted"),
-                record(2, "run_resumed")
-            ),
-        )
-        .unwrap();
+        let writer = engine::JournalWriter::create(&path, "resumed", false, None).unwrap();
+        let baseline = serde_json::json!(api::StepBudgetBaseline::INITIAL);
+        writer.event("run_started", serde_json::json!({
+            "generator":"test", "generator_path":"test", "contract_sha256":"test", "inputs":{},
+            "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
+            "step_budget_baseline":baseline
+        })).unwrap();
+        writer
+            .event(
+                "run_interrupted",
+                serde_json::json!({"reason":{"code":"interrupted", "message":"test"}}),
+            )
+            .unwrap();
+        writer
+            .event(
+                "run_resumed",
+                serde_json::json!({"step_budget_baseline":baseline}),
+            )
+            .unwrap();
+        drop(writer);
         let token = tokio_util::sync::CancellationToken::new();
         let mut stream = poll_journal_events(
             directory.clone(),
             "resumed".into(),
-            2,
+            3,
             JournalLimits::default(),
             10,
             token.clone(),
@@ -314,7 +313,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event.seq, 3);
+        assert_eq!(event.seq, 4);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
                 .await

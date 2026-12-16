@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const RUN_STATE_SCHEMA_VERSION: u32 = 11;
+pub const RUN_STATE_SCHEMA_VERSION: u32 = 12;
 
 fn is_known_journal_event_kind(kind: &str) -> bool {
     kind == crate::journal::traces::overlay::KIND
@@ -81,20 +81,14 @@ pub struct BudgetState {
     pub steps_executed: usize,
     /// Durable charge deltas shared by live/recovered retry and foreach accounting.
     pub budget_charged: usize,
+    /// At least one durable charge record exists, including a zero delta.
+    pub has_budget_charges: bool,
     /// Total usage captured by an explicit versioned run-entry baseline.
-    #[serde(default)]
+    #[serde(deserialize_with = "required_presence")]
     pub step_budget_seed: Option<usize>,
     /// Cumulative charge count at the same baseline; only later deltas are added.
-    #[serde(default)]
+    #[serde(deserialize_with = "required_presence")]
     pub step_budget_charged_at_seed: Option<usize>,
-    /// An old resume/fork boundary may conceal uncharged legacy work until a new baseline.
-    #[serde(default)]
-    pub legacy_budget_resume_pending: bool,
-    /// Legacy retries/foreach executions before a baseline have no exact charge proof.
-    #[serde(default)]
-    pub legacy_step_budget_unknown: bool,
-    /// True when at least one `budget_charged` delta has been recorded.
-    pub has_budget_charges: bool,
     pub steps_succeeded: u64,
     pub steps_failed: u64,
     pub steps_skipped: u64,
@@ -120,20 +114,14 @@ pub struct BudgetState {
 
 impl BudgetState {
     pub(crate) fn step_budget_consumed(&self) -> Result<usize, &'static str> {
-        if self.legacy_step_budget_unknown {
-            return Err("legacy step-budget history has no exact charge proof");
-        }
-        let (seed, deltas) = match (self.step_budget_seed, self.step_budget_charged_at_seed) {
-            (Some(seed), Some(charged_at_seed)) => (
-                seed,
-                self.budget_charged
-                    .checked_sub(charged_at_seed)
-                    .ok_or("budget charge count precedes its step-budget baseline")?,
-            ),
-            (None, None) if self.has_budget_charges => (0, self.budget_charged),
-            (None, None) => (0, self.steps_executed),
-            _ => return Err("step-budget baseline is incomplete"),
+        let (Some(seed), Some(charged)) = (self.step_budget_seed, self.step_budget_charged_at_seed)
+        else {
+            return Err("missing step_budget_baseline for executed history");
         };
+        let deltas = self
+            .budget_charged
+            .checked_sub(charged)
+            .ok_or("budget charge count precedes its step-budget baseline")?;
         seed.checked_add(deltas)
             .ok_or("step-budget consumption overflowed")
     }
@@ -641,44 +629,34 @@ impl RunState {
         Ok(state)
     }
 
-    fn apply_step_budget_baseline(&mut self, event: &Value) -> Result<(), crate::JournalError> {
-        let Some(value) = event.get("step_budget_baseline") else {
-            return Ok(());
-        };
-        if value.is_null() {
-            return Err(crate::JournalError::InvalidEvent(
-                "step-budget baseline cannot be null when present".into(),
-            ));
-        }
-        let invalid = |message: &str| crate::JournalError::InvalidEvent(message.to_string());
-        let version = value
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| invalid("step-budget baseline version must be an integer"))?;
-        if version != u64::from(api::STEP_BUDGET_BASELINE_VERSION) {
-            return Err(invalid("unsupported step-budget baseline version"));
-        }
-        let used = value
-            .get("used")
-            .and_then(Value::as_u64)
-            .and_then(|used| usize::try_from(used).ok())
-            .ok_or_else(|| invalid("step-budget baseline usage is not representable"))?;
-        let charged = value
-            .get("charged")
-            .and_then(Value::as_u64)
-            .and_then(|charged| usize::try_from(charged).ok())
-            .ok_or_else(|| invalid("step-budget baseline charge count is not representable"))?;
-        if self.budget.legacy_step_budget_unknown {
-            return Err(invalid(
-                "cannot establish a step-budget baseline for ambiguous legacy history",
-            ));
-        }
-        if self.budget.step_budget_seed.is_none()
-            && self.budget.has_budget_charges
-            && !self.budget.legacy_budget_resume_pending
+    pub(crate) fn entry_step_usage(&self) -> Result<usize, &'static str> {
+        // Only a fresh entry (possibly queued) can start without a ledger.
+        let budget = &self.budget;
+        if !self.execution_started
+            && budget.step_budget_seed.is_none()
+            && budget.step_budget_charged_at_seed.is_none()
+            && budget.steps_executed == 0
+            && budget.budget_charged == 0
         {
+            return Ok(0);
+        }
+        budget.step_budget_consumed()
+    }
+
+    fn apply_step_budget_baseline(&mut self, event: &Value) -> Result<(), crate::JournalError> {
+        let invalid = |message: &str| crate::JournalError::InvalidEvent(message.to_string());
+        let value = event
+            .get("step_budget_baseline")
+            .ok_or_else(|| invalid("missing step_budget_baseline at run entry"))?;
+        let baseline = api::StepBudgetBaseline::deserialize(value)
+            .map_err(|error| invalid(&format!("invalid step_budget_baseline: {error}")))?;
+        let used = usize::try_from(baseline.used)
+            .map_err(|_| invalid("step-budget baseline usage is not representable"))?;
+        let charged = usize::try_from(baseline.charged)
+            .map_err(|_| invalid("step-budget baseline charge count is not representable"))?;
+        if event["t"] == "run_resumed" && self.budget.step_budget_seed.is_none() {
             return Err(invalid(
-                "cannot establish a baseline for unanchored step-budget charges",
+                "cannot resume without a prior step_budget_baseline",
             ));
         }
         if charged != self.budget.budget_charged {
@@ -686,7 +664,7 @@ impl RunState {
                 "step-budget baseline charge count does not match the journal",
             ));
         }
-        let expected = self.budget.step_budget_consumed().map_err(invalid)?;
+        let expected = self.entry_step_usage().map_err(invalid)?;
         if used != expected {
             return Err(invalid(
                 "step-budget baseline usage does not match folded history",
@@ -694,7 +672,6 @@ impl RunState {
         }
         self.budget.step_budget_seed = Some(used);
         self.budget.step_budget_charged_at_seed = Some(charged);
-        self.budget.legacy_budget_resume_pending = false;
         Ok(())
     }
 
@@ -986,14 +963,6 @@ impl RunState {
                             "run_queued cannot establish a step-budget baseline".into(),
                         ));
                     }
-                    if self.parent_run_id.is_some() && self.budget.step_budget_seed.is_none() {
-                        if self.budget.legacy_budget_resume_pending
-                            && self.budget.has_budget_charges
-                        {
-                            self.budget.legacy_step_budget_unknown = true;
-                        }
-                        self.budget.legacy_budget_resume_pending = true;
-                    }
                     // Requeue order survives restarts. Preemption may
                     // carry a preserved `queued_at` key; otherwise the actual
                     // event timestamp becomes the new key (C04).
@@ -1016,8 +985,8 @@ impl RunState {
                     }
                 }
                 if kind == "run_started" {
-                    self.execution_started = true;
                     self.apply_step_budget_baseline(event)?;
+                    self.execution_started = true;
                 }
                 if let Some(labels) = event.get("labels").and_then(Value::as_object) {
                     self.labels = labels
@@ -1029,24 +998,13 @@ impl RunState {
                 }
             }
             "run_resumed" => {
+                self.apply_step_budget_baseline(event)?;
                 self.terminal = None;
-                let has_baseline = event.get("step_budget_baseline").is_some();
-                if self.budget.step_budget_seed.is_none()
-                    && self.budget.has_budget_charges
-                    && !self.budget.legacy_budget_resume_pending
-                {
-                    self.budget.legacy_step_budget_unknown = true;
-                }
-                if has_baseline {
-                    self.apply_step_budget_baseline(event)?;
-                } else if self.budget.step_budget_seed.is_none() {
-                    self.budget.legacy_budget_resume_pending = true;
-                }
             }
-            "step_retry" | "foreach_iteration" => {
-                if self.budget.step_budget_seed.is_none() {
-                    self.budget.legacy_step_budget_unknown = true;
-                }
+            "step_retry" | "foreach_iteration" if self.budget.step_budget_seed.is_none() => {
+                return Err(crate::JournalError::InvalidEvent(format!(
+                    "{kind} without step_budget_baseline"
+                )));
             }
             "step_started" => {
                 // Budget counters overflow fail closed: saturating would
@@ -1113,12 +1071,7 @@ impl RunState {
                             )
                         })?,
                 };
-                if amount > 0
-                    && self.budget.legacy_budget_resume_pending
-                    && self.budget.step_budget_seed.is_none()
-                {
-                    self.budget.legacy_step_budget_unknown = true;
-                }
+                self.budget.has_budget_charges = true;
                 self.budget.budget_charged = self
                     .budget
                     .budget_charged
@@ -1126,7 +1079,6 @@ impl RunState {
                     .ok_or_else(|| {
                         crate::JournalError::InvalidEvent("budget charge count overflowed".into())
                     })?;
-                self.budget.has_budget_charges = self.budget.budget_charged > 0;
             }
             "llm_call" => {
                 self.fold_llm_usage(event, false)?;
@@ -2269,9 +2221,9 @@ mod tests {
         state
             .apply(&identity(1, "run_queued", Some("package-a")))
             .unwrap();
-        state
-            .apply(&identity(2, "run_started", Some("package-a")))
-            .unwrap();
+        let mut started = identity(2, "run_started", Some("package-a"));
+        started["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
+        state.apply(&started).unwrap();
         assert_eq!(state.package_sha256.as_deref(), Some("package-a"));
         assert_eq!(state.generator_path.as_deref(), Some("installed/test"));
         for package in [Some("package-b"), None] {
@@ -2750,7 +2702,6 @@ mod tests {
             .apply(&json!({"t": "budget_charged", "seq": 2, "node": "a"}))
             .expect("absent amount defaults to one charge");
         assert_eq!(state.budget.budget_charged, 3);
-        assert!(state.budget.has_budget_charges);
         let error = state
             .apply(&json!({"t": "budget_charged", "seq": 3, "node": "a", "amount": "many"}))
             .expect_err("mistyped amount must fail closed");
@@ -2769,7 +2720,6 @@ mod tests {
         zero.apply(&json!({"t": "budget_charged", "seq": 1, "node": "a", "amount": 0}))
             .expect("a zero delta is a no-op");
         assert_eq!(zero.budget.budget_charged, 0);
-        assert!(!zero.budget.has_budget_charges);
     }
 
     fn step_budget_boundary(seq: u64, kind: &str, run_id: &str, used: u64, charged: u64) -> Value {
@@ -2788,199 +2738,6 @@ mod tests {
             event["elapsed_budget_mode"] = json!(policy::ElapsedBudgetMode::default());
         }
         event
-    }
-
-    #[test]
-    fn legacy_resume_markers_do_not_freeze_usage_and_new_baselines_track_deltas() {
-        let mut state = RunState::default();
-        state
-            .apply(&json!({"t":"step_started", "seq":1, "node":"legacy-a"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"run_resumed", "seq":2, "run_id":"run"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":3, "node":"legacy-b"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"run_resumed", "seq":4, "run_id":"run"}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_seed, None);
-        assert_eq!(state.budget.step_budget_consumed(), Ok(2));
-
-        // The current engine records an explicit boundary before new work.
-        state
-            .apply(&step_budget_boundary(5, "run_resumed", "run", 2, 0))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_seed, Some(2));
-        assert_eq!(state.budget.step_budget_charged_at_seed, Some(0));
-        assert!(!state.budget.legacy_budget_resume_pending);
-        assert_eq!(state.budget.step_budget_consumed(), Ok(2));
-
-        state
-            .apply(&json!({"t":"step_started", "seq":6, "node":"new-a"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":7, "node":"new-a", "amount":1}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_consumed(), Ok(3));
-
-        // A later restart re-anchors the cumulative total and charge position.
-        state
-            .apply(&step_budget_boundary(8, "run_resumed", "run", 3, 1))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_seed, Some(3));
-        assert_eq!(state.budget.step_budget_charged_at_seed, Some(1));
-        state
-            .apply(&json!({"t":"step_started", "seq":9, "node":"new-b"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":10, "node":"new-b", "amount":1}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_consumed(), Ok(4));
-    }
-
-    #[test]
-    fn unseeded_legacy_resume_followed_by_new_charges_fails_closed() {
-        let mut state = RunState::default();
-        state
-            .apply(&json!({"t":"step_started", "seq":1, "node":"legacy-a"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"run_resumed", "seq":2, "run_id":"run"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":3, "node":"legacy-b"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"run_resumed", "seq":4, "run_id":"run"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":5, "node":"new", "amount":1}))
-            .unwrap();
-        assert!(state.budget.legacy_step_budget_unknown);
-        assert!(state.budget.step_budget_consumed().is_err());
-    }
-
-    #[test]
-    fn fork_inherits_legacy_usage_at_its_new_run_started_boundary() {
-        let mut state = RunState {
-            run_id: Some("source".into()),
-            ..RunState::default()
-        };
-        state.budget.steps_executed = 4;
-        state
-            .apply(&json!({
-                "t":"run_queued", "seq":1, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
-            }))
-            .expect("fork admission should fold");
-        assert_eq!(state.budget.step_budget_seed, None);
-        assert!(state.budget.legacy_budget_resume_pending);
-        assert_eq!(state.budget.step_budget_consumed(), Ok(4));
-        state
-            .apply(&step_budget_boundary(2, "run_started", "child", 4, 0))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":3, "node":"new", "amount":1}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_consumed(), Ok(5));
-    }
-
-    #[test]
-    fn legacy_fork_queue_markers_do_not_freeze_step_usage() {
-        let mut state = RunState {
-            run_id: Some("source".into()),
-            ..RunState::default()
-        };
-        state.budget.steps_executed = 1;
-        state
-            .apply(&json!({
-                "t":"run_queued", "seq":1, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
-            }))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":2, "node":"legacy-after-queue"}))
-            .unwrap();
-        state
-            .apply(&json!({
-                "t":"run_queued", "seq":3, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
-            }))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_seed, None);
-        assert_eq!(state.budget.step_budget_consumed(), Ok(2));
-        state
-            .apply(&step_budget_boundary(4, "run_started", "child", 2, 0))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":5, "node":"new", "amount":1}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_consumed(), Ok(3));
-    }
-
-    #[test]
-    fn fork_with_charge_deltas_without_a_baseline_fails_closed() {
-        let mut state = RunState {
-            run_id: Some("source".into()),
-            ..RunState::default()
-        };
-        state
-            .apply(&json!({"t":"step_started", "seq":1, "node":"prior-1"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":2, "node":"prior-2"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"run_resumed", "seq":3, "run_id":"source"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":4, "node":"prior", "amount":2}))
-            .unwrap();
-        state
-            .apply(&json!({
-                "t":"run_queued", "seq":5, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
-            }))
-            .expect("fork admission should fold");
-        assert!(state.budget.legacy_step_budget_unknown);
-        assert!(state.budget.step_budget_consumed().is_err());
-    }
-
-    #[test]
-    fn fork_with_a_complete_charge_ledger_can_establish_a_baseline() {
-        let mut state = RunState::default();
-        state
-            .apply(&json!({
-                "t":"run_started", "seq":1, "run_id":"source", "schema_version":1
-            }))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":2, "node":"prior-1"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"step_started", "seq":3, "node":"prior-2"}))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":4, "node":"prior", "amount":2}))
-            .unwrap();
-        state
-            .apply(&json!({
-                "t":"run_queued", "seq":5, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
-            }))
-            .expect("fork admission should fold");
-        assert!(!state.budget.legacy_step_budget_unknown);
-        assert!(state.budget.legacy_budget_resume_pending);
-        assert_eq!(state.budget.step_budget_consumed(), Ok(2));
-        state
-            .apply(&step_budget_boundary(6, "run_resumed", "child", 2, 2))
-            .unwrap();
-        state
-            .apply(&json!({"t":"budget_charged", "seq":7, "node":"new", "amount":1}))
-            .unwrap();
-        assert_eq!(state.budget.step_budget_consumed(), Ok(3));
     }
 
     #[test]
@@ -3015,37 +2772,24 @@ mod tests {
     }
 
     #[test]
-    fn legacy_retry_and_foreach_without_baselines_refuse_new_baselines() {
-        for event in [
-            json!({"t":"step_retry", "seq":2, "node":"legacy", "attempt":1}),
-            json!({"t":"foreach_iteration", "seq":2, "node":"legacy_each", "index":0}),
+    fn unanchored_work_cannot_establish_usage() {
+        for kind in [
+            "step_started",
+            "budget_charged",
+            "step_retry",
+            "foreach_iteration",
         ] {
             let mut state = RunState::default();
-            state
-                .apply(&json!({"t":"step_started", "seq":1, "node":"legacy"}))
-                .unwrap();
-            state.apply(&event).unwrap();
-            let boundary = step_budget_boundary(3, "run_resumed", "run", 1, 0);
-            let error = state
-                .apply(&boundary)
-                .expect_err("unknown legacy work cannot be baselined");
-            assert!(error.to_string().contains("ambiguous legacy history"));
-            assert!(state.budget.legacy_step_budget_unknown);
-            assert!(state.budget.step_budget_seed.is_none());
-            assert!(state.budget.step_budget_consumed().is_err());
+            let result = state.apply(&json!({"t":kind, "seq":1, "node":"legacy"}));
+            assert!(
+                result.is_err() || state.entry_step_usage().is_err(),
+                "{kind}"
+            );
         }
     }
 
     #[test]
     fn step_budget_baseline_requires_matching_usage_and_charge_count() {
-        let mut state = RunState::default();
-        state
-            .apply(&json!({"t":"step_started", "seq":1, "node":"legacy"}))
-            .unwrap();
-        let mismatch = step_budget_boundary(2, "run_resumed", "run", 2, 0);
-        assert!(state.apply(&mismatch).is_err());
-        assert_eq!(state.budget.step_budget_seed, None);
-
         let mut charged = RunState::default();
         charged
             .apply(&step_budget_boundary(1, "run_started", "run", 0, 0))
@@ -3053,6 +2797,18 @@ mod tests {
         charged
             .apply(&json!({"t":"budget_charged", "seq":2, "node":"new", "amount":1}))
             .unwrap();
+        assert!(
+            charged
+                .clone()
+                .apply(&step_budget_boundary(3, "run_resumed", "run", 2, 1))
+                .is_err()
+        );
+        assert!(
+            charged
+                .clone()
+                .apply(&json!({"t":"run_resumed", "seq":3}))
+                .is_err()
+        );
         let wrong_charge_count = step_budget_boundary(3, "run_resumed", "run", 1, 0);
         assert!(charged.apply(&wrong_charge_count).is_err());
         assert_eq!(charged.budget.step_budget_seed, Some(0));
@@ -3074,7 +2830,6 @@ mod tests {
         state.budget.step_budget_seed = Some(usize::MAX);
         state.budget.step_budget_charged_at_seed = Some(0);
         state.budget.budget_charged = 1;
-        state.budget.has_budget_charges = true;
         assert!(state.budget.step_budget_consumed().is_err());
     }
 

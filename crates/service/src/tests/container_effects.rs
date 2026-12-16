@@ -37,7 +37,7 @@ fn run_with_intents(daemon: &Daemon, names: &[&str]) -> Utf8PathBuf {
             "run_started",
             json!({
                 "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-                "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
         )
@@ -393,7 +393,7 @@ async fn startup_reconciliation_converges_memory_and_stops_retry() {
         json!({
             "generator": "demo@1.0.0", "generator_path": "demo",
             "contract_sha256": contract.sha256, "package_sha256": package_sha256,
-            "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
         }),
         engine::JournalLimits::default(),

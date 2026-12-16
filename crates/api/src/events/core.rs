@@ -14,7 +14,9 @@ use super::llm::{
     LlmMemoEventData, LlmRouteFailedEventData, LlmValidationFailedEventData,
 };
 use super::resources::{ResourceEventData, SkillReadEventData};
-use super::run::{GraphResolvedEventData, RunResumedEventData, RunStartedEventData};
+use super::run::{
+    GraphResolvedEventData, RunIdentityEventData, RunResumedEventData, RunStartedEventData,
+};
 use super::steps::{
     ForeachBudgetEventData, ForeachIterationEventData, ReasonEventData,
     RegenerateAttemptStartedEventData, RepairAttemptStartedEventData, StepFinishedEventData,
@@ -66,9 +68,10 @@ macro_rules! run_event_data_registry {
                     _ => Ok(Self::Unknown(data)),
                 }
             }
-            pub fn run_started(&self) -> Option<&RunStartedEventData> {
+            pub fn run_started(&self) -> Option<&RunIdentityEventData> {
                 match self {
-                    Self::RunQueued(data) | Self::RunStarted(data) => Some(data),
+                    Self::RunQueued(data) => Some(data),
+                    Self::RunStarted(data) => Some(&data.identity),
                     _ => None,
                 }
             }
@@ -85,7 +88,7 @@ macro_rules! run_event_data_registry {
 run_event_data_registry! {
     terminal: ["run_finished", "run_error", "run_canceled", "run_interrupted"];
     "elapsed_accounted" => ElapsedAccounted: super::run::ElapsedAccountedEventData,
-    "run_queued" => RunQueued: RunStartedEventData,
+    "run_queued" => RunQueued: RunIdentityEventData,
     "run_started" => RunStarted: RunStartedEventData,
     "run_resumed" => RunResumed: RunResumedEventData,
     "graph_resolved" => GraphResolved: GraphResolvedEventData,

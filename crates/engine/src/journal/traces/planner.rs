@@ -972,13 +972,9 @@ fn preserved_model_charges(events: &[Value], preserved: &[String]) -> Result<(),
 }
 
 fn exact_budget(budget: &BudgetState) -> Result<(), Refusal> {
-    if budget.legacy_budget_resume_pending
-        || budget.legacy_step_budget_unknown
-        || budget.unresolved_search_cost
+    if budget.unresolved_search_cost
         || budget.unresolved_llm_cost
         || !budget.has_budget_charges
-        || budget.step_budget_seed.is_none()
-        || budget.step_budget_charged_at_seed.is_none()
         || budget.step_budget_consumed().is_err()
         || !exact_elapsed(budget)
         || budget.repair_attempts != 0

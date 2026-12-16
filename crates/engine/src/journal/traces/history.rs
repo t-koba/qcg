@@ -88,7 +88,8 @@ pub(super) fn proves_failed_history(
             continue;
         }
         match parsed.data {
-            RunEventData::RunQueued(identity) | RunEventData::RunStarted(identity) => {
+            RunEventData::RunQueued(identity)
+            | RunEventData::RunStarted(api::RunStartedEventData { identity, .. }) => {
                 if identity.schema_version != api::JOURNAL_SCHEMA_VERSION
                     || identity.parent_run_id.is_some()
                     || identity.reuse.is_some()

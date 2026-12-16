@@ -96,6 +96,7 @@ content = "done""#,
                 "resource_hashes": [],
 
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
         )
@@ -1051,7 +1052,7 @@ params = { content = "done", output_file = "result.txt" }
     let package_sha256 = pin_test_package(&generator_dir, &run_dir);
     let writer = engine::JournalWriter::create(&meta.join("journal.jsonl"), &run_id, false, None)
         .expect("journal writer should be created");
-    let started = json!({
+    let mut started = json!({
         "generator": "demo@0.1.0",
         "generator_path": generator_dir,
         "contract_sha256": contract.sha256,
@@ -1064,6 +1065,7 @@ params = { content = "done", output_file = "result.txt" }
     writer
         .event("run_queued", started.clone())
         .expect("queued event should append");
+    started["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
     writer
         .event("run_started", started)
         .expect("started event should append");
@@ -1118,7 +1120,10 @@ params = { content = "done", output_file = "result.txt" }
     // Append seq 3 and let the poller broadcast it to A while B is paused, so
     // B's fresh receiver will never see that send.
     writer
-        .event("run_resumed", json!({}))
+        .event(
+            "run_resumed",
+            json!({"step_budget_baseline": api::StepBudgetBaseline::INITIAL}),
+        )
         .expect("resumed event should append");
     loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), first.next())
@@ -1137,7 +1142,10 @@ params = { content = "done", output_file = "result.txt" }
 
     // Append seq 4 after B attached; it should arrive through the live tail.
     writer
-        .event("run_resumed", json!({}))
+        .event(
+            "run_resumed",
+            json!({"step_budget_baseline": api::StepBudgetBaseline::INITIAL}),
+        )
         .expect("second resumed event should append");
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);

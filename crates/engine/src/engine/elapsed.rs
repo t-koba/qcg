@@ -155,11 +155,15 @@ mod tests {
         (dir, writer)
     }
 
-    fn identity() -> Value {
-        json!({
+    fn identity(kind: &str) -> Value {
+        let mut data = json!({
             "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
             "inputs": {}, "schema_version": 2, "elapsed_budget_mode": "active_execution"
-        })
+        });
+        if kind == "run_started" {
+            data["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
+        }
+        data
     }
 
     #[tokio::test(start_paused = true)]
@@ -194,7 +198,7 @@ mod tests {
                 .join(format!("elapsed-first-{}", uuid::Uuid::now_v7()));
             let path = dir.join("journal.jsonl");
             let writer = JournalWriter::create(&path, "first", false, None).unwrap();
-            writer.event(kind, identity()).unwrap();
+            writer.event(kind, identity(kind)).unwrap();
             assert_eq!(recover(&writer, Utc::now()).unwrap(), 0);
             assert!(
                 writer
@@ -223,7 +227,7 @@ mod tests {
         let (dir, writer) = journal("identity-preserves");
         record(&writer, 0, Some("2026-01-01T00:00:00Z".into())).unwrap();
         record(&writer, 123, None).unwrap();
-        writer.event("run_queued", identity()).unwrap();
+        writer.event("run_queued", identity("run_queued")).unwrap();
         assert_eq!(recover(&writer, Utc::now()).unwrap(), 123);
         record(&writer, 123, Some("2026-01-01T00:00:01Z".into())).unwrap();
         let mut values =
@@ -249,7 +253,7 @@ mod tests {
     fn missing_ledger_after_history_is_never_reinitialized() {
         for kind in ["run_queued", "run_started"] {
             let (dir, writer) = journal("missing-history");
-            writer.event(kind, identity()).unwrap();
+            writer.event(kind, identity(kind)).unwrap();
             // Inject the missing-ledger state after valid requeue/execution
             // history; neither recovery nor a new identity may zero it out.
             writer.state.lock().unwrap().budget.elapsed = None;
@@ -259,9 +263,13 @@ mod tests {
                     .to_string()
                     .contains("missing ledger")
             );
-            assert!(writer.event("run_queued", identity()).is_err());
-            assert!(writer.event("run_started", identity()).is_err());
-            let mut fork = identity();
+            assert!(writer.event("run_queued", identity("run_queued")).is_err());
+            assert!(
+                writer
+                    .event("run_started", identity("run_started"))
+                    .is_err()
+            );
+            let mut fork = identity("run_queued");
             fork["t"] = json!("run_queued");
             fork["run_id"] = json!("fork");
             fork["parent_run_id"] = json!("elapsed");

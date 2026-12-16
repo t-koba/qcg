@@ -2729,6 +2729,7 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
         let mut start = common.clone();
         start.as_object_mut().unwrap().extend(json!({"t": "run_started", "seq": 1,
             "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test", "inputs": {},
+            "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
             "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": "wall_clock"}).as_object().unwrap().clone());
         let mut end = common;

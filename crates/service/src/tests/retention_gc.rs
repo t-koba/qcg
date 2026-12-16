@@ -41,7 +41,7 @@ fn write_finished_run(runs: &Utf8Path, id: &str) {
             "run_started",
             json!({
                 "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-                "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             }),
         )
@@ -334,7 +334,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
             engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
         journal.event("run_started", json!({
             "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-            "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,
         })).unwrap();
@@ -370,7 +370,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         .unwrap();
         journal.event("run_started", json!({
             "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-            "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,
         })).unwrap();
@@ -426,7 +426,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         .unwrap();
         journal.event("run_started", json!({
             "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-            "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
             "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
             "retention_days": 0,
         })).unwrap();

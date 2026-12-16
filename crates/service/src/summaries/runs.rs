@@ -250,6 +250,7 @@ params = {{ content = "x", output_file = "x.txt" }}
                     "contract_sha256": contract_sha256,
                     "package_sha256": package_sha256,
                     "inputs": {},
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock"
                 }),

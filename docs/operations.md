@@ -1594,8 +1594,10 @@ and forks inherit the checkpoint's mode, accumulated consumption, and any open
 interval rather than applying today's deployment mode to the source's history.
 Changing deployment configuration cannot reinterpret existing runs. Journal
 schemas 2 and later require the pinned mode; schema-1 absence explicitly means
-historical `wall_clock`, never zero active consumption. Schema 3 also records a
-versioned step-budget baseline at each engine entry. Old folded-state caches are rebuilt
+historical `wall_clock`, never zero active consumption. Schema 3 requires a
+versioned `step_budget_baseline` at each `run_started` and `run_resumed`.
+Missing or inconsistent baselines block execution before provider dispatch.
+Old folded-state caches are rebuilt
 from the journal; caches from newer, unsupported versions are refused.
 
 Active accounting uses one durable `elapsed_accounted` ledger: accumulated

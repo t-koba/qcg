@@ -695,7 +695,7 @@ async fn shutdown_closes_disk_only_active_ledger_before_interruption() {
     let journal = engine::JournalWriter::create(&path, run_id, false, None).unwrap();
     let identity = json!({
         "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
-        "inputs": {}, "schema_version": api::JOURNAL_SCHEMA_VERSION,
+        "inputs": {}, "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
         "elapsed_budget_mode": "active_execution"
     });
     journal.event("run_started", identity.clone()).unwrap();
@@ -752,6 +752,11 @@ async fn shutdown_closes_disk_only_active_ledger_before_interruption() {
     let fork = engine::JournalWriter::create(&fork_path, "fork", false, None).unwrap();
     let mut fork_identity = identity;
     fork_identity["parent_run_id"] = json!(run_id);
+    // Queue admissions never carry a step-budget baseline.
+    fork_identity
+        .as_object_mut()
+        .expect("fork identity")
+        .remove("step_budget_baseline");
     fork.event("run_queued", fork_identity).unwrap();
     engine::settle_active_elapsed(&fork, later).unwrap();
     let inherited = fork.state().budget.elapsed.unwrap();
@@ -1619,6 +1624,7 @@ async fn shutdown_settlement_failure_is_logged_before_conversion() {
                 "generator_path": "test",
                 "contract_sha256": "test",
                 "inputs": {},
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "active_execution",
             }),

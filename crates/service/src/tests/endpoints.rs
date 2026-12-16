@@ -120,6 +120,7 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
                 json!({"generator": "recovery-fixture@0.1.0",
                     "generator_path": root.as_str(),
                     "contract_sha256": "test", "inputs": {},
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock"}),
             )
@@ -387,7 +388,7 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
                 "run_started",
                 json!({
                     "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-                    "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),
             )
@@ -477,7 +478,7 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
                 "run_started",
                 json!({
                     "generator": "demo@1.0.0", "generator_path": "demo", "contract_sha256": "test",
-                    "inputs": {}, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                 }),
             )
@@ -548,6 +549,7 @@ params = { content = "x", output_file = "x.txt" }
             json!({"generator": "search-fixture@0.1.0",
                 "generator_path": generator_path,
                 "contract_sha256": "test", "inputs": {},
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
         )
@@ -590,6 +592,7 @@ params = { content = "x", output_file = "x.txt" }
             json!({"generator": "search-fixture@0.1.0",
                 "generator_path": generator_path,
                 "contract_sha256": "test", "inputs": {},
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
         )
@@ -686,6 +689,7 @@ params = { content = "x", output_file = "x.txt" }
             json!({"generator": "llm-liability-fixture@0.1.0",
                 "generator_path": generator_path,
                 "contract_sha256": "test", "inputs": {},
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"}),
         )
@@ -796,6 +800,7 @@ params = { content = "x", output_file = "x.txt" }
                 json!({"generator": "cache-fixture@0.1.0",
                     "generator_path": generator_path,
                     "contract_sha256": "test", "inputs": {},
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock"}),
             )

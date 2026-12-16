@@ -192,7 +192,7 @@ async fn mixed_case(
         items.push("pending");
     }
     let inputs = BTreeMap::from([("items".into(), json!(items))]);
-    journal.event("run_started", json!({ "generator": "scheduler-test@0.1.0", "generator_path": contract.root, "contract_sha256": contract.sha256, "inputs": inputs, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock", "retention_days": contract.manifest.retention.days })).unwrap();
+    journal.event("run_started", json!({ "generator": "scheduler-test@0.1.0", "generator_path": contract.root, "contract_sha256": contract.sha256, "inputs": inputs, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock", "retention_days": contract.manifest.retention.days })).unwrap();
     journal
         .event(
             "step_started",
@@ -579,7 +579,7 @@ async fn legacy_terminal_facts_without_result_refuse_replay() {
     journal
         .event(
             "run_started",
-            json!({ "generator": "scheduler-test@0.1.0", "generator_path": contract.root, "contract_sha256": contract.sha256, "inputs": inputs, "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock", "retention_days": contract.manifest.retention.days }),
+            json!({ "generator": "scheduler-test@0.1.0", "generator_path": contract.root, "contract_sha256": contract.sha256, "inputs": inputs, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "wall_clock", "retention_days": contract.manifest.retention.days }),
         )
         .unwrap();
     journal

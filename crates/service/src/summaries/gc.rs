@@ -8,7 +8,7 @@ use super::summary::run_meta_dir;
 pub(crate) fn run_identity_event<'a>(
     run_dir: &Utf8Path,
     events: &'a [RunEvent],
-) -> Result<(&'a RunEvent, &'a api::RunStartedEventData), ServiceError> {
+) -> Result<(&'a RunEvent, &'a api::RunIdentityEventData), ServiceError> {
     events
         .iter()
         .find_map(|event| event.data.run_started().map(|data| (event, data)))
@@ -281,7 +281,7 @@ mod tests {
             .unwrap_or_default();
         let trace = "ab".repeat(16);
         let lines = format!(
-            "{{\"t\":\"run_started\",\"seq\":1,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd01\",\"generator\":\"gc@0.1.0\",\"generator_path\":\"gc\",\"contract_sha256\":\"abc\",\"inputs\":{{}},\"resource_hashes\":[],\"schema_version\":1{retain}}}\n{{\"t\":\"run_finished\",\"seq\":2,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd02\",\"status\":\"{status}\",\"failures\":[],\"metrics\":{{}}}}\n",
+            "{{\"t\":\"run_started\",\"seq\":1,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd01\",\"generator\":\"gc@0.1.0\",\"generator_path\":\"gc\",\"contract_sha256\":\"abc\",\"inputs\":{{}},\"resource_hashes\":[],\"step_budget_baseline\":{{\"version\":1,\"used\":0,\"charged\":0}},\"schema_version\":1{retain}}}\n{{\"t\":\"run_finished\",\"seq\":2,\"ts\":\"{started_at}\",\"run_id\":\"{}\",\"trace_id\":\"{trace}\",\"span_id\":\"cd02\",\"status\":\"{status}\",\"failures\":[],\"metrics\":{{}}}}\n",
             run_dir.file_name().unwrap_or("run"),
             run_dir.file_name().unwrap_or("run"),
         );

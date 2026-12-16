@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use api::{RunEvent, RunEventData, RunStartedEventData};
+use api::{RunEvent, RunEventData, RunIdentityEventData};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::Contract;
 use model::{NodePath, RunMetrics};
@@ -506,7 +506,7 @@ fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<Compl
     })
 }
 
-fn admissions(events: &[RunEvent]) -> impl Iterator<Item = &RunStartedEventData> {
+fn admissions(events: &[RunEvent]) -> impl Iterator<Item = &RunIdentityEventData> {
     events.iter().filter_map(|event| event.data.run_started())
 }
 
@@ -515,7 +515,7 @@ fn admissions(events: &[RunEvent]) -> impl Iterator<Item = &RunStartedEventData>
 fn admissions_differ<'a, T: Copy + PartialEq + 'a>(
     reference: &'a [RunEvent],
     candidate: &'a [RunEvent],
-    field: impl Fn(&'a RunStartedEventData) -> Option<T>,
+    field: impl Fn(&'a RunIdentityEventData) -> Option<T>,
 ) -> bool {
     let history = |events: &'a [RunEvent]| {
         let mut previous = None;
@@ -1706,6 +1706,7 @@ mod metric_comparison_tests {
                     "contract_sha256": contract,
                     "package_sha256": package,
                     "inputs": {},
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": "wall_clock",
                 }),

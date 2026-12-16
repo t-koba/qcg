@@ -71,6 +71,7 @@ fn seed_run(runs: &Utf8PathBuf, id: &str, generator_path: &Utf8PathBuf, pinned: 
                 "package_sha256": package_sha256,
                 "inputs": {},
                 "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                 "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock"
             }),

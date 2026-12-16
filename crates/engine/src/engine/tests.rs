@@ -4555,9 +4555,7 @@ fn assert_budget_charges(dir: &Utf8Path, expected: usize) {
     );
     let budget = RunState::fold_journal(&path).unwrap().budget;
     assert_eq!(budget.budget_charged, expected);
-    assert!(budget.has_budget_charges);
     assert_eq!(budget.step_budget_consumed(), Ok(expected));
-    assert!(!budget.legacy_step_budget_unknown);
 }
 
 #[tokio::test]
@@ -4594,53 +4592,22 @@ async fn foreach_single_charge_matches_live_and_fold() {
 }
 
 #[tokio::test]
-async fn legacy_retry_without_charge_ledger_refuses_resume_before_writing() {
-    let run_dir = temp_run_dir("legacy-budget-retry");
+async fn pre_baseline_executed_history_refuses_resume_without_inferring_usage() {
+    // Even without charges, executed pre-baseline history is ambiguous: the
+    // engine must refuse before provider execution instead of reporting the
+    // observed step count as budget consumption.
+    let run_dir = temp_run_dir("legacy-budget-steps");
     std::fs::create_dir_all(run_dir.join("meta").as_std_path()).unwrap();
     let contract = test_contract(&run_dir, manifest(vec![node("next", "test.pass")]));
-    let run_id = "legacy-budget-retry";
+    let run_id = "legacy-budget-steps";
     let journal_path = run_dir.join("meta/journal.jsonl");
-    let journal = crate::JournalWriter::create(&journal_path, run_id, false, None)
-        .expect("legacy journal should open");
-    journal
-        .event(
-            "run_started",
-            json!({
-                "run_id": run_id,
-                "generator": "test@1.0.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::default(),
-                "retention_days": contract.manifest.retention.days,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_started",
-            json!({ "node": "legacy", "type": "test.pass", "attempt": 1 }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_retry",
-            json!({ "node": "legacy", "attempt": 1, "max_attempts": 2, "error": "legacy failure" }),
-        )
-        .unwrap();
-    drop(journal);
-    // Older journals kept observations beside durable events; the current
-    // writer stores this retry in audit.jsonl, so reproduce the legacy layout.
-    let retry = std::fs::read(run_dir.join("meta/audit.jsonl")).unwrap();
-    use std::io::Write as _;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&journal_path)
-        .unwrap()
-        .write_all(&retry)
-        .unwrap();
+    let started = json!({
+        "t":"run_started", "seq":1, "ts":"2026-01-01T00:00:00Z", "run_id":run_id,
+        "trace_id":api::trace_id_for_run(run_id), "span_id":api::span_id_for_seq(1),
+        "generator":"test@1.0.0", "generator_path":contract.root, "contract_sha256":contract.sha256,
+        "inputs":{}, "schema_version":1
+    });
+    std::fs::write(&journal_path, format!("{started}\n")).unwrap();
     let before = std::fs::read(&journal_path).unwrap();
 
     let mut registry = StepRegistry::new();
@@ -4654,11 +4621,9 @@ async fn legacy_retry_without_charge_ledger_refuses_resume_before_writing() {
             run_options(run_dir.join("workspace")),
         )
         .await
-        .expect_err("legacy retry charges cannot be proven");
+        .expect_err("pre-baseline executed history must not resume");
     assert!(
-        error
-            .to_string()
-            .contains("ambiguous legacy step-budget history"),
+        error.to_string().contains("step_budget_baseline"),
         "{error}"
     );
     assert_eq!(
@@ -6020,8 +5985,29 @@ async fn rewound_survives_to_progress_as_distinct_kind() {
     let journal_path = meta.join("journal.jsonl");
     let journal = crate::JournalWriter::create(&journal_path, "rewound-run", false, None)
         .expect("journal should reopen");
+    // The completed run already anchors a versioned baseline, so the forged
+    // resume re-anchors its exact totals rather than inventing usage.
+    let (used, charged) = {
+        let state = journal.state();
+        (
+            state
+                .budget
+                .step_budget_consumed()
+                .expect("seeded journal has exact usage"),
+            state.budget.budget_charged,
+        )
+    };
     journal
-        .event("run_resumed", json!({}))
+        .event(
+            "run_resumed",
+            json!({
+                "step_budget_baseline": {
+                    "version": api::STEP_BUDGET_BASELINE_VERSION,
+                    "used": used,
+                    "charged": charged
+                }
+            }),
+        )
         .expect("resume should append");
     journal
         .event(
@@ -6138,6 +6124,7 @@ async fn queue_interrupt_resume_keeps_elapsed_budget_end_to_end() {
         "contract_sha256": "test",
         "inputs": {},
         "resource_hashes": [],
+        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
         "schema_version": api::JOURNAL_SCHEMA_VERSION,
         "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
     });

@@ -1743,7 +1743,7 @@ params = { content = "x", output_file = "x.txt" }
                         "contract_sha256": "fixture",
                         "inputs": {},
                         "resource_hashes": [],
-                        "schema_version": 1,
+                        "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
                         "retention_days": retention_days,
                     }),
                 )
