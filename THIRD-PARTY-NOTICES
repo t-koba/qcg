@@ -602,7 +602,7 @@ npm packages:
 - rollup@4.62.2 — MIT
 - run-applescript@7.1.0 — MIT
 - sade@1.8.1 — MIT
-- semver@7.7.4 — ISC
+- semver@7.8.6 — ISC
 - shebang-command@2.0.0 — MIT
 - shebang-regex@3.0.0 — MIT
 - siginfo@2.0.0 — ISC
