@@ -255,6 +255,7 @@ fn truncation_reports_lock_and_post_cut_state_failures() {
     )
     .unwrap();
     let canceled = std::fs::read(&journal).unwrap();
+    let limits = crate::read_store::ReadStore::resolve_journal_limits(&record.run_dir).unwrap();
     for (name, operation, expected) in [
         (".journal.lock", "open_journal_lock", &canceled),
         ("state.json", "persist_run_state", &before),
@@ -262,7 +263,7 @@ fn truncation_reports_lock_and_post_cut_state_failures() {
         let path = meta.join(name);
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let failure = truncate_trailing_canceled_events(&record.run_dir).unwrap_err();
+        let failure = truncate_trailing_canceled_events(&record.run_dir, limits).unwrap_err();
         assert_eq!(failure.operation, operation);
         assert_eq!(&*failure.object, name);
         assert_eq!(

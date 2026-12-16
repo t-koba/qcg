@@ -163,7 +163,7 @@ fn recovery_state_for_effect_candidate(
     if crate::run_dirs::journal_is_empty(&journal)? {
         return missing_effect_evidence(run_dir, provenance);
     }
-    let Some((_, state)) = read_recovery_state(run_dir)? else {
+    let Some((_, state, _)) = read_recovery_state(run_dir)? else {
         // The fork admission gate is the only supported operation here that
         // removes its journal while preserving the run/control directory.
         return match std::fs::symlink_metadata(run_meta_dir(run_dir).join("journal.jsonl")) {

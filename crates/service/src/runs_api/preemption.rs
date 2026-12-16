@@ -3,7 +3,10 @@ use super::*;
 
 /// Under the execution lease, serialize the probe, cut and state refresh
 /// with journal appends. A failed refresh must stop the requeue.
-fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<(), RunFailure> {
+fn truncate_trailing_canceled_events(
+    run_dir: &Utf8Path,
+    limits: engine::JournalLimits,
+) -> Result<(), RunFailure> {
     let meta = run_meta_dir(run_dir);
     let path = meta.join("journal.jsonl");
     std::fs::create_dir_all(&meta)
@@ -20,14 +23,14 @@ fn truncate_trailing_canceled_events(run_dir: &Utf8Path) -> Result<(), RunFailur
     lock.lock()
         .map_err(ServiceError::Io)
         .map_err(RunFailure::internal("lock_journal", ".journal.lock"))?;
-    if crate::summaries::truncate_canceled_tail_locked(&path)
+    if crate::summaries::truncate_canceled_tail_locked(&path, limits)
         .map_err(RunFailure::journal("truncate_trailing_canceled_events"))?
     {
-        let state = RunState::fold_journal(&path)
+        let state = RunState::fold_journal_with_limits(&path, limits)
             .map_err(ServiceError::journal)
             .map_err(RunFailure::journal("fold_run_journal"))?;
         state
-            .persist_atomic(&meta.join("state.json"))
+            .persist_atomic_with_limits(&meta.join("state.json"), limits.max_state_bytes)
             .map_err(ServiceError::journal)
             .map_err(RunFailure::internal("persist_run_state", "state.json"))?;
     }
@@ -276,8 +279,9 @@ impl LocalService {
         };
         let mut staged = staged;
         let requeue: Result<Option<bool>, RunFailure> = async {
+            let limits = engine::JournalLimits::from(&summary.runtime);
             if !boundary {
-                truncate_trailing_canceled_events(&staged.run_dir)?;
+                truncate_trailing_canceled_events(&staged.run_dir, limits)?;
             }
             // The task is gone and any trailing canceled events have been
             // truncated. Close a forced-abort episode at this known handoff so
@@ -288,9 +292,9 @@ impl LocalService {
             // execution (E04). An unreadable journal fails the requeue instead
             // of silently running under the current ceiling (E04).
             let prior_events =
-                crate::summaries::journal_values(&run_meta_dir(&staged.run_dir))
+                engine::read_journal_values(&run_meta_dir(&staged.run_dir).join("journal.jsonl"), limits)
                     .map_err(ServiceError::journal)
-                    .map_err(RunFailure::journal("journal_values"))?;
+                    .map_err(RunFailure::journal("journal_values"))?.events;
             let state = engine::RunState::fold_values(&prior_events).map_err(ServiceError::journal).map_err(RunFailure::journal("fold_values"))?;
             if state.terminal.is_some() || state.pending.is_some() {
                 return Ok(None);

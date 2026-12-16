@@ -7,8 +7,6 @@ use futures_util::stream::BoxStream;
 use model::RunMetrics;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::reads::read_durable_run_events;
-use super::state::fold_run_state;
 #[cfg(test)]
 use super::summary::run_meta_dir;
 use policy::JOURNAL_POLL_CHANNEL_CAPACITY;
@@ -17,8 +15,7 @@ use policy::JOURNAL_POLL_CHANNEL_CAPACITY;
 /// live synthesis from the folded budget. A terminal event without metrics
 /// stays unavailable rather than being reported as zero or live totals.
 pub fn read_run_metrics(run_dir: &Utf8Path) -> Result<Option<RunMetrics>, ServiceError> {
-    let events = read_durable_run_events(run_dir)?;
-    let state = fold_run_state(run_dir)?;
+    let (events, state, _) = super::runs::read_summary_state(run_dir)?;
     read_run_metrics_from_view(&events, &state)
 }
 

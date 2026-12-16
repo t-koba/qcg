@@ -80,7 +80,7 @@ pub(super) fn run_summary_core_with_state(
     Ok((summary, state))
 }
 
-fn read_summary_state(
+pub(super) fn read_summary_state(
     run_dir: &Utf8Path,
 ) -> Result<(Vec<RunEvent>, engine::RunState, contract::RuntimeLimits), ServiceError> {
     let (values, runtime) =

@@ -29,7 +29,10 @@ pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceErro
 
 /// Probe and cut only a trailing run_canceled suffix. The caller must hold
 /// the execution lease and journal lock through the subsequent state refresh.
-pub(crate) fn truncate_canceled_tail_locked(path: &Utf8Path) -> Result<bool, ServiceError> {
+pub(crate) fn truncate_canceled_tail_locked(
+    path: &Utf8Path,
+    limits: JournalLimits,
+) -> Result<bool, ServiceError> {
     // Bounded tail probe first: read only the final 64 KiB to decide whether
     // a full rewrite is needed (C05).
     let needs_rewrite = {
@@ -86,16 +89,18 @@ pub(crate) fn truncate_canceled_tail_locked(path: &Utf8Path) -> Result<bool, Ser
     // Rewrite by truncation offset, never by loading the whole journal:
     // walk backward to the end of the last non-canceled line and cut there.
     // Memory stays bounded by the scan window regardless of journal size.
-    truncate_to_last_non_canceled(path)
+    truncate_to_last_non_canceled(path, limits)
 }
 
 /// Finds the cut offset just past the last newline-terminated line that is
 /// not a `run_canceled` event, scanning backward in bounded windows. The
 /// caller must hold the journal lock with no live writer; a torn tail
 /// fragment is repaired first so every scanned line is complete.
-fn truncate_to_last_non_canceled(path: &Utf8Path) -> Result<bool, ServiceError> {
-    engine::repair_truncated_tail_locked(path, JournalLimits::default())
-        .map_err(ServiceError::journal)?;
+fn truncate_to_last_non_canceled(
+    path: &Utf8Path,
+    limits: JournalLimits,
+) -> Result<bool, ServiceError> {
+    engine::repair_truncated_tail_locked(path, limits).map_err(ServiceError::journal)?;
     let len = std::fs::metadata(path)?.len();
     if len == 0 {
         return Ok(false);
@@ -211,17 +216,26 @@ pub(super) fn journal_with_runtime(
         engine::JournalError::InvalidEvent(crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into())
     })?;
     let path = meta_dir.join("journal.jsonl");
-    let runtime = match crate::read_store::ReadStore::resolve_runtime(run_dir) {
-        Ok(limits) => limits,
-        // Only an openable journal can be pre-sidecar. Preserve the scanner's
-        // optional-file semantics and typed open errors without reading unbounded data.
-        Err(error) => match std::fs::File::open(&path) {
-            Err(io) if io.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-            Err(io) => return Err(io.into()),
-            Ok(_) => return Err(engine::JournalError::InvalidEvent(error.to_string())),
-        },
+    let Some(runtime) = journal_runtime(run_dir, &path)? else {
+        return Ok(Default::default());
     };
     read_journal_values(&path, JournalLimits::from(&runtime)).map(|scan| (scan.events, runtime))
+}
+
+pub(super) fn journal_runtime(
+    run_dir: &Utf8Path,
+    path: &Utf8Path,
+) -> Result<Option<contract::RuntimeLimits>, engine::JournalError> {
+    match crate::read_store::ReadStore::resolve_runtime(run_dir) {
+        Ok(runtime) => Ok(Some(runtime)),
+        // Only an openable journal can be pre-sidecar. Preserve optional-file
+        // semantics and typed open errors without reading unbounded data.
+        Err(error) => match std::fs::File::open(path) {
+            Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(io) => Err(io.into()),
+            Ok(_) => Err(engine::JournalError::InvalidEvent(error.to_string())),
+        },
+    }
 }
 
 /// Merged public record view: durable and observation records share one seq

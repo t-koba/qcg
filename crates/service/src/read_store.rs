@@ -1777,6 +1777,60 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn stored_folds_and_tail_checks_obey_contract_bounds() {
+        use std::io::Write;
+        let root = crate::tests::support::temp_run_dir("stored-tail-limits");
+        let package = contract_package(&root, "bounded", Some(4096));
+        File::options()
+            .append(true)
+            .open(package.join(contract::MANIFEST_FILE))
+            .unwrap()
+            .write_all(b"journal_scan_window_bytes = 4096\nstate_limit_bytes = 4096\n")
+            .unwrap();
+        let runs = root.join("runs");
+        let directory = big_journal(&runs, "stored", &package, 0, false);
+        let meta = run_meta_dir(&directory);
+        // A state floor outside the budget cannot authorize private cleanup.
+        let staging = meta.join("mcp-url/staged");
+        std::fs::create_dir(staging.parent().unwrap()).unwrap();
+        std::fs::write(&staging, b"").unwrap();
+        let state = meta.join("state.json");
+        let original = std::fs::read(&state).unwrap();
+        File::options()
+            .append(true)
+            .open(&state)
+            .unwrap()
+            .write_all(&[b' '; 4096])
+            .unwrap();
+        crate::summaries::rehydrate_runs(&runs, 8, 100, 16).unwrap();
+        assert!(staging.exists());
+        std::fs::write(state, original).unwrap();
+        crate::summaries::rehydrate_runs(&runs, 8, 100, 16).unwrap();
+        assert!(!staging.exists());
+
+        let path = meta.join("journal.jsonl");
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(&[b' '; 4096]).unwrap();
+        let error = crate::summaries::fold_run_state(&directory)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("total journal exceeds 4096 bytes"),
+            "{error}"
+        );
+        // A torn fragment beyond sixteen scan windows must not be cut blindly.
+        file.write_all(&[b'x'; 65536]).unwrap();
+        let limits = ReadStore::resolve_journal_limits(&directory).unwrap();
+        let _lock = engine::acquire_journal_read_lock(&path).unwrap();
+        let error = crate::summaries::truncate_canceled_tail_locked(&path, limits)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tail exceeds 65536 bytes"), "{error}");
+        drop(_lock);
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     /// The padded identity event exceeds both default budgets. Uncached reads,
     /// recovery settlement and the subsequent stored view must all honor the
     /// raised contract without parsing that event to resolve limits.
@@ -1808,6 +1862,14 @@ mod tests {
             .expect("uncached reads must honor the same raised journal limits");
         assert_eq!(events.len(), 2);
         drop(events);
+        assert_eq!(
+            service
+                .authoritative_state(&directory)
+                .await
+                .unwrap()
+                .last_seq,
+            2
+        );
         let resolved = ReadStore::resolve_journal_limits(&directory)
             .expect("recorded run must resolve limits");
         assert_eq!(resolved.max_total_bytes, Some(RAISED_BYTES));
@@ -1929,6 +1991,7 @@ mod tests {
             .read(&directory)
             .expect_err("journal without a record must be refused by name");
         assert_presidecar_refusal(&error);
+        assert_presidecar_refusal(&crate::summaries::fold_run_state(&directory).unwrap_err());
         assert_presidecar_refusal(
             &crate::summaries::read_events_from_meta(&run_meta_dir(&directory))
                 .expect_err("uncached reads without a record must refuse"),

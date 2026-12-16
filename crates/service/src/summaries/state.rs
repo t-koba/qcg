@@ -4,14 +4,13 @@ use crate::effects::{EffectCandidates, EffectProvenance};
 use api::{RunEvent, RunStatus};
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::RuntimeLimits;
-use engine::{Interaction, RunState};
+use engine::{Interaction, JournalLimits, RunState};
 use model::OutputManifest;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use super::reads::read_journal_events;
 use super::summary::run_meta_dir;
 
 pub(crate) fn fold_run_state(run_dir: &Utf8Path) -> Result<RunState, ServiceError> {
@@ -19,7 +18,11 @@ pub(crate) fn fold_run_state(run_dir: &Utf8Path) -> Result<RunState, ServiceErro
 }
 
 pub(crate) fn fold_run_journal(run_dir: &Utf8Path) -> Result<RunState, engine::JournalError> {
-    RunState::fold_journal(&run_meta_dir(run_dir).join("journal.jsonl"))
+    let path = run_meta_dir(run_dir).join("journal.jsonl");
+    let Some(runtime) = super::reads::journal_runtime(run_dir, &path)? else {
+        return Ok(RunState::default());
+    };
+    RunState::fold_journal_with_limits(&path, JournalLimits::from(&runtime))
 }
 
 /// Latest durable FIFO key: the explicit `queued_at` payload field
@@ -306,7 +309,7 @@ fn rehydrate_run(
         effects.insert(run_dir.to_owned(), EffectProvenance::ScanHint);
         return Ok(None);
     };
-    let Some((journal_values, state)) = read_recovery_state(run_dir)? else {
+    let Some((journal_values, state, limits)) = read_recovery_state(run_dir)? else {
         return Ok(None);
     };
     let run_id = run_dir
@@ -319,7 +322,7 @@ fn rehydrate_run(
     if let Err(error) = engine::JournalWriter::reconcile_mcp_url_pending(
         &run_meta_dir(run_dir).join("journal.jsonl"),
         &state,
-        engine::JournalLimits::default(),
+        limits,
     ) {
         crate::lifecycle::lifecycle_failure!(
             warn,
@@ -414,7 +417,7 @@ fn validate_recovery_events(events: &[Value]) -> Result<(), ServiceError> {
 /// an incomplete fork must never lend its copied effects to cleanup.
 pub(crate) fn read_recovery_state(
     run_dir: &Utf8Path,
-) -> Result<Option<(Vec<Value>, RunState)>, ServiceError> {
+) -> Result<Option<(Vec<Value>, RunState, JournalLimits)>, ServiceError> {
     let meta_dir = run_meta_dir(run_dir);
     let journal_path = meta_dir.join("journal.jsonl");
     if !is_regular_directory(run_dir)? || !is_regular_directory(&meta_dir)? {
@@ -436,7 +439,9 @@ pub(crate) fn read_recovery_state(
     // One bounded journal read serves the fold and every derivation
     // below (identity, scheduling, HITL maps, queue key): a restart
     // never pays a scan per field per run.
-    let journal_values = super::reads::journal_values(&meta_dir).map_err(ServiceError::journal)?;
+    let (journal_values, runtime) =
+        super::reads::journal_with_runtime(&meta_dir).map_err(ServiceError::journal)?;
+    let limits = JournalLimits::from(&runtime);
     let state = RunState::fold_values(&journal_values).map_err(ServiceError::invalid)?;
     let run_id = run_dir
         .file_name()
@@ -462,12 +467,14 @@ pub(crate) fn read_recovery_state(
                     )? {
                         return Err(error);
                     }
-                    let events = read_journal_events(run_dir)?;
+                    let events = engine::read_journal_values(&journal_path, limits)
+                        .map_err(ServiceError::journal)?
+                        .events;
                     let settled = RunState::fold_values(&events).map_err(ServiceError::invalid)?;
                     if settled.terminal.is_none() {
                         return Err(error);
                     }
-                    return Ok(Some((events, settled)));
+                    return Ok(Some((events, settled, limits)));
                 }
                 // Keep the manifest and visibility marker untouched. Retried
                 // recovery sees the terminal journal; adoption still fails.
@@ -475,7 +482,7 @@ pub(crate) fn read_recovery_state(
             Err(error) => return Err(error),
         }
     }
-    Ok(Some((journal_values, state)))
+    Ok(Some((journal_values, state, limits)))
 }
 
 #[cfg(test)]

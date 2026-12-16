@@ -1672,7 +1672,7 @@ fn populate_checkpoint_fork(
     let state = RunState::fold_journal_admission_with_limits(&journal_path, limits)
         .map_err(ServiceError::invalid)?;
     state
-        .persist_atomic(&target_meta.join("state.json"))
+        .persist_atomic_with_limits(&target_meta.join("state.json"), limits.max_state_bytes)
         .map_err(ServiceError::invalid)?;
     Ok(())
 }
