@@ -345,11 +345,9 @@ pub(crate) fn verify(
     };
     let reset_bound = reset_bound(fork);
     let Some(version) = fork.get("fork_tree_commit_version") else {
-        return if reset_bound {
-            Err(invalid("reset-bound fork is missing its commit protocol"))
-        } else {
-            Ok(())
-        };
+        return Err(invalid(
+            "unversioned fork record is missing its commit protocol: current fork commit metadata is required",
+        ));
     };
     if version.as_u64() != Some(VERSION) {
         return Err(invalid("unsupported protocol version"));
@@ -1114,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_forks_keep_existing_adoption_without_a_manifest() {
+    fn unversioned_forks_are_refused_without_a_manifest() {
         let mut f = Fixture::new();
         for event in &mut f.events {
             event
@@ -1128,8 +1126,16 @@ mod tests {
             .map(|event| format!("{event}\n"))
             .collect::<String>();
         std::fs::write(run_meta_dir(f.dir()).join("journal.jsonl"), bytes).unwrap();
-        assert!(f.adopt().unwrap().adopted);
+        let error = match f.adopt() {
+            Err(error) => error,
+            Ok(_) => panic!("unversioned fork was adopted without commit metadata"),
+        };
+        assert!(
+            error.to_string().contains("missing its commit protocol"),
+            "unexpected refusal: {error}"
+        );
         assert!(!f.manifest().exists());
+        assert!(run_dirs::fork_admission_pending(f.dir()).unwrap());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Release notes
 
-## Stored records use current identity formats
+## Stored runs and caches use current formats
 
 Run reads resolve journal limits only from `meta/journal-identity.json` beside
 `meta/journal.jsonl`. A run without a valid record is refused by name instead
@@ -11,7 +11,8 @@ for pre-sidecar runs.
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation
 identity; pre-identity records are refused and retained for explicit
-reconciliation, never adopted automatically.
+reconciliation, never adopted automatically. Unversioned `run_forked`
+records are refused; current fork commit metadata is required.
 
 ## More accurate replay failures and local diagnostics
 
