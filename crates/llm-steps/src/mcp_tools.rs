@@ -89,21 +89,19 @@ struct AgentSession {
 /// notification with identical content still invalidates; prior-epoch offers
 /// (for example deserialized after a reconnect) are accepted on an exact
 /// salted catalog fingerprint match alone, with dispatch pinning the current
-/// session revision for the final enqueue guard. Epoch zero is reserved for
-/// legacy offers without an epoch and never matches.
+/// session revision for the final enqueue guard. Epoch zero is invalid and
+/// never matches.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct McpToolOffer {
     revision: u64,
     catalog_digest: String,
-    #[serde(default)]
     session_epoch: u64,
 }
 
 /// Fresh per-connection epoch. `RandomState` is seeded per process from OS
 /// randomness, so epochs differ across reconnects even after a process
 /// restart (a bare counter would collide). The per-session sequence keeps
-/// epochs distinct within a process. Zero is reserved for legacy offers and
-/// is never issued.
+/// epochs distinct within a process. Zero is invalid and never issued.
 fn next_session_epoch() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     static EPOCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -168,8 +166,8 @@ impl AgentSession {
     }
 
     /// Pinned revision for the session enqueue guard, or `None` when the
-    /// offer is stale, foreign, or legacy. Same-epoch offers pin the saved
-    /// revision; prior-epoch offers pin the current session revision.
+    /// offer is stale, foreign, or has an invalid epoch. Same-epoch offers
+    /// pin the saved revision; prior-epoch offers pin the current revision.
     fn dispatch_revision(&self, offer: &McpToolOffer) -> Option<u64> {
         pinned_offer_revision(
             self.session_epoch,
@@ -1496,42 +1494,39 @@ mod tests {
     }
 
     #[test]
-    fn legacy_offers_without_epoch_and_missing_offers_fail_closed() {
-        // Old checkpoints serialize offers without `session_epoch`; the
-        // default is zero, which never matches. Missing offers (`None`)
-        // also never match.
+    fn epochless_stored_offers_are_rejected_and_zero_epochs_never_match() {
+        // Earlier qcg checkpoints omitted `session_epoch`; they are no longer
+        // accepted as the current internal checkpoint format.
         let digest = "fingerprint".to_string();
-        let legacy: McpToolOffer = serde_json::from_value(
-            serde_json::json!({"revision": 0, "catalog_digest": digest.clone()}),
-        )
-        .expect("legacy offer must deserialize with default epoch");
-        assert_eq!(legacy.session_epoch, 0);
+        let old_offer = serde_json::json!({"revision": 0, "catalog_digest": digest.clone()});
+        assert!(
+            serde_json::from_value::<McpToolOffer>(old_offer).is_err(),
+            "stored offer without session epoch must be rejected"
+        );
+        let zero_epoch = McpToolOffer {
+            revision: 0,
+            catalog_digest: digest.clone(),
+            session_epoch: 0,
+        };
         assert_eq!(
-            pinned_offer_revision(222, Some(0), Some(&digest), &legacy),
+            pinned_offer_revision(222, Some(0), Some(&digest), &zero_epoch),
             None,
-            "legacy offer without epoch must fail closed"
+            "explicit invalid epoch zero must never match"
         );
         assert_eq!(
-            pinned_offer_revision(0, Some(0), Some(&digest), &legacy),
+            pinned_offer_revision(0, Some(0), Some(&digest), &zero_epoch),
             None,
             "epoch zero never matches, even against itself"
         );
-        // `matches_offer(None)` is fail-closed without consulting the catalog.
+        // Missing offers (`None`) are fail-closed without consulting the catalog.
         let tools = harness(Vec::new());
         assert!(
             !tools.matches_offer("fetch", None),
             "missing offer must fail closed"
         );
         assert!(
-            !tools.matches_offer(
-                "fetch",
-                Some(&McpToolOffer {
-                    revision: 0,
-                    catalog_digest: digest,
-                    session_epoch: 0,
-                })
-            ),
-            "legacy epoch must fail closed through matches_offer"
+            !tools.matches_offer("fetch", Some(&zero_epoch)),
+            "explicit invalid epoch zero must fail closed through matches_offer"
         );
         // Fresh epochs are never zero, so new offers can match.
         assert_ne!(next_session_epoch(), 0);

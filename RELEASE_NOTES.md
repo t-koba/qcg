@@ -21,6 +21,8 @@ compact request/mode bindings; older object-map descriptors are not resumed.
 Unversioned `run_forked` records are refused; current fork commit metadata is
 required. `run_waiting` and `confirm_request` records require their owning
 `node`; ownerless historical prompts are refused on resume.
+Pending MCP tool offers in agent checkpoints require a session epoch; earlier
+epoch-less offers are refused on resume.
 
 `run_started` and `run_resumed` require `step_budget_baseline` version 1.
 Both `used` and `charged` must match the journal. The engine rebuilds older
