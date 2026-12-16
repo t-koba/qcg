@@ -97,6 +97,8 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
         let run_dir = root.join("child");
         let meta = run_dir.join("meta");
         std::fs::create_dir_all(&meta).unwrap();
+        let package_sha256 =
+            crate::tests::support::pin_test_package(&crate::DIRECT_FIXTURE.root, &run_dir);
         crate::run_dirs::mark_fork_admission_pending(&run_dir).unwrap();
         let journal =
             engine::JournalWriter::create(&meta.join("journal.jsonl"), "child", false, None)
@@ -106,7 +108,8 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
                 "run_started",
                 json!({
                     "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root,
-                    "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
+                    "contract_sha256": crate::DIRECT_FIXTURE.sha256, "package_sha256": package_sha256,
+                    "inputs": {}, "resource_hashes": [],
                     "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
                     "schema_version": api::JOURNAL_SCHEMA_VERSION,
                     "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
@@ -136,7 +139,8 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
                     "run_queued",
                     json!({
                         "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root,
-                        "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {},
+                        "contract_sha256": crate::DIRECT_FIXTURE.sha256, "package_sha256": package_sha256,
+                        "inputs": {},
                         "schema_version": api::JOURNAL_SCHEMA_VERSION,
                         "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
                         "priority": 0, "parent_run_id": "source",

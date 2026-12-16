@@ -743,7 +743,12 @@ mod tests {
             )
             .unwrap();
             drop(staged);
-            let events = crate::summaries::read_journal_events(&ordinary).unwrap();
+            let events = engine::read_journal_values(
+                &crate::summaries::run_meta_dir(&ordinary).join("journal.jsonl"),
+                engine::JournalLimits::default(),
+            )
+            .unwrap()
+            .events;
             let patches = events
                 .iter()
                 .filter(|e| e["t"] == "state_patched")
@@ -823,6 +828,12 @@ mod tests {
             Some(&plan),
         )
         .unwrap();
+        crate::run_package::copy(
+            &crate::run_package::package_dir(&source.run_dir),
+            &target,
+            source.package_sha256.as_deref().unwrap(),
+        )
+        .unwrap();
         let events = crate::summaries::read_journal_events(&target).unwrap();
         let lineage = events
             .iter()
@@ -863,6 +874,12 @@ mod tests {
             1,
             &api::ForkStatePatch::default(),
             Some(&plan),
+        )
+        .unwrap();
+        crate::run_package::copy(
+            &crate::run_package::package_dir(&source.run_dir),
+            &target,
+            source.package_sha256.as_deref().unwrap(),
         )
         .unwrap();
         let staged = staged.unwrap();

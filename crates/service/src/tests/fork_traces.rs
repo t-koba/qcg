@@ -77,6 +77,15 @@ fn cutoff(source: &Utf8Path) -> u64 {
         .unwrap()
 }
 
+fn journal_events(run_dir: &Utf8Path) -> Vec<Value> {
+    engine::read_journal_values(
+        &run_meta_dir(run_dir).join("journal.jsonl"),
+        JournalLimits::default(),
+    )
+    .unwrap()
+    .events
+}
+
 fn fork(source: &Utf8Path, target: &Utf8Path) {
     crate::run_dirs::prepare_checkpoint_fork(
         source,
@@ -87,16 +96,14 @@ fn fork(source: &Utf8Path, target: &Utf8Path) {
         &ForkStatePatch::default(),
     )
     .unwrap();
-    let state = RunState::fold_journal(&run_meta_dir(target).join("journal.jsonl")).unwrap();
+    let events = journal_events(target);
+    let state = RunState::fold_values(&events).unwrap();
     assert!(matches!(
         state.nodes.get(&model::NodePath::root("node")),
         Some(engine::NodeOutcome::Success { .. })
     ));
     assert!(!state.nodes.contains_key(&model::NodePath::root("later")));
-    assert_eq!(
-        read_journal_events(target).unwrap().last().unwrap()["t"],
-        "run_forked"
-    );
+    assert_eq!(events.last().unwrap()["t"], "run_forked");
 }
 
 fn records(dir: &Utf8Path) -> Vec<Value> {
@@ -128,7 +135,7 @@ async fn fork_traces_follow_journal_not_audit_ties_and_exclude_later_records() {
     .unwrap();
     let target = root.join("child");
     fork(&source, &target);
-    let target_events = read_journal_events(&target).unwrap();
+    let target_events = journal_events(&target);
     let outcome = target_events
         .iter()
         .find(|event| event["t"] == "step_finished" && event["node"] == "node")
@@ -287,10 +294,7 @@ async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
                 "{mode}"
             );
         }
-        assert_eq!(
-            read_journal_events(&target).unwrap().last().unwrap()["t"],
-            "run_forked"
-        );
+        assert_eq!(journal_events(&target).last().unwrap()["t"], "run_forked");
         assert!(
             std::fs::read_dir(run_meta_dir(&target))
                 .unwrap()
