@@ -21,7 +21,9 @@ New empty stores initialize automatically.
 Catalog warning caches use the current provider/model form; older provider-wide
 entries are not migrated. Durable idempotency claims require an operation
 identity; pre-identity records are refused and retained for explicit
-reconciliation, never adopted automatically. MCP form continuations use
+reconciliation, never adopted automatically. `operation_started` journal
+records require an explicit `on_indeterminate` policy (`fail` or `repeat`);
+pre-policy records are refused instead of defaulted. MCP form continuations use
 compact request/mode bindings; older object-map descriptors are not resumed.
 Unversioned `run_forked` records are refused; current fork commit metadata is
 required. `run_waiting` and `confirm_request` records require their owning

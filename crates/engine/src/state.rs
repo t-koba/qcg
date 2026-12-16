@@ -359,10 +359,8 @@ pub struct OperationRecord {
     /// a different invocation is treated as corruption and refused, never
     /// executed.
     pub invocation: String,
-    /// Effective `on_indeterminate` retry policy journaled with the
-    /// `operation_started` event. Absent in pre-policy journals and
-    /// deserializes to `Fail` closed.
-    #[serde(default)]
+    /// Required effective `on_indeterminate` retry policy from the
+    /// `operation_started` event; old or unknown policy forms are refused.
     pub on_indeterminate: contract::RetryOnIndeterminate,
     /// Receiver-issued MCP Tasks operation; bounds recovery validation to task calls.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -438,9 +436,10 @@ impl RunState {
 
     /// Re-entry and replay gate: refuses an open container effect even with
     /// no `Started` operation, and refuses a `Started` operation only when
-    /// its durable `on_indeterminate` policy is fail-closed (the default
-    /// for pre-policy journals). A `Started` record with `repeat` is
-    /// allowed through so the existing operation guard can re-execute it
+    /// its explicit durable `on_indeterminate` policy is `fail`. Current
+    /// journals require this field; missing or unknown values are refused
+    /// while folding. A `Started` record with `repeat` is allowed through so
+    /// the existing operation guard can re-execute it
     /// with the acknowledged double-apply risk.
     pub fn ensure_no_fail_closed_inflight_operations(&self) -> Result<(), String> {
         self.check_reentry_operations(|_| false)
@@ -1639,14 +1638,26 @@ impl RunState {
                             )
                         })?
                         .to_string();
-                    // Durable retry policy for the re-entry gate: current
-                    // writers journal `on_indeterminate` (`fail`/`repeat`);
-                    // absent or unknown values default to fail-closed.
-                    let on_indeterminate =
-                        match event.get("on_indeterminate").and_then(Value::as_str) {
-                            Some("repeat") => contract::RetryOnIndeterminate::Repeat,
-                            _ => contract::RetryOnIndeterminate::Fail,
-                        };
+                    // Recovery policy is part of the current durable record;
+                    // never infer it from qcg's earlier event shape.
+                    let policy = event
+                        .get("on_indeterminate")
+                        .ok_or_else(|| {
+                            crate::JournalError::InvalidEvent(
+                                "operation_started on_indeterminate is required".into(),
+                            )
+                        })?
+                        .as_str();
+                    let on_indeterminate = match policy {
+                        Some("fail") => contract::RetryOnIndeterminate::Fail,
+                        Some("repeat") => contract::RetryOnIndeterminate::Repeat,
+                        _ => {
+                            return Err(crate::JournalError::InvalidEvent(
+                                "operation_started on_indeterminate must be `fail` or `repeat`"
+                                    .into(),
+                            ));
+                        }
+                    };
                     let mcp_task = event
                         .get("kind")
                         .and_then(Value::as_str)
@@ -2199,6 +2210,9 @@ mod tests {
             "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "invocation_id": "invocation",
         });
+        if kind == "operation_started" {
+            event["on_indeterminate"] = json!("fail");
+        }
         if let Some(status) = status {
             event["status"] = json!(status);
         }
@@ -2732,6 +2746,7 @@ mod tests {
                 "operation_id": "op-big",
                 "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "invocation_id": "call-1",
+                "on_indeterminate": "fail",
             }))
             .expect("guard should fold");
         state
@@ -2897,20 +2912,40 @@ mod tests {
     }
 
     #[test]
-    fn started_policy_separates_reentry_from_retention() {
-        // Legacy Started without a policy field folds fail-closed and
-        // blocks both gates; `repeat` passes re-entry but still blocks
-        // deletion/GC; finished indeterminate blocks neither.
-        let mut legacy = RunState::default();
-        legacy
-            .apply(&operation_event(1, "operation_started", "op-legacy", None))
-            .expect("legacy start should fold");
+    fn started_policy_separates_reentry_from_retention_and_rejects_old_forms() {
+        // A qcg-owned pre-policy event is invalid, not a fail-policy record.
+        let mut missing = operation_event(1, "operation_started", "op-missing", None);
+        missing
+            .as_object_mut()
+            .expect("operation event should be an object")
+            .remove("on_indeterminate");
+        let error = RunState::default()
+            .apply(&missing)
+            .expect_err("missing policy must be refused");
+        assert!(error.to_string().contains("on_indeterminate is required"));
+        let mut unknown = operation_event(1, "operation_started", "op-unknown", None);
+        unknown["on_indeterminate"] = json!("sometimes");
+        let error = RunState::default()
+            .apply(&unknown)
+            .expect_err("unknown policy must be refused");
+        assert!(error.to_string().contains("on_indeterminate must be"));
+
+        // Explicit `fail` blocks both gates; `repeat` passes re-entry but
+        // still blocks deletion/GC; finished indeterminate blocks neither.
+        let mut failed_started = RunState::default();
+        failed_started
+            .apply(&operation_event(1, "operation_started", "op-fail", None))
+            .expect("current fail-policy start should fold");
         assert_eq!(
-            legacy.operation_records["op-legacy"].on_indeterminate,
+            failed_started.operation_records["op-fail"].on_indeterminate,
             contract::RetryOnIndeterminate::Fail
         );
-        assert!(legacy.ensure_no_fail_closed_inflight_operations().is_err());
-        assert!(legacy.ensure_no_inflight_operations().is_err());
+        assert!(
+            failed_started
+                .ensure_no_fail_closed_inflight_operations()
+                .is_err()
+        );
+        assert!(failed_started.ensure_no_inflight_operations().is_err());
 
         let mut repeated = RunState::default();
         repeated
@@ -2929,23 +2964,6 @@ mod tests {
         );
         assert!(repeated.ensure_no_fail_closed_inflight_operations().is_ok());
         assert!(repeated.ensure_no_inflight_operations().is_err());
-
-        let mut unknown = RunState::default();
-        unknown
-            .apply(&json!({
-                "t": "operation_started",
-                "seq": 1,
-                "operation_id": "op-unknown",
-                "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "invocation_id": "invocation",
-                "on_indeterminate": "sometimes",
-            }))
-            .expect("unknown policy should fold");
-        assert_eq!(
-            unknown.operation_records["op-unknown"].on_indeterminate,
-            contract::RetryOnIndeterminate::Fail
-        );
-        assert!(unknown.ensure_no_fail_closed_inflight_operations().is_err());
 
         let mut finished = RunState::default();
         finished
@@ -2973,7 +2991,7 @@ mod tests {
         let mut updated = RunState::default();
         updated
             .apply(&operation_event(1, "operation_started", "op-flip", None))
-            .expect("legacy start should fold");
+            .expect("explicit fail-policy start should fold");
         assert!(updated.ensure_no_fail_closed_inflight_operations().is_err());
         updated
             .apply(&json!({
@@ -2992,10 +3010,10 @@ mod tests {
         assert!(updated.ensure_no_fail_closed_inflight_operations().is_ok());
 
         // Diagnostics stay nonsecret and per-run.
-        let detail = legacy
+        let detail = failed_started
             .ensure_no_fail_closed_inflight_operations()
             .unwrap_err();
-        assert!(detail.contains("op-legacy") && detail.contains("remains Started"));
+        assert!(detail.contains("op-fail") && detail.contains("remains Started"));
         assert!(!detail.contains("invocation-payload-secret"));
 
         // Operation records round-trip the policy through state.json.
@@ -3005,8 +3023,17 @@ mod tests {
             reparsed.operation_records["op-repeat"].on_indeterminate,
             contract::RetryOnIndeterminate::Repeat
         );
-        let legacy_bytes = serde_json::to_vec(&legacy).expect("state should serialize");
-        assert!(String::from_utf8_lossy(&legacy_bytes).contains("fail"));
+        let mut cached = serde_json::to_value(&repeated).expect("state should serialize");
+        assert!(
+            cached["operation_records"]["op-repeat"]
+                .as_object_mut()
+                .expect("operation record should be an object")
+                .remove("on_indeterminate")
+                .is_some()
+        );
+        let error = serde_json::from_value::<RunState>(cached)
+            .expect_err("cached operation records require the current policy field");
+        assert!(error.to_string().contains("on_indeterminate"));
     }
 
     #[test]
@@ -3035,8 +3062,8 @@ mod tests {
     fn fail_closed_started_operation_still_refuses_reentry_without_effects() {
         let mut state = RunState::default();
         state
-            .apply(&operation_event(1, "operation_started", "op-legacy", None))
-            .expect("legacy start should fold");
+            .apply(&operation_event(1, "operation_started", "op-fail", None))
+            .expect("explicit fail start should fold");
         assert!(state.effects.is_empty());
         assert!(state.ensure_no_fail_closed_inflight_operations().is_err());
         assert!(state.ensure_no_inflight_operations().is_err());

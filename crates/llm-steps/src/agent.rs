@@ -2508,6 +2508,7 @@ mod tests {
                     "operation_digest": digest,
                     "invocation_id": "call-1",
                     "attempt": 1,
+                    "on_indeterminate": "fail",
                 }),
             )
             .expect("started should journal");

@@ -300,9 +300,12 @@ JSON event output go to stdout.
   with re-specified answers and confirmations for unattended completion. A run
   with a pinned generator package replays those bytes; the recorded source path
   is used only for legacy runs without a pinned identity. Replay refuses a source
-  journal containing an unresolved fail-closed (`fail`, including pre-policy)
-  `Started` external operation. A `repeat` `Started` source passes this gate,
-  but replay still starts a distinct run rather than reconciling the source journal.
+  journal containing an unresolved fail-closed (`fail`) `Started` external
+  operation. A `repeat` `Started` source passes this gate, but replay still
+  starts a distinct run rather than reconciling the source journal. Current
+  journals require every `operation_started` event to record `on_indeterminate`
+  as `fail` or `repeat`; pre-policy events without the field are refused as
+  invalid, not defaulted.
 - `qcg runs fork <id> (--at-seq N | --reuse) [--state-patch patch.json]
   [--answer id=value]... [--confirm id=approve|deny]...
   [--confirmations-file file.json] [--runs-dir dir] [--json]` restores
@@ -348,8 +351,9 @@ JSON event output go to stdout.
   see [host-process crash-recovery limits](host-process-crash-recovery.md) and
   [container crash-recovery limits](container-crash-recovery.md).
   Any `Started` external operation blocks deletion even if the run is terminal,
-  regardless of its `on_indeterminate` policy; pre-policy journals default to
-  `fail`. Retain the journal and reconcile its external outcome. There is no
+  regardless of its explicit `on_indeterminate` policy. Pre-policy journal
+  events without that required field are refused rather than defaulted. Retain
+  the journal and reconcile its external outcome. There is no
   automatic reconciliation command; see [crash-recovery limits](container-crash-recovery.md).
   Use `--runs-dir` for the journal's actual store when the output's parent is
   not the current directory. A repeated delete reports not-found.
@@ -366,9 +370,10 @@ JSON event output go to stdout.
 - `qcg runs gc [--runs-dir dir] [--keep N] [--keep-failed N] [--delete]`
 
 GC is a dry run without `--delete` and never removes a non-terminal run.
-It also skips runs with any unresolved `Started` external operation (any policy,
-with pre-policy journals treated as `fail`) without charging
-retention slots or blocking collection of unrelated runs.
+It also skips runs with any unresolved `Started` external operation regardless
+of its explicit policy, without charging retention slots or blocking collection
+of unrelated runs. The run reader refuses pre-policy events missing
+`on_indeterminate` instead of treating them as `fail`.
 `--keep` retains the newest nonfailed terminal runs (success, canceled, or
 interrupted). Failed runs do not consume that budget and are governed only by
 the separate `--keep-failed` budget. Both default to the deployment policy

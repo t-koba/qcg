@@ -332,6 +332,7 @@ async fn unresolved_operation_journals_ownership_refusal_without_replay() {
     writer.event("operation_started", serde_json::json!({
         "operation_id": sentinel, "operation_digest": "digest",
         "invocation_id": "invocation", "node": "external", "kind": "command", "target": "fixture",
+        "on_indeterminate": "fail",
     })).unwrap();
     drop(writer);
     let before = crate::summaries::read_journal_events(&runs.join(&id)).unwrap();

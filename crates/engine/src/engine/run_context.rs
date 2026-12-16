@@ -1666,7 +1666,8 @@ mod tests {
         // Test-only helper for digest/cache unit tests that never reach the
         // invocation check: production records always carry a non-empty
         // invocation, and the guard refuses empty ones as corrupt (E07).
-        // Defaults to fail-closed like pre-policy journals.
+        // This helper exercises the explicit fail policy; production records
+        // persist the caller's chosen policy in `operation_started`.
         OperationRecord {
             digest: digest.into(),
             status,

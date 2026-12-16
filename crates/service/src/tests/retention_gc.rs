@@ -341,6 +341,7 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
         journal.event("operation_started", json!({
             "operation_id": "opaque-operation", "operation_digest": "digest",
             "invocation_id": "invocation", "node": "external", "kind": "command", "target": "fixture",
+            "on_indeterminate": "fail",
         })).unwrap();
         if id == "finished-indeterminate" {
             journal
@@ -385,14 +386,18 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
     }
     let journal = runs.join("unresolved/meta/journal.jsonl");
     let before = std::fs::read(&journal).unwrap();
-    // Legacy Started events without a policy field fold fail-closed.
-    let legacy = crate::summaries::fold_run_state(&runs.join("unresolved")).unwrap();
+    // Current fail-policy Started events block re-entry and retention.
+    let fail_policy = crate::summaries::fold_run_state(&runs.join("unresolved")).unwrap();
     assert_eq!(
-        legacy.operation_records["opaque-operation"].on_indeterminate,
+        fail_policy.operation_records["opaque-operation"].on_indeterminate,
         contract::RetryOnIndeterminate::Fail
     );
-    assert!(legacy.ensure_no_inflight_operations().is_err());
-    assert!(legacy.ensure_no_fail_closed_inflight_operations().is_err());
+    assert!(fail_policy.ensure_no_inflight_operations().is_err());
+    assert!(
+        fail_policy
+            .ensure_no_fail_closed_inflight_operations()
+            .is_err()
+    );
     // Repeat Started passes the re-entry gate but still blocks retention.
     let repeated = crate::summaries::fold_run_state(&runs.join("repeat-unresolved")).unwrap();
     assert_eq!(
@@ -412,39 +417,6 @@ async fn started_operation_retains_even_terminal_evidence_without_blocking_other
             }) && refused.contains("remains Started"),
             "{refused}"
         );
-    }
-    // Unknown policy values also fold fail-closed.
-    {
-        let meta = runs.join("unknown-policy").join("meta");
-        std::fs::create_dir_all(&meta).unwrap();
-        let journal = engine::JournalWriter::create(
-            &meta.join("journal.jsonl"),
-            "unknown-policy",
-            false,
-            None,
-        )
-        .unwrap();
-        journal.event("run_started", json!({
-            "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-            "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "retention_days": 0,
-        })).unwrap();
-        journal.event("operation_started", json!({
-            "operation_id": "opaque-unknown", "operation_digest": "digest",
-            "invocation_id": "invocation", "node": "external", "kind": "command", "target": "fixture",
-            "on_indeterminate": "sometimes",
-        })).unwrap();
-        journal
-            .event("run_finished", json!({"status": "success"}))
-            .unwrap();
-        let folded = crate::summaries::fold_run_state(&runs.join("unknown-policy")).unwrap();
-        assert_eq!(
-            folded.operation_records["opaque-unknown"].on_indeterminate,
-            contract::RetryOnIndeterminate::Fail
-        );
-        assert!(folded.ensure_no_fail_closed_inflight_operations().is_err());
-        std::fs::remove_dir_all(runs.join("unknown-policy")).unwrap();
     }
     for delete in [false, true] {
         let selected = gc_run_directories(&runs, 0, 0, delete, 100).unwrap();
