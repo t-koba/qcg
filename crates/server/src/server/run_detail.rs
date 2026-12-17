@@ -3092,248 +3092,227 @@ mod tests {
         assert!(records[0].terminated);
     }
 
+    fn decoded_journal_seq(line: &[u8]) -> Option<u64> {
+        let records = decode_journal_records(line, 0).ok()?;
+        (records.len() == 1).then(|| records[0].seq)
+    }
+
+    fn value_journal_seq(line: &[u8]) -> Option<u64> {
+        serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64))
+    }
+
+    fn large_escaped_json_text() -> Vec<u8> {
+        br#"a\"b\\c\n\u00e9"#.repeat(100_000)
+    }
+
+    fn assert_one_journal_seq(line: &[u8], expected: u64) {
+        let records = decode_journal_records(line, 0).expect("valid journal record");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, expected);
+        assert!(records[0].terminated);
+    }
+
     #[test]
-    fn journal_seq_nesting_limit_matches_value_parser() {
+    fn journal_seq_nested_json_matches_value_parser() {
         for array_depth in [125, 126, 127, 128, 262_144] {
             let mut line = b"{\"seq\":1,\"payload\":".to_vec();
             line.extend(std::iter::repeat_n(b'[', array_depth));
             line.push(b'0');
             line.extend(std::iter::repeat_n(b']', array_depth));
             line.extend_from_slice(b"}\n");
-
-            let legacy = serde_json::from_slice::<serde_json::Value>(&line)
-                .ok()
-                .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64));
-            let actual = decode_journal_records(&line, 0)
-                .ok()
-                .and_then(|records| records.first().map(|record| record.seq));
-            assert_eq!(actual, legacy, "array depth {array_depth}");
-        }
-    }
-
-    #[test]
-    fn journal_seq_preflight_ignores_structure_and_numbers_in_strings() {
-        let line = b"{\"seq\":7,\"payload\":\"{}[]\\\"1e400\"}\n";
-        let records = decode_journal_records(line, 0).expect("string contents are not JSON tokens");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 7);
-    }
-
-    #[test]
-    fn journal_seq_rejects_out_of_range_nested_numbers_like_value_parser() {
-        let line = b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n";
-        let legacy = serde_json::from_slice::<serde_json::Value>(line)
-            .ok()
-            .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64));
-        assert_eq!(
-            legacy, None,
-            "fixture must exceed serde_json Value's number range"
-        );
-        assert_eq!(
-            decode_journal_records(line, 0)
-                .ok()
-                .and_then(|records| records.first().map(|record| record.seq)),
-            legacy
-        );
-    }
-
-    #[test]
-    fn journal_seq_skips_large_escaped_payload() {
-        let mut line = b"{\"seq\":8,\"payload\":\"".to_vec();
-        for _ in 0..100_000 {
-            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
-        }
-        line.extend_from_slice(b"\"}\n");
-        let records = decode_journal_records(&line, 0).expect("large escaped payload must decode");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 8);
-        // An escaped non-`seq` key validates without affecting the result.
-        let escaped_key = b"{\"seq\":9,\"a\\\"b\":\"x\"}\n".as_slice();
-        let records = decode_journal_records(escaped_key, 0).expect("escaped keys must decode");
-        assert_eq!(records[0].seq, 9);
-    }
-
-    #[test]
-    fn journal_seq_decodes_escaped_seq_key() {
-        for (line, expected) in [
-            (b"{\"\\u0073eq\":11}\n".as_slice(), 11),
-            (b"{\"s\\u0065q\":12}\n".as_slice(), 12),
-            (b"{\"se\\u0071\":13}\n".as_slice(), 13),
-            (b"{\"\\u0073\\u0065\\u0071\":14}\n".as_slice(), 14),
-        ] {
-            let records = decode_journal_records(line, 0).expect("escaped seq key must decode");
-            assert_eq!(records.len(), 1);
             assert_eq!(
-                records[0].seq,
-                expected,
-                "escaped seq key must decode: {}",
-                String::from_utf8_lossy(line)
+                decoded_journal_seq(&line),
+                value_journal_seq(&line),
+                "array depth {array_depth}"
             );
-            assert!(records[0].terminated);
         }
-        // Escaped duplicates obey last-wins, including mixed plain/escaped spellings.
-        let records = decode_journal_records(b"{\"seq\":1,\"\\u0073eq\":2}\n", 0)
-            .expect("plain-then-escaped duplicate");
-        assert_eq!(records[0].seq, 2);
-        let records = decode_journal_records(b"{\"\\u0073eq\":1,\"seq\":2}\n", 0)
-            .expect("escaped-then-plain duplicate");
-        assert_eq!(records[0].seq, 2);
-        let records = decode_journal_records(b"{\"\\u0073eq\":1,\"\\u0073eq\":3}\n", 0)
-            .expect("escaped duplicate");
-        assert_eq!(records[0].seq, 3);
-        // Uppercase `S` is not `seq`, so the line carries no usable seq.
-        assert!(
-            decode_journal_records(b"{\"\\u0053eq\":1}\n", 0).is_err(),
-            "uppercase escaped key must not match seq"
-        );
+
+        for line in [
+            b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n".as_slice(),
+            b"{\"seq\":7,\"payload\":\"{}[]\\\"1e400\"}\n".as_slice(),
+        ] {
+            assert_eq!(
+                decoded_journal_seq(line),
+                value_journal_seq(line),
+                "nested numbers and string contents follow JSON parsing"
+            );
+        }
     }
 
     #[test]
-    fn journal_seq_skips_large_escaped_key() {
-        // A single very long escaped key stays borrowed as `RawValue`: it is
-        // compared to `seq` without unescaping into an owned buffer.
-        let mut line = b"{\"".to_vec();
-        for _ in 0..100_000 {
-            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
+    fn journal_seq_uses_decoded_keys_and_last_duplicate() {
+        let cases = [
+            (
+                "escaped first key character",
+                b"{\"\\u0073eq\":11}\n".as_slice(),
+                Some(11),
+            ),
+            (
+                "escaped middle key character",
+                b"{\"s\\u0065q\":12}\n".as_slice(),
+                Some(12),
+            ),
+            (
+                "escaped last key character",
+                b"{\"se\\u0071\":13}\n".as_slice(),
+                Some(13),
+            ),
+            (
+                "all key characters escaped",
+                b"{\"\\u0073\\u0065\\u0071\":14}\n".as_slice(),
+                Some(14),
+            ),
+            (
+                "plain then escaped duplicate",
+                b"{\"seq\":1,\"\\u0073eq\":2}\n".as_slice(),
+                Some(2),
+            ),
+            (
+                "escaped then plain duplicate",
+                b"{\"\\u0073eq\":1,\"seq\":2}\n".as_slice(),
+                Some(2),
+            ),
+            (
+                "escaped duplicate",
+                b"{\"\\u0073eq\":1,\"\\u0073eq\":3}\n".as_slice(),
+                Some(3),
+            ),
+            (
+                "uppercase key is distinct",
+                b"{\"\\u0053eq\":1}\n".as_slice(),
+                None,
+            ),
+            (
+                "plain duplicate",
+                b"{\"seq\":1,\"seq\":2}\n".as_slice(),
+                Some(2),
+            ),
+            (
+                "invalid then valid duplicate",
+                b"{\"seq\":\"bad\",\"seq\":3}\n".as_slice(),
+                Some(3),
+            ),
+            (
+                "array then valid duplicate",
+                b"{\"seq\":[],\"seq\":4}\n".as_slice(),
+                Some(4),
+            ),
+            (
+                "valid then invalid duplicate",
+                b"{\"seq\":3,\"seq\":\"bad\"}\n".as_slice(),
+                None,
+            ),
+            (
+                "valid then null duplicate",
+                b"{\"seq\":3,\"seq\":null}\n".as_slice(),
+                None,
+            ),
+        ];
+        for (case, line, expected) in cases {
+            assert_eq!(decoded_journal_seq(line), expected, "{case}");
+            if expected.is_none() {
+                assert!(
+                    decode_journal_records(line, 0).is_err(),
+                    "{case} must fail closed"
+                );
+            }
         }
-        line.extend_from_slice(b"\":1,\"seq\":10}\n");
-        let records = decode_journal_records(&line, 0).expect("large escaped key must decode");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 10);
-        assert!(records[0].terminated);
-        // The large escaped key after `seq` validates the same way.
-        let mut line = b"{\"seq\":10,\"".to_vec();
-        for _ in 0..100_000 {
-            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
-        }
-        line.extend_from_slice(b"\":1}\n");
-        let records =
-            decode_journal_records(&line, 0).expect("large trailing escaped key must decode");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 10);
-        assert!(records[0].terminated);
     }
 
     #[test]
-    fn journal_seq_last_duplicate_wins() {
-        let records = decode_journal_records(b"{\"seq\":1,\"seq\":2}\n", 0).expect("duplicate seq");
-        assert_eq!(records[0].seq, 2);
-        let records = decode_journal_records(b"{\"seq\":\"bad\",\"seq\":3}\n", 0)
-            .expect("invalid-then-valid duplicate must use the last seq");
-        assert_eq!(records[0].seq, 3);
-        let records = decode_journal_records(b"{\"seq\":[],\"seq\":4}\n", 0)
-            .expect("array-then-valid duplicate must use the last seq");
-        assert_eq!(records[0].seq, 4);
-        assert!(
-            decode_journal_records(b"{\"seq\":3,\"seq\":\"bad\"}\n", 0).is_err(),
-            "valid-then-invalid duplicate must fail closed"
-        );
-        assert!(
-            decode_journal_records(b"{\"seq\":3,\"seq\":null}\n", 0).is_err(),
-            "valid-then-null duplicate must fail closed"
-        );
-    }
+    fn journal_seq_handles_large_escaped_fields_and_duplicate_values() {
+        let escaped = large_escaped_json_text();
+        let mut line = Vec::with_capacity(escaped.len() + 32);
 
-    #[test]
-    fn journal_seq_large_escaped_invalid_seq_then_valid_wins() {
-        // A huge escaped string in `seq` stays borrowed as `RawValue`: the
-        // invalid first `seq` records `None` without unescaping, so the later
-        // valid duplicate still wins. The mirror order must fail closed.
-        let mut line = b"{\"seq\":\"".to_vec();
-        for _ in 0..100_000 {
-            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
-        }
-        line.extend_from_slice(b"\",\"seq\":9}\n");
-        let records = decode_journal_records(&line, 0)
-            .expect("large escaped invalid seq then valid must decode");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].seq, 9);
-        assert!(records[0].terminated);
-        let mut line = b"{\"seq\":9,\"seq\":\"".to_vec();
-        for _ in 0..100_000 {
-            line.extend_from_slice(b"a\\\"b\\\\c\\n\\u00e9");
-        }
+        line.extend_from_slice(b"{\"seq\":8,\"payload\":\"");
+        line.extend_from_slice(&escaped);
         line.extend_from_slice(b"\"}\n");
-        assert!(
-            decode_journal_records(&line, 0).is_err(),
-            "valid-then-large-escaped-invalid duplicate must fail closed"
-        );
+        assert_one_journal_seq(&line, 8);
+
+        line.clear();
+        line.extend_from_slice(b"{\"");
+        line.extend_from_slice(&escaped);
+        line.extend_from_slice(b"\":1,\"seq\":10}\n");
+        assert_one_journal_seq(&line, 10);
+
+        line.clear();
+        line.extend_from_slice(b"{\"seq\":10,\"");
+        line.extend_from_slice(&escaped);
+        line.extend_from_slice(b"\":1}\n");
+        assert_one_journal_seq(&line, 10);
+
+        line.clear();
+        line.extend_from_slice(b"{\"seq\":\"");
+        line.extend_from_slice(&escaped);
+        line.extend_from_slice(b"\",\"seq\":9}\n");
+        assert_one_journal_seq(&line, 9);
+
+        line.clear();
+        line.extend_from_slice(b"{\"seq\":9,\"seq\":\"");
+        line.extend_from_slice(&escaped);
+        line.extend_from_slice(b"\"}\n");
+        assert!(decode_journal_records(&line, 0).is_err());
     }
 
     #[test]
-    fn journal_seq_rejects_invalid_seq() {
-        for line in [
-            b"{}\n".as_slice(),
-            b"{\"a\":1}\n".as_slice(),
-            b"{\"seq\":\"1\"}\n".as_slice(),
-            b"{\"seq\":1.0}\n".as_slice(),
-            b"{\"seq\":1e3}\n".as_slice(),
-            b"{\"seq\":-1}\n".as_slice(),
-            b"{\"seq\":null}\n".as_slice(),
-            b"{\"seq\":true}\n".as_slice(),
-            b"{\"seq\":[]}\n".as_slice(),
-            b"{\"seq\":{\"n\":1}}\n".as_slice(),
-            b"{\"seq\":18446744073709551616}\n".as_slice(),
-        ] {
+    fn journal_seq_rejects_invalid_records() {
+        let invalid = [
+            ("missing seq", b"{}\n".as_slice()),
+            ("missing seq with another field", b"{\"a\":1}\n".as_slice()),
+            ("string seq", b"{\"seq\":\"1\"}\n".as_slice()),
+            ("fractional seq", b"{\"seq\":1.0}\n".as_slice()),
+            ("exponent seq", b"{\"seq\":1e3}\n".as_slice()),
+            ("negative seq", b"{\"seq\":-1}\n".as_slice()),
+            ("null seq", b"{\"seq\":null}\n".as_slice()),
+            ("boolean seq", b"{\"seq\":true}\n".as_slice()),
+            ("array seq", b"{\"seq\":[]}\n".as_slice()),
+            ("object seq", b"{\"seq\":{\"n\":1}}\n".as_slice()),
+            (
+                "out-of-range seq",
+                b"{\"seq\":18446744073709551616}\n".as_slice(),
+            ),
+            (
+                "out-of-range nested number",
+                b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n".as_slice(),
+            ),
+            ("truncated object", b"{\"seq\":1".as_slice()),
+            ("trailing comma", b"{\"seq\":1,}\n".as_slice()),
+            ("missing value", b"{\"seq\":}\n".as_slice()),
+            ("non-JSON text", b"not json\n".as_slice()),
+            ("trailing text", b"{\"seq\":1} trailing\n".as_slice()),
+            ("second root", b"{\"seq\":1} {\"seq\":2}\n".as_slice()),
+            (
+                "unpaired surrogate in seq",
+                b"{\"seq\":\"\\ud800\"}\n".as_slice(),
+            ),
+            (
+                "unpaired high surrogate in payload",
+                b"{\"seq\":1,\"payload\":\"\\ud800\"}\n".as_slice(),
+            ),
+            (
+                "unpaired low surrogate in payload",
+                b"{\"seq\":1,\"payload\":\"\\udc00\"}\n".as_slice(),
+            ),
+            (
+                "unpaired surrogate in key",
+                b"{\"\\ud800\":0,\"seq\":1}\n".as_slice(),
+            ),
+            ("array root", b"[]\n".as_slice()),
+            ("string root", b"\"seq\"\n".as_slice()),
+            ("number root", b"1\n".as_slice()),
+            ("null root", b"null\n".as_slice()),
+            ("boolean root", b"true\n".as_slice()),
+        ];
+        for (case, line) in invalid {
             assert!(
                 decode_journal_records(line, 0).is_err(),
-                "invalid seq must fail closed: {}",
+                "{case} must fail closed: {}",
                 String::from_utf8_lossy(line)
             );
         }
-    }
-
-    #[test]
-    fn journal_seq_rejects_malformed_and_trailing_input() {
-        for line in [
-            b"{\"seq\":1".as_slice(),
-            b"{\"seq\":1,}\n".as_slice(),
-            b"{\"seq\":}\n".as_slice(),
-            b"not json\n".as_slice(),
-            b"{\"seq\":1} trailing\n".as_slice(),
-            b"{\"seq\":1} {\"seq\":2}\n".as_slice(),
-            b"{\"seq\":\"\\ud800\"}\n".as_slice(),
-        ] {
-            assert!(
-                decode_journal_records(line, 0).is_err(),
-                "malformed/trailing input must fail closed: {}",
-                String::from_utf8_lossy(line)
-            );
-        }
-    }
-
-    #[test]
-    fn journal_seq_validates_surrogate_pairs_in_all_strings() {
-        for line in [
-            b"{\"seq\":1,\"payload\":\"\\ud800\"}\n".as_slice(),
-            b"{\"seq\":1,\"payload\":\"\\udc00\"}\n".as_slice(),
-            b"{\"\\ud800\":0,\"seq\":1}\n".as_slice(),
-        ] {
-            assert!(
-                decode_journal_records(line, 0).is_err(),
-                "unpaired surrogate must fail closed: {}",
-                String::from_utf8_lossy(line)
-            );
-        }
-        let valid_pair = b"{\"seq\":1,\"payload\":\"\\ud83d\\ude00\"}\n";
-        assert!(decode_journal_records(valid_pair, 0).is_ok());
-    }
-
-    #[test]
-    fn journal_seq_rejects_non_object_roots() {
-        for line in [
-            b"[]\n".as_slice(),
-            b"\"seq\"\n".as_slice(),
-            b"1\n".as_slice(),
-            b"null\n".as_slice(),
-            b"true\n".as_slice(),
-        ] {
-            assert!(
-                decode_journal_records(line, 0).is_err(),
-                "non-object root must fail closed: {}",
-                String::from_utf8_lossy(line)
-            );
-        }
+        assert!(decode_journal_records(b"{\"seq\":1,\"payload\":\"\\ud83d\\ude00\"}\n", 0).is_ok());
     }
 
     #[tokio::test]
