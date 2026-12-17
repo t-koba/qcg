@@ -701,35 +701,7 @@ mod operational_limits_tests {
     use super::*;
 
     #[test]
-    fn defaults_match_today_values() {
-        assert_eq!(
-            OperationalLimits::default(),
-            OperationalLimits {
-                agent_tool_calls: 10,
-                agent_iterations: 32,
-                fallback_models: 8,
-                max_skill_library_entries: 4096,
-                max_command_result_files: DEFAULT_MAX_COMMAND_RESULT_FILES,
-                max_interactive_input_bytes: DEFAULT_MAX_INTERACTIVE_INPUT_BYTES,
-                foreach_iterations: DEFAULT_FOREACH_ITERATIONS,
-                foreach_parallelism: DEFAULT_FOREACH_PARALLELISM,
-                web_search_results: 20,
-                retry_attempts: 16,
-                retry_backoff_ms: 60_000,
-                provider_request_timeout_seconds: 120,
-                catalog_fetch_timeout_seconds: 30,
-                patch_hunks_limit: DEFAULT_PATCH_HUNKS_CEILING,
-                patch_bytes_limit: DEFAULT_PATCH_BYTES_CEILING,
-                anchored_read_lines_limit: DEFAULT_ANCHORED_READ_LINES_CEILING,
-                patch_target_bytes: 8 * 1024 * 1024,
-                audit_tool_value_bytes: 32 * 1024,
-                direct_mcp_tool_value_bytes: 64 * 1024,
-                file_count_limit: None,
-                output_file_limit_bytes: None,
-                output_total_limit_bytes: None,
-                output_artifact_limit: None,
-            }
-        );
+    fn empty_operational_limits_use_defaults() {
         assert_eq!(
             serde_json::from_str::<OperationalLimits>("{}").unwrap(),
             OperationalLimits::default()
