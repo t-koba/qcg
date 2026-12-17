@@ -1634,14 +1634,12 @@ async fn interaction_process_crash_with_lease(
 
 #[tokio::test]
 async fn start_process_crash_before_admission_retries_reserved_run_to_ready() {
-    Box::pin(creation_process_crash("start_run")).await;
+    creation_process_crash("start_run").await;
 }
 
 #[tokio::test]
 async fn fork_process_crash_before_admission_retries_reserved_run_to_ready() {
-    // This broad restart scenario exceeds the Windows test harness thread's
-    // stack budget when its async state machine is kept inline.
-    Box::pin(creation_process_crash_at("fork_run", false)).await;
+    creation_process_crash("fork_run").await;
 }
 
 #[tokio::test]
@@ -1651,9 +1649,7 @@ async fn start_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
 
 #[tokio::test]
 async fn fork_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
-    // This broad accepted-restart scenario exceeds the Windows test harness
-    // thread's stack budget when its async state machine is kept inline.
-    Box::pin(creation_process_crash_at("fork_run", true)).await;
+    creation_process_crash_at("fork_run", true).await;
 }
 
 // Process termination on the shared filesystem only, not power-loss durability

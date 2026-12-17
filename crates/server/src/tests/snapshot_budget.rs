@@ -130,12 +130,8 @@ async fn charged_bytes(
     bytes
 }
 
-#[test]
-fn initial_post_snapshots_charge_and_keep_ready_after_exhaustion() {
-    run_with_bounded_stack(initial_post_snapshots);
-}
-
-async fn initial_post_snapshots() {
+#[tokio::test]
+async fn initial_post_snapshots_charge_and_keep_ready_after_exhaustion() {
     let (_guard, _, state, source) = setup().await;
     for fork in [false, true] {
         // Unkeyed creation must take the same charged path.
@@ -188,12 +184,8 @@ async fn initial_post_snapshots() {
     }
 }
 
-#[test]
-fn ready_post_snapshots_share_budget_across_routes_and_restart() {
-    run_with_bounded_stack(ready_post_snapshots);
-}
-
-async fn ready_post_snapshots() {
+#[tokio::test]
+async fn ready_post_snapshots_share_budget_across_routes_and_restart() {
     let (guard, generators, mut state, source) = setup().await;
     let mut locations = Vec::new();
     for fork in [false, true] {
@@ -355,12 +347,8 @@ async fn ready_post_snapshots() {
     }
 }
 
-#[test]
-fn artifact_range_reserves_only_selected_bytes() {
-    run_with_bounded_stack(artifact_range_budget);
-}
-
-async fn artifact_range_budget() {
+#[tokio::test]
+async fn artifact_range_reserves_only_selected_bytes() {
     let (guard, _, mut state, source) = setup().await;
     let full = std::fs::read(guard.0.join(&source).join("workspace/README.md")).unwrap();
     let size = full.len() as u64;
@@ -532,12 +520,8 @@ impl Mutation {
     }
 }
 
-#[test]
-fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
-    run_with_bounded_stack(initial_mutation_snapshots);
-}
-
-async fn initial_mutation_snapshots() {
+#[tokio::test]
+async fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
     let (guard, generators, mut state, _) = setup().await;
     for route in ["answer", "confirm", "cancel"] {
         let unkeyed = Mutation::new(&state, route).await;
@@ -583,12 +567,8 @@ async fn initial_mutation_snapshots() {
     }
 }
 
-#[test]
-fn ready_mutation_snapshots_share_budget_across_routes_and_restart() {
-    run_with_bounded_stack(ready_mutation_snapshots);
-}
-
-async fn ready_mutation_snapshots() {
+#[tokio::test]
+async fn ready_mutation_snapshots_share_budget_across_routes_and_restart() {
     let (guard, generators, mut state, source) = setup().await;
     let mut mutations = Vec::new();
     let mut expected = Vec::new();
@@ -702,12 +682,8 @@ async fn ready_mutation_snapshots() {
     }
 }
 
-#[test]
-fn ready_records_pin_gc_and_explicit_delete_across_restart() {
-    run_with_bounded_stack(ready_retention);
-}
-
-async fn ready_retention() {
+#[tokio::test]
+async fn ready_records_pin_gc_and_explicit_delete_across_restart() {
     let (_guard, generators, state, source) = setup().await;
     let runs = state.runs_dir.clone();
     let response = post(&state, &source, false, Some("retained-start"))

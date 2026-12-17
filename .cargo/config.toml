@@ -1,0 +1,10 @@
+# Test verification environment policy.
+#
+# Windows gives test threads about 1 MiB of stack, while debug builds of the
+# workspace's handler-driven async tests poll 1.5-2 MiB deep (Linux reproduces
+# the same overflow at RUST_MIN_STACK=1048576 and passes at 2 MiB). One 8 MiB
+# default matches the CLI's main-thread budget in crates/cli/src/main.rs, so
+# test behaviour is identical on every platform. A RUST_MIN_STACK already set
+# in the caller's environment still wins.
+[env]
+RUST_MIN_STACK = "8388608"
