@@ -76,8 +76,8 @@ fn range_decimal(value: &str) -> Option<u64> {
     Some(parsed)
 }
 /// Single byte ranges only; unsupported units, multipart, and repeated Range
-/// field lines fall back to a full response. Partial delivery also requires one
-/// exact strong If-Range validator; duplicate or mismatching values fall back.
+/// field lines fall back to a full response. If-Range is optional; when supplied,
+/// it must be one exact strong validator or the response falls back to full.
 fn artifact_range(headers: &HeaderMap, etag: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
     let if_range_values = headers.get_all(header::IF_RANGE);
     let mut if_range_values = if_range_values.iter();
@@ -177,17 +177,30 @@ async fn read_artifact_response(
             "bytes mismatch",
         ));
     }
-    // Conditional responses verify without retaining a snapshot. All other
-    // responses reserve the full manifest size before allocation or reading.
-    let reservation = if not_modified {
+    // Determine the response representation before reserving or allocating
+    // the retained buffer. Conditional and unsatisfiable responses still
+    // verify the whole snapshot without retaining it.
+    let range = if not_modified {
         None
     } else {
-        Some(state.artifact_response_budget.reserve(artifact.bytes)?)
+        Some(artifact_range(&headers, &strong_etag, artifact.bytes))
     };
-    let expected_capacity = usize::try_from(artifact.bytes)
+    let unsatisfiable = matches!(range, Some(Err(())));
+    let (start, length, partial) = match range {
+        None => (0, 0, false),
+        Some(Ok(Some((start, end)))) => (start, end - start + 1, true),
+        Some(Ok(None)) => (0, artifact.bytes, false),
+        Some(Err(())) => (0, 0, false),
+    };
+    let reservation = if not_modified || unsatisfiable {
+        None
+    } else {
+        Some(state.artifact_response_budget.reserve(length)?)
+    };
+    let expected_capacity = usize::try_from(length)
         .map_err(|_| ApiHttpError::internal("size_artifact_buffer", "size_overflow"))?;
     let mut verified_bytes = Vec::new();
-    if !not_modified {
+    if !not_modified && !unsatisfiable {
         verified_bytes
             .try_reserve_exact(expected_capacity)
             .map_err(|_| ApiHttpError::internal("reserve_artifact_buffer", "allocation_failed"))?;
@@ -200,6 +213,7 @@ async fn read_artifact_response(
         // Reading at most manifest size + 1 detects growth without unbounded retention.
         let mut remaining = artifact.bytes.saturating_add(1);
         let mut chunk = vec![0u8; 64 * 1024];
+        let retain_end = start.saturating_add(length);
         loop {
             let limit = (chunk.len() as u64).min(remaining) as usize;
             if limit == 0 {
@@ -213,9 +227,14 @@ async fn read_artifact_response(
                 break;
             }
             hasher.update(&chunk[..read]);
-            if !not_modified {
-                let keep = read.min(expected_capacity.saturating_sub(verified_bytes.len()));
-                verified_bytes.extend_from_slice(&chunk[..keep]);
+            if !not_modified && !unsatisfiable {
+                let chunk_end = seen.saturating_add(read as u64);
+                let from = start.max(seen);
+                let to = retain_end.min(chunk_end);
+                if to > from {
+                    verified_bytes
+                        .extend_from_slice(&chunk[(from - seen) as usize..(to - seen) as usize]);
+                }
             }
             seen = seen.saturating_add(read as u64);
             remaining = remaining.saturating_sub(read as u64);
@@ -232,26 +251,20 @@ async fn read_artifact_response(
             .body(Body::empty())
             .map_err(|e| ApiHttpError::internal("read_artifact", e));
     }
-    let range = artifact_range(&headers, &strong_etag, artifact.bytes);
-    let (start, length, partial) = match range {
-        Ok(Some((start, end))) => (start, end - start + 1, true),
-        Ok(None) => (0, artifact.bytes, false),
-        Err(()) => {
-            return Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{}", artifact.bytes))
-                .header(header::ACCEPT_RANGES, "bytes")
-                .body(Body::empty())
-                .map_err(|e| ApiHttpError::internal("read_artifact", e));
-        }
-    };
+    if unsatisfiable {
+        return Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{}", artifact.bytes))
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .map_err(|e| ApiHttpError::internal("read_artifact", e));
+    }
     let content_type = artifact
         .mime
         .unwrap_or_else(|| content_type_for_name(&artifact.path).to_string());
-    // Ranges use this verified snapshot; stream in bounded chunks and stop on shutdown (E05/E16).
+    // Ranges and full responses stream this verified slice in bounded chunks and stop on shutdown (E05/E16).
     use tokio::io::AsyncReadExt as _;
-    let mut reader = std::io::Cursor::new(verified_bytes);
-    reader.set_position(start);
+    let reader = std::io::Cursor::new(verified_bytes);
     let shutdown = state.shutdown.clone();
     let stream = tokio_util::io::ReaderStream::with_capacity(reader.take(length), 64 * 1024)
         .take_until(async move { shutdown.cancelled().await })

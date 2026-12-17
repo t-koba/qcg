@@ -22,10 +22,12 @@ traces go to the configured endpoint without following redirects.
 ## Run history and recovery
 
 Run views and checkpoint forks refuse duplicate or reordered journal events.
-Run-data reads retain the bounds recorded at admission. Replay requires exact
-settled usage; unsupported older sidecars and ambiguous continuations are
-refused rather than risking duplicate billed work. Audit-stream repair uses its
-own bounds and degrades without blocking a healthy durable run. Operator-facing
+Run-data reads retain the bounds recorded at admission. Single-artifact range
+responses budget only the selected bytes while verifying the complete file before
+delivery. Replay requires exact settled usage; unsupported older sidecars and
+ambiguous continuations are refused rather than risking duplicate billed work.
+Audit-stream repair uses its own bounds and degrades without blocking a healthy
+durable run. Operator-facing
 warnings identify the operation, cause and affected object while redacting
 credential-like values.
 

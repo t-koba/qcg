@@ -690,9 +690,11 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   `artifacts.zip`). Unset means the provisional shared default (16 MiB,
   1,000 entries) for those routes only, never unlimited. Larger explicit
   values are honored as per-response limits; run-view JSON and single-artifact
-  responses must also fit `MAX_ARTIFACT_RESPONSE_BYTES` (raise that budget
-  separately when needed). The run-list uses the aggregate response-byte budget
-  but not the per-artifact limits; bundles, producer `output_*` limits, and
+  responses must also fit `MAX_ARTIFACT_RESPONSE_BYTES` (full responses reserve
+  the artifact size while valid ranges reserve only the selected bytes; raise
+  that budget separately when needed). The run-list uses the aggregate
+  response-byte budget but not the per-artifact limits; bundles, producer
+  `output_*` limits, and
   direct CLI behavior are unchanged.
 - `MAX_ARTIFACT_RESPONSE_BYTES` (default `67108864`, 64 MiB;
   `--max-artifact-response-bytes`): aggregate response-owned byte budget

@@ -2171,7 +2171,7 @@ mod tests {
             hex::encode(sha2::Sha256::digest(&original)),
             artifact.sha256
         );
-        // Exact full-body admission; even a range reserves the entire snapshot.
+        // Exact full-body admission for the complete representation.
         Arc::get_mut(&mut state).unwrap().artifact_response_budget =
             super::super::artifact_response::ArtifactResponseBudget::new(Some(artifact.bytes))
                 .unwrap();
@@ -2280,8 +2280,8 @@ mod tests {
                     .is_empty()
             );
         }
-        // Consuming the first body freed its reservation. A range still owns
-        // the full snapshot until dropped, not just its one delivered byte.
+        // Consuming the first body freed its reservation. A range owns only
+        // its one selected byte until dropped, not the full snapshot.
         let mut range = HeaderMap::new();
         range.insert(header::RANGE, "bytes=0-0".parse().unwrap());
         let partial = read_artifact(
@@ -2292,7 +2292,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(
+            state
+                .artifact_response_budget
+                .reserve(artifact.bytes)
+                .is_err()
+        );
+        let rest = state
+            .artifact_response_budget
+            .reserve(artifact.bytes - 1)
+            .unwrap();
         assert!(state.artifact_response_budget.reserve(1).is_err());
+        drop(rest);
         drop(partial);
         drop(
             state

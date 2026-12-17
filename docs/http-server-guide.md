@@ -669,10 +669,13 @@ views keep their conditional exact-body validators; the generator list, catalog,
 MCP server list, and MCP OAuth-start route keep plain 200 JSON bodies without
 conditional ETag handling or added cache-control headers. The OAuth callback
 keeps its 200 HTML response and `Cache-Control: no-store` header.
-Single-artifact responses reserve the full manifest artifact size before
-snapshot allocation or body reads, including for a range. Conditional
-single-artifact `304` responses still verify the file but retain no snapshot
-and do not use this budget. Generator asset responses open the declared asset,
+Single-artifact responses determine the response range before reserving or
+allocating the retained buffer. A full response reserves the full manifest
+artifact size, while a valid single range reserves and retains only the
+selected bytes; both verify the complete open-file snapshot before delivery.
+Conditional single-artifact `304` and unsatisfiable-range `416` responses
+still verify the file but retain no snapshot and do not use this budget.
+Generator asset responses open the declared asset,
 enforce the per-asset limit against the open handle's metadata length, and
 reserve exactly that length before allocating or reading; the complete
 stable-length file is then read on the same handle, and a short or long read

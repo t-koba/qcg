@@ -356,6 +356,71 @@ async fn ready_post_snapshots() {
 }
 
 #[test]
+fn artifact_range_reserves_only_selected_bytes() {
+    run_with_bounded_stack(artifact_range_budget);
+}
+
+async fn artifact_range_budget() {
+    let (guard, _, mut state, source) = setup().await;
+    let full = std::fs::read(guard.0.join(&source).join("workspace/README.md")).unwrap();
+    let size = full.len() as u64;
+    let (start, end) = (2_usize, 5_usize);
+    let length = (end - start + 1) as u64;
+    assert!(size > length, "artifact must exceed the selected range");
+    let cap = length;
+    Arc::get_mut(&mut state).unwrap().artifact_response_budget =
+        ArtifactResponseBudget::new(Some(cap)).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::RANGE,
+        format!("bytes={start}-{end}").parse().unwrap(),
+    );
+    let response = read_artifact(
+        State(state.clone()),
+        Path((source.clone(), "README.md".into())),
+        headers,
+    )
+    .await
+    .expect("range below the artifact size fits the response budget");
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "text/markdown");
+    assert_eq!(
+        response.headers()[header::CONTENT_LENGTH],
+        length.to_string().as_str()
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_RANGE],
+        format!("bytes {start}-{end}/{size}").as_str()
+    );
+    assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+    let strong_etag = format!("\"{}\"", hex::encode(Sha256::digest(&full)));
+    assert_eq!(response.headers()[header::ETAG], strong_etag.as_str());
+    assert_eq!(
+        state
+            .artifact_response_budget
+            .reserve(1)
+            .unwrap_err()
+            .problem
+            .status,
+        503
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), CAP as usize)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &full[start..=end]);
+    drop(state.artifact_response_budget.reserve(cap).unwrap());
+    let full_response = read_artifact(
+        State(state.clone()),
+        Path((source, "README.md".into())),
+        HeaderMap::new(),
+    )
+    .await
+    .expect_err("full response under the same cap must fail");
+    assert_eq!(full_response.problem.status, 413);
+    drop(state.artifact_response_budget.reserve(cap).unwrap());
+}
+
+#[test]
 fn snapshot_builder_error_releases_reservation() {
     let budget = ArtifactResponseBudget::new(Some(4)).unwrap();
     let result = json_response_with_etag(
