@@ -1,5 +1,11 @@
 # Release notes
 
+## Structured command outputs
+
+Deployments can set `[operational_limits].max_command_result_files` in
+`providers.toml` to tune how many files one structured command result may list;
+the default remains 1,024.
+
 ## API clients
 
 The unused generated TypeScript and Python SDKs have been removed. The HTTP

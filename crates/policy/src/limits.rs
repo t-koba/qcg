@@ -170,8 +170,8 @@ pub const GENERATED_PACKAGE_ENTRIES: usize = 2;
 /// Maximum bytes accepted for one interactive step input line.
 pub const MAX_INTERACTIVE_INPUT_BYTES: usize = 64 * 1024;
 
-/// Maximum result files collected from a single command execution.
-pub const MAX_COMMAND_RESULT_FILES: usize = 1024;
+/// Shipped ceiling for the files returned by one structured command result.
+const DEFAULT_MAX_COMMAND_RESULT_FILES: usize = 1024;
 
 /// Minimum number of hash-anchored patch edits per call.
 pub const MIN_PATCH_EDITS: usize = 1;
@@ -241,6 +241,9 @@ pub struct OperationalLimits {
     /// the 4096-entry value contract validation has always enforced.
     #[serde(default = "default_max_skill_library_entries")]
     pub max_skill_library_entries: usize,
+    /// Maximum files listed in one structured command result.
+    #[serde(default = "default_max_command_result_files")]
+    pub max_command_result_files: usize,
     /// Maximum iterations declared on one `foreach` node.
     #[serde(default = "default_foreach_iterations")]
     pub foreach_iterations: usize,
@@ -310,6 +313,9 @@ const fn default_fallback_models() -> usize {
 }
 const fn default_max_skill_library_entries() -> usize {
     DEFAULT_MAX_SKILL_LIBRARY_ENTRIES
+}
+const fn default_max_command_result_files() -> usize {
+    DEFAULT_MAX_COMMAND_RESULT_FILES
 }
 const fn default_foreach_iterations() -> usize {
     DEFAULT_FOREACH_ITERATIONS
@@ -425,6 +431,7 @@ impl OperationalLimits {
             ("agent_iterations", self.agent_iterations),
             ("fallback_models", self.fallback_models),
             ("max_skill_library_entries", self.max_skill_library_entries),
+            ("max_command_result_files", self.max_command_result_files),
             ("foreach_iterations", self.foreach_iterations),
             ("foreach_parallelism", self.foreach_parallelism),
             ("web_search_results", self.web_search_results),
@@ -491,6 +498,7 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     agent_iterations: default_agent_iterations(),
     fallback_models: default_fallback_models(),
     max_skill_library_entries: default_max_skill_library_entries(),
+    max_command_result_files: default_max_command_result_files(),
     foreach_iterations: default_foreach_iterations(),
     foreach_parallelism: default_foreach_parallelism(),
     web_search_results: default_web_search_results(),
@@ -690,6 +698,7 @@ mod operational_limits_tests {
                 agent_iterations: 32,
                 fallback_models: 8,
                 max_skill_library_entries: 4096,
+                max_command_result_files: DEFAULT_MAX_COMMAND_RESULT_FILES,
                 foreach_iterations: DEFAULT_FOREACH_ITERATIONS,
                 foreach_parallelism: DEFAULT_FOREACH_PARALLELISM,
                 web_search_results: 20,

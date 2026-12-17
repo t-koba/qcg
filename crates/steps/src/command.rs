@@ -12,7 +12,6 @@ use super::common::{
     render_json_templates,
 };
 use super::container_backend::build_tool_backend_candidate;
-use policy::MAX_COMMAND_RESULT_FILES;
 
 pub(crate) struct CommandStep;
 
@@ -576,17 +575,30 @@ fn validate_command_value(node: &NodeDef, schema: &Value, value: &Value) -> Resu
     Ok(())
 }
 
+fn check_command_result_file_count(
+    node: &NodeDef,
+    file_count: usize,
+    max_files: usize,
+) -> Result<(), StepError> {
+    if file_count > max_files {
+        return Err(StepError::failed(
+            &node.id,
+            format!("structured returned more than {max_files} files"),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_command_result_files(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     files: &[String],
 ) -> Result<Vec<camino::Utf8PathBuf>, StepError> {
-    if files.len() > MAX_COMMAND_RESULT_FILES {
-        return Err(StepError::failed(
-            &node.id,
-            format!("structured returned more than {MAX_COMMAND_RESULT_FILES} files"),
-        ));
-    }
+    check_command_result_file_count(
+        node,
+        files.len(),
+        policy::operational_limits().max_command_result_files,
+    )?;
     policy::path::validate_path_tree_set(files.iter().map(|p| (p.as_str(), false)))
         .step_err(&node.id)?;
     let mut resolved = Vec::with_capacity(files.len());
@@ -659,6 +671,32 @@ mod tests {
                 assert!(
                     error.contains("structured stdout is invalid:")
                         && error.contains("[-2^63, 2^64-1]"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn structured_result_file_count_uses_deployment_ceiling() {
+        let node = package_node("command", "command", "");
+        for (max_files, file_count, accepted) in [
+            (1024, 1024, true),
+            (1024, 1025, false),
+            (1, 2, false),
+            (2048, 1025, true),
+        ] {
+            let result = check_command_result_file_count(&node, file_count, max_files);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "limit={max_files}, count={file_count}"
+            );
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("more than {max_files} files")),
                     "{error}"
                 );
             }

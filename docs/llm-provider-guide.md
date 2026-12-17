@@ -309,8 +309,8 @@ token/revocation request, and no endpoint URL is a registry field.
 
 ## Operational limits
 
-The same registry carries the deployment ceilings and timeout defaults for
-the seventeen operational limits shared by contract validation and execution:
+The same registry carries deployment ceilings and timeout defaults used across
+contract validation and runtime execution:
 
 ```toml
 [operational_limits]
@@ -318,6 +318,7 @@ agent_tool_calls = 10       # includes web.search max_calls
 agent_iterations = 32
 fallback_models = 8
 max_skill_library_entries = 4096 # skill_library directory scan ceiling
+max_command_result_files = 1024 # files in one structured command result
 web_search_results = 20
 foreach_iterations = 10000 # per foreach node
 foreach_parallelism = 256 # per foreach node
@@ -369,7 +370,9 @@ explicit value the contract may declare. Validation rejects larger values;
 it does not clamp them. If the deployment key is unset, only an explicit
 `[runtime]` value sets that bound. These are not general filesystem quotas;
 see the [runtime reference](contract-reference.md#runtime-budget-failure-journal-assets)
-for what they count.
+for what they count. Separately, `max_command_result_files` limits the `files`
+list in each structured command result (1024 by default); it does not replace
+or change the total run `output_artifact_limit`.
 
 ### ChatGPT subscription authentication
 

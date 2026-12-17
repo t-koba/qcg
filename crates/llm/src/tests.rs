@@ -3949,7 +3949,7 @@ fn subscription_auth_section_is_strict_and_retains_partial_overrides() {
 #[test]
 fn operational_limits_section_is_strict_and_preserves_defaults() {
     let file = ProvidersFile::parse(
-        "[operational_limits]\nagent_tool_calls = 4\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",
+        "[operational_limits]\nagent_tool_calls = 4\nmax_command_result_files = 32\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",
     )
     .expect("a narrowed deployment ceiling must parse");
     let limits = file
@@ -3959,6 +3959,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         limits,
         policy::OperationalLimits {
             agent_tool_calls: 4,
+            max_command_result_files: 32,
             foreach_iterations: 12,
             foreach_parallelism: 3,
             patch_hunks_limit: 12,
@@ -3979,7 +3980,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
     // defaults parses and validates so a deployment can raise its tool-call,
     // foreach, and skill-library ceilings.
     let raised = ProvidersFile::parse(
-        "[operational_limits]\nagent_tool_calls = 11\nmax_skill_library_entries = 8192\nforeach_iterations = 20000\nforeach_parallelism = 512\npatch_hunks_limit = 256\npatch_bytes_limit = 524288\npatch_target_bytes = 16777216\naudit_tool_value_bytes = 65536\ndirect_mcp_tool_value_bytes = 131072\nprovider_request_timeout_seconds = 600\ncatalog_fetch_timeout_seconds = 120\n",
+        "[operational_limits]\nagent_tool_calls = 11\nmax_skill_library_entries = 8192\nmax_command_result_files = 2048\nforeach_iterations = 20000\nforeach_parallelism = 512\npatch_hunks_limit = 256\npatch_bytes_limit = 524288\npatch_target_bytes = 16777216\naudit_tool_value_bytes = 65536\ndirect_mcp_tool_value_bytes = 131072\nprovider_request_timeout_seconds = 600\ncatalog_fetch_timeout_seconds = 120\n",
     )
     .expect("a raised deployment ceiling must parse");
     let limits = raised
@@ -3987,6 +3988,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         .expect("the raised section must be retained");
     assert_eq!(limits.agent_tool_calls, 11);
     assert_eq!(limits.max_skill_library_entries, 8192);
+    assert_eq!(limits.max_command_result_files, 2048);
     assert_eq!(limits.foreach_iterations, 20_000);
     assert_eq!(limits.foreach_parallelism, 512);
     assert_eq!(limits.patch_hunks_limit, 256);
@@ -4037,6 +4039,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         "audit_tool_value_bytes",
         "agent_tool_calls",
         "max_skill_library_entries",
+        "max_command_result_files",
         "foreach_iterations",
         "foreach_parallelism",
         "patch_hunks_limit",
