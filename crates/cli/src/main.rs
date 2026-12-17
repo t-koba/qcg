@@ -797,7 +797,9 @@ async fn run_async() -> Result<std::process::ExitCode> {
             generators_dir,
             yes,
         } => {
-            uninstall(&id, &generators_dir, yes)?;
+            let operational_limits =
+                resolve_contract_operational_limits(providers_path.as_deref())?;
+            uninstall(&id, &generators_dir, yes, &operational_limits)?;
             println!("uninstalled {id}");
         }
         Command::Registry { command } => match command {

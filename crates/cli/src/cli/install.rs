@@ -973,7 +973,7 @@ version = "{version}"
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
         let unknown = root.join(".install-backup-unknown");
         std::fs::create_dir_all(&unknown).expect("unknown backup");
-        uninstall("mygen", &root, true).expect("uninstall");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default()).expect("uninstall");
         recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
         assert!(
             !root.join("mygen").exists(),
@@ -1337,8 +1337,20 @@ version = "{version}"
                 match race {
                     ClosureRace::Uninstall => {
                         // Remove middle first because uninstall protects installed dependents.
-                        uninstall("middle", &generators, true).expect("uninstall middle");
-                        uninstall("dep", &generators, true).expect("uninstall selected dep");
+                        uninstall(
+                            "middle",
+                            &generators,
+                            true,
+                            &policy::OperationalLimits::default(),
+                        )
+                        .expect("uninstall middle");
+                        uninstall(
+                            "dep",
+                            &generators,
+                            true,
+                            &policy::OperationalLimits::default(),
+                        )
+                        .expect("uninstall selected dep");
                     }
                     ClosureRace::ReplaceVersion => {
                         let replacement = root.join("replacement");
@@ -1639,7 +1651,12 @@ version = "{version}"
                             )
                         } else {
                             attempt_tx.send(()).unwrap();
-                            uninstall(target, generators, true)
+                            uninstall(
+                                target,
+                                generators,
+                                true,
+                                &policy::OperationalLimits::default(),
+                            )
                         };
                         done_tx.send(result).unwrap();
                     });
@@ -1814,7 +1831,13 @@ version = "{version}"
             assert_eq!(contract.manifest.generator.version, "1.0.0");
         }
         assert!(
-            uninstall(&leaf, &generators, true).is_err(),
+            uninstall(
+                &leaf,
+                &generators,
+                true,
+                &policy::OperationalLimits::default()
+            )
+            .is_err(),
             "committed dependents protected"
         );
     }
@@ -2173,8 +2196,13 @@ version = "{version}"
         let generators = root.join("generators");
         write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
         write_installed(&generators.join("b"), "b", "");
-        let error =
-            uninstall("b", &generators, true).expect_err("dependent uninstall must be refused");
+        let error = uninstall(
+            "b",
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("dependent uninstall must be refused");
         assert!(
             error.to_string().contains("required by"),
             "the refusal must name dependents: {error}"
@@ -2183,10 +2211,57 @@ version = "{version}"
             generators.join("b/qcg.toml").exists(),
             "the dependency must stay installed"
         );
-        uninstall("a", &generators, true).expect("leaf uninstall should succeed");
-        uninstall("b", &generators, true)
-            .expect("uninstall after dependent removal should succeed");
+        uninstall(
+            "a",
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("leaf uninstall should succeed");
+        uninstall(
+            "b",
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("uninstall after dependent removal should succeed");
         assert!(!generators.join("b").exists(), "the target must be removed");
+    }
+
+    #[test]
+    fn uninstall_uses_raised_limits_for_unrelated_installed_packages() {
+        let root = test_root("uninstall-limits");
+        let _guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        write_installed(&generators.join("target"), "target", "");
+        let flow = format!(
+            r#"
+[[flow]]
+id = "step"
+type = "write"
+[flow.params]
+content = "x"
+output_file = "x.txt"
+[flow.retry]
+max_attempts = {}
+backoff_ms = 0
+timeout_secs = 30
+on_indeterminate = "fail"
+"#,
+            policy::MAX_RETRY_ATTEMPTS + 1
+        );
+        write_installed(&generators.join("unrelated"), "unrelated", &flow);
+        let default_limits = policy::OperationalLimits::default();
+        uninstall("target", &generators, true, &default_limits)
+            .expect_err("default ceiling must reject the unrelated package");
+        assert!(generators.join("target/qcg.toml").exists());
+        let raised = policy::OperationalLimits {
+            retry_attempts: policy::MAX_RETRY_ATTEMPTS + 1,
+            ..policy::OperationalLimits::default()
+        };
+        uninstall("target", &generators, true, &raised)
+            .expect("raised deployment ceiling must allow uninstalling the target");
+        assert!(!generators.join("target").exists());
     }
 
     #[cfg(unix)]
@@ -2203,8 +2278,13 @@ version = "{version}"
         std::fs::write(outside.join(contract::MANIFEST_FILE), "marker").expect("outside marker");
         std::fs::write(outside.join("keep.txt"), "keep").expect("outside content");
         std::os::unix::fs::symlink(&outside, generators.join("linked")).expect("plant should link");
-        let error =
-            uninstall("linked", &generators, true).expect_err("symlink uninstall must be refused");
+        let error = uninstall(
+            "linked",
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("symlink uninstall must be refused");
         assert!(
             error.to_string().contains("symbolic link"),
             "the refusal must name the cause: {error}"
@@ -2754,7 +2834,12 @@ version = "{version}"
                 let generators = generators.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    uninstall("x", &generators, true)
+                    uninstall(
+                        "x",
+                        &generators,
+                        true,
+                        &policy::OperationalLimits::default(),
+                    )
                 })
             })
             .collect();
@@ -2784,8 +2869,13 @@ version = "{version}"
             format!("{tampered}# tampered\n"),
         )
         .expect("tamper should write");
-        let error =
-            uninstall("b", &generators, true).expect_err("tampered dependent must fail closed");
+        let error = uninstall(
+            "b",
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("tampered dependent must fail closed");
         assert!(
             error.to_string().contains("inventory")
                 || error.to_string().contains("verification")
@@ -2902,7 +2992,8 @@ version = "{version}"
             &policy::OperationalLimits::default(),
         )
         .expect_err("age and verified target cannot authorize deleting preparation");
-        uninstall("mygen", &root, true).expect_err("ambiguous uninstall");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+            .expect_err("ambiguous uninstall");
         assert_verified_package(&target, "mygen", "1.0.0");
         assert_verified_package(&staging, "mygen", "2.0.0");
         assert_eq!(
@@ -3185,7 +3276,7 @@ version = "{version}"
                 &policy::OperationalLimits::default(),
             )
             .expect_err("sweep must retain restoring collision");
-            uninstall("mygen", &root, true)
+            uninstall("mygen", &root, true, &policy::OperationalLimits::default())
                 .expect_err("uninstall must retain collision and target");
             assert_verified_package(&target, "mygen", "1.0.0");
             assert_verified_package(&staging, "mygen", "2.0.0");
@@ -3246,7 +3337,8 @@ version = "{version}"
             &policy::OperationalLimits::default(),
         )
         .expect_err("retain original package");
-        uninstall("mygen", &root, true).expect_err("retain original and current packages");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+            .expect_err("retain original and current packages");
         assert_verified_package(&backup, "mygen", "1.0.0");
         assert_verified_package(&target, "mygen", "3.0.0");
         assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
@@ -3286,7 +3378,9 @@ version = "{version}"
                     std::time::SystemTime::now(),
                     &policy::OperationalLimits::default(),
                 ),
-                "uninstall" => uninstall("mygen", &root, true),
+                "uninstall" => {
+                    uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+                }
                 _ => unreachable!(),
             };
             run().expect_err("unverified target cannot retire restoring sidecar");
@@ -3410,7 +3504,7 @@ version = "{version}"
                 &policy::OperationalLimits::default(),
             )
             .expect_err("sweep must retain cleaning collision");
-            uninstall("mygen", &root, true)
+            uninstall("mygen", &root, true, &policy::OperationalLimits::default())
                 .expect_err("uninstall must retain cleaning collision and target");
             assert_verified_package(&target, "mygen", "2.0.0");
             assert_verified_package(&staging, "mygen", "3.0.0");
@@ -3472,7 +3566,9 @@ version = "{version}"
                     std::time::SystemTime::now(),
                     &policy::OperationalLimits::default(),
                 ),
-                "uninstall" => uninstall("mygen", &root, true),
+                "uninstall" => {
+                    uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+                }
                 _ => unreachable!(),
             };
             run().expect_err("unverified target cannot retire cleaning sidecar");
@@ -3511,7 +3607,8 @@ version = "{version}"
             &policy::OperationalLimits::default(),
         )
         .expect_err("retain original backup");
-        uninstall("mygen", &root, true).expect_err("retain original and current packages");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+            .expect_err("retain original and current packages");
         assert_verified_package(&record.backup, "mygen", "1.0.0");
         assert_verified_package(&target, "mygen", "2.0.0");
         assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
@@ -3699,7 +3796,8 @@ version = "{version}"
             &policy::OperationalLimits::default(),
         )
         .expect("unknown sweep");
-        uninstall("mygen", &root, true).expect("uninstall retains unknown");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+            .expect("uninstall retains unknown");
         for case in cases {
             let backup = root.join(format!(".install-backup-{case}"));
             assert!(backup.exists());
@@ -3743,7 +3841,7 @@ version = "{version}"
             &policy::OperationalLimits::default(),
         )
         .expect("sweep");
-        uninstall("mygen", &root, true).expect("uninstall");
+        uninstall("mygen", &root, true, &policy::OperationalLimits::default()).expect("uninstall");
         recover_test_target(&root, "mygen").expect("never adopt linked backup");
         assert!(!root.join("mygen").exists());
         assert!(
@@ -3781,11 +3879,12 @@ version = "{version}"
                     anyhow::ensure!(point != failure, "injected {failure}");
                     Ok(())
                 },
-                || uninstall("mygen", &root, true),
+                || uninstall("mygen", &root, true, &policy::OperationalLimits::default()),
             )
             .expect_err("safe cleanup must precede target removal");
             assert_verified_package(&root.join("mygen"), "mygen", "1.0.0");
-            uninstall("mygen", &root, true).expect("retry cleanup");
+            uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+                .expect("retry cleanup");
             recover_test_target(&root, "mygen").expect("no resurrection");
             assert!(!root.join("mygen").exists());
             assert!(!backup.exists());

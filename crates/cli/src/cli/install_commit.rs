@@ -744,7 +744,12 @@ fn rollback_error(
     }
 }
 
-pub(crate) fn uninstall(id: &str, generators_dir: &Utf8Path, yes: bool) -> Result<()> {
+pub(crate) fn uninstall(
+    id: &str,
+    generators_dir: &Utf8Path,
+    yes: bool,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<()> {
     ensure_safe_install_id(id)?;
     let target = generators_dir.join(id);
     // Never follow a planted symlink: `remove_dir_all` through a link
@@ -784,7 +789,7 @@ pub(crate) fn uninstall(id: &str, generators_dir: &Utf8Path, yes: bool) -> Resul
     // depends on `id`, using verified loads so a tampered dependent cannot
     // hide behind unverified bytes. There is no force flag, so refusal is
     // unconditional (E14-9).
-    let dependents = installed_dependents(generators_dir, id)?;
+    let dependents = installed_dependents(generators_dir, id, operational_limits)?;
     if !dependents.is_empty() {
         anyhow::bail!(
             "generator `{id}` is required by installed generator(s) {} under `{generators_dir}`; uninstall them first",
@@ -816,7 +821,7 @@ pub(crate) fn uninstall(id: &str, generators_dir: &Utf8Path, yes: bool) -> Resul
         remove_backup_record(
             &record,
             &service::PackageLimits::default(),
-            &policy::OperationalLimits::default(),
+            operational_limits,
         )
         .context("failed to clean recovery record before uninstall; target retained")?;
     }
@@ -829,7 +834,11 @@ pub(crate) fn uninstall(id: &str, generators_dir: &Utf8Path, yes: bool) -> Resul
 /// Lists installed generators whose manifest dependencies include `id`.
 /// Unreadable manifests fail closed (propagated) so a dependent cannot hide
 /// behind an IO error (E14-11).
-pub(crate) fn installed_dependents(generators_dir: &Utf8Path, id: &str) -> Result<Vec<String>> {
+pub(crate) fn installed_dependents(
+    generators_dir: &Utf8Path,
+    id: &str,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<Vec<String>> {
     let mut dependents = Vec::new();
     let entries = match std::fs::read_dir(generators_dir) {
         Ok(entries) => entries,
@@ -866,7 +875,7 @@ pub(crate) fn installed_dependents(generators_dir: &Utf8Path, id: &str) -> Resul
         let manifest = load_verified_contract(
             &candidate,
             &service::PackageLimits::default(),
-            &policy::OperationalLimits::default(),
+            operational_limits,
         )
         .with_context(|| format!("failed to inspect installed generator `{name}`"))?
         .manifest;
