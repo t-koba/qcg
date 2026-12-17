@@ -31,7 +31,11 @@ pub(crate) fn load_identity(
     })?;
     let root = package_dir(run_dir);
     verify(&root, expected)?;
-    let contract = Contract::load(&root).map_err(ServiceError::invalid)?;
+    load_verified(&root, contract_sha256)
+}
+
+fn load_verified(root: &Utf8Path, contract_sha256: Option<&str>) -> Result<Contract, ServiceError> {
+    let contract = Contract::load_pinned(root).map_err(ServiceError::invalid)?;
     if contract_sha256 != Some(contract.sha256.as_str()) {
         return Err(ServiceError::Invalid(
             "pinned generator contract identity mismatch".into(),
@@ -61,6 +65,29 @@ pub(crate) fn copy(
     run_dir: &Utf8Path,
     expected: &str,
 ) -> Result<Contract, ServiceError> {
+    let target = copy_verified(source, run_dir, expected)?;
+    Contract::load(&target).map_err(|error| {
+        ServiceError::Invalid(format!(
+            "generator package snapshot contract load failed: {error}"
+        ))
+    })
+}
+
+pub(crate) fn copy_fork(
+    source: &Utf8Path,
+    run_dir: &Utf8Path,
+    expected: &str,
+    contract_sha256: &str,
+) -> Result<Contract, ServiceError> {
+    let target = copy_verified(source, run_dir, expected)?;
+    load_verified(&target, Some(contract_sha256))
+}
+
+fn copy_verified(
+    source: &Utf8Path,
+    run_dir: &Utf8Path,
+    expected: &str,
+) -> Result<Utf8PathBuf, ServiceError> {
     let target = package_dir(run_dir);
     std::fs::create_dir(&target)?;
     copy_dir_all(source, &target, &PackageLimits::default()).map_err(|error| {
@@ -71,9 +98,5 @@ pub(crate) fn copy(
             "generator package snapshot verification failed: {error}"
         ))
     })?;
-    Contract::load(&target).map_err(|error| {
-        ServiceError::Invalid(format!(
-            "generator package snapshot contract load failed: {error}"
-        ))
-    })
+    Ok(target)
 }

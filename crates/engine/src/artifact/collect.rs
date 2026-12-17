@@ -144,13 +144,12 @@ pub struct OutputLimits {
 }
 
 impl OutputLimits {
-    /// Replace only the persisted manifest bounds, retaining the current
-    /// deployment's file-scan cap used while collecting glob matches.
-    pub(crate) fn with_read_bounds(mut self, bounds: Self) -> Self {
-        self.file_bytes = bounds.file_bytes;
-        self.total_bytes = bounds.total_bytes;
-        self.artifact_count = bounds.artifact_count;
-        self
+    /// Only the file scan cap follows current deployment policy after admission.
+    pub(crate) fn with_scan_limit(mut self, runtime: &RuntimeLimits) -> io::Result<Self> {
+        self.file_count = runtime
+            .resolved_file_count_limit()
+            .map_err(io::Error::other)?;
+        Ok(self)
     }
 
     pub(crate) fn from_runtime(runtime: &RuntimeLimits) -> Result<Self, std::io::Error> {

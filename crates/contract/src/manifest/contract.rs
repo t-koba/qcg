@@ -113,6 +113,19 @@ impl Contract {
         root: impl AsRef<Utf8Path>,
         max_bytes: Option<usize>,
     ) -> Result<Self, (ContractError, LoadRule)> {
+        Self::load_checked(root, max_bytes, Some(policy::operational_limits()))
+    }
+
+    /// Only for verified run packages whose output bounds were fixed at admission.
+    pub fn load_pinned(root: impl AsRef<Utf8Path>) -> Result<Self, ContractError> {
+        Self::load_checked(root, None, None).map_err(|(error, _)| error)
+    }
+
+    fn load_checked(
+        root: impl AsRef<Utf8Path>,
+        max_bytes: Option<usize>,
+        output_ceilings: Option<&policy::OperationalLimits>,
+    ) -> Result<Self, (ContractError, LoadRule)> {
         let root = root.as_ref().to_path_buf();
         let manifest_path = root.join(crate::MANIFEST_FILE);
         let source = read_manifest_with_limit(&manifest_path, max_bytes).map_err(|e| match e {
@@ -132,7 +145,7 @@ impl Contract {
             (ContractError::Graph(with_line_hint(&source, &error)), rule)
         })?;
         manifest
-            .validate_classified()
+            .validate_classified(output_ceilings)
             .map_err(|(error, rule)| (error.with_line_hint(&source), rule))?;
         validate_asset_files(&root, &manifest.assets).map_err(|e| (e, LoadRule::AssetFiles))?;
         validate_resource_files(&root, &manifest.resources).map_err(|e| (e.error, e.rule))?;

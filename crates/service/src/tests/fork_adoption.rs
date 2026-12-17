@@ -2259,6 +2259,25 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
 
 #[tokio::test]
 async fn checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch() {
+    const CHILD: &str = "QCG_TEST_FORK_OUTPUT_POLICY_CHILD";
+    let args = [
+        "--exact",
+        "tests::fork_adoption::checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch",
+    ];
+    if std::env::var_os(CHILD).is_none() || !std::env::args().skip(1).eq(args) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(args)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let root = temp_run_dir("checkpoint-fork-generators");
     let runs = temp_run_dir("checkpoint-fork-runs");
     let _ = std::fs::remove_dir_all(&root);
@@ -2272,6 +2291,11 @@ async fn checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch
 id = "generator"
 name = "generator"
 version = "0.1.0"
+
+[runtime]
+output_file_limit_bytes = 2048
+output_total_limit_bytes = 4096
+output_artifact_limit = 8
 
 [permissions]
 fs_read = []
@@ -2333,6 +2357,31 @@ content = "{{ inputs.marker }}""#,
     assert_eq!(
         wait_for_terminal_snapshot(&service, &source_id).await.state,
         RunStatus::Succeeded
+    );
+    policy::set_deployment_operational_limits(policy::OperationalLimits {
+        output_file_limit_bytes: Some(3),
+        output_total_limit_bytes: Some(5),
+        output_artifact_limit: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let error = service
+        .start_run(StartRun {
+            generator_id: "generator".into(),
+            inputs: BTreeMap::from([("marker".into(), json!("source"))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ApiError::Generator {
+                failure: api::GeneratorFailure::Manifest(contract::LoadRule::GeneratorMetadata),
+                ..
+            }
+        ),
+        "{error:?}"
     );
     let source_dir = service
         .run_dir_for(&source_id)

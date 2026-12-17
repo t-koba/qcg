@@ -1142,10 +1142,11 @@ impl LocalService {
             let source_dir = staged_source
                 .as_ref()
                 .map_or(source_dir, |staged| staged.0.as_path());
-            let copied = crate::run_package::copy(
+            let copied = crate::run_package::copy_fork(
                 &crate::run_package::package_dir(source_dir),
                 &run_dir,
                 &package_sha256,
+                &contract.sha256,
             );
             match copied {
                 Ok(pinned) => contract = pinned,

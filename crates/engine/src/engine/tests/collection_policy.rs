@@ -143,6 +143,10 @@ fn collection_policy_defaults_and_ceilings() {
     ] {
         for value in [max - 1, max, max + 1] {
             std::fs::write(&path, format!("{source}\n[runtime]\n{key} = {value}\n")).unwrap();
+            assert_eq!(
+                Contract::load_pinned(&root).is_ok(),
+                key != "file_count_limit" || value <= max
+            );
             let result = Contract::load(&root);
             if value <= max {
                 assert!(result.is_ok(), "{key}={value}: {result:?}");

@@ -177,7 +177,6 @@ impl GeneratorMetadataRule {
                 )));
             }
         }
-        manifest.runtime.collection_limits()?;
         // http_redirect_limit allows zero (follow no redirects); None means unlimited.
         if manifest.runtime.template_fuel == 0 {
             return Err(ContractError::Invalid(

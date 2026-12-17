@@ -49,10 +49,11 @@ a tighter deployment ceiling. The existing byte limit remains independent.
 
 ## Run data and compatibility
 
-Journal, summary and artifact reads and fork execution now use the limits
-recorded at admission, even after a generator is edited, moved or removed or
-deployment defaults change. Resume and contract loading still verify the
-executable source.
+Journal, summary and artifact reads use bounds recorded at admission, even
+after a generator is edited, moved or removed or deployment defaults change.
+Forked runs retain their admitted output file, total and artifact bounds when
+current ceilings tighten; current file-scan limits and execution permissions
+still apply. Resume and contract loading still verify the executable source.
 Before upgrading, stop all qcg writers, create missing sidecars and rewrite
 existing ones without `read_bounds` using the [offline identity
 conversion](docs/operations.md#pre-install-journal-identity-conversion). Run

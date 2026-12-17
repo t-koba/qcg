@@ -5083,9 +5083,11 @@ fields are rejected when their structs define a closed schema.
    - `output_total_limit_bytes` bounds the sum of output bytes, and
      `output_artifact_limit` bounds unique paths. Final artifact collection
      and checkpoint accounting apply these separately, not as a shared quota.
-     Resume revalidates checkpoint files, and output-manifest reads validate
-     artifact sizes, totals, and counts. Reads without a contract use the
-     deployment bounds.
+     Existing-run resumes and forks use admission-time output bounds for
+     checkpoint validation and artifact collection; fresh admissions use
+     current deployment ceilings. The file-count scan limit remains current.
+     Output-manifest reads validate artifact sizes, totals, and counts. Reads
+     without a contract use the deployment bounds.
 
    These are collection and checkpoint bounds, not a general filesystem
    quota. They do not cap files written outside those operations.

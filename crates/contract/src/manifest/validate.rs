@@ -77,7 +77,7 @@ impl Manifest {
         // HTTP/CLI raw JSON number bounds are enforced before conversion to
         // `Value`; callers supplying pre-parsed values have lost token text.
         validate_input_sizes(&values, &self.runtime)?;
-        let file_count_limit = self.runtime.collection_limits()?.file_count_limit;
+        let file_count_limit = self.runtime.resolved_file_count_limit()?;
         // Only files in active stages count; inactive stages never materialize.
         let mut file_inputs = 0_usize;
         for stage in &self.inputs.stages {
@@ -136,10 +136,14 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<(), ContractError> {
-        self.validate_classified().map_err(|(error, _)| error)
+        self.validate_classified(Some(policy::operational_limits()))
+            .map_err(|(error, _)| error)
     }
 
-    pub(super) fn validate_classified(&self) -> Result<(), (ContractError, LoadRule)> {
+    pub(super) fn validate_classified(
+        &self,
+        output_ceilings: Option<&policy::OperationalLimits>,
+    ) -> Result<(), (ContractError, LoadRule)> {
         let mut errors = Vec::new();
         let mut first_rule = None;
         let mut check = |rule: LoadRule, result: Result<(), ContractError>| {
@@ -156,7 +160,11 @@ impl Manifest {
         );
         check(
             LoadRule::GeneratorMetadata,
-            GeneratorMetadataRule.validate(self),
+            GeneratorMetadataRule.validate(self).and_then(|_| {
+                self.runtime
+                    .collection_limits_with_outputs(output_ceilings)
+                    .map(|_| ())
+            }),
         );
         check(LoadRule::Inputs, InputRule.validate(self));
         check(LoadRule::Resources, ResourceRule.validate(self));

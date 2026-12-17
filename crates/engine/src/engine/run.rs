@@ -1533,10 +1533,7 @@ impl Engine {
         self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_succeeded")
             .await?;
         sync_live_outcomes(&mut vars, &journal);
-        let collection_limits = crate::OutputLimits::from_runtime(
-            &context.contract.manifest.runtime,
-        )?
-        .with_read_bounds(context.read_bounds.output);
+        let collection_limits = context.read_bounds.output.with_scan_limit(&context.contract.manifest.runtime)?;
         let outputs = collect_outputs_with_limits(
             &context.workspace,
             &context.contract.manifest,

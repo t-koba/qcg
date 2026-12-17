@@ -419,45 +419,60 @@ pub struct CollectionLimits {
     pub output_artifact_limit: Option<usize>,
 }
 
+fn resolve(
+    name: &str,
+    explicit: Option<usize>,
+    ceiling: Option<usize>,
+) -> Result<Option<usize>, ContractError> {
+    if let (Some(value), Some(max)) = (explicit, ceiling)
+        && value > max
+    {
+        return Err(ContractError::Invalid(format!(
+            "runtime field `{name}` value {value} exceeds deployment ceiling operational_limits.{name} ({max})"
+        )));
+    }
+    let effective = explicit.or(ceiling);
+    if effective == Some(0) {
+        return Err(ContractError::Invalid(format!(
+            "runtime field `{name}` must be greater than zero"
+        )));
+    }
+    Ok(effective)
+}
+
 impl RuntimeLimits {
+    pub fn resolved_file_count_limit(&self) -> Result<Option<usize>, ContractError> {
+        resolve(
+            "file_count_limit",
+            self.file_count_limit,
+            policy::operational_limits().file_count_limit,
+        )
+    }
+
     pub fn collection_limits(&self) -> Result<CollectionLimits, ContractError> {
-        let deployment = policy::operational_limits();
-        let resolve = |name: &str, explicit: Option<usize>, ceiling| {
-            if let (Some(value), Some(max)) = (explicit, ceiling)
-                && value > max
-            {
-                return Err(ContractError::Invalid(format!(
-                    "runtime field `{name}` value {value} exceeds deployment ceiling operational_limits.{name} ({max})"
-                )));
-            }
-            let effective = explicit.or(ceiling);
-            if effective == Some(0) {
-                return Err(ContractError::Invalid(format!(
-                    "runtime field `{name}` must be greater than zero"
-                )));
-            }
-            Ok(effective)
-        };
+        self.collection_limits_with_outputs(Some(policy::operational_limits()))
+    }
+
+    pub(super) fn collection_limits_with_outputs(
+        &self,
+        ceilings: Option<&policy::OperationalLimits>,
+    ) -> Result<CollectionLimits, ContractError> {
         Ok(CollectionLimits {
-            file_count_limit: resolve(
-                "file_count_limit",
-                self.file_count_limit,
-                deployment.file_count_limit,
-            )?,
+            file_count_limit: self.resolved_file_count_limit()?,
             output_file_limit_bytes: resolve(
                 "output_file_limit_bytes",
                 self.output_file_limit_bytes,
-                deployment.output_file_limit_bytes,
+                ceilings.and_then(|c| c.output_file_limit_bytes),
             )?,
             output_total_limit_bytes: resolve(
                 "output_total_limit_bytes",
                 self.output_total_limit_bytes,
-                deployment.output_total_limit_bytes,
+                ceilings.and_then(|c| c.output_total_limit_bytes),
             )?,
             output_artifact_limit: resolve(
                 "output_artifact_limit",
                 self.output_artifact_limit,
-                deployment.output_artifact_limit,
+                ceilings.and_then(|c| c.output_artifact_limit),
             )?,
         })
     }

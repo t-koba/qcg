@@ -809,12 +809,20 @@ impl StepContext<'_> {
         &self,
         node: &NodeDef,
     ) -> Result<contract::CollectionLimits, StepError> {
-        self.run
-            .contract
-            .manifest
-            .runtime
-            .collection_limits()
-            .step_err(&node.id)
+        let output = self.run.read_bounds.output;
+        let bytes = |limit: Option<u64>| limit.map(usize::try_from).transpose().step_err(&node.id);
+        Ok(contract::CollectionLimits {
+            file_count_limit: self
+                .run
+                .contract
+                .manifest
+                .runtime
+                .resolved_file_count_limit()
+                .step_err(&node.id)?,
+            output_file_limit_bytes: bytes(output.file_bytes)?,
+            output_total_limit_bytes: bytes(output.total_bytes)?,
+            output_artifact_limit: output.artifact_count,
+        })
     }
 
     pub fn render_inline(&self, node: &NodeDef, source: &str) -> Result<String, StepError> {
