@@ -11,7 +11,9 @@ mod types;
 pub(crate) use content::*;
 #[cfg(test)]
 pub(crate) use hash::*;
-pub use skill::{DiscoveredSkill, discover_skill_docs};
+pub use skill::{
+    DiscoveredSkill, discover_skill_docs, discover_skill_docs_with_operational_limits,
+};
 #[cfg(test)]
 pub(crate) use snapshot::*;
 pub use types::*;
@@ -86,7 +88,8 @@ mod tests {
             "params": { "max_files": 2_000_000 }
         }))
         .expect("directory resource should deserialize");
-        directory_limits("docs", &directory).expect("explicit large limit must validate");
+        directory_limits("docs", &directory, &policy::OperationalLimits::default())
+            .expect("explicit large limit must validate");
 
         let file: ResourceDef = serde_json::from_value(serde_json::json!({
             "type": "file",
@@ -242,17 +245,28 @@ mod tests {
             "params": {}
         }))
         .expect("skill library should deserialize");
+        let defaults = policy::OperationalLimits::default();
         assert_eq!(
-            directory_limits("lib", &library)
+            directory_limits("lib", &library, &defaults)
                 .expect("library limits should resolve")
                 .max_entries_ceiling,
             Some(policy::DEFAULT_MAX_SKILL_LIBRARY_ENTRIES)
+        );
+        let explicit = policy::OperationalLimits {
+            max_skill_library_entries: 7,
+            ..defaults
+        };
+        assert_eq!(
+            directory_limits("lib", &library, &explicit)
+                .expect("explicit library ceiling should resolve")
+                .max_entries_ceiling,
+            Some(7)
         );
 
         let docs: ResourceDef = serde_json::from_value(json!({ "type": "dir" }))
             .expect("directory resource should deserialize");
         assert_eq!(
-            directory_limits("docs", &docs)
+            directory_limits("docs", &docs, &defaults)
                 .expect("directory limits should resolve")
                 .max_entries_ceiling,
             None,

@@ -34,7 +34,10 @@ pub(crate) fn new_generator(path: &Utf8PathBuf, id: Option<&str>, force: bool) -
     std::fs::write(&manifest_path, manifest)
         .with_context(|| format!("failed to write `{manifest_path}`"))?;
     // Fail closed when the skeleton does not validate.
-    let contract = contract::Contract::load(path)?;
+    let contract = contract::Contract::load_with_operational_limits(
+        path,
+        &policy::OperationalLimits::default(),
+    )?;
     println!(
         "created {}@{} ({})",
         contract.manifest.generator.id, contract.manifest.generator.version, contract.sha256
@@ -135,7 +138,11 @@ mod tests {
         let target = root.join("demo-gen");
         let _ = std::fs::remove_dir_all(&root);
         new_generator(&target, None, false).expect("skeleton creation must succeed");
-        let contract = contract::Contract::load(&target).expect("skeleton must validate");
+        let contract = contract::Contract::load_with_operational_limits(
+            &target,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("skeleton must validate");
         assert_eq!(contract.manifest.generator.id, "demo-gen");
         assert!(target.join(contract::MANIFEST_FILE).exists());
         for dir in ["prompts", "templates", "schemas"] {

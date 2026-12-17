@@ -59,7 +59,7 @@ fn write_legacy_run(runs: &Utf8PathBuf, id: &str, events: &[Value]) -> Utf8PathB
         .join("../../fixtures/generators/llm-repair-fake");
     let contract = contract::Contract::load(&fixture).unwrap();
     let identity = json!({
-        "read_bounds": engine::RunReadBounds::from_manifest(&contract.manifest).unwrap(),
+        "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&contract.manifest, &contract.operational_limits).unwrap(),
         "generator_path": fixture.as_str(),
         "package_sha256": null,
         "contract_sha256": contract.sha256,

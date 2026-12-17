@@ -133,7 +133,10 @@ pub const SUSPENSION_STEP_TYPES: &[&str] = &["ask_user", "await", "foreach"];
 pub struct HooksRule;
 
 impl HooksRule {
-    pub fn validate(manifest: &Manifest) -> Result<(), ContractError> {
+    pub fn validate(
+        manifest: &Manifest,
+        limits: &policy::OperationalLimits,
+    ) -> Result<(), ContractError> {
         let mut ids: BTreeSet<&str> = manifest.flow.iter().map(|node| node.id.as_str()).collect();
         for (event, hook) in manifest.hooks.entries() {
             validate_node_id(&hook.id).map_err(ContractError::Invalid)?;
@@ -153,20 +156,16 @@ impl HooksRule {
                 )));
             }
             if let Some(retry) = &hook.retry {
-                if retry.max_attempts == 0
-                    || retry.max_attempts > policy::operational_limits().retry_attempts
-                {
+                if retry.max_attempts == 0 || retry.max_attempts > limits.retry_attempts {
                     return Err(ContractError::Invalid(format!(
                         "hook `{}` retry.max_attempts must be between 1 and {}",
-                        hook.id,
-                        policy::operational_limits().retry_attempts
+                        hook.id, limits.retry_attempts
                     )));
                 }
-                if retry.backoff_ms > policy::operational_limits().retry_backoff_ms {
+                if retry.backoff_ms > limits.retry_backoff_ms {
                     return Err(ContractError::Invalid(format!(
                         "hook `{}` retry.backoff_ms must not exceed {}",
-                        hook.id,
-                        policy::operational_limits().retry_backoff_ms
+                        hook.id, limits.retry_backoff_ms
                     )));
                 }
                 if retry.timeout_secs.is_some_and(|timeout| timeout == 0) {
@@ -226,7 +225,8 @@ type = "render"
 on_error = "warn"
 "#,
         );
-        HooksRule::validate(&manifest).expect("valid hooks should pass");
+        HooksRule::validate(&manifest, &policy::OperationalLimits::default())
+            .expect("valid hooks should pass");
         assert_eq!(manifest.hooks.run_started[0].id, "seed");
         assert_eq!(
             manifest.hooks.run_failed[0].node_id("run_failed"),
@@ -264,7 +264,8 @@ type = "write"
 on_error = "fail"
 "#,
         );
-        let error = HooksRule::validate(&manifest).expect_err("duplicate id must fail");
+        let error = HooksRule::validate(&manifest, &policy::OperationalLimits::default())
+            .expect_err("duplicate id must fail");
         assert!(format!("{error}").contains("duplicate"), "{error}");
     }
 
@@ -278,7 +279,8 @@ type = "ask_user"
 on_error = "fail"
 "#,
         );
-        let error = HooksRule::validate(&manifest).expect_err("ask_user hook must be rejected");
+        let error = HooksRule::validate(&manifest, &policy::OperationalLimits::default())
+            .expect_err("ask_user hook must be rejected");
         assert!(format!("{error}").contains("suspend"), "{error}");
     }
 
@@ -296,7 +298,8 @@ backoff_ms = 0
 on_indeterminate = "fail"
 "#,
         );
-        let error = HooksRule::validate(&manifest).expect_err("retry bounds must apply");
+        let error = HooksRule::validate(&manifest, &policy::OperationalLimits::default())
+            .expect_err("retry bounds must apply");
         assert!(format!("{error}").contains("max_attempts"), "{error}");
     }
 }

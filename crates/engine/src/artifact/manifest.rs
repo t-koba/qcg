@@ -5,16 +5,29 @@ use std::io::{self, Read as _, Write as _};
 
 use super::collect::OutputLimits;
 
+/// Default-policy convenience for tests. Production callers pass explicit
+/// operational limits or captured run bounds.
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_output_manifest(workspace: &Utf8Path, manifest: &OutputManifest) -> io::Result<()> {
-    write_output_manifest_with_limits(workspace, manifest, &RuntimeLimits::default())
+    write_output_manifest_with_limits(
+        workspace,
+        manifest,
+        &RuntimeLimits::default(),
+        &policy::OperationalLimits::default(),
+    )
 }
 
 pub fn write_output_manifest_with_limits(
     workspace: &Utf8Path,
     manifest: &OutputManifest,
     runtime: &RuntimeLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> io::Result<()> {
-    write_output_manifest_with_bounds(workspace, manifest, OutputLimits::from_runtime(runtime)?)
+    write_output_manifest_with_bounds(
+        workspace,
+        manifest,
+        OutputLimits::from_runtime_with_limits(runtime, operational_limits)?,
+    )
 }
 
 pub fn write_output_manifest_with_bounds(
@@ -48,25 +61,40 @@ pub fn write_output_manifest_with_bounds(
     Ok(())
 }
 
+/// Default-policy convenience for tests. Production callers pass explicit
+/// operational limits or captured run bounds.
+#[cfg(any(test, feature = "test-support"))]
 pub fn read_output_manifest(workspace: &Utf8Path) -> io::Result<OutputManifest> {
-    read_output_manifest_with_limits(workspace, &RuntimeLimits::default())
+    read_output_manifest_with_limits(
+        workspace,
+        &RuntimeLimits::default(),
+        &policy::OperationalLimits::default(),
+    )
 }
 
 pub fn read_output_manifest_with_limits(
     workspace: &Utf8Path,
     runtime: &RuntimeLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> io::Result<OutputManifest> {
-    read_output_manifest_with_bounds(workspace, OutputLimits::from_runtime(runtime)?)
+    read_output_manifest_with_bounds(
+        workspace,
+        OutputLimits::from_runtime_with_limits(runtime, operational_limits)?,
+    )
 }
 
-/// Standalone exports have no admission record.
+/// Default-policy convenience for tests and standalone fixture exports.
+#[cfg(any(test, feature = "test-support"))]
 pub fn read_output_manifest_file(
     file: std::fs::File,
     max_bytes: Option<u64>,
 ) -> io::Result<OutputManifest> {
     read_output_manifest_file_with_bounds(
         file,
-        OutputLimits::from_runtime(&RuntimeLimits::default())?,
+        OutputLimits::from_runtime_with_limits(
+            &RuntimeLimits::default(),
+            &policy::OperationalLimits::default(),
+        )?,
         max_bytes,
     )
 }

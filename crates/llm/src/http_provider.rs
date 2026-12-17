@@ -109,6 +109,7 @@ pub struct HttpProvider {
     circuit: Arc<Mutex<CircuitState>>,
     circuit_breaker_failures: usize,
     circuit_breaker_cooldown: Duration,
+    timeout_seconds: u64,
 }
 
 #[derive(Default)]
@@ -118,7 +119,9 @@ struct CircuitState {
 }
 
 impl HttpProvider {
-    pub(crate) fn from_spec(spec: ProviderSpec) -> Self {
+    pub(crate) fn from_spec(spec: ProviderSpec, limits: &policy::OperationalLimits) -> Self {
+        let timeout_seconds =
+            policy::effective_provider_timeout_seconds(spec.timeout_seconds, limits);
         let mut config_errors = Vec::new();
         let has_credential = spec.api_key_env.is_some() || spec.api_key_file_env.is_some();
         let credential_source_env = spec
@@ -205,6 +208,7 @@ impl HttpProvider {
             circuit_breaker_cooldown: Duration::from_secs(
                 spec.circuit_breaker_cooldown_seconds.unwrap_or(30),
             ),
+            timeout_seconds,
             spec,
         }
     }
@@ -954,10 +958,7 @@ impl LlmProvider for HttpProvider {
     }
 
     fn timeout_seconds(&self) -> u64 {
-        policy::effective_provider_timeout_seconds(
-            self.spec.timeout_seconds,
-            policy::operational_limits(),
-        )
+        self.timeout_seconds
     }
 
     fn retry_policy(&self) -> crate::RetryPolicy {
@@ -1190,7 +1191,7 @@ mod loopback_stream_tests {
             "timeout_seconds": 30,
         }))
         .expect("test provider spec should parse");
-        HttpProvider::from_spec(spec)
+        HttpProvider::from_spec(spec, &policy::OperationalLimits::default())
     }
 
     /// Writes raw SSE body parts without adding data framing. The response is
@@ -1282,7 +1283,7 @@ mod loopback_stream_tests {
             "response_body_limit_bytes": limit,
         }))
         .expect("test provider spec should parse");
-        let provider = HttpProvider::from_spec(spec);
+        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
         let (events, mut receiver) = mpsc::channel(16);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
@@ -1430,7 +1431,7 @@ mod loopback_stream_tests {
             "timeout_seconds": 30,
         }))
         .expect("test provider spec should parse");
-        HttpProvider::from_spec(spec)
+        HttpProvider::from_spec(spec, &policy::OperationalLimits::default())
     }
 
     #[test]
@@ -1564,7 +1565,7 @@ mod loopback_stream_tests {
             "base_url": "http://127.0.0.1:9",
         }))
         .expect("test provider spec should parse");
-        let provider = HttpProvider::from_spec(spec);
+        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
         let mut request = sample_stream_request();
         request.stream = false;
         request.prompt_cache = PromptCache::Auto;

@@ -541,6 +541,7 @@ fn present_registry_points_at_enabling_the_row() {
         search: SearchRuntime::unavailable(),
         mcp: mcp::McpRuntime::unavailable(),
         catalog: Arc::new(llm::CatalogService::empty()),
+        operational_limits: Default::default(),
         registry_present: true,
     };
     let mut registry = StepRegistry::new();
@@ -857,6 +858,7 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
             "SENTINEL_UNTRUSTED_ARGUMENT_FIELD": "value"
         }),
         None,
+        &policy::OperationalLimits::default(),
     )
     .expect_err("unexpected tool argument must fail schema validation")
     .to_string();
@@ -1095,6 +1097,7 @@ fn agent_http_tool_schema_accepts_sensitive_query_declarations() {
             "sensitive_query": ["q"],
         }),
         None,
+        &policy::OperationalLimits::default(),
     )
     .expect("sensitive_query declarations must validate");
 }
@@ -1113,6 +1116,7 @@ fn agent_tool_schema_rejects_wrong_argument_type() {
         &tool,
         &json!({ "path": "out/result.txt", "content": 42 }),
         None,
+        &policy::OperationalLimits::default(),
     )
     .expect_err("content must be a string");
     assert!(
@@ -1734,10 +1738,25 @@ fn command_guardrail_protocol_is_closed_and_typed() {
 fn web_search_tool_schema_bounds_model_control() {
     let tool = web_search_tool(None);
     let node = agent_node();
-    assert!(validate_agent_tool_args(&node, &tool, &json!({ "query": "test" }), None).is_ok());
     assert!(
-        validate_agent_tool_args(&node, &tool, &json!({ "query": "test", "limit": 4 }), None,)
-            .is_err()
+        validate_agent_tool_args(
+            &node,
+            &tool,
+            &json!({ "query": "test" }),
+            None,
+            &policy::OperationalLimits::default(),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_agent_tool_args(
+            &node,
+            &tool,
+            &json!({ "query": "test", "limit": 4 }),
+            None,
+            &policy::OperationalLimits::default(),
+        )
+        .is_err()
     );
     assert!(
         validate_agent_tool_args(
@@ -1745,6 +1764,7 @@ fn web_search_tool_schema_bounds_model_control() {
             &tool,
             &json!({ "query": "test", "url": "https://example.test" }),
             None,
+            &policy::OperationalLimits::default(),
         )
         .is_err()
     );
@@ -2238,7 +2258,8 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
             error: None,
             duration: std::time::Duration::from_millis(17),
         },
-        &policy::AuditConfig::default(),
+        policy::AuditConfig::default()
+            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("event should serialize");
     assert_eq!(event["agent"], "researcher");
@@ -2272,7 +2293,8 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
             }),
             duration: std::time::Duration::from_millis(3),
         },
-        &policy::AuditConfig::default(),
+        policy::AuditConfig::default()
+            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("failure event should serialize");
     assert_eq!(failed["status"], "failed");
@@ -2301,7 +2323,8 @@ fn tool_call_event_bounds_large_payloads_without_losing_sources() {
             error: None,
             duration: std::time::Duration::ZERO,
         },
-        &policy::AuditConfig::default(),
+        policy::AuditConfig::default()
+            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("default boundary event should serialize");
     assert_eq!(
@@ -2332,7 +2355,8 @@ fn tool_call_event_bounds_large_payloads_without_losing_sources() {
             error: None,
             duration: std::time::Duration::ZERO,
         },
-        &policy::AuditConfig::default(),
+        policy::AuditConfig::default()
+            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("event should serialize");
     assert_eq!(event["arguments"]["truncated"], true);
@@ -2365,7 +2389,7 @@ fn configured_tool_event_value_limit_applies_to_success_and_failure_paths() {
             error: None,
             duration: std::time::Duration::ZERO,
         },
-        &audit,
+        audit.tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("configured MCP success event should serialize");
     assert_eq!(success["arguments"], json!({ "x": "ab" }));
@@ -2398,7 +2422,7 @@ fn configured_tool_event_value_limit_applies_to_success_and_failure_paths() {
             }),
             duration: std::time::Duration::ZERO,
         },
-        &audit,
+        audit.tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("configured built-in failure event should serialize");
     assert_eq!(failure["arguments"]["type"], "object");
@@ -2426,18 +2450,13 @@ fn raised_audit_value_limit_retains_larger_tool_result() {
         direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
     };
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
-    }
     let audit = policy::AuditConfig {
         max_tool_value_bytes: Some(96 * 1024),
         ..policy::AuditConfig::default()
     };
-    policy::AuditPolicy::from_config(&audit)
+    policy::AuditPolicy::from_config_with_limits(&audit, &raised)
         .expect("a 96 KiB contract value must validate under a raised ceiling");
-    assert_eq!(audit.tool_event_value_limit_bytes(), 96 * 1024);
+    assert_eq!(audit.tool_event_value_limit_bytes_with(&raised), 96 * 1024);
     let large = json!({ "payload": "x".repeat(40 * 1024) });
     assert!(
         serde_json::to_vec(&large).unwrap().len() > policy::TOOL_EVENT_VALUE_LIMIT_BYTES,
@@ -2460,7 +2479,7 @@ fn raised_audit_value_limit_retains_larger_tool_result() {
             error: None,
             duration: std::time::Duration::ZERO,
         },
-        &audit,
+        audit.tool_event_value_limit_bytes_with(&raised),
     )
     .expect("raised event should serialize");
     assert_eq!(
@@ -2485,19 +2504,14 @@ fn audit_value_above_deployment_ceiling_is_refused() {
         direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
     };
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
-    }
-    let ceiling = policy::operational_limits()
+    let ceiling = raised
         .audit_tool_value_bytes
-        .min(policy::operational_limits().direct_mcp_tool_value_bytes);
+        .min(raised.direct_mcp_tool_value_bytes);
     let over = policy::AuditConfig {
         max_tool_value_bytes: Some(ceiling + 1),
         ..policy::AuditConfig::default()
     };
-    let error = policy::AuditPolicy::from_config(&over)
+    let error = policy::AuditPolicy::from_config_with_limits(&over, &raised)
         .expect_err("a value above the configured ceiling must be refused");
     assert!(error.contains("max_tool_value_bytes"), "{error}");
 }

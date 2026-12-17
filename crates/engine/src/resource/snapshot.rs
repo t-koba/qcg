@@ -158,6 +158,7 @@ pub(crate) struct DirectoryLimits {
 pub(crate) fn directory_limits(
     name: &str,
     resource: &ResourceDef,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<DirectoryLimits, ResourceError> {
     let mut limits: DirectoryLimits =
         serde_json::from_value(Value::Object(resource.params.clone())).map_err(|error| {
@@ -178,7 +179,7 @@ pub(crate) fn directory_limits(
         });
     }
     if resource.kind == ResourceKind::SkillLibrary {
-        limits.max_entries_ceiling = Some(policy::operational_limits().max_skill_library_entries);
+        limits.max_entries_ceiling = Some(operational_limits.max_skill_library_entries);
     }
     Ok(limits)
 }

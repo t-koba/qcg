@@ -720,6 +720,7 @@ options = ["yes"]
             policy::DEFAULT_MAX_TRACKED_RUNS,
             policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
             policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default(),
         )
         .unwrap();
         assert_eq!(recovered[&victim].queued_at, Some(key));

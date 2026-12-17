@@ -384,7 +384,11 @@ async fn startup_reconciliation_converges_memory_and_stops_retry() {
     // shared helper's journal only carries the effect intent.
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let contract = contract::Contract::load(generators.join("ask-user")).unwrap();
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     let package_sha256 = pin_test_package(&contract.root, &dir);
     engine::JournalWriter::append_single_event(
         &run_meta_dir(&dir).join("journal.jsonl"),

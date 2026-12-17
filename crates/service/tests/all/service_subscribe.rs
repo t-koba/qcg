@@ -42,7 +42,9 @@ fn pin_fixture_package(generator_dir: &Utf8PathBuf, run_dir: &Utf8PathBuf) -> (C
         snapshot.join(contract::MANIFEST_FILE),
     )
     .unwrap();
-    let contract = Contract::load(&snapshot).unwrap();
+    let contract =
+        Contract::load_with_operational_limits(&snapshot, &policy::OperationalLimits::default())
+            .unwrap();
     let package_sha256 =
         service::package::package_identity_sha256(&snapshot, &service::PackageLimits::default())
             .unwrap();
@@ -502,7 +504,11 @@ output_file = "result.txt"
 content = "done""#,
     )
     .unwrap();
-    let contract = Contract::load(&generator_dir).unwrap();
+    let contract = Contract::load_with_operational_limits(
+        &generator_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
     let writer = JournalWriter::create(
         &run_meta_dir(&run_dir).join("journal.jsonl"),

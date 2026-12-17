@@ -119,6 +119,7 @@ pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is 
 pub(crate) fn resolve_write_bounds(
     run_dir: &Utf8Path,
     manifest: &contract::Manifest,
+    limits: &policy::OperationalLimits,
 ) -> Result<engine::RunReadBounds, ServiceError> {
     let metadata_dir = run_meta_dir(run_dir);
     let identity_path = metadata_dir.join(engine::JOURNAL_IDENTITY_FILE);
@@ -127,12 +128,12 @@ pub(crate) fn resolve_write_bounds(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let journal_path = metadata_dir.join("journal.jsonl");
             match std::fs::symlink_metadata(&journal_path) {
-                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => {
-                    Ok(engine::RunReadBounds::from_manifest(manifest)?)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(engine::RunReadBounds::from_manifest(manifest)?)
-                }
+                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => Ok(
+                    engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(
+                    engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?,
+                ),
                 Ok(_) => Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into())),
                 Err(error) => Err(ServiceError::Io(error)),
             }
@@ -150,7 +151,11 @@ fn journal_target(
         .ok_or_else(|| ServiceError::Invalid("run directory must have a run id".into()))?
         .to_string();
     let path = run_meta_dir(&record.run_dir).join("journal.jsonl");
-    let bounds = resolve_write_bounds(&record.run_dir, &record.contract.manifest)?;
+    let bounds = resolve_write_bounds(
+        &record.run_dir,
+        &record.contract.manifest,
+        &record.contract.operational_limits,
+    )?;
     Ok((run_id, path, bounds))
 }
 
@@ -1265,25 +1270,26 @@ fn same_existing_directory(left: &Utf8Path, right: &Utf8Path) -> bool {
     )
 }
 
-pub(crate) fn app_registry(runtime: Arc<llm::LlmRuntime>) -> engine::StepRegistry {
-    let mut registry = steps::deterministic_registry_with_mcp(Arc::new(runtime.mcp.clone()));
+/// Builds the full application step registry over an already-resolved runtime.
+/// The registry uses the same operational limits as the runtime's contracts.
+pub fn app_registry(runtime: Arc<llm::LlmRuntime>) -> engine::StepRegistry {
+    let mut registry = steps::deterministic_registry_with_mcp_and_operational_limits(
+        Arc::new(runtime.mcp.clone()),
+        runtime.operational_limits,
+    );
     llm_steps::register_llm_steps(&mut registry, runtime);
     #[cfg(feature = "test-probe")]
     registry.register(steps::test_probe::RecoverProbeStep);
     registry
 }
 
-/// Loads the LLM runtime for step registry assembly, falling back to
-/// built-in capabilities when no providers registry is found. This is the
-/// single choke point for registry assembly; binaries resolve the registry
-/// through here instead of composing runtimes directly.
-/// Installs `[operational_limits]` before any contract is loaded. CLI local
-/// runs call this before `Contract::load` so a tightened or raised ceiling is
-/// already effective at validation; `serve` installs through the same path
-/// before the service (and its later per-request validations) is built. A
-/// missing registry with no explicit path means built-ins (defaults).
-pub fn preload_operational_limits(providers_path: Option<&Utf8Path>) -> Result<(), ServiceError> {
-    llm::LlmRouter::preload_operational_limits(providers_path)
+/// Resolves the registry's `[operational_limits]` as an explicit value.
+/// Missing registry paths resolve to shipped defaults; an existing regular
+/// registry file must parse and validate.
+pub fn resolve_operational_limits(
+    providers_path: Option<&Utf8Path>,
+) -> Result<policy::OperationalLimits, ServiceError> {
+    llm::LlmRouter::resolve_operational_limits(providers_path)
         .map_err(|error| ServiceError::Invalid(error.to_string()))
 }
 
@@ -1297,6 +1303,8 @@ pub fn subscription_auth_config(
         .map_err(|error| ServiceError::Invalid(error.to_string()))
 }
 
+/// Loads the authoritative provider registry (or built-ins when none is
+/// configured) as one shared runtime with the default container timeouts.
 pub fn load_llm_runtime(
     providers_path: Option<&Utf8Path>,
 ) -> Result<Arc<llm::LlmRuntime>, ServiceError> {

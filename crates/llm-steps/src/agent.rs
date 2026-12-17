@@ -359,6 +359,7 @@ impl StepExecutor for LlmAgentStep {
     engine::parallel_step_traits!(OptIn);
 
     fn params_schema(&self) -> Option<Value> {
+        let limits = &self.runtime.operational_limits;
         Some(params_schema(
             &["prompt", "max_iterations", "max_tokens_total"],
             llm_common_properties(json!({
@@ -409,8 +410,8 @@ impl StepExecutor for LlmAgentStep {
                                 &[],
                                 json!({
                                     "provider": string_schema(),
-                                    "max_results": { "type": "integer", "minimum": 1, "maximum": policy::operational_limits().web_search_results },
-                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": policy::operational_limits().agent_tool_calls }
+                                    "max_results": { "type": "integer", "minimum": 1, "maximum": limits.web_search_results },
+                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": limits.agent_tool_calls }
                                 })
                             ),
                             agent_tool_params_schema(
@@ -419,7 +420,7 @@ impl StepExecutor for LlmAgentStep {
                                 json!({
                                     "server": string_schema(),
                                     "tool": string_schema(),
-                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": policy::operational_limits().agent_tool_calls },
+                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": limits.agent_tool_calls },
                                     "side_effects": { "type": "boolean" },
                                     "destinations": string_array_schema()
                                 })
@@ -432,12 +433,12 @@ impl StepExecutor for LlmAgentStep {
                                     "tools": string_array_schema(),
                                     "input_schema": { "type": "object" },
                                     "output_schema": string_schema(),
-                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": policy::operational_limits().agent_tool_calls },
-                                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": policy::operational_limits().agent_iterations },
+                                    "max_calls": { "type": "integer", "minimum": 1, "maximum": limits.agent_tool_calls },
+                                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": limits.agent_iterations },
                                     "max_tokens_total": { "type": "integer", "minimum": 1 },
                                     "max_tool_calls_total": { "type": "integer", "minimum": 1 },
                                     "model": model_ref_schema(),
-                                    "fallback_models": { "type": "array", "items": model_ref_schema(), "maxItems": policy::operational_limits().fallback_models },
+                                    "fallback_models": { "type": "array", "items": model_ref_schema(), "maxItems": limits.fallback_models },
                                     "request": request_policy_schema(),
                                     "on_failure": agent_failure_policy_schema(),
                                     "handoff": { "type": "boolean" }
@@ -1217,6 +1218,7 @@ impl StepExecutor for LlmAgentStep {
                             &params.tools,
                             &call,
                             ctx.run.contract.manifest.runtime.patch_hunks_limit,
+                            &ctx.run.contract.operational_limits,
                         )
                 {
                     if let Some(message) = recover_agent_tool_call_failure(
@@ -1456,7 +1458,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            &ctx.run.contract.manifest.audit,
+                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
                         )?;
                         ctx.journal.event("tool_call", event).step_err(&node.id)?;
                         ctx.journal
@@ -1492,7 +1494,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            &ctx.run.contract.manifest.audit,
+                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
                         )?;
                         // Persist the suspended call before the informational
                         // tool_call event: a crash between the two must not
@@ -1580,7 +1582,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            &ctx.run.contract.manifest.audit,
+                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
                         )?;
                         // Same ordering as NeedsUser: checkpoint first so an
                         // interrupted turn resumes the exact approved call.
@@ -1680,7 +1682,7 @@ impl StepExecutor for LlmAgentStep {
                         tool_failed.then(|| tool_reported_error(&result)),
                         tool_started,
                     ),
-                    &ctx.run.contract.manifest.audit,
+                    ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
                 )?;
                 let encoded = serde_json::to_string(&result)?;
                 if let Err(error) = scan_llm_text(ctx, node, &encoded) {

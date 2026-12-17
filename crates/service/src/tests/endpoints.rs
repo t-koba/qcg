@@ -537,7 +537,11 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let contract = contract::Contract::load(&contract_dir).unwrap();
+    let contract = contract::Contract::load_with_operational_limits(
+        &contract_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     let meta = root.join("search-call").join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     let journal =
@@ -677,7 +681,11 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let contract = contract::Contract::load(&contract_dir).unwrap();
+    let contract = contract::Contract::load_with_operational_limits(
+        &contract_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     let meta = root.join("llm-liability").join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     let journal =
@@ -788,7 +796,11 @@ params = { content = "x", output_file = "x.txt" }
 "#,
     )
     .unwrap();
-    let contract = contract::Contract::load(&contract_dir).unwrap();
+    let contract = contract::Contract::load_with_operational_limits(
+        &contract_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     for (id, estimated) in [("cache-estimated", true), ("cache-exact", false)] {
         let meta = root.join(id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();

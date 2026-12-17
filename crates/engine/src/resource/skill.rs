@@ -41,7 +41,7 @@ impl ResourceLoader for SkillResourceLoader {
                 "skill resource `{name}` must be a directory containing SKILL.md"
             )));
         }
-        let limits = directory_limits(name, resource)
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
         let (sha256, files) = hash_resource_dir(&full_path, limits)?;
         validate_resource_pin(name, resource, &sha256)?;
@@ -80,12 +80,13 @@ impl ResourceLoader for SkillResourceLoader {
         if let Some(path) = resource.path.as_deref() {
             let root = resolve_resource_path(context, name, path)?;
             if root.is_dir() {
-                let limits = directory_limits(name, resource)?;
+                let limits =
+                    directory_limits(name, resource, &context.contract.operational_limits)?;
                 hash_resource_dir(&root, limits)
                     .map_err(|source| ResourceError::Read { path: root, source })?;
             }
         }
-        let limits = directory_limits(name, resource)?;
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)?;
         render_skill_resource(context, name, resource, selector, limits)
     }
 }
@@ -128,7 +129,7 @@ impl ResourceLoader for SkillLibraryResourceLoader {
                 "skill_library resource `{name}` must be a directory"
             )));
         }
-        let limits = directory_limits(name, resource)
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
         let (sha256, files) = hash_resource_dir(&full_path, limits)?;
         validate_resource_pin(name, resource, &sha256)?;
@@ -167,7 +168,7 @@ impl ResourceLoader for SkillLibraryResourceLoader {
                 field: "path",
             })?;
         let root = resolve_resource_path(context, name, path)?;
-        let limits = directory_limits(name, resource)?;
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)?;
         let (sha256, files) =
             hash_resource_dir(&root, limits).map_err(|source| ResourceError::Read {
                 path: root.clone(),
@@ -455,6 +456,22 @@ pub fn discover_skill_docs(
     resource: &ResourceDef,
     root: &Utf8Path,
 ) -> Result<Vec<DiscoveredSkill>, ResourceError> {
+    discover_skill_docs_with_operational_limits(
+        name,
+        resource,
+        root,
+        &policy::OperationalLimits::default(),
+    )
+}
+
+/// Loads the skill documents selected by a skill resource under explicit
+/// operational limits.
+pub fn discover_skill_docs_with_operational_limits(
+    name: &str,
+    resource: &ResourceDef,
+    root: &Utf8Path,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<Vec<DiscoveredSkill>, ResourceError> {
     let is_library = match resource.kind {
         ResourceKind::Skill => false,
         ResourceKind::SkillLibrary => true,
@@ -475,7 +492,7 @@ pub fn discover_skill_docs(
             },
         });
     }
-    let limits = directory_limits(name, resource)?;
+    let limits = directory_limits(name, resource, operational_limits)?;
     let (_, files) = hash_resource_dir(root, limits).map_err(|source| ResourceError::Read {
         path: root.to_path_buf(),
         source,

@@ -131,11 +131,14 @@ pub(crate) fn reap_install_tmps_before(
     }
 }
 
-pub(crate) fn reap_stale_install_tmps(generators_dir: &Utf8Path) -> Result<()> {
+pub(crate) fn reap_stale_install_tmps(
+    generators_dir: &Utf8Path,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<()> {
     // Recovery runs before any sweep (F14-02): a missing target with a
     // backup sibling restores instead of being deleted as stale. The sweep
     // below never deletes a backup whose target is missing.
-    recover_generators_backups(generators_dir)?;
+    recover_generators_backups(generators_dir, operational_limits)?;
     // A clock behind the directory mtimes would make everything look
     // young; saturating to "now" fails the sweep closed (removes nothing)
     // instead of wiping live staging. Fresh entries always survive,
@@ -144,7 +147,7 @@ pub(crate) fn reap_stale_install_tmps(generators_dir: &Utf8Path) -> Result<()> {
         .checked_sub(std::time::Duration::from_secs(3600))
         .unwrap_or(std::time::SystemTime::now());
     reap_install_tmps_before(generators_dir, ".install-temp-", cutoff)?;
-    reap_install_backup_siblings(generators_dir, cutoff)?;
+    reap_install_backup_siblings(generators_dir, cutoff, operational_limits)?;
     if let Ok(parent) = Utf8PathBuf::from_path_buf(std::env::temp_dir()) {
         reap_install_tmps_before(&parent, ".install-stage-", cutoff)?;
         reap_install_tmps_before(&parent, ".install-archive-", cutoff)?;
@@ -154,7 +157,10 @@ pub(crate) fn reap_stale_install_tmps(generators_dir: &Utf8Path) -> Result<()> {
 }
 
 /// Recovery precedes sweep and surfaces ambiguity/validation failures.
-fn recover_generators_backups(generators_dir: &Utf8Path) -> Result<()> {
+fn recover_generators_backups(
+    generators_dir: &Utf8Path,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<()> {
     let ids = install_commit::backup_records(generators_dir)?
         .into_iter()
         .map(|record| record.id)
@@ -164,6 +170,7 @@ fn recover_generators_backups(generators_dir: &Utf8Path) -> Result<()> {
             install_commit::recover_interrupted_backup(
                 &generators_dir.join(&id),
                 &service::PackageLimits::default(),
+                operational_limits,
             )
         })?;
     }
@@ -175,6 +182,7 @@ fn recover_generators_backups(generators_dir: &Utf8Path) -> Result<()> {
 fn reap_install_backup_siblings(
     generators_dir: &Utf8Path,
     cutoff: std::time::SystemTime,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     let mut failures = Vec::new();
     for record in install_commit::backup_records(generators_dir)? {
@@ -193,10 +201,15 @@ fn reap_install_backup_siblings(
                     &target,
                     &record.id,
                     &service::PackageLimits::default(),
+                    operational_limits,
                 )
                 .context("recovery cleanup pending; current target is not verified")?;
                 install_commit::fsync_parent_dir(&target)?;
-                install_commit::remove_backup_record(&record, &service::PackageLimits::default())
+                install_commit::remove_backup_record(
+                    &record,
+                    &service::PackageLimits::default(),
+                    operational_limits,
+                )
             });
         if let Err(error) = result {
             failures.push(format!("{}: {error:#}", record.sidecar));
@@ -211,7 +224,7 @@ fn reap_install_backup_siblings(
 }
 
 pub(crate) async fn install(
-    providers_path: Option<&Utf8Path>,
+    runtime: &std::sync::Arc<service::LlmRuntime>,
     source: &str,
     generators_dir: &Utf8Path,
     yes: bool,
@@ -219,7 +232,7 @@ pub(crate) async fn install(
     verification: InstallVerification<'_>,
     limits: &service::PackageLimits,
 ) -> Result<String> {
-    reap_stale_install_tmps(generators_dir)?;
+    reap_stale_install_tmps(generators_dir, &runtime.operational_limits)?;
     if let Some((id, requirement)) = crate::registry::split_id_source(source)
         && !path_exists(Utf8Path::new(source))?
     {
@@ -227,7 +240,7 @@ pub(crate) async fn install(
             .with_context(|| format!("version requirement `{requirement}` is invalid"))?;
         ensure_safe_install_id(&id)?;
         let config = InstallConfig {
-            providers_path,
+            runtime,
             generators_dir,
             yes,
             force,
@@ -256,6 +269,7 @@ pub(crate) async fn install(
         verification.sha256,
         verification.signature.zip(verification.public_key),
         limits,
+        &runtime.operational_limits,
     )
     .await?;
     // The staged contract was parsed once at stage time; the full closure
@@ -263,7 +277,7 @@ pub(crate) async fn install(
     // pre-commit instead of leaving a committed parent behind with a rerun
     // demand. A direct install is not exempt from the closure invariant.
     let config = InstallConfig {
-        providers_path,
+        runtime,
         generators_dir,
         yes,
         force,
@@ -387,7 +401,13 @@ mod tests {
         .expect("temporary path must be UTF-8")
     }
 
-    /// The install options every test uses: no providers file, no
+    fn test_runtime() -> &'static std::sync::Arc<service::LlmRuntime> {
+        static RUNTIME: std::sync::LazyLock<std::sync::Arc<service::LlmRuntime>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(service::LlmRuntime::builtins()));
+        &RUNTIME
+    }
+
+    /// The install options every test uses: built-in runtime, no
     /// confirmation prompts, no forced replacement, and the given package
     /// limits. A test that needs another mode overrides only that field.
     fn test_config<'a>(
@@ -395,7 +415,7 @@ mod tests {
         generators_dir: &'a Utf8Path,
     ) -> InstallConfig<'a> {
         InstallConfig {
-            providers_path: None,
+            runtime: test_runtime(),
             generators_dir,
             yes: false,
             force: false,
@@ -470,8 +490,12 @@ version = "{version}"
     fn assert_verified_package(dir: &Utf8Path, id: &str, version: &str) {
         let limits = service::PackageLimits::default();
         service::package::verify_installed_package(dir, &limits).expect("valid inventory");
-        let loaded = crate::cli::install_stage::load_verified_contract(dir, &limits)
-            .expect("verified contract");
+        let loaded = crate::cli::install_stage::load_verified_contract(
+            dir,
+            &limits,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("verified contract");
         assert_eq!(loaded.manifest.generator.id, id);
         assert_eq!(loaded.manifest.generator.version, version);
         assert!(!dir.join(".backup.json").exists());
@@ -502,6 +526,7 @@ version = "{version}"
         install_commit::recover_interrupted_backup(
             &root.join(id),
             &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
         )
     }
 
@@ -837,7 +862,8 @@ version = "{version}"
         write_installed(&backup, "mygen", "");
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
         // Target "mygen" is missing: recovery must restore it.
-        reap_stale_install_tmps(&root).expect("sweep should succeed");
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("sweep should succeed");
         assert!(
             root.join("mygen").exists(),
             "the missing target must be restored from backup"
@@ -863,17 +889,22 @@ version = "{version}"
         let lock_path = root.join(install_commit::per_id_lock_name("mygen"));
         let commit_guard =
             install_commit::acquire_file_lock(&lock_path, &target).expect("commit lock");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now()).expect("contended sweep");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("contended sweep");
         assert!(backup.exists(), "a live commit's backup must survive");
         std::fs::remove_dir_all(&target).expect("simulate commit rename window");
-        recover_generators_backups(&root).expect("recovery");
+        recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
         assert!(
             !target.exists(),
             "maintenance must not restore into a live commit's rename window"
         );
         assert!(backup.exists());
         drop(commit_guard);
-        recover_generators_backups(&root).expect("recovery");
+        recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
         assert!(
             target.exists(),
             "an abandoned commit must recover after the lock is released"
@@ -898,7 +929,8 @@ version = "{version}"
                 .remove(0),
         )
         .expect("the obsolete backup must have readable freshness metadata");
-        reap_install_backup_siblings(&root, cutoff).expect("uncontended sweep");
+        reap_install_backup_siblings(&root, cutoff, &policy::OperationalLimits::default())
+            .expect("uncontended sweep");
         assert!(
             !backup.exists(),
             "an owned obsolete backup should be removed"
@@ -921,8 +953,12 @@ version = "{version}"
                 std::fs::write(install_commit::backup_sidecar_path(&path), marker)
                     .expect("unknown marker");
             }
-            reap_install_backup_siblings(&root, std::time::SystemTime::now())
-                .expect("unknown sweep");
+            reap_install_backup_siblings(
+                &root,
+                std::time::SystemTime::now(),
+                &policy::OperationalLimits::default(),
+            )
+            .expect("unknown sweep");
             assert!(path.exists(), "{name} backup must be retained");
         }
     }
@@ -938,7 +974,7 @@ version = "{version}"
         let unknown = root.join(".install-backup-unknown");
         std::fs::create_dir_all(&unknown).expect("unknown backup");
         uninstall("mygen", &root, true).expect("uninstall");
-        recover_generators_backups(&root).expect("recovery");
+        recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
         assert!(
             !root.join("mygen").exists(),
             "successful uninstall must not be undone by recovery"
@@ -960,8 +996,12 @@ version = "{version}"
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
         std::fs::create_dir_all(root.join(install_commit::per_id_lock_name("mygen")))
             .expect("unopenable lock");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect_err("lock failure must refuse deletion");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("lock failure must refuse deletion");
         assert!(backup.exists());
     }
 
@@ -981,7 +1021,8 @@ version = "{version}"
         ));
         std::fs::create_dir_all(&backup).expect("backup dir");
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
-        reap_stale_install_tmps(&root).expect("sweep should succeed");
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("sweep should succeed");
         assert!(
             backup.exists(),
             "a fresh marked backup must survive a foreign sweep"
@@ -1049,7 +1090,8 @@ version = "{version}"
         )
         .expect("corrupt marker");
         // No target exists and no id parses: the sweep must still keep it.
-        reap_stale_install_tmps(&root).expect("sweep should succeed");
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("sweep should succeed");
         assert!(
             backup.exists(),
             "a corrupt-marked backup must survive the sweep"
@@ -1192,7 +1234,7 @@ version = "{version}"
         // into private staging.
         let live_source = source.join("sub");
         let error = install(
-            None,
+            test_runtime(),
             live_source.as_str(),
             &generators,
             true,
@@ -1238,7 +1280,8 @@ version = "{version}"
     fn fixture_stage(path: &Utf8Path, limits: &service::PackageLimits) -> StagedInstall {
         StagedInstall {
             path: path.to_path_buf(),
-            contract: load_verified_contract(path, limits).expect("verified fixture"),
+            contract: load_verified_contract(path, limits, &policy::OperationalLimits::default())
+                .expect("verified fixture"),
             _cleanup: CleanupPaths::default(),
         }
     }
@@ -1315,8 +1358,12 @@ version = "{version}"
                         let replacement = root.join("replacement");
                         write_installed(&generators.join("other"), "other", "");
                         write_installed(&replacement, "dep", "[dependencies]\nother = \"^1\"");
-                        let other = load_verified_contract(&generators.join("other"), &limits)
-                            .expect("other");
+                        let other = load_verified_contract(
+                            &generators.join("other"),
+                            &limits,
+                            &policy::OperationalLimits::default(),
+                        )
+                        .expect("other");
                         let replacement_selected = Selected::from([(
                             "other".to_string(),
                             super::super::install_stage::SelectedPackage::from_manifest(
@@ -1379,9 +1426,13 @@ version = "{version}"
         ["middle", "dep"]
             .into_iter()
             .map(|id| {
-                let manifest = load_verified_contract(&generators.join(id), limits)
-                    .expect("reused inventory")
-                    .manifest;
+                let manifest = load_verified_contract(
+                    &generators.join(id),
+                    limits,
+                    &policy::OperationalLimits::default(),
+                )
+                .expect("reused inventory")
+                .manifest;
                 (
                     id.to_string(),
                     super::super::install_stage::SelectedPackage::from_manifest(&manifest)
@@ -1690,7 +1741,12 @@ version = "{version}"
             .collect();
         finish_closure(config, stages, &Selected::new()).expect("no recursive or inverted locking");
         for id in ["a", "b", "q"] {
-            load_verified_contract(&generators.join(id), &limits).expect("published inventory");
+            load_verified_contract(
+                &generators.join(id),
+                &limits,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("published inventory");
         }
     }
 
@@ -1748,8 +1804,12 @@ version = "{version}"
             .collect();
         finish_closure(config, stages, &selected).expect("fresh closure publication");
         for id in [&leaf, "middle", "parent"] {
-            let contract = load_verified_contract(&generators.join(id), &limits)
-                .expect("installed inventory verifies");
+            let contract = load_verified_contract(
+                &generators.join(id),
+                &limits,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("installed inventory verifies");
             assert_eq!(contract.manifest.generator.id, id);
             assert_eq!(contract.manifest.generator.version, "1.0.0");
         }
@@ -1773,24 +1833,50 @@ version = "{version}"
         // Parsed once at stage time and threaded through commit (verified
         // load, SBOM required).
         let contract =
-            load_verified_contract(&staged, &limits).expect("staged manifest should load");
+            load_verified_contract(&staged, &limits, &policy::OperationalLimits::default())
+                .expect("staged manifest should load");
         let staged_install = || StagedInstall {
             path: staged.clone(),
-            contract: load_verified_contract(&staged, &limits)
-                .expect("staged manifest should load"),
+            contract: load_verified_contract(
+                &staged,
+                &limits,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("staged manifest should load"),
             _cleanup: CleanupPaths::default(),
         };
         let _ = &contract;
-        finish_install(None, staged_install(), &generators, true, false, &limits)
-            .expect("first install should succeed");
-        let error = finish_install(None, staged_install(), &generators, true, false, &limits)
-            .expect_err("second install without --force must fail");
+        finish_install(
+            test_runtime(),
+            staged_install(),
+            &generators,
+            true,
+            false,
+            &limits,
+        )
+        .expect("first install should succeed");
+        let error = finish_install(
+            test_runtime(),
+            staged_install(),
+            &generators,
+            true,
+            false,
+            &limits,
+        )
+        .expect_err("second install without --force must fail");
         assert!(
             error.to_string().contains("--force"),
             "the refusal must name --force: {error}"
         );
-        finish_install(None, staged_install(), &generators, true, true, &limits)
-            .expect("--force must replace the existing install");
+        finish_install(
+            test_runtime(),
+            staged_install(),
+            &generators,
+            true,
+            true,
+            &limits,
+        )
+        .expect("--force must replace the existing install");
         assert!(generators.join("a/qcg.toml").exists());
         // No backup or temp residue after replace installs.
         let leftovers = std::fs::read_dir(&generators)
@@ -1922,7 +2008,7 @@ version = "{version}"
         let verification = test_verification();
         // First attempt fails: missing dependency, no parent committed.
         let error = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -1943,7 +2029,7 @@ version = "{version}"
         );
         // Fill the missing dependency via the REAL install path (not manual).
         let filled = install(
-            None,
+            test_runtime(),
             dep_src.as_str(),
             &generators,
             true,
@@ -1957,7 +2043,7 @@ version = "{version}"
         assert!(generators.join("e2e-dep/qcg.toml").exists());
         // Rerun converges.
         let rerun = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2148,9 +2234,15 @@ version = "{version}"
             "[generator]\nid = \"live-a\"\nname = \"Live A\"\nversion = \"1.0.0\"\n",
         );
         let limits = service::PackageLimits::default();
-        let staged = stage_install_source(live.as_str(), None, None, &limits)
-            .await
-            .expect("dir source should stage");
+        let staged = stage_install_source(
+            live.as_str(),
+            None,
+            None,
+            &limits,
+            &policy::OperationalLimits::default(),
+        )
+        .await
+        .expect("dir source should stage");
         assert_ne!(
             staged.path.as_str(),
             live.as_str(),
@@ -2223,7 +2315,7 @@ version = "{version}"
         let limits = service::PackageLimits::default();
         let verification = test_verification();
         let error = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2239,7 +2331,13 @@ version = "{version}"
         );
         // Repair the recording registry: pack the real archive and publish
         // its digest in the index.
-        crate::cli::package_cmd::package(&dep_src, &archive, &limits).expect("dep should pack");
+        crate::cli::package_cmd::package(
+            &dep_src,
+            &archive,
+            &limits,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("dep should pack");
         let digest = hex::encode(Sha256::digest(
             std::fs::read(&archive).expect("archive should read"),
         ));
@@ -2253,7 +2351,7 @@ version = "{version}"
         .expect("index should rewrite");
         // Rerun converges through the registry: both dep and parent land.
         let rerun = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2300,7 +2398,13 @@ version = "{version}"
                 &format!("[generator]\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\n"),
             );
             let archive = registry_dir.join(format!("{id}.pkg"));
-            crate::cli::package_cmd::package(src, &archive, &limits).expect("dep should pack");
+            crate::cli::package_cmd::package(
+                src,
+                &archive,
+                &limits,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("dep should pack");
             let digest = hex::encode(Sha256::digest(
                 std::fs::read(&archive).expect("archive should read"),
             ));
@@ -2319,7 +2423,7 @@ version = "{version}"
         // but refuses preparation as already-existing, before any commit.
         std::fs::create_dir_all(generators.join("e2e-c-b")).expect("blocker should create");
         let error = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2340,7 +2444,7 @@ version = "{version}"
         // Remove the blocker and rerun: the full closure converges.
         std::fs::remove_dir_all(generators.join("e2e-c-b")).expect("blocker should remove");
         let rerun = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2411,7 +2515,13 @@ version = "{version}"
             };
             write_packable_source(&src, &manifest);
             let archive = self.registry_dir.join(format!("{src_name}.pkg"));
-            crate::cli::package_cmd::package(&src, &archive, self.limits).expect("dep should pack");
+            crate::cli::package_cmd::package(
+                &src,
+                &archive,
+                self.limits,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("dep should pack");
             let digest = hex::encode(Sha256::digest(
                 std::fs::read(&archive).expect("archive should read"),
             ));
@@ -2466,7 +2576,7 @@ version = "{version}"
             "[generator]\nid = \"e2e-d-parent\"\nname = \"E2E D Parent\"\nversion = \"1.0.0\"\n\n[dependencies]\ne2e-d-a = \"^1\"\ne2e-d-b = \"^1\"\n",
         );
         let installed = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2535,7 +2645,7 @@ version = "{version}"
             "[generator]\nid = \"e2e-x-parent\"\nname = \"E2E X Parent\"\nversion = \"1.0.0\"\n\n[dependencies]\ne2e-x-a = \"^1\"\ne2e-x-b = \"^1\"\n",
         );
         let error = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2602,7 +2712,7 @@ version = "{version}"
             "[generator]\nid = \"e2e-r-parent\"\nname = \"E2E R Parent\"\nversion = \"1.0.0\"\n\n[dependencies]\ne2e-r-a = \"^1\"\ne2e-r-b = \"^1\"\n",
         );
         let error = install(
-            None,
+            test_runtime(),
             parent_src.as_str(),
             &generators,
             true,
@@ -2786,8 +2896,12 @@ version = "{version}"
         let record = &records[0];
         let metadata = std::fs::read(&record.sidecar).expect("prepared metadata");
         install_commit::commit_install(&staging, &target, true).expect_err("ambiguous retry");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect_err("age and verified target cannot authorize deleting preparation");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("age and verified target cannot authorize deleting preparation");
         uninstall("mygen", &root, true).expect_err("ambiguous uninstall");
         assert_verified_package(&target, "mygen", "1.0.0");
         assert_verified_package(&staging, "mygen", "2.0.0");
@@ -2803,7 +2917,8 @@ version = "{version}"
         write_installed(&record.backup, "mygen", "");
         std::fs::remove_dir_all(&target).expect("simulate missing target");
         recover_test_target(&root, "mygen").expect_err("preparation is not ownership");
-        recover_generators_backups(&root).expect_err("maintenance refuses adoption");
+        recover_generators_backups(&root, &policy::OperationalLimits::default())
+            .expect_err("maintenance refuses adoption");
         assert!(!target.exists());
         assert_verified_package(&record.backup, "mygen", "1.0.0");
         assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
@@ -2865,7 +2980,8 @@ version = "{version}"
                 let metadata = std::fs::read(&record.sidecar).expect("metadata");
                 let error = recover_test_target(&root, "mygen").expect_err("ambiguous rename");
                 assert!(format!("{error:#}").contains("preparation does not prove ownership"));
-                recover_generators_backups(&root).expect_err("ambiguous maintenance");
+                recover_generators_backups(&root, &policy::OperationalLimits::default())
+                    .expect_err("ambiguous maintenance");
                 install_commit::commit_install(&staging, &target, true)
                     .expect_err("retry must not adopt a prepared directory");
                 assert!(!target.exists());
@@ -3063,8 +3179,12 @@ version = "{version}"
             write_installed_version(&staging, "mygen", "2.0.0", "");
             install_commit::commit_install(&staging, &target, true)
                 .expect_err("retry must not delete a restoring collision");
-            reap_install_backup_siblings(&root, std::time::SystemTime::now())
-                .expect_err("sweep must retain restoring collision");
+            reap_install_backup_siblings(
+                &root,
+                std::time::SystemTime::now(),
+                &policy::OperationalLimits::default(),
+            )
+            .expect_err("sweep must retain restoring collision");
             uninstall("mygen", &root, true)
                 .expect_err("uninstall must retain collision and target");
             assert_verified_package(&target, "mygen", "1.0.0");
@@ -3074,7 +3194,8 @@ version = "{version}"
 
             std::fs::remove_dir_all(&target).expect("simulate lost target");
             recover_test_target(&root, "mygen").expect_err("never restore a collision");
-            recover_generators_backups(&root).expect_err("maintenance must not adopt collision");
+            recover_generators_backups(&root, &policy::OperationalLimits::default())
+                .expect_err("maintenance must not adopt collision");
             assert!(!target.exists());
             assert_eq!(std::fs::read(backup.join("sentinel")).unwrap(), sentinel);
             std::fs::remove_dir_all(&backup).expect("remove collision fixture");
@@ -3111,15 +3232,20 @@ version = "{version}"
         let staging = root.join("staging");
         write_installed_version(&staging, "mygen", "2.0.0", "");
         recover_test_target(&root, "mygen").expect_err("ambiguous recovery");
-        recover_generators_backups(&root).expect_err("ambiguous maintenance");
+        recover_generators_backups(&root, &policy::OperationalLimits::default())
+            .expect_err("ambiguous maintenance");
         install_commit::commit_install(&staging, &target, false).expect_err("ambiguous retry");
         assert!(!target.exists());
         assert_verified_package(&backup, "mygen", "1.0.0");
         // Even a verified target arriving later does not authorize deletion
         // of the original directory still at the restoring basename.
         write_installed_version(&target, "mygen", "3.0.0", "");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect_err("retain original package");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("retain original package");
         uninstall("mygen", &root, true).expect_err("retain original and current packages");
         assert_verified_package(&backup, "mygen", "1.0.0");
         assert_verified_package(&target, "mygen", "3.0.0");
@@ -3155,7 +3281,11 @@ version = "{version}"
             std::fs::write(&manifest, b"invalid manifest").unwrap();
             let run = || match action {
                 "retry" => install_commit::commit_install(&staging, &target, true),
-                "sweep" => reap_install_backup_siblings(&root, std::time::SystemTime::now()),
+                "sweep" => reap_install_backup_siblings(
+                    &root,
+                    std::time::SystemTime::now(),
+                    &policy::OperationalLimits::default(),
+                ),
                 "uninstall" => uninstall("mygen", &root, true),
                 _ => unreachable!(),
             };
@@ -3274,8 +3404,12 @@ version = "{version}"
             write_installed_version(&staging, "mygen", "3.0.0", "");
             install_commit::commit_install(&staging, &target, true)
                 .expect_err("retry must retain cleaning collision");
-            reap_install_backup_siblings(&root, std::time::SystemTime::now())
-                .expect_err("sweep must retain cleaning collision");
+            reap_install_backup_siblings(
+                &root,
+                std::time::SystemTime::now(),
+                &policy::OperationalLimits::default(),
+            )
+            .expect_err("sweep must retain cleaning collision");
             uninstall("mygen", &root, true)
                 .expect_err("uninstall must retain cleaning collision and target");
             assert_verified_package(&target, "mygen", "2.0.0");
@@ -3296,7 +3430,8 @@ version = "{version}"
 
             std::fs::remove_dir_all(&target).unwrap();
             recover_test_target(&root, "mygen").expect_err("never restore a cleaning collision");
-            recover_generators_backups(&root).expect_err("maintenance must not adopt collision");
+            recover_generators_backups(&root, &policy::OperationalLimits::default())
+                .expect_err("maintenance must not adopt collision");
             assert!(!target.exists());
             assert_eq!(
                 std::fs::read(sentinel_dir.join("sentinel")).unwrap(),
@@ -3332,7 +3467,11 @@ version = "{version}"
             std::fs::write(&manifest, b"invalid manifest").unwrap();
             let run = || match action {
                 "retry" => install_commit::commit_install(&staging, &target, true),
-                "sweep" => reap_install_backup_siblings(&root, std::time::SystemTime::now()),
+                "sweep" => reap_install_backup_siblings(
+                    &root,
+                    std::time::SystemTime::now(),
+                    &policy::OperationalLimits::default(),
+                ),
                 "uninstall" => uninstall("mygen", &root, true),
                 _ => unreachable!(),
             };
@@ -3366,8 +3505,12 @@ version = "{version}"
         write_installed_version(&staging, "mygen", "3.0.0", "");
         install_commit::commit_install(&staging, &target, true)
             .expect_err("ambiguous cleanup before removal");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect_err("retain original backup");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("retain original backup");
         uninstall("mygen", &root, true).expect_err("retain original and current packages");
         assert_verified_package(&record.backup, "mygen", "1.0.0");
         assert_verified_package(&target, "mygen", "2.0.0");
@@ -3550,7 +3693,12 @@ version = "{version}"
         recover_test_target(&root, "mygen").expect("unknown retained, never restored");
         assert!(!root.join("mygen").exists());
         write_installed(&root.join("mygen"), "mygen", "");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now()).expect("unknown sweep");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("unknown sweep");
         uninstall("mygen", &root, true).expect("uninstall retains unknown");
         for case in cases {
             let backup = root.join(format!(".install-backup-{case}"));
@@ -3589,7 +3737,12 @@ version = "{version}"
                 .expect("records")
                 .is_empty()
         );
-        reap_install_backup_siblings(&root, std::time::SystemTime::now()).expect("sweep");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("sweep");
         uninstall("mygen", &root, true).expect("uninstall");
         recover_test_target(&root, "mygen").expect("never adopt linked backup");
         assert!(!root.join("mygen").exists());
@@ -3731,8 +3884,12 @@ version = "{version}"
         write_installed(&backup, "mygen", "");
         let record = install_commit::write_owned_backup_marker(&backup, "mygen").expect("record");
         std::fs::write(target.join("extra.txt"), "tampered").expect("tamper");
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect_err("unverified target cannot authorize deletion");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("unverified target cannot authorize deletion");
         assert!(backup.exists());
         assert!(record.sidecar.exists());
         std::fs::remove_file(target.join("extra.txt")).expect("repair");
@@ -3744,7 +3901,13 @@ version = "{version}"
                 );
                 Ok(())
             },
-            || reap_install_backup_siblings(&root, std::time::SystemTime::now()),
+            || {
+                reap_install_backup_siblings(
+                    &root,
+                    std::time::SystemTime::now(),
+                    &policy::OperationalLimits::default(),
+                )
+            },
         )
         .expect_err("sweep reports cleanup error");
         assert!(!backup.exists());
@@ -3752,8 +3915,12 @@ version = "{version}"
             record.sidecar.exists(),
             "metadata retained until deletion flushed"
         );
-        reap_install_backup_siblings(&root, std::time::SystemTime::now())
-            .expect("sweep orphan sidecar");
+        reap_install_backup_siblings(
+            &root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("sweep orphan sidecar");
         assert!(!record.sidecar.exists());
         assert_verified_package(&target, "mygen", "1.0.0");
     }

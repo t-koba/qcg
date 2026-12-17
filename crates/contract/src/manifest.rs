@@ -189,7 +189,10 @@ version = "0.1.0"
         let mut decision = retry_node("decision", None);
         decision.kind = StepType::literal("llm.decide");
         FlowNodeRule
-            .validate(&flow_manifest(vec![decision.clone()]))
+            .validate(
+                &flow_manifest(vec![decision.clone()]),
+                &policy::OperationalLimits::default(),
+            )
             .expect("decision nodes must not require chat configuration");
         for kind in [
             "llm.generate",
@@ -202,7 +205,10 @@ version = "0.1.0"
             let mut chat = retry_node("chat", None);
             chat.kind = StepType::literal(kind);
             let error = FlowNodeRule
-                .validate(&flow_manifest(vec![decision.clone(), chat]))
+                .validate(
+                    &flow_manifest(vec![decision.clone(), chat]),
+                    &policy::OperationalLimits::default(),
+                )
                 .expect_err("chat nodes must still require chat configuration");
             assert!(error.to_string().contains("[llm] is not declared"));
         }
@@ -220,11 +226,11 @@ version = "0.1.0"
             }),
         )]);
         FlowNodeRule
-            .validate(&valid)
+            .validate(&valid, &policy::OperationalLimits::default())
             .expect("bounded retry policy should pass");
         let unset = flow_manifest(vec![retry_node("plain", None)]);
         FlowNodeRule
-            .validate(&unset)
+            .validate(&unset, &policy::OperationalLimits::default())
             .expect("omitted retry should pass");
         for (name, retry) in [
             (
@@ -265,7 +271,10 @@ version = "0.1.0"
             ),
         ] {
             let error = FlowNodeRule
-                .validate(&flow_manifest(vec![retry_node("flaky", Some(retry))]))
+                .validate(
+                    &flow_manifest(vec![retry_node("flaky", Some(retry))]),
+                    &policy::OperationalLimits::default(),
+                )
                 .expect_err("out-of-bounds retry policy must fail");
             assert!(
                 error.to_string().contains("retry."),
@@ -1739,6 +1748,94 @@ failure = { default = "clarify", by_kind = { out_of_contract = "reject" } }
                 .contains("string")
         );
     }
+    #[test]
+    fn explicit_operational_limits_apply_and_pinned_omits_output_ceilings() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must follow the Unix epoch")
+            .as_nanos();
+        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+            "contract-explicit-limits-{}-{unique}",
+            std::process::id()
+        )))
+        .expect("temporary path must be UTF-8");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temporary contract directory must be created");
+        let manifest_path = root.join(crate::MANIFEST_FILE);
+        let source_with_retry = |retry_attempts: u32| {
+            format!(
+                r#"
+[generator]
+id = "limits"
+name = "Limits"
+version = "0.1.0"
+description = "test"
+
+[runtime]
+output_file_limit_bytes = 64
+
+[[flow]]
+id = "step"
+type = "write"
+[flow.params]
+content = "x"
+output_file = "x.txt"
+[flow.retry]
+max_attempts = {retry_attempts}
+backoff_ms = 0
+timeout_secs = 30
+on_indeterminate = "fail"
+"#
+            )
+        };
+        let tightened = policy::OperationalLimits {
+            retry_attempts: 4,
+            output_file_limit_bytes: Some(32),
+            ..policy::OperationalLimits::default()
+        };
+
+        std::fs::write(&manifest_path, source_with_retry(5))
+            .expect("temporary manifest must be written");
+        let error = Contract::load_with_operational_limits(&root, &tightened)
+            .expect_err("explicit limits must bound retry attempts");
+        assert!(error.to_string().contains("between 1 and 4"), "{error}");
+        let (error, rule) =
+            Contract::load_classified_with_operational_limits(&root, None, &tightened)
+                .expect_err("explicit limits must bound retry attempts and output");
+        assert!(
+            matches!(rule, LoadRule::GeneratorMetadata),
+            "unexpected rule: {rule:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("between 1 and 4"), "{message}");
+        assert!(
+            message.contains("operational_limits.output_file_limit_bytes (32)"),
+            "{message}"
+        );
+        let error = Contract::load_pinned_with_operational_limits(&root, &tightened)
+            .expect_err("pinned loading still applies non-output limits");
+        assert!(error.to_string().contains("between 1 and 4"), "{error}");
+        assert!(
+            !error.to_string().contains("output_file_limit_bytes"),
+            "pinned loading must omit output ceilings: {error}"
+        );
+
+        std::fs::write(&manifest_path, source_with_retry(2))
+            .expect("temporary manifest must be rewritten");
+        let (error, _) = Contract::load_classified_with_operational_limits(&root, None, &tightened)
+            .expect_err("output ceilings from explicit limits must be enforced");
+        assert!(
+            error
+                .to_string()
+                .contains("operational_limits.output_file_limit_bytes (32)"),
+            "{error}"
+        );
+        let pinned = Contract::load_pinned_with_operational_limits(&root, &tightened)
+            .expect("pinned loading must omit output ceilings");
+        assert_eq!(pinned.operational_limits, tightened);
+        std::fs::remove_dir_all(&root).expect("temporary directory must be removed");
+    }
+
     #[test]
     fn manifest_reader_stops_at_the_configured_byte_limit() {
         let unique = std::time::SystemTime::now()

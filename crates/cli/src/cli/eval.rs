@@ -173,8 +173,9 @@ pub(crate) async fn run_eval(
     let suite: EvalSuite = contract::parse_json_guarded(&source)
         .map_err(|error| anyhow::anyhow!("invalid eval suite `{suite_path}`: {error}"))?;
     validate_eval_suite(&suite)?;
-    let generator_contract = Contract::load(&generator)
-        .with_context(|| format!("failed to load eval generator `{generator}`"))?;
+    let generator_contract =
+        Contract::load_with_operational_limits(&generator, deployment.operational_limits())
+            .with_context(|| format!("failed to load eval generator `{generator}`"))?;
     let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ").to_string();
     let eval_root = output_root.join(&suite.name).join(timestamp);
     std::fs::create_dir_all(&eval_root)?;
@@ -205,6 +206,7 @@ pub(crate) async fn run_eval(
                             &case_root,
                             &result.manifest,
                             &generator_contract.manifest.runtime,
+                            &generator_contract.operational_limits,
                             &result.events,
                         )?,
                         passed: false,
@@ -487,6 +489,7 @@ fn evaluate_assertions(
     output_root: &Utf8Path,
     manifest: &OutputManifest,
     runtime: &RuntimeLimits,
+    operational_limits: &policy::OperationalLimits,
     events: &[api::RunEvent],
 ) -> Result<Vec<String>> {
     let manifest_value = serde_json::to_value(manifest)?;
@@ -506,7 +509,13 @@ fn evaluate_assertions(
                 }
             }
             EvalAssertion::ArtifactContains { path, text } => {
-                match read_declared_artifact(output_root, manifest, path, runtime) {
+                match read_declared_artifact(
+                    output_root,
+                    manifest,
+                    path,
+                    runtime,
+                    operational_limits,
+                ) {
                     Ok(bytes) => match std::str::from_utf8(&bytes) {
                         Ok(content) if content.contains(text) => None,
                         Ok(_) => Some(format!("artifact `{path}` did not contain expected text")),
@@ -535,7 +544,13 @@ fn evaluate_assertions(
             EvalAssertion::ArtifactMatches { path, pattern } => {
                 let regex = regex::Regex::new(pattern)
                     .with_context(|| format!("invalid artifact regex `{pattern}`"))?;
-                match read_declared_artifact(output_root, manifest, path, runtime) {
+                match read_declared_artifact(
+                    output_root,
+                    manifest,
+                    path,
+                    runtime,
+                    operational_limits,
+                ) {
                     Ok(bytes) => match std::str::from_utf8(&bytes) {
                         Ok(content) if regex.is_match(content) => None,
                         Ok(_) => Some(format!("artifact `{path}` did not match `{pattern}`")),
@@ -548,11 +563,16 @@ fn evaluate_assertions(
                 let validator = policy::compile_bounded_validator(schema).map_err(|error| {
                     anyhow::anyhow!("invalid JSON Schema for artifact `{path}`: {error}")
                 })?;
-                match read_declared_artifact(output_root, manifest, path, runtime).and_then(
-                    |bytes| {
-                        serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
-                    },
-                ) {
+                match read_declared_artifact(
+                    output_root,
+                    manifest,
+                    path,
+                    runtime,
+                    operational_limits,
+                )
+                .and_then(|bytes| {
+                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+                }) {
                     Ok(value) => validator.validate(&value).err().map(|error| {
                         format!(
                             "artifact `{path}` failed JSON Schema at `{}`",
@@ -664,22 +684,44 @@ mod tests {
         ];
         let root = Utf8PathBuf::from(".");
         let runtime = RuntimeLimits::default();
-        let failures = evaluate_assertions(&assertions, root.as_path(), &manifest, &runtime, &[])
-            .expect("path assertions should evaluate");
+        let operational_limits = policy::OperationalLimits::default();
+        let failures = evaluate_assertions(
+            &assertions,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &[],
+        )
+        .expect("path assertions should evaluate");
         assert!(failures.is_empty(), "unexpected failures: {failures:?}");
 
         manifest.artifacts[0].sha256 = "new-content-hash".into();
         manifest.artifacts[0].bytes += 100;
-        let failures = evaluate_assertions(&assertions, root.as_path(), &manifest, &runtime, &[])
-            .expect("path assertions should ignore content metadata");
+        let failures = evaluate_assertions(
+            &assertions,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &[],
+        )
+        .expect("path assertions should ignore content metadata");
         assert!(failures.is_empty(), "unexpected failures: {failures:?}");
 
         let wrong_path = [EvalAssertion::ManifestPointer {
             pointer: "/artifacts/0/path".into(),
             equals: serde_json::json!("unexpected.md"),
         }];
-        let failures = evaluate_assertions(&wrong_path, root.as_path(), &manifest, &runtime, &[])
-            .expect("a wrong path should be an assertion failure");
+        let failures = evaluate_assertions(
+            &wrong_path,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &[],
+        )
+        .expect("a wrong path should be an assertion failure");
         assert_eq!(failures.len(), 1);
     }
 
@@ -692,14 +734,22 @@ mod tests {
         let events = vec![finished(0), finished(1)];
         let manifest = OutputManifest { artifacts: vec![] };
         let runtime = RuntimeLimits::default();
+        let operational_limits = policy::OperationalLimits::default();
         let root = Utf8PathBuf::from(".");
         let uncapped = vec![EvalAssertion::EventCount {
             kind: "step_finished".into(),
             min: Some(1),
             max: None,
         }];
-        let failures = evaluate_assertions(&uncapped, root.as_path(), &manifest, &runtime, &events)
-            .expect("uncapped eval must run");
+        let failures = evaluate_assertions(
+            &uncapped,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &events,
+        )
+        .expect("uncapped eval must run");
         assert!(
             failures.is_empty(),
             "uncapped suite false-accepts the duplicate effect: {failures:?}"
@@ -709,8 +759,15 @@ mod tests {
             min: Some(1),
             max: Some(1),
         }];
-        let failures = evaluate_assertions(&capped, root.as_path(), &manifest, &runtime, &events)
-            .expect("capped eval must run");
+        let failures = evaluate_assertions(
+            &capped,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &events,
+        )
+        .expect("capped eval must run");
         assert_eq!(failures.len(), 1, "explicit max must catch the duplicate");
         assert!(
             failures[0].contains("outside 1..1"),
@@ -732,12 +789,20 @@ mod tests {
         ];
         let manifest = OutputManifest { artifacts: vec![] };
         let runtime = RuntimeLimits::default();
+        let operational_limits = policy::OperationalLimits::default();
         let root = Utf8PathBuf::from(".");
         let sequence = vec![EvalAssertion::EventSequence {
             kinds: vec!["step_started".into(), "step_finished".into()],
         }];
-        let failures = evaluate_assertions(&sequence, root.as_path(), &manifest, &runtime, &events)
-            .expect("sequence eval must run");
+        let failures = evaluate_assertions(
+            &sequence,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &events,
+        )
+        .expect("sequence eval must run");
         assert!(
             failures.is_empty(),
             "sequence false-accepts interleaved noise by design: {failures:?}"
@@ -747,8 +812,15 @@ mod tests {
             min: None,
             max: Some(0),
         }];
-        let failures = evaluate_assertions(&capped, root.as_path(), &manifest, &runtime, &events)
-            .expect("capped eval must run");
+        let failures = evaluate_assertions(
+            &capped,
+            root.as_path(),
+            &manifest,
+            &runtime,
+            &operational_limits,
+            &events,
+        )
+        .expect("capped eval must run");
         assert_eq!(failures.len(), 1, "explicit max must catch the extra event");
         assert!(
             failures[0].contains("outside 0..0"),
@@ -824,6 +896,7 @@ mod tests {
         // enforces the ceiling.
         let manifest = OutputManifest { artifacts: vec![] };
         let runtime = RuntimeLimits::default();
+        let operational_limits = policy::OperationalLimits::default();
         let root = Utf8PathBuf::from(".");
         let ceiling = vec![EvalAssertion::MetricMax {
             metric: "llm_calls".into(),
@@ -834,6 +907,7 @@ mod tests {
             root.as_path(),
             &manifest,
             &runtime,
+            &operational_limits,
             &[metered(0, "run_error", 3)],
         )
         .expect("error-trajectory eval must run");
@@ -852,6 +926,7 @@ mod tests {
             root.as_path(),
             &manifest,
             &runtime,
+            &operational_limits,
             &[metered(0, "run_finished", 3)],
         )
         .expect("finished-trajectory eval must run");
@@ -864,6 +939,7 @@ mod tests {
             root.as_path(),
             &manifest,
             &runtime,
+            &operational_limits,
             &[metered(0, "run_finished", 7)],
         )
         .expect("over-ceiling eval must run");
@@ -917,7 +993,7 @@ mod tests {
         )
         .expect("suite should write");
         let deployment = crate::CliDeployment {
-            providers_path: None,
+            llm_runtime: std::sync::Arc::new(service::LlmRuntime::builtins()),
             container_timeouts: policy::ContainerTimeouts::default(),
             retention: policy::RetentionPolicy::default(),
             max_total_steps: None,

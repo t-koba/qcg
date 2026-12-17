@@ -6,6 +6,7 @@ use contract::Contract;
 use serde_json::json;
 use service::{DirectRun, LocalService, step_param_schemas_markdown};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 mod cli;
 mod http;
@@ -28,7 +29,6 @@ use cli::runs_cli::{
     show_costs, show_run,
 };
 use cli::setup::{bundled_generators_root, init_tracing};
-use service::app_registry_with_providers as app_registry;
 
 // Windows main threads default to a 1 MiB stack, which overflows while clap
 // builds the CLI command tree. Run everything on a thread with an explicit
@@ -38,7 +38,9 @@ const MAIN_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Frozen startup deployment inputs shared by local execution consumers.
 #[derive(Clone)]
 pub(crate) struct CliDeployment {
-    providers_path: Option<Utf8PathBuf>,
+    /// Provider runtime resolved once for this CLI operation; contract loading
+    /// and service/step-registry assembly share its operational limits.
+    pub(crate) llm_runtime: Arc<service::LlmRuntime>,
     container_timeouts: policy::ContainerTimeouts,
     /// Retention budget every sweep path applies, resolved once.
     retention: policy::RetentionPolicy,
@@ -58,21 +60,57 @@ impl CliDeployment {
             .with_max_total_steps_env()
             .map_err(anyhow::Error::msg)?
             .max_total_steps;
-        Ok(Self {
+        Self::resolve(
             providers_path,
+            container_timeouts,
+            retention,
+            max_total_steps,
+        )
+    }
+
+    fn defaults(providers_path: Option<Utf8PathBuf>) -> Result<Self> {
+        Self::resolve(
+            providers_path,
+            policy::ContainerTimeouts::default(),
+            policy::RetentionPolicy::default(),
+            None,
+        )
+    }
+
+    pub(crate) fn from_runtime(
+        llm_runtime: Arc<service::LlmRuntime>,
+        container_timeouts: policy::ContainerTimeouts,
+        retention: policy::RetentionPolicy,
+        max_total_steps: Option<usize>,
+    ) -> Self {
+        Self {
+            llm_runtime,
+            container_timeouts,
+            retention,
+            max_total_steps,
+        }
+    }
+
+    fn resolve(
+        providers_path: Option<Utf8PathBuf>,
+        container_timeouts: policy::ContainerTimeouts,
+        retention: policy::RetentionPolicy,
+        max_total_steps: Option<usize>,
+    ) -> Result<Self> {
+        let llm_runtime = service::load_llm_runtime_with_container_timeouts(
+            providers_path.as_deref(),
+            container_timeouts,
+        )?;
+        Ok(Self {
+            llm_runtime,
             container_timeouts,
             retention,
             max_total_steps,
         })
     }
 
-    fn defaults(providers_path: Option<Utf8PathBuf>) -> Self {
-        Self {
-            providers_path,
-            container_timeouts: policy::ContainerTimeouts::default(),
-            retention: policy::RetentionPolicy::default(),
-            max_total_steps: None,
-        }
+    pub(crate) fn operational_limits(&self) -> &policy::OperationalLimits {
+        &self.llm_runtime.operational_limits
     }
 }
 
@@ -84,35 +122,53 @@ pub(crate) fn local_cli_service(
     runs_dir: Utf8PathBuf,
     deployment: CliDeployment,
 ) -> Result<LocalService> {
-    Ok(LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators_dir],
-        runs_dir,
-        deployment.providers_path,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        policy::DEFAULT_MAX_TRACKED_RUNS,
-        service::RunStoreMode::Exclusive,
-        service::ServiceDeploymentPolicy {
-            container_timeouts: deployment.container_timeouts,
-            gc_keep: deployment.retention.keep,
-            gc_keep_failed: deployment.retention.keep_failed,
-            max_directory_scan_entries: deployment.retention.max_scan_entries,
-            max_total_steps: deployment.max_total_steps,
-            ..service::ServiceDeploymentPolicy::default()
-        }
-        .with_scheduling_env()
-        .and_then(service::ServiceDeploymentPolicy::with_live_event_channel_capacity_env)
-        .map_err(anyhow::Error::msg)?,
-    )?)
+    let CliDeployment {
+        llm_runtime,
+        container_timeouts,
+        retention,
+        max_total_steps,
+    } = deployment;
+    Ok(
+        LocalService::with_generator_roots_policy_and_store_mode_and_runtime(
+            vec![generators_dir],
+            runs_dir,
+            llm_runtime,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            service::RunStoreMode::Exclusive,
+            service::ServiceDeploymentPolicy {
+                container_timeouts,
+                gc_keep: retention.keep,
+                gc_keep_failed: retention.keep_failed,
+                max_directory_scan_entries: retention.max_scan_entries,
+                max_total_steps,
+                ..service::ServiceDeploymentPolicy::default()
+            }
+            .with_scheduling_env()
+            .and_then(service::ServiceDeploymentPolicy::with_live_event_channel_capacity_env)
+            .map_err(anyhow::Error::msg)?,
+        )?,
+    )
 }
 
-/// Installs `[operational_limits]` before any contract is validated so a
-/// tightened or raised ceiling is already effective for `Contract::load`.
-/// Missing registry with no explicit path means built-ins (defaults).
-fn preload_operational_limits_for_contracts(
+/// Resolves registry operational limits for contract-only CLI operations as an
+/// explicit value. Missing registry paths use shipped defaults; an existing
+/// invalid registry refuses fail-closed.
+fn resolve_contract_operational_limits(
     providers_path: Option<&camino::Utf8Path>,
-) -> Result<()> {
-    service::preload_operational_limits(providers_path)
+) -> Result<policy::OperationalLimits> {
+    service::resolve_operational_limits(providers_path)
         .map_err(|error| anyhow::anyhow!("invalid providers registry: {error}"))
+}
+
+fn load_and_validate_contract(
+    providers_path: Option<&camino::Utf8Path>,
+    path: &camino::Utf8Path,
+) -> Result<Contract> {
+    let runtime = service::load_llm_runtime(providers_path)?;
+    let contract = Contract::load_with_operational_limits(path, &runtime.operational_limits)?;
+    service::app_registry(runtime).validate_contract(&contract)?;
+    Ok(contract)
 }
 
 /// Shared serve boot for `serve` and `dev`. Resolve once before
@@ -168,22 +224,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
     init_tracing(cli.verbose, cli.log_format);
     let providers_path = cli.providers.clone();
-    if let Command::Runs {
-        command:
-            RunsCommand::List { .. }
-            | RunsCommand::Show { .. }
-            | RunsCommand::Compare { .. }
-            | RunsCommand::CompareSet { .. }
-            | RunsCommand::Costs { .. }
-            | RunsCommand::Replay { .. }
-            | RunsCommand::Continue { .. }
-            | RunsCommand::Fork { .. }
-            | RunsCommand::Export { .. },
-    } = &cli.command
-    {
-        // Run reads can validate output manifests before a router is built.
-        preload_operational_limits_for_contracts(providers_path.as_deref())?;
-    }
 
     match cli.command {
         Command::Auth { command } => {
@@ -194,9 +234,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
         }
         Command::Validate { path, json } => {
             if !json {
-                preload_operational_limits_for_contracts(providers_path.as_deref())?;
-                let contract = Contract::load(&path)?;
-                app_registry(providers_path.as_deref())?.validate_contract(&contract)?;
+                let contract = load_and_validate_contract(providers_path.as_deref(), &path)?;
                 println!(
                     "valid: {}@{} ({})",
                     contract.manifest.generator.id,
@@ -205,12 +243,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 );
                 return Ok(std::process::ExitCode::SUCCESS);
             }
-            let result = (|| {
-                preload_operational_limits_for_contracts(providers_path.as_deref())?;
-                let contract = Contract::load(&path)?;
-                app_registry(providers_path.as_deref())?.validate_contract(&contract)?;
-                Ok::<_, anyhow::Error>(contract)
-            })();
+            let result = load_and_validate_contract(providers_path.as_deref(), &path);
             match result {
                 Ok(contract) => println!(
                     "{}",
@@ -257,8 +290,21 @@ async fn run_async() -> Result<std::process::ExitCode> {
             if diff && !plan {
                 anyhow::bail!("--diff requires --plan");
             }
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
-            let contract = Contract::load(&generator)?;
+            let deployment = if plan {
+                None
+            } else {
+                Some(CliDeployment::from_env(providers_path.clone())?)
+            };
+            let contract = match &deployment {
+                Some(deployment) => Contract::load_with_operational_limits(
+                    &generator,
+                    deployment.operational_limits(),
+                )?,
+                None => {
+                    let limits = resolve_contract_operational_limits(providers_path.as_deref())?;
+                    Contract::load_with_operational_limits(&generator, &limits)?
+                }
+            };
             let input_runtime = contract.manifest.runtime.clone();
             let inputs = load_inputs(
                 inputs,
@@ -273,8 +319,9 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 print_run_plan(&contract, &inputs, &answers, &confirmations, json, diff)?;
                 return Ok(std::process::ExitCode::SUCCESS);
             }
+            let deployment =
+                deployment.expect("non-plan run resolves its deployment before contract load");
             let runs_dir = Utf8PathBuf::from(".data/runs");
-            let deployment = CliDeployment::from_env(providers_path.clone())?;
             let service =
                 local_cli_service(Utf8PathBuf::new(), runs_dir.clone(), deployment.clone())?;
             auto_gc_runs(&runs_dir, &deployment.retention)?;
@@ -318,7 +365,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
             baseline,
             json,
         } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
             let deployment = CliDeployment::from_env(providers_path.clone())?;
             run_eval(
                 generator,
@@ -332,7 +378,8 @@ async fn run_async() -> Result<std::process::ExitCode> {
             .await?;
         }
         Command::List { generators_dir } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
+            let operational_limits =
+                resolve_contract_operational_limits(providers_path.as_deref())?;
             let scan_limit = directory_scan_limit()?;
             let mut roots = vec![generators_dir.clone()];
             if let Some(bundled) = bundled_generators_root()
@@ -356,7 +403,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                         anyhow::anyhow!("path is not valid UTF-8: {}", path.display())
                     })?;
                     if path.join(contract::MANIFEST_FILE).exists() {
-                        match Contract::load(&path) {
+                        match Contract::load_with_operational_limits(&path, &operational_limits) {
                             Ok(contract) if seen.insert(contract.manifest.generator.id.clone()) => {
                                 println!(
                                     "{}\t{}\t{}",
@@ -373,7 +420,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
             }
         }
         Command::Models { refresh, json } => {
-            let deployment = CliDeployment::defaults(providers_path.clone());
+            let deployment = CliDeployment::defaults(providers_path.clone())?;
             let service = local_cli_service(
                 Utf8PathBuf::new(),
                 Utf8PathBuf::from(".data/runs"),
@@ -407,40 +454,73 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 runs_dir,
                 state,
                 generator,
-            } => list_runs(&runs_dir, state.as_deref(), generator.as_deref())?,
+            } => {
+                resolve_contract_operational_limits(providers_path.as_deref())?;
+                list_runs(&runs_dir, state.as_deref(), generator.as_deref())?
+            }
             RunsCommand::Show {
                 id,
                 runs_dir,
                 json,
                 diagnose,
-            } => show_run(&runs_dir, &id, json, diagnose)?,
+            } => {
+                resolve_contract_operational_limits(providers_path.as_deref())?;
+                show_run(&runs_dir, &id, json, diagnose)?
+            }
             RunsCommand::Compare {
                 reference_id,
                 candidate_id,
                 runs_dir,
                 allow_variant,
                 json,
-            } => compare_runs(&runs_dir, &reference_id, &candidate_id, allow_variant, json)?,
+            } => {
+                let operational_limits =
+                    resolve_contract_operational_limits(providers_path.as_deref())?;
+                compare_runs(
+                    &runs_dir,
+                    &reference_id,
+                    &candidate_id,
+                    allow_variant,
+                    &operational_limits,
+                    json,
+                )?
+            }
             RunsCommand::CompareSet {
                 reference_id,
                 candidate_ids,
                 runs_dir,
                 allow_variant,
                 json,
-            } => compare_run_set(
-                &runs_dir,
-                &reference_id,
-                &candidate_ids,
-                allow_variant,
-                json,
-            )?,
+            } => {
+                let operational_limits =
+                    resolve_contract_operational_limits(providers_path.as_deref())?;
+                compare_run_set(
+                    &runs_dir,
+                    &reference_id,
+                    &candidate_ids,
+                    allow_variant,
+                    &operational_limits,
+                    json,
+                )?
+            }
             RunsCommand::Costs {
                 runs_dir,
                 state,
                 generator,
                 by_model,
                 json,
-            } => show_costs(&runs_dir, &state, &generator, by_model, json)?,
+            } => {
+                let operational_limits =
+                    resolve_contract_operational_limits(providers_path.as_deref())?;
+                show_costs(
+                    &runs_dir,
+                    &state,
+                    &generator,
+                    by_model,
+                    &operational_limits,
+                    json,
+                )?
+            }
             RunsCommand::Replay {
                 id,
                 generator,
@@ -565,7 +645,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 actor_label,
                 json,
             } => {
-                let deployment = CliDeployment::defaults(providers_path.clone());
+                let deployment = CliDeployment::defaults(providers_path.clone())?;
                 let service = local_cli_service(Utf8PathBuf::new(), runs_dir, deployment)?;
                 let record = service
                     .invalidate_run(
@@ -586,7 +666,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 }
             }
             RunsCommand::Delete { id, runs_dir, json } => {
-                let deployment = CliDeployment::defaults(providers_path.clone());
+                let deployment = CliDeployment::defaults(providers_path.clone())?;
                 let service = local_cli_service(Utf8PathBuf::new(), runs_dir, deployment)?;
                 service.delete_run(&id).await?;
                 if json {
@@ -618,7 +698,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 runs_dir,
                 output,
             } => {
-                let deployment = CliDeployment::defaults(providers_path.clone());
+                let deployment = CliDeployment::defaults(providers_path.clone())?;
                 let service = local_cli_service(Utf8PathBuf::new(), runs_dir, deployment)?;
                 let parts = service
                     .run_bundle_parts(&id, &service::ArtifactZipLimits::default())
@@ -644,7 +724,8 @@ async fn run_async() -> Result<std::process::ExitCode> {
             max_bytes,
             max_metadata_bytes,
         } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
+            let operational_limits =
+                resolve_contract_operational_limits(providers_path.as_deref())?;
             let output = output.unwrap_or_else(|| {
                 Utf8PathBuf::from(format!("{}.pkg", dir.file_name().unwrap_or("generator")))
             });
@@ -655,7 +736,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 max_metadata_bytes,
                 max_archive_bytes: None,
             };
-            package(&dir, &output, &limits)?;
+            package(&dir, &output, &limits, &operational_limits)?;
             println!("sha256 {}", sha256_file(&output, limits.max_archive_bytes)?);
             if let Some(signing_key) = signing_key {
                 let bytes = files::read_bounded(
@@ -688,9 +769,9 @@ async fn run_async() -> Result<std::process::ExitCode> {
             max_archive_bytes,
             max_metadata_bytes,
         } => {
-            preload_operational_limits_for_contracts(providers_path.as_deref())?;
+            let runtime = service::load_llm_runtime(providers_path.as_deref())?;
             let installed = install(
-                providers_path.as_deref(),
+                &runtime,
                 &source,
                 &generators_dir,
                 yes,
@@ -1549,7 +1630,7 @@ output_file = "three.txt"
         let default_cli = local_cli_service(
             generators.clone(),
             runs.clone(),
-            CliDeployment::defaults(None),
+            CliDeployment::defaults(None).expect("default CLI deployment should resolve"),
         )
         .expect("default CLI boot should succeed");
         let default_cli_capacity = default_cli.live_event_channel_capacity_probe();
@@ -1572,8 +1653,12 @@ output_file = "three.txt"
         drop(default_serve);
 
         set("1024");
-        let cli = local_cli_service(generators, runs, CliDeployment::defaults(None))
-            .expect("valid capacity should boot via CLI");
+        let cli = local_cli_service(
+            generators,
+            runs,
+            CliDeployment::defaults(None).expect("CLI deployment should resolve"),
+        )
+        .expect("valid capacity should boot via CLI");
         let cli_capacity = cli.live_event_channel_capacity_probe();
         assert_eq!(cli_capacity, 1024);
         drop(cli);
@@ -1594,7 +1679,7 @@ output_file = "three.txt"
             let cli_error = local_cli_service(
                 config.generators_dir.clone(),
                 config.runs_dir.clone(),
-                CliDeployment::defaults(None),
+                CliDeployment::defaults(None).expect("CLI deployment should resolve"),
             )
             .expect_err("invalid capacity must refuse CLI startup")
             .to_string();
@@ -1658,7 +1743,9 @@ params = { content = "x", output_file = "x.txt" }
 "#,
         )
         .expect("manifest should be written");
-        let contract = Contract::load(&root).expect("fixture contract should load");
+        let contract =
+            Contract::load_with_operational_limits(&root, &policy::OperationalLimits::default())
+                .expect("fixture contract should load");
         assert_eq!(
             find_pricing(&contract, "main", "large"),
             Some((2.5, 2.5, 2.5, 10.0))
@@ -1874,8 +1961,13 @@ content = "result"
         }
         let output = root.join("generator.pkg");
 
-        package(&source, &output, &service::PackageLimits::default())
-            .expect("package should be written");
+        package(
+            &source,
+            &output,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("package should be written");
 
         let file = File::open(&output).expect("package should open");
         let mut archive = zip::ZipArchive::new(file).expect("package should parse");

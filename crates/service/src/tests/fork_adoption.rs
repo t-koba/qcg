@@ -727,8 +727,9 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
     // I/O would fail and this test would turn red.
     let root = temp_run_dir("adopt-single-read");
     let _guard = TempGuard(root.clone());
-    let contract = contract::Contract::load(
+    let contract = contract::Contract::load_with_operational_limits(
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators/ask-user"),
+        &policy::OperationalLimits::default(),
     )
     .expect("fixture contract should load");
     let run_id = "adopt-single-read-1";
@@ -1056,7 +1057,11 @@ async fn fork_adoption_requires_the_same_source() {
     // The seed identity (contract, inputs, priority, parent) is
     // asserted directly against a fork journal so no engine timing can
     // hide a mismatch behind terminal convergence.
-    let contract = contract::Contract::load(generators.join("ask-user")).expect("contract loads");
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract loads");
     let fork_dir = runs.join("unit-fork");
     let fork_meta = crate::summaries::run_meta_dir(&fork_dir);
     std::fs::create_dir_all(&fork_meta).expect("fork meta");
@@ -1161,7 +1166,11 @@ async fn plain_start_cannot_adopt_a_fork_journal() {
     // other field agrees.
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let contract = contract::Contract::load(generators.join("ask-user")).expect("contract loads");
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract loads");
     let runs = temp_run_dir("start-adopt-fork");
     let _ = std::fs::remove_dir_all(&runs);
     let fork_dir = runs.join("plain-adopt-1");
@@ -1228,7 +1237,11 @@ async fn adopted_seed_keeps_later_user_answers() {
     // conflict; the seed still carries them for the resumed engine.
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let contract = contract::Contract::load(generators.join("ask-user")).expect("contract loads");
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract loads");
     let runs = temp_run_dir("adopt-later-answers");
     let _ = std::fs::remove_dir_all(&runs);
     let run_dir = runs.join("resume-1");
@@ -1836,6 +1849,7 @@ fn ordinary_crash_recovery_does_not_require_a_queue_marker() {
         8,
         8,
         policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
     )
     .unwrap();
     assert_eq!(recovered["ordinary"].state, RunStatus::Queued);
@@ -1870,6 +1884,7 @@ fn stage_recovery_fork(source: &RunRecord, child: &RunRecord) -> crate::run_dirs
         &crate::run_package::package_dir(&source.run_dir),
         &child.run_dir,
         source.package_sha256.as_deref().unwrap(),
+        &policy::OperationalLimits::default(),
     )
     .unwrap();
     admission
@@ -1887,12 +1902,23 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     assert!(crate::run_dirs::fork_admission_pending(&child.run_dir).unwrap());
     let prefix = read_journal_events(&child.run_dir).unwrap();
     let folded = engine::RunState::fold_values(&prefix).unwrap();
-    crate::run_package::load(&child.run_dir, &folded).unwrap();
+    crate::run_package::load(
+        &child.run_dir,
+        &folded,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert_eq!(prefix.last().unwrap()["t"], "run_forked");
     assert!(
-        !crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-            .unwrap()
-            .contains_key("child"),
+        !crate::summaries::rehydrate_runs(
+            &runs,
+            8,
+            8,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default()
+        )
+        .unwrap()
+        .contains_key("child"),
         "recovery must skip a busy admission, even with a complete package"
     );
     assert_eq!(read_journal_events(&child.run_dir).unwrap(), prefix);
@@ -1902,14 +1928,26 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     // never schedules it, and leaves all evidence for exclusive reconciliation.
     let binding = engine::host_cgroup::binding_path(&run_meta_dir(&child.run_dir));
     std::fs::write(&binding, b"unreconciled host evidence").unwrap();
-    let error = crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-        .unwrap_err();
+    let error = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("host-cgroup evidence"),
         "{error}"
     );
-    let (recovered, failures) =
-        crate::summaries::refresh_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+    let (recovered, failures) = crate::summaries::refresh_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert_eq!(failures, 1);
     assert!(!recovered.contains_key("child"));
     assert_eq!(read_journal_events(&child.run_dir).unwrap(), prefix);
@@ -1922,8 +1960,14 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
         engine::JournalLimits::default(),
     )
     .unwrap();
-    let recovered =
-        crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+    let recovered = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert!(!recovered.contains_key("child"));
     assert_eq!(recovered["source"].state, RunStatus::Queued);
     assert!(!run_meta_dir(&child.run_dir).join("journal.jsonl").exists());
@@ -1950,8 +1994,14 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     )
     .unwrap();
     drop(admission);
-    let recovered =
-        crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+    let recovered = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert_eq!(recovered["child"].state, RunStatus::Queued);
     assert_eq!(recovered["child"].priority, 7);
     assert_eq!(recovered["child"].parent_run_id.as_deref(), Some("source"));
@@ -2012,9 +2062,15 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
         }
         let manifest_before = std::fs::read(&manifest).ok();
         assert!(
-            !crate::summaries::rehydrate_runs(&runs, 1, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-                .unwrap()
-                .contains_key("child")
+            !crate::summaries::rehydrate_runs(
+                &runs,
+                1,
+                8,
+                policy::LIVE_EVENT_CHANNEL_CAPACITY,
+                &policy::OperationalLimits::default()
+            )
+            .unwrap()
+            .contains_key("child")
         );
         assert_eq!(read_journal_events(&child.run_dir).unwrap(), queued);
         drop(admission);
@@ -2023,8 +2079,14 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
             .unwrap()
             .unwrap();
         assert!(
-            crate::summaries::rehydrate_runs(&runs, 1, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-                .is_err()
+            crate::summaries::rehydrate_runs(
+                &runs,
+                1,
+                8,
+                policy::LIVE_EVENT_CHANNEL_CAPACITY,
+                &policy::OperationalLimits::default()
+            )
+            .is_err()
         );
         assert_eq!(read_journal_events(&child.run_dir).unwrap(), queued);
         drop(execution);
@@ -2036,9 +2098,14 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
         )
         .unwrap();
         for _ in 0..2 {
-            let recovered =
-                crate::summaries::rehydrate_runs(&runs, 1, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-                    .unwrap();
+            let recovered = crate::summaries::rehydrate_runs(
+                &runs,
+                1,
+                8,
+                policy::LIVE_EVENT_CHANNEL_CAPACITY,
+                &policy::OperationalLimits::default(),
+            )
+            .unwrap();
             assert!(!recovered.contains_key("child"));
             assert_eq!(recovered["source"].state, RunStatus::Queued);
             let settled = read_journal_events(&child.run_dir).unwrap();
@@ -2080,8 +2147,14 @@ fn fork_recovery_does_not_settle_corrupt_non_manifest_evidence() {
     let mut torn = durable.clone();
     torn.extend_from_slice(b"{\"t\":");
     std::fs::write(&journal, &torn).unwrap();
-    let error = crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-        .unwrap_err();
+    let error = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("unterminated tail"), "{error}");
     assert_eq!(std::fs::read(&journal).unwrap(), torn);
     std::fs::write(&journal, &durable).unwrap();
@@ -2099,8 +2172,14 @@ fn fork_recovery_does_not_settle_corrupt_non_manifest_evidence() {
         b"changed",
     )
     .unwrap();
-    let error = crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-        .unwrap_err();
+    let error = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("staged tree mismatch"),
         "{error}"
@@ -2132,6 +2211,7 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
         &crate::run_package::package_dir(&source.run_dir),
         &child_dir,
         source.package_sha256.as_deref().unwrap(),
+        &policy::OperationalLimits::default(),
     )
     .unwrap();
     let journal_path = run_meta_dir(&child_dir).join("journal.jsonl");
@@ -2161,8 +2241,14 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
     )
     .unwrap();
 
-    let error = crate::summaries::rehydrate_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-        .unwrap_err();
+    let error = crate::summaries::rehydrate_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("post-marker history"), "{error}");
     assert_eq!(read_journal_events(&child_dir).unwrap(), before);
     assert!(crate::run_package::package_dir(&child_dir).exists());
@@ -2178,8 +2264,14 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
         cancel,
         "refusing cleanup must preserve the cancel mailbox"
     );
-    let (recovered, failures) =
-        crate::summaries::refresh_runs(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+    let (recovered, failures) = crate::summaries::refresh_runs(
+        &runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert_eq!(failures, 1);
     assert!(!recovered.contains_key("child"));
     assert_eq!(read_journal_events(&child_dir).unwrap(), before);
@@ -2259,25 +2351,6 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
 
 #[tokio::test]
 async fn checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch() {
-    const CHILD: &str = "QCG_TEST_FORK_OUTPUT_POLICY_CHILD";
-    let args = [
-        "--exact",
-        "tests::fork_adoption::checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch",
-    ];
-    if std::env::var_os(CHILD).is_none() || !std::env::args().skip(1).eq(args) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(args)
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
     let root = temp_run_dir("checkpoint-fork-generators");
     let runs = temp_run_dir("checkpoint-fork-runs");
     let _ = std::fs::remove_dir_all(&root);
@@ -2345,7 +2418,7 @@ content = "{{ inputs.marker }}""#,
         .expect("directory resource file should be written");
     std::fs::write(generator.join("docs/nested/reference.md"), "reference")
         .expect("nested directory resource file should be written");
-    let service = test_service(vec![root], runs);
+    let service = test_service(vec![root.clone()], runs.clone());
     let source_id = service
         .start_run(StartRun {
             generator_id: "generator".into(),
@@ -2358,13 +2431,38 @@ content = "{{ inputs.marker }}""#,
         wait_for_terminal_snapshot(&service, &source_id).await.state,
         RunStatus::Succeeded
     );
-    policy::set_deployment_operational_limits(policy::OperationalLimits {
-        output_file_limit_bytes: Some(3),
-        output_total_limit_bytes: Some(5),
-        output_artifact_limit: Some(1),
-        ..Default::default()
-    })
-    .unwrap();
+    let source_dir = service
+        .run_dir_for(&source_id)
+        .await
+        .expect("source run directory");
+    let checkpoint_seq = read_journal_events(&source_dir)
+        .expect("source journal")
+        .into_iter()
+        .find(|event| {
+            event.get("t").and_then(Value::as_str) == Some("step_finished")
+                && event.get("node").and_then(Value::as_str) == Some("before")
+        })
+        .and_then(|event| event.get("seq").and_then(Value::as_u64))
+        .expect("before checkpoint sequence");
+    drop(service);
+    wait_for_store_lock_release(runs.clone()).await;
+    let runtime = Arc::new(
+        llm::LlmRouter::parse_text(
+            "[operational_limits]\noutput_file_limit_bytes = 3\noutput_total_limit_bytes = 5\noutput_artifact_limit = 1\n",
+        )
+        .expect("providers registry with tightened output ceilings")
+        .into_runtime(),
+    );
+    let service = LocalService::with_generator_roots_policy_and_store_mode_and_runtime(
+        vec![root],
+        runs,
+        runtime,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        policy::DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::Exclusive,
+        ServiceDeploymentPolicy::default(),
+    )
+    .expect("tightened service should initialize");
     let error = service
         .start_run(StartRun {
             generator_id: "generator".into(),
@@ -2383,19 +2481,6 @@ content = "{{ inputs.marker }}""#,
         ),
         "{error:?}"
     );
-    let source_dir = service
-        .run_dir_for(&source_id)
-        .await
-        .expect("source run directory");
-    let checkpoint_seq = read_journal_events(&source_dir)
-        .expect("source journal")
-        .into_iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("before")
-        })
-        .and_then(|event| event.get("seq").and_then(Value::as_u64))
-        .expect("before checkpoint sequence");
     let fork_id = service
         .fork_run(
             &source_id,

@@ -345,6 +345,7 @@ pub struct CatalogService {
     refresh_lock: tokio::sync::Mutex<()>,
     snapshot: RwLock<Snapshot>,
     client: reqwest::Client,
+    catalog_fetch_timeout: Duration,
 }
 
 impl std::fmt::Debug for CatalogService {
@@ -377,8 +378,17 @@ impl CatalogService {
     }
 
     pub fn new(specs: Vec<ProviderSpec>, config: Option<CatalogConfig>) -> Result<Self, String> {
+        Self::new_with_operational_limits(specs, config, &policy::OperationalLimits::default())
+    }
+
+    pub fn new_with_operational_limits(
+        specs: Vec<ProviderSpec>,
+        config: Option<CatalogConfig>,
+        limits: &policy::OperationalLimits,
+    ) -> Result<Self, String> {
         let config = config.unwrap_or_default();
         config.validate()?;
+        let catalog_fetch_timeout = policy::catalog_fetch_timeout(limits);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -401,6 +411,7 @@ impl CatalogService {
                 external: Arc::new(external),
             }),
             client,
+            catalog_fetch_timeout,
         };
         service.rebuild_models();
         Ok(service)
@@ -594,7 +605,7 @@ impl CatalogService {
                 let response = self
                     .client
                     .get(url)
-                    .timeout(policy::catalog_fetch_timeout(policy::operational_limits()))
+                    .timeout(self.catalog_fetch_timeout)
                     .send()
                     .await
                     .map_err(|error| target.http_error(error))?;
@@ -801,10 +812,7 @@ impl CatalogService {
             segments.pop_if_empty();
             segments.push("models");
         }
-        let mut request = self
-            .client
-            .get(url)
-            .timeout(policy::catalog_fetch_timeout(policy::operational_limits()));
+        let mut request = self.client.get(url).timeout(self.catalog_fetch_timeout);
         // Active credentials for reflection screening (F03). Loaded here so
         // rotation takes effect on the next call; never logged or returned
         // in errors.

@@ -83,8 +83,8 @@ pub use limits::{
     MIN_LIVE_EVENT_CHANNEL_CAPACITY, MIN_METRICS_GENERATOR_LIMIT, MIN_PATCH_BYTES, MIN_PATCH_EDITS,
     MIN_RATE_LIMIT_MAX_IDENTITIES, MIN_SHUTDOWN_PHASE_SECS, MIN_STORE_RESCAN_SECS,
     OperationalLimits, TOOL_EVENT_VALUE_LIMIT_BYTES, catalog_fetch_timeout,
-    effective_provider_timeout_seconds, operational_limits, parse_bool_env, parse_bounded_env,
-    parse_positive_env, read_env_value, set_deployment_operational_limits,
+    effective_provider_timeout_seconds, parse_bool_env, parse_bounded_env, parse_positive_env,
+    read_env_value,
 };
 pub use params::{params_schema, string_array_schema, string_schema};
 pub use path::{

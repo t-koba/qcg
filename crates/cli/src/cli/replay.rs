@@ -4,7 +4,7 @@ use model::OutputManifest;
 use serde_json::{Value, json};
 use service::{
     DirectRun, read_run_events, read_run_inputs, read_run_output_manifest, resolve_run_dir,
-    run_generator_root,
+    run_generator_root_with_operational_limits,
 };
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +35,7 @@ pub(crate) async fn replay_run(
         json_output,
     } = request;
     let original_dir = resolve_run_dir(&runs_dir, &id)?;
+    let operational_limits = *deployment.operational_limits();
     let service = crate::local_cli_service(Utf8PathBuf::new(), runs_dir.to_path_buf(), deployment)?;
     service.reconcile_replay_source(&id).await?;
     let inputs = read_run_inputs(&original_dir)?;
@@ -45,7 +46,7 @@ pub(crate) async fn replay_run(
     };
     let generator_path = match generator {
         Some(path) => path.clone(),
-        None => run_generator_root(&original_dir)?,
+        None => run_generator_root_with_operational_limits(&original_dir, &operational_limits)?,
     };
     let output_dir = match output {
         Some(output) => output,

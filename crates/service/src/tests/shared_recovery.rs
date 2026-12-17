@@ -55,8 +55,14 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
     std::fs::copy(healthy_meta.join(identity), corrupt_meta.join(identity)).unwrap();
     std::fs::write(corrupt_meta.join("journal.jsonl"), b"not json\n").unwrap();
     assert!(
-        crate::summaries::rehydrate_runs(&runs, 10, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY)
-            .is_err(),
+        crate::summaries::rehydrate_runs(
+            &runs,
+            10,
+            100,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default()
+        )
+        .is_err(),
         "startup must still refuse a corrupt journal"
     );
     peer.refresh_shared_runs()
@@ -71,12 +77,26 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
     assert!(!records.contains_key("corrupt"));
     drop(records);
     assert!(
-        crate::summaries::refresh_runs(&runs, 10, 1, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err(),
+        crate::summaries::refresh_runs(
+            &runs,
+            10,
+            1,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default()
+        )
+        .is_err(),
         "corrupt entries must consume the scan budget"
     );
     std::fs::remove_dir_all(runs.join("corrupt")).unwrap();
     assert!(
-        crate::summaries::refresh_runs(&runs, 0, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err(),
+        crate::summaries::refresh_runs(
+            &runs,
+            0,
+            100,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default()
+        )
+        .is_err(),
         "the non-terminal run cap must remain a global error"
     );
     // A valid nonterminal journal with a missing package still consumes the
@@ -88,7 +108,14 @@ async fn corrupt_entry_does_not_block_shared_adoption_or_hide_limits() {
     ))
     .unwrap();
     assert!(
-        crate::summaries::refresh_runs(&runs, 1, 100, policy::LIVE_EVENT_CHANNEL_CAPACITY).is_err()
+        crate::summaries::refresh_runs(
+            &runs,
+            1,
+            100,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default()
+        )
+        .is_err()
     );
     std::fs::remove_dir_all(runs.join(&missing_package)).unwrap();
     peer.refresh_shared_runs().await.unwrap();

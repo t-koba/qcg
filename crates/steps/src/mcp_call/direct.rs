@@ -810,7 +810,7 @@ pub(crate) fn record_direct_mcp_tool_event(
         .contract
         .manifest
         .audit
-        .direct_tool_event_value_limit_bytes();
+        .direct_tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits);
     let (result, result_truncated) = result
         .map(|value| bounded_direct_mcp_event_value(value, value_limit_bytes))
         .unwrap_or((Value::Null, false));
@@ -964,7 +964,9 @@ mod tests {
     #[test]
     fn direct_event_value_keeps_shipped_default_and_honors_configured_limit() {
         let value = json!({ "payload": "x".repeat(40 * 1024) });
-        let default_limit = policy::AuditConfig::default().direct_tool_event_value_limit_bytes();
+        let limits = policy::OperationalLimits::default();
+        let default_limit =
+            policy::AuditConfig::default().direct_tool_event_value_limit_bytes_with(&limits);
         assert_eq!(default_limit, 64 * 1024, "shipped default must not change");
         let (kept, truncated) = bounded_direct_mcp_event_value(&value, default_limit);
         assert!(!truncated, "a 40 KiB result fits the shipped 64 KiB limit");
@@ -976,7 +978,7 @@ mod tests {
         };
         let (kept, truncated) = bounded_direct_mcp_event_value(
             &value,
-            configured.direct_tool_event_value_limit_bytes(),
+            configured.direct_tool_event_value_limit_bytes_with(&limits),
         );
         assert!(truncated, "configured max_tool_value_bytes must be honored");
         assert_eq!(kept["bytes"], serde_json::to_vec(&value).unwrap().len());
@@ -988,13 +990,15 @@ mod tests {
             ..policy::AuditConfig::default()
         };
         assert_eq!(
-            raised.direct_tool_event_value_limit_bytes(),
+            raised.direct_tool_event_value_limit_bytes_with(&limits),
             96 * 1024,
             "a configured direct value must not be clamped to 64 KiB"
         );
         let large = json!({ "payload": "x".repeat(80 * 1024) });
-        let (kept, truncated) =
-            bounded_direct_mcp_event_value(&large, raised.direct_tool_event_value_limit_bytes());
+        let (kept, truncated) = bounded_direct_mcp_event_value(
+            &large,
+            raised.direct_tool_event_value_limit_bytes_with(&limits),
+        );
         assert!(
             !truncated,
             "an 80 KiB result fits a raised 96 KiB configured limit"

@@ -231,7 +231,11 @@ async fn run(
         .advance_with_id(
             tag.into(),
             run_dir.join("meta"),
-            Contract::load(dir.0.clone()).unwrap(),
+            Contract::load_with_operational_limits(
+                dir.0.clone(),
+                &policy::OperationalLimits::default(),
+            )
+            .unwrap(),
             inputs,
             options,
         )
@@ -564,11 +568,13 @@ async fn shipped_llm_generate_continuation_preserves_settled_paid_work() {
     stage_package(&dir, "src");
     let mut registry = StepRegistry::new();
     crate::register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
-    let contract = Contract::load(&dir.0).unwrap();
+    let defaults = policy::OperationalLimits::default();
+    let contract = Contract::load_with_operational_limits(&dir.0, &defaults).unwrap();
     let plan = engine::plan_continuation(
         &dir.0.join("src"),
         &registry,
         JournalLimits::from(&contract.manifest.runtime),
+        &defaults,
     )
     .expect("shipped llm.generate executor must support continuation");
     assert_eq!(plan.inherited_budget().llm_calls, 1);
@@ -610,7 +616,8 @@ async fn shipped_llm_generate_reset_child_inherits_metered_counters_without_repe
     stage_package(&dir, "src");
     let mut registry = StepRegistry::new();
     crate::register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
-    let contract = Contract::load(&dir.0).unwrap();
+    let defaults = policy::OperationalLimits::default();
+    let contract = Contract::load_with_operational_limits(&dir.0, &defaults).unwrap();
     let plan = test_support::stage_reset_child(
         &dir.0.join("src"),
         "src",
@@ -618,6 +625,7 @@ async fn shipped_llm_generate_reset_child_inherits_metered_counters_without_repe
         "child",
         &registry,
         JournalLimits::from(&contract.manifest.runtime),
+        &defaults,
     )
     .expect("shipped llm.generate must satisfy the settled-metered reset proof");
     assert_eq!(plan.inherited_budget().llm_calls, 1);

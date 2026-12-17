@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use super::plan::{confirm_stdin, ensure_safe_install_id, print_permission_summary};
-use service::app_registry_with_providers as app_registry;
+use service::app_registry;
 
 use super::install::path_exists;
 use super::install_stage::{InstallConfig, Selected, StagedInstall, load_verified_contract};
@@ -89,7 +89,7 @@ pub(crate) struct PreparedInstall {
 
 #[cfg(test)]
 pub(crate) fn finish_install(
-    providers_path: Option<&Utf8Path>,
+    runtime: &std::sync::Arc<service::LlmRuntime>,
     staged: StagedInstall,
     generators_dir: &Utf8Path,
     yes: bool,
@@ -99,7 +99,7 @@ pub(crate) fn finish_install(
     let id = staged.contract.manifest.generator.id.clone();
     finish_closure(
         InstallConfig {
-            providers_path,
+            runtime,
             generators_dir,
             yes,
             force,
@@ -128,7 +128,7 @@ pub(crate) fn prepare_install(
     staged: StagedInstall,
 ) -> Result<PreparedInstall> {
     let InstallConfig {
-        providers_path,
+        runtime,
         generators_dir,
         yes,
         force,
@@ -136,10 +136,10 @@ pub(crate) fn prepare_install(
     } = config;
     // The staged contract was parsed once at stage time and threaded here
     // without re-opening or re-parsing the manifest (E14-1). Validation
-    // below runs against these exact bytes.
+    // below runs against these exact bytes with the same runtime policy.
     let staged_path = staged.path.clone();
     let contract = &staged.contract;
-    app_registry(providers_path)?.validate_contract(contract)?;
+    app_registry(std::sync::Arc::clone(runtime)).validate_contract(contract)?;
     print_permission_summary(contract);
     if !yes {
         confirm_stdin("Install this generator?")?;
@@ -259,13 +259,17 @@ pub(crate) fn commit_prepared_closure(
     for (id, selection) in selected {
         let version = &selection.version;
         if !manifests.contains_key(id) {
-            let manifest = load_verified_contract(&config.generators_dir.join(id), config.limits)
-                .with_context(|| {
-                    format!(
-                        "selected dependency `{id}@{version}` changed or disappeared; retry install"
-                    )
-                })?
-                .manifest;
+            let manifest = load_verified_contract(
+                &config.generators_dir.join(id),
+                config.limits,
+                &config.runtime.operational_limits,
+            )
+            .with_context(|| {
+                format!(
+                    "selected dependency `{id}@{version}` changed or disappeared; retry install"
+                )
+            })?
+            .manifest;
             manifests.insert(id.clone(), manifest);
         }
         let manifest = &manifests[id];
@@ -309,6 +313,7 @@ pub(crate) fn commit_prepared_closure(
             &package.target,
             package.replace_existing,
             config.limits,
+            &config.runtime.operational_limits,
         )?;
         package.temporary.disarm();
     }
@@ -624,6 +629,7 @@ pub(crate) fn commit_install(
         target,
         replace_existing,
         &service::PackageLimits::default(),
+        &policy::OperationalLimits::default(),
     )
 }
 
@@ -635,6 +641,7 @@ fn commit_install_locked(
     target: &Utf8Path,
     replace_existing: bool,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     let id = target
         .file_name()
@@ -643,16 +650,16 @@ fn commit_install_locked(
     let parent = target
         .parent()
         .context("install target must have a parent directory")?;
-    recover_interrupted_backup(target, limits)?;
+    recover_interrupted_backup(target, limits, operational_limits)?;
     // No second generation while an earlier recovery record is pending.
     let pending = backup_records_for(parent, id)?;
     if !pending.is_empty() {
-        verify_backup_identity(target, id, limits).context(
+        verify_backup_identity(target, id, limits, operational_limits).context(
             "recovery cleanup pending; verify/repair the current target before retrying",
         )?;
         fsync_parent_dir(target)?;
         for record in pending {
-            remove_backup_record(&record, limits)?;
+            remove_backup_record(&record, limits, operational_limits)?;
         }
     }
     if replace_existing {
@@ -702,7 +709,7 @@ fn commit_install_locked(
         backup_probe("publish-rename").and_then(|()| Ok(rename_no_replace(temporary, target)?));
     if let Err(error) = publish {
         if let Some(record) = &backup {
-            return rollback_error(error, record, target, limits);
+            return rollback_error(error, record, target, limits, operational_limits);
         }
         return Err(error).with_context(|| format!("failed to commit generator `{target}`"));
     }
@@ -711,9 +718,9 @@ fn commit_install_locked(
     fsync_parent_dir(target)
         .context("published generator but failed to sync parent; recovery backup retained")?;
     if let Some(record) = backup {
-        verify_backup_identity(target, id, limits)
+        verify_backup_identity(target, id, limits, operational_limits)
             .context("published target failed verification; recovery backup retained")?;
-        remove_backup_record(&record, limits)
+        remove_backup_record(&record, limits, operational_limits)
             .context("installed generator but recovery cleanup pending; retry install")?;
     }
     Ok(())
@@ -724,8 +731,9 @@ fn rollback_error(
     record: &BackupRecord,
     target: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
-    match restore_backup(record, target, limits) {
+    match restore_backup(record, target, limits, operational_limits) {
         Ok(()) => Err(error).with_context(|| {
             format!("failed to commit generator `{target}`; old package restored")
         }),
@@ -805,8 +813,12 @@ pub(crate) fn uninstall(id: &str, generators_dir: &Utf8Path, yes: bool) -> Resul
     // Otherwise later maintenance could resurrect a successfully uninstalled id.
     // Do this before removing the target so cleanup failure leaves it installed.
     for record in backup_records_for(generators_dir, id)? {
-        remove_backup_record(&record, &service::PackageLimits::default())
-            .context("failed to clean recovery record before uninstall; target retained")?;
+        remove_backup_record(
+            &record,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .context("failed to clean recovery record before uninstall; target retained")?;
     }
     std::fs::remove_dir_all(&target)
         .with_context(|| format!("failed to remove generator `{target}`"))?;
@@ -851,9 +863,13 @@ pub(crate) fn installed_dependents(generators_dir: &Utf8Path, id: &str) -> Resul
         // tampered dependent could hide behind unverified bytes (E14).
         // Any parse, validation, or inventory failure propagates
         // fail-closed rather than silently assuming no dependency.
-        let manifest = load_verified_contract(&candidate, &service::PackageLimits::default())
-            .with_context(|| format!("failed to inspect installed generator `{name}`"))?
-            .manifest;
+        let manifest = load_verified_contract(
+            &candidate,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .with_context(|| format!("failed to inspect installed generator `{name}`"))?
+        .manifest;
         if manifest.dependencies.contains_key(id) {
             dependents.push(name);
         }
@@ -1141,12 +1157,13 @@ pub(crate) fn verify_backup_identity(
     root: &Utf8Path,
     id: &str,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     anyhow::ensure!(
         std::fs::symlink_metadata(root)?.file_type().is_dir(),
         "not a real package directory: `{root}`"
     );
-    let contract = load_verified_contract(root, limits)?;
+    let contract = load_verified_contract(root, limits, operational_limits)?;
     anyhow::ensure!(
         contract.manifest.generator.id == id,
         "recovery package manifest ID differs from `{id}`"
@@ -1162,6 +1179,7 @@ pub(crate) fn verify_backup_identity(
 pub(crate) fn remove_backup_record(
     record: &BackupRecord,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     let mut current = current_backup_record(record)?;
     if matches!(
@@ -1189,7 +1207,7 @@ pub(crate) fn remove_backup_record(
             .parent()
             .context("sidecar has no parent")?
             .join(&current.id);
-        verify_backup_identity(&target, &current.id, limits)
+        verify_backup_identity(&target, &current.id, limits, operational_limits)
             .with_context(|| format!("{phase} record requires a verified current target"))?;
         fsync_parent_dir(&target)?;
         return retire_vacated_backup_record(&current);
@@ -1269,10 +1287,11 @@ fn restore_backup(
     record: &BackupRecord,
     target: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     let mut current = current_backup_record(record)?;
     require_owned_backup(&current)?;
-    verify_backup_identity(&current.backup, &current.id, limits)?;
+    verify_backup_identity(&current.backup, &current.id, limits, operational_limits)?;
     backup_probe("restoring-write")?;
     persist_backup_phase(&mut current, BackupPhase::Restoring)?;
     // Probes model interruptions, not a syscall's known no-move result. Never
@@ -1297,6 +1316,7 @@ fn restore_backup(
 pub(crate) fn recover_interrupted_backup(
     target: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     match std::fs::symlink_metadata(target) {
         Ok(_) => return Ok(()),
@@ -1328,7 +1348,7 @@ pub(crate) fn recover_interrupted_backup(
         "multiple recovery backups for `{id}`; retained untouched; inspect sibling .install-backup-* records and resolve ambiguity before retrying"
     );
     if let Some(record) = candidates.pop() {
-        restore_backup(&record, target, limits).with_context(|| {
+        restore_backup(&record, target, limits, operational_limits).with_context(|| {
             format!(
                 "recovery failed; inspect retained record `{}`",
                 record.sidecar

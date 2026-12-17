@@ -68,11 +68,23 @@ pub struct Contract {
     pub manifest: Manifest,
     pub graph: Graph,
     pub sha256: String,
+    pub operational_limits: policy::OperationalLimits,
 }
 
 impl Contract {
+    /// Convenience entry point using `OperationalLimits::default()`.
+    /// Production callers with a runtime policy use
+    /// [`Self::load_with_operational_limits`].
     pub fn load(root: impl AsRef<Utf8Path>) -> Result<Self, ContractError> {
-        Self::load_with_limit(root, None)
+        Self::load_with_operational_limits(root, &policy::OperationalLimits::default())
+    }
+
+    /// Load a contract validated against explicit operational limits.
+    pub fn load_with_operational_limits(
+        root: impl AsRef<Utf8Path>,
+        limits: &policy::OperationalLimits,
+    ) -> Result<Self, ContractError> {
+        Self::load_checked(root, None, limits, true).map_err(|(error, _)| error)
     }
 
     /// Raises the contract audit policy to a deployment floor. Deployment
@@ -99,8 +111,9 @@ impl Contract {
         policy::resolve_effective_audit(&mut self.manifest.audit, raise, floor);
     }
 
-    /// Load a contract, enforcing an explicit manifest size limit only when set.
-    /// `None` means no mechanistic limit; the caller sets a max only when desired.
+    /// Load a contract with the default operational limits, enforcing an
+    /// explicit manifest size limit only when set. `None` means no mechanistic
+    /// limit; the caller sets a max only when desired.
     pub fn load_with_limit(
         root: impl AsRef<Utf8Path>,
         max_bytes: Option<usize>,
@@ -109,22 +122,51 @@ impl Contract {
     }
 
     /// The static rule identifies the failing check without exposing source text.
+    /// Convenience entry point using `OperationalLimits::default()`. Production
+    /// callers with a runtime policy use
+    /// [`Self::load_classified_with_operational_limits`].
     pub fn load_classified(
         root: impl AsRef<Utf8Path>,
         max_bytes: Option<usize>,
     ) -> Result<Self, (ContractError, LoadRule)> {
-        Self::load_checked(root, max_bytes, Some(policy::operational_limits()))
+        Self::load_classified_with_operational_limits(
+            root,
+            max_bytes,
+            &policy::OperationalLimits::default(),
+        )
+    }
+
+    /// The static rule identifies the failing check without exposing source text.
+    pub fn load_classified_with_operational_limits(
+        root: impl AsRef<Utf8Path>,
+        max_bytes: Option<usize>,
+        limits: &policy::OperationalLimits,
+    ) -> Result<Self, (ContractError, LoadRule)> {
+        Self::load_checked(root, max_bytes, limits, true)
+    }
+
+    /// Only for verified run packages whose output bounds were fixed at
+    /// admission. Convenience entry point using `OperationalLimits::default()`;
+    /// production callers with a runtime policy use
+    /// [`Self::load_pinned_with_operational_limits`].
+    pub fn load_pinned(root: impl AsRef<Utf8Path>) -> Result<Self, ContractError> {
+        Self::load_pinned_with_operational_limits(root, &policy::OperationalLimits::default())
     }
 
     /// Only for verified run packages whose output bounds were fixed at admission.
-    pub fn load_pinned(root: impl AsRef<Utf8Path>) -> Result<Self, ContractError> {
-        Self::load_checked(root, None, None).map_err(|(error, _)| error)
+    /// Output-ceiling validation is omitted; all other operational limits apply.
+    pub fn load_pinned_with_operational_limits(
+        root: impl AsRef<Utf8Path>,
+        limits: &policy::OperationalLimits,
+    ) -> Result<Self, ContractError> {
+        Self::load_checked(root, None, limits, false).map_err(|(error, _)| error)
     }
 
     fn load_checked(
         root: impl AsRef<Utf8Path>,
         max_bytes: Option<usize>,
-        output_ceilings: Option<&policy::OperationalLimits>,
+        limits: &policy::OperationalLimits,
+        enforce_output_ceilings: bool,
     ) -> Result<Self, (ContractError, LoadRule)> {
         let root = root.as_ref().to_path_buf();
         let manifest_path = root.join(crate::MANIFEST_FILE);
@@ -145,16 +187,18 @@ impl Contract {
             (ContractError::Graph(with_line_hint(&source, &error)), rule)
         })?;
         manifest
-            .validate_classified(output_ceilings)
+            .validate_classified(limits, enforce_output_ceilings)
             .map_err(|(error, rule)| (error.with_line_hint(&source), rule))?;
         validate_asset_files(&root, &manifest.assets).map_err(|e| (e, LoadRule::AssetFiles))?;
-        validate_resource_files(&root, &manifest.resources).map_err(|e| (e.error, e.rule))?;
+        validate_resource_files(&root, &manifest.resources, limits)
+            .map_err(|e| (e.error, e.rule))?;
         let sha256 = hex::encode(Sha256::digest(source.as_bytes()));
         Ok(Self {
             root,
             manifest,
             graph,
             sha256,
+            operational_limits: *limits,
         })
     }
 

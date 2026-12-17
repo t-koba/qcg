@@ -25,7 +25,11 @@ use super::replay::{BudgetTracker, ExecutionEnv, JournalReplay};
 /// Resolves the contract audit configuration into a writer policy. Invalid
 /// class keys (durable records) fail before any record is written.
 fn audit_policy(contract: &Contract) -> Result<policy::AuditPolicy, crate::EngineError> {
-    policy::AuditPolicy::from_config(&contract.manifest.audit).map_err(crate::EngineError::Failed)
+    policy::AuditPolicy::from_config_with_limits(
+        &contract.manifest.audit,
+        &contract.operational_limits,
+    )
+    .map_err(crate::EngineError::Failed)
 }
 
 fn validate_run_bounds(bounds: &crate::RunReadBounds) -> Result<(), EngineError> {
@@ -159,7 +163,10 @@ impl Engine {
     ) -> Result<OutputManifest, EngineError> {
         let run_id = Uuid::now_v7().to_string();
         let metadata_dir = default_metadata_dir(&options.output_dir, &run_id);
-        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
+        let bounds = crate::RunReadBounds::from_manifest_with_operational_limits(
+            &contract.manifest,
+            &contract.operational_limits,
+        )?;
         self.run_with_id_and_bounds(run_id, metadata_dir, contract, inputs, bounds, options)
             .await
     }
@@ -172,7 +179,10 @@ impl Engine {
         inputs: BTreeMap<String, serde_json::Value>,
         options: RunOptions,
     ) -> Result<OutputManifest, EngineError> {
-        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
+        let bounds = crate::RunReadBounds::from_manifest_with_operational_limits(
+            &contract.manifest,
+            &contract.operational_limits,
+        )?;
         self.run_with_id_and_bounds(run_id, metadata_dir, contract, inputs, bounds, options)
             .await
     }
@@ -497,7 +507,9 @@ impl Engine {
             validation_registry.reserve_secret_env_names(provider.credential_env_names());
         }
         validation_registry.validate_contract(&contract)?;
-        let inputs = contract.manifest.resolve_inputs(inputs)?;
+        let inputs = contract
+            .manifest
+            .resolve_inputs_with_operational_limits(inputs, &contract.operational_limits)?;
         let inputs = canonical_file_inputs(&contract, inputs)?;
         std::fs::create_dir_all(&options.output_dir)?;
         let workspace = Utf8PathBuf::from_path_buf(dunce::canonicalize(&options.output_dir)?)
@@ -674,7 +686,11 @@ impl Engine {
             // `Arc<Permissions>` redesign was evaluated and rejected: it
             // would touch every gateway constructor and call site for a
             // small config struct with zero behavioral gain.
-            fs: FsGateway::new(workspace.clone(), &contract.manifest.permissions),
+            fs: FsGateway::new_with_operational_limits(
+                workspace.clone(),
+                &contract.manifest.permissions,
+                contract.operational_limits,
+            ),
             cmd: CmdGateway::new(contract.manifest.permissions.clone(), workspace.clone())
                 .with_container_timeouts(self.container_timeouts)
                 .with_bounds(CommandBounds {
@@ -1533,7 +1549,10 @@ impl Engine {
         self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_succeeded")
             .await?;
         sync_live_outcomes(&mut vars, &journal);
-        let collection_limits = context.read_bounds.output.with_scan_limit(&context.contract.manifest.runtime)?;
+        let collection_limits = context.read_bounds.output.with_scan_limit(
+            &context.contract.manifest.runtime,
+            &context.contract.operational_limits,
+        )?;
         let outputs = collect_outputs_with_limits(
             &context.workspace,
             &context.contract.manifest,

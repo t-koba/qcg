@@ -209,9 +209,10 @@ pub fn resolve_server_policy_with_container_timeouts(
     config: &ServerConfig,
     container_timeouts: policy::ContainerTimeouts,
 ) -> Result<ResolvedServerPolicy, String> {
-    // Keep operational-limit installation for policy-only probes. Server
-    // startup uses the full provider loader below, which also installs them.
-    service::preload_operational_limits(config.providers_path.as_deref()).map_err(|_| {
+    // Policy-only resolution parses and validates the registry. Full server
+    // boot carries the resolved runtime (and its explicit limits) from
+    // preflight.
+    service::resolve_operational_limits(config.providers_path.as_deref()).map_err(|_| {
         "invalid providers registry: check providers registry file is valid".to_string()
     })?;
     resolve_server_policy_after_registry(config, container_timeouts)
@@ -464,6 +465,12 @@ impl ResolvedServerBoot {
     /// The frozen server settings resolved alongside the provider runtime.
     pub fn policy(&self) -> &ResolvedServerPolicy {
         &self.policy
+    }
+
+    /// The exact provider runtime resolved during preflight, including its
+    /// operational limits and container timeouts.
+    pub fn provider_runtime(&self) -> Arc<service::LlmRuntime> {
+        Arc::clone(&self.provider_runtime)
     }
 }
 
@@ -3974,7 +3981,7 @@ command = ["sh", "-c", "sleep 30"]"#,
     }
 
     #[tokio::test]
-    async fn preload_registry_parse_failure_reports_static_category() {
+    async fn policy_registry_parse_failure_reports_static_category() {
         // Server-boundary redaction: the service layer has already
         // stringified the registry error, so its Display would carry the
         // explicit path and the TOML parser message. Boot must refuse with
@@ -3984,7 +3991,7 @@ command = ["sh", "-c", "sleep 30"]"#,
         let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
-            .join(format!("preload-leak-{}", uuid::Uuid::now_v7()));
+            .join(format!("policy-registry-leak-{}", uuid::Uuid::now_v7()));
         let _temp_guard = TempGuard(root.clone());
         let generators = root.join("generators");
         let runs = root.join("runs");
@@ -4119,9 +4126,9 @@ command = ["sh", "-c", "sleep 30"]"#,
     }
 
     #[tokio::test]
-    async fn full_registry_loader_refusal_is_not_hidden_by_operational_limit_preload() {
+    async fn full_registry_loader_refusal_is_not_hidden_by_policy_resolution() {
         if crate::tests::isolate_environment_test(
-            "server::serve::tests::full_registry_loader_refusal_is_not_hidden_by_operational_limit_preload",
+            "server::serve::tests::full_registry_loader_refusal_is_not_hidden_by_policy_resolution",
         ) {
             return;
         }
@@ -4139,16 +4146,15 @@ command = ["sh", "-c", "sleep 30"]"#,
         let mut config = boot_config(&generators, &runs);
         config.providers_path = Some(registry_dir.clone());
 
-        // The operational-limits preload intentionally treats a missing file
-        // as absent. Only the full registry loader can establish that this
-        // explicit path is not a registry and must refuse server startup.
-        service::preload_operational_limits(config.providers_path.as_deref())
-            .expect("limit preloading alone should not establish a missing file");
+        // Policy-only resolution only parses a regular registry file and
+        // intentionally treats a non-file path as absent. Only the full
+        // registry loader establishes that this explicit path is not a
+        // registry and must refuse server startup.
         resolve_server_policy_with_container_timeouts(
             &config,
             policy::ContainerTimeouts::default(),
         )
-        .expect("policy-only resolution must preserve the preload behavior");
+        .expect("policy-only resolution treats a non-file registry path as absent");
         let error = resolve_server_boot_with_container_timeouts(
             &config,
             policy::ContainerTimeouts::default(),
@@ -4163,7 +4169,7 @@ command = ["sh", "-c", "sleep 30"]"#,
     }
 
     #[tokio::test]
-    async fn preload_registry_invalid_bytes_report_static_category() {
+    async fn policy_registry_invalid_bytes_report_static_category() {
         // Non-UTF8 registry bytes surface as an `Invalid` registry error
         // naming the path; the server boundary must still refuse with the
         // static category only.
@@ -4171,7 +4177,7 @@ command = ["sh", "-c", "sleep 30"]"#,
         let path_sentinel = format!("qcg-leak-bytes-{}", uuid::Uuid::now_v7());
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
-            .join(format!("preload-bytes-{}", uuid::Uuid::now_v7()));
+            .join(format!("policy-registry-bytes-{}", uuid::Uuid::now_v7()));
         let _temp_guard = TempGuard(root.clone());
         let generators = root.join("generators");
         let runs = root.join("runs");
@@ -4207,9 +4213,9 @@ command = ["sh", "-c", "sleep 30"]"#,
     }
 
     #[tokio::test]
-    async fn preload_registry_providers_env_parse_failure_reports_static_category() {
+    async fn policy_registry_providers_env_parse_failure_reports_static_category() {
         if crate::tests::isolate_environment_test(
-            "server::serve::tests::preload_registry_providers_env_parse_failure_reports_static_category",
+            "server::serve::tests::policy_registry_providers_env_parse_failure_reports_static_category",
         ) {
             return;
         }
@@ -4222,7 +4228,7 @@ command = ["sh", "-c", "sleep 30"]"#,
         let parser_sentinel = format!("qcg-leak-env-parser-{}", uuid::Uuid::now_v7());
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
-            .join(format!("preload-env-leak-{}", uuid::Uuid::now_v7()));
+            .join(format!("policy-registry-env-leak-{}", uuid::Uuid::now_v7()));
         let _temp_guard = TempGuard(root.clone());
         let generators = root.join("generators");
         let runs = root.join("runs");
@@ -4274,9 +4280,9 @@ command = ["sh", "-c", "sleep 30"]"#,
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn preload_registry_providers_env_non_utf8_path_reports_static_category() {
+    async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
         if crate::tests::isolate_environment_test(
-            "server::serve::tests::preload_registry_providers_env_non_utf8_path_reports_static_category",
+            "server::serve::tests::policy_registry_providers_env_non_utf8_path_reports_static_category",
         ) {
             return;
         }
@@ -4287,7 +4293,10 @@ command = ["sh", "-c", "sleep 30"]"#,
         let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path should be UTF-8")
-            .join(format!("preload-env-nonutf8-{}", uuid::Uuid::now_v7()));
+            .join(format!(
+                "policy-registry-env-nonutf8-{}",
+                uuid::Uuid::now_v7()
+            ));
         let _temp_guard = TempGuard(root.clone());
         let generators = root.join("generators");
         let runs = root.join("runs");

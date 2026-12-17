@@ -597,7 +597,7 @@ fn resolve_command_result_files(
     check_command_result_file_count(
         node,
         files.len(),
-        policy::operational_limits().max_command_result_files,
+        ctx.run.contract.operational_limits.max_command_result_files,
     )?;
     policy::path::validate_path_tree_set(files.iter().map(|p| (p.as_str(), false)))
         .step_err(&node.id)?;

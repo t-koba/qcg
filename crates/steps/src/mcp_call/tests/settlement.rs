@@ -428,12 +428,20 @@ tool = "echo"
     }
 
     fn with_manifest(manifest: &str) -> Self {
+        Self::with_manifest_and_limits(manifest, &policy::OperationalLimits::default())
+    }
+
+    fn with_manifest_and_limits(
+        manifest: &str,
+        operational_limits: &policy::OperationalLimits,
+    ) -> Self {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("mcp-cleanup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(contract::MANIFEST_FILE), manifest).unwrap();
-        let contract = Contract::load(root.clone()).unwrap();
+        let contract =
+            Contract::load_with_operational_limits(root.clone(), operational_limits).unwrap();
         let node = contract.manifest.flow[0].clone();
         let run = RunContext::for_tests(
             "cleanup-test".into(),
@@ -1346,10 +1354,13 @@ fn cleanup_success_does_not_select_cleanup_policy() {
 async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
     let mock = MockMcp::start().await;
     let harness = Harness::new();
-    let audit = policy::AuditPolicy::from_config(&policy::AuditConfig {
-        level: policy::AuditLevel::Minimal,
-        ..Default::default()
-    })
+    let audit = policy::AuditPolicy::from_config_with_limits(
+        &policy::AuditConfig {
+            level: policy::AuditLevel::Minimal,
+            ..Default::default()
+        },
+        &harness.run.contract.operational_limits,
+    )
     .unwrap();
     let journal = JournalWriter::create_with_policies(
         &harness.run.metadata.join("journal.jsonl"),
@@ -1469,12 +1480,7 @@ async fn raised_direct_audit_value_limit_retains_larger_tool_result() {
         direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
     };
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
-    }
-    let harness = Harness::with_manifest(
+    let harness = Harness::with_manifest_and_limits(
         r#"
 [generator]
 id = "cleanup-test"
@@ -1490,8 +1496,9 @@ tool = "echo"
 [audit]
 max_tool_value_bytes = 98304
 "#,
+        &raised,
     );
-    policy::AuditPolicy::from_config(&harness.run.contract.manifest.audit)
+    policy::AuditPolicy::from_config_with_limits(&harness.run.contract.manifest.audit, &raised)
         .expect("a 96 KiB contract value must validate under a raised ceiling");
     assert_eq!(
         harness
@@ -1499,7 +1506,7 @@ max_tool_value_bytes = 98304
             .contract
             .manifest
             .audit
-            .direct_tool_event_value_limit_bytes(),
+            .direct_tool_event_value_limit_bytes_with(&harness.run.contract.operational_limits),
         96 * 1024
     );
     let journal = harness.journal();
@@ -1542,19 +1549,14 @@ fn direct_audit_value_above_deployment_ceiling_is_refused() {
         direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
     };
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
-    }
-    let ceiling = policy::operational_limits()
+    let ceiling = raised
         .audit_tool_value_bytes
-        .min(policy::operational_limits().direct_mcp_tool_value_bytes);
+        .min(raised.direct_mcp_tool_value_bytes);
     let over = policy::AuditConfig {
         max_tool_value_bytes: Some(ceiling + 1),
         ..policy::AuditConfig::default()
     };
-    let error = policy::AuditPolicy::from_config(&over)
+    let error = policy::AuditPolicy::from_config_with_limits(&over, &raised)
         .expect_err("a direct value above the configured ceiling must be refused");
     assert!(error.contains("max_tool_value_bytes"), "{error}");
 }

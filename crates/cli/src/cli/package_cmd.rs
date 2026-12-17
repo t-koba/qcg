@@ -24,6 +24,7 @@ pub(crate) fn package(
     dir: &Utf8Path,
     output: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     let root = dunce::canonicalize(dir)
         .with_context(|| format!("failed to canonicalize package input `{dir}`"))?;
@@ -44,7 +45,7 @@ pub(crate) fn package(
     if output_parent.starts_with(&root) {
         anyhow::bail!("package output must be outside the package input directory");
     }
-    let contract = Contract::load(dir)?;
+    let contract = Contract::load_with_operational_limits(dir, operational_limits)?;
     let mut directories = Vec::<(String, std::fs::Metadata)>::new();
     let mut entries = Vec::<PackageFileEntry>::new();
     let mut total_bytes = 0_u64;
@@ -535,7 +536,13 @@ mod tests {
             }
             std::fs::write(&output, b"unchanged").unwrap();
             assert!(
-                package(&input, &output, &service::PackageLimits::default()).is_err(),
+                package(
+                    &input,
+                    &output,
+                    &service::PackageLimits::default(),
+                    &policy::OperationalLimits::default()
+                )
+                .is_err(),
                 "{pair:?}"
             );
             assert_eq!(std::fs::read(&output).unwrap(), b"unchanged");
@@ -579,7 +586,13 @@ version = "1.0.0"
 
         let defaults = service::PackageLimits::default();
         let baseline = root.join("baseline.pkg");
-        package(&input, &baseline, &defaults).expect("baseline package");
+        package(
+            &input,
+            &baseline,
+            &defaults,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("baseline package");
         let mut archive = zip::ZipArchive::new(std::fs::File::open(&baseline).unwrap()).unwrap();
         let expanded_bytes = (0..archive.len())
             .try_fold(0_u64, |total, index| {
@@ -606,8 +619,13 @@ version = "1.0.0"
             ..defaults
         };
         let exact = root.join("exact.pkg");
-        package(&input, &exact, &exact_limits)
-            .expect("exact expanded and metadata boundaries should pass");
+        package(
+            &input,
+            &exact,
+            &exact_limits,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("exact expanded and metadata boundaries should pass");
         let unpacked = root.join("unpacked");
         std::fs::create_dir_all(&unpacked).expect("unpack target");
         service::package::unpack_package(&exact, &unpacked, &exact_limits)
@@ -621,7 +639,13 @@ version = "1.0.0"
             ..defaults
         };
         let under = root.join("under.pkg");
-        let error = package(&input, &under, &under_limits).unwrap_err();
+        let error = package(
+            &input,
+            &under,
+            &under_limits,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("generated metadata"));
         assert!(!under.exists(), "rejected package must not be published");
 
@@ -631,7 +655,13 @@ version = "1.0.0"
             max_metadata_bytes: Some(metadata_limit - 1),
             ..defaults
         };
-        let error = package(&input, &existing, &metadata_under).unwrap_err();
+        let error = package(
+            &input,
+            &existing,
+            &metadata_under,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("per file"));
         assert_eq!(std::fs::read(&existing).unwrap(), b"unchanged");
     }
@@ -677,7 +707,13 @@ version = "1.0.0"
         )
         .expect("data mode");
         let archive = root.join("pkg.pkg");
-        package(&input, &archive, &service::PackageLimits::default()).expect("pack should succeed");
+        package(
+            &input,
+            &archive,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("pack should succeed");
         let target = root.join("out");
         std::fs::create_dir_all(&target).expect("target dir");
         service::package::unpack_package(&archive, &target, &service::PackageLimits::default())
@@ -702,8 +738,13 @@ version = "1.0.0"
         )
         .expect("setuid mode");
         let archive_setuid = root.join("pkg-setuid.pkg");
-        package(&input, &archive_setuid, &service::PackageLimits::default())
-            .expect("pack should succeed");
+        package(
+            &input,
+            &archive_setuid,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("pack should succeed");
         let target_setuid = root.join("out-setuid");
         std::fs::create_dir_all(&target_setuid).expect("target dir");
         service::package::unpack_package(
@@ -754,7 +795,13 @@ version = "1.0.0"
         )
         .expect("data mode");
         let archive = root.join("pkg.pkg");
-        package(&input, &archive, &service::PackageLimits::default()).expect("pack should succeed");
+        package(
+            &input,
+            &archive,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("pack should succeed");
         let mode_of = |path: &Utf8Path| {
             std::fs::metadata(path)
                 .expect("output metadata")
@@ -845,8 +892,13 @@ mod swap_tests {
         std::fs::write(input.join("real.txt"), "real").expect("real file");
         std::os::unix::fs::symlink("real.txt", input.join("link.txt")).expect("planted symlink");
         let archive = root.join("pkg.pkg");
-        let error = package(&input, &archive, &service::PackageLimits::default())
-            .expect_err("a planted symlink must refuse the pack");
+        let error = package(
+            &input,
+            &archive,
+            &service::PackageLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("a planted symlink must refuse the pack");
         assert!(
             error.to_string().contains("symbolic link"),
             "the refusal must name the symlink: {error}"

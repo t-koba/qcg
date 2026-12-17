@@ -77,6 +77,7 @@ pub fn plan_continuation(
     source_dir: &Utf8Path,
     registry: &StepRegistry,
     limits: JournalLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<ResetPlanCandidate, ContinuationRefusal> {
     let journal = source_dir.join("meta").join("journal.jsonl");
     let events = read_journal_values(&journal, limits)
@@ -88,8 +89,14 @@ pub fn plan_continuation(
         return Err(Refusal::NotFailed);
     }
     let contract_root = source_dir.join("generator-package");
-    let contract = Contract::load(&contract_root).map_err(|_| Refusal::SourceBinding)?;
-    let workspace = FsGateway::new(source_dir.join("workspace"), &contract.manifest.permissions);
+    let contract =
+        Contract::load_pinned_with_operational_limits(&contract_root, operational_limits)
+            .map_err(|_| Refusal::SourceBinding)?;
+    let workspace = FsGateway::new_with_operational_limits(
+        source_dir.join("workspace"),
+        &contract.manifest.permissions,
+        contract.operational_limits,
+    );
     analyze_source(
         &journal, &state, &events, &contract, registry, &workspace, limits,
     )

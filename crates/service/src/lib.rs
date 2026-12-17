@@ -51,7 +51,11 @@ pub static DIRECT_FIXTURE: std::sync::LazyLock<contract::Contract> =
     std::sync::LazyLock::new(|| {
         let path = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/generators/hello-template");
-        contract::Contract::load(&path).expect("hello-template contract")
+        contract::Contract::load_with_operational_limits(
+            &path,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("hello-template contract")
     });
 
 /// Whole-store reads that production never makes (it reads bounded pages and

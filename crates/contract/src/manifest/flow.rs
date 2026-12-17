@@ -86,8 +86,11 @@ struct CheckToolValidationParams {
 }
 
 impl FlowNodeRule {
-    pub(crate) fn validate(&self, manifest: &Manifest) -> Result<(), ContractError> {
-        let limits = policy::operational_limits();
+    pub(crate) fn validate(
+        &self,
+        manifest: &Manifest,
+        limits: &policy::OperationalLimits,
+    ) -> Result<(), ContractError> {
         let mut ids = BTreeSet::new();
         let mut errors = Vec::new();
         for node in &manifest.flow {
@@ -122,7 +125,7 @@ impl FlowNodeRule {
                         node.id
                     ))));
                 }
-                if let Err(error) = validate_retry_bounds(block, node) {
+                if let Err(error) = validate_retry_bounds(block, node, limits) {
                     errors.push(stripped_error_message(error));
                 }
                 if node.kind.as_str() == "foreach"
@@ -199,7 +202,7 @@ impl FlowNodeRule {
         for context in &node.context {
             validate_context_ref(&node.id, context, manifest)?;
         }
-        validate_retry_bounds("flow", node)?;
+        validate_retry_bounds("flow", node, limits)?;
         Ok(())
     }
 }
@@ -273,11 +276,10 @@ fn validate_foreach_params(
             .map(|retry| retry.max_attempts)
             .unwrap_or(1);
         let product = (outer_max as usize).saturating_mul(child_max as usize);
-        if product > policy::operational_limits().retry_attempts as usize {
+        if product > limits.retry_attempts as usize {
             return Err(ContractError::Invalid(format!(
                 "foreach node `{node_id}` retry product {product} (outer {outer_max} * child `{}` {child_max}) exceeds {}",
-                child.id,
-                policy::operational_limits().retry_attempts
+                child.id, limits.retry_attempts
             )));
         }
         // Recursive total-product across nesting depth (E10): a block child
@@ -291,16 +293,15 @@ fn validate_foreach_params(
                 foreach_total_product(child, manifest, &mut visited).map_err(|message| {
                     ContractError::Invalid(format!(
                         "foreach node `{node_id}` nested retry product exceeds {} via child `{}`: {message}",
-                        policy::operational_limits().retry_attempts,
+                        limits.retry_attempts,
                         child.id
                     ))
                 })?;
             let total = (outer_max as usize).saturating_mul(nested_total);
-            if total > policy::operational_limits().retry_attempts as usize {
+            if total > limits.retry_attempts as usize {
                 return Err(ContractError::Invalid(format!(
                     "foreach node `{node_id}` total retry product {total} (outer {outer_max} * nested {nested_total} via child `{}`) exceeds {}",
-                    child.id,
-                    policy::operational_limits().retry_attempts
+                    child.id, limits.retry_attempts
                 )));
             }
         }
@@ -362,25 +363,27 @@ fn foreach_total_product(
 /// Retry bounds shared by flow nodes and foreach block children: the
 /// engine reads these values for every attempt, so validation (not a
 /// runtime `max(1)` correction) is where out-of-range values fail (E10).
-fn validate_retry_bounds(scope: &str, node: &NodeDef) -> Result<(), ContractError> {
+fn validate_retry_bounds(
+    scope: &str,
+    node: &NodeDef,
+    limits: &policy::OperationalLimits,
+) -> Result<(), ContractError> {
     let location = if scope == "flow" {
         format!("node `{}`", node.id)
     } else {
         format!("block `{scope}` node `{}`", node.id)
     };
     if let Some(retry) = &node.retry {
-        if retry.max_attempts == 0
-            || retry.max_attempts > policy::operational_limits().retry_attempts
-        {
+        if retry.max_attempts == 0 || retry.max_attempts > limits.retry_attempts {
             return Err(ContractError::Invalid(format!(
                 "{location} retry.max_attempts must be between 1 and {}",
-                policy::operational_limits().retry_attempts,
+                limits.retry_attempts,
             )));
         }
-        if retry.backoff_ms > policy::operational_limits().retry_backoff_ms {
+        if retry.backoff_ms > limits.retry_backoff_ms {
             return Err(ContractError::Invalid(format!(
                 "{location} retry.backoff_ms must not exceed {}",
-                policy::operational_limits().retry_backoff_ms,
+                limits.retry_backoff_ms,
             )));
         }
         if retry.timeout_secs.is_some_and(|timeout| timeout == 0) {
@@ -626,14 +629,20 @@ on_indeterminate = "fail"
         // E10: out-of-range retry policy in a block child fails validation
         // instead of being silently corrected at runtime.
         let error = FlowNodeRule
-            .validate(&manifest_with_block_retry(0))
+            .validate(
+                &manifest_with_block_retry(0),
+                &policy::OperationalLimits::default(),
+            )
             .expect_err("max_attempts = 0 in a block must be refused");
         assert!(
             error.to_string().contains("must be between 1 and 16"),
             "refusal must name the bound: {error}"
         );
         FlowNodeRule
-            .validate(&manifest_with_block_retry(3))
+            .validate(
+                &manifest_with_block_retry(3),
+                &policy::OperationalLimits::default(),
+            )
             .expect("in-range block retry must validate");
     }
 
@@ -679,25 +688,24 @@ type = "write"
         // E10: items/subflow-empty and parallel/range violations fail at
         // contract build time, not at execution.
         let error = FlowNodeRule
-            .validate(&manifest_with_foreach(None, Some("item"), 4, 1))
+            .validate(
+                &manifest_with_foreach(None, Some("item"), 4, 1),
+                &policy::OperationalLimits::default(),
+            )
             .expect_err("empty items must be refused at contract time");
         assert!(error.to_string().contains("non-empty items"), "{error}");
         let error = FlowNodeRule
-            .validate(&manifest_with_foreach(
-                Some("inputs.items"),
-                Some("missing"),
-                4,
-                1,
-            ))
+            .validate(
+                &manifest_with_foreach(Some("inputs.items"), Some("missing"), 4, 1),
+                &policy::OperationalLimits::default(),
+            )
             .expect_err("unknown subflow must be refused at contract time");
         assert!(error.to_string().contains("unknown subflow"), "{error}");
         let error = FlowNodeRule
-            .validate(&manifest_with_foreach(
-                Some("inputs.items"),
-                Some("item"),
-                4,
-                0,
-            ))
+            .validate(
+                &manifest_with_foreach(Some("inputs.items"), Some("item"), 4, 0),
+                &policy::OperationalLimits::default(),
+            )
             .expect_err("parallel = 0 must be refused at contract time");
         assert!(error.to_string().contains("parallel"), "{error}");
 
@@ -762,11 +770,11 @@ type = "write"
         let mut manifest = manifest_with_block_retry(8);
         // Outer is 2 (see helper), child 8 => product 16 passes.
         FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect("product 16 must validate");
         manifest = manifest_with_block_retry(9);
         let error = FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect_err("product 18 must be refused");
         assert!(error.to_string().contains("retry product"), "{error}");
     }
@@ -791,7 +799,7 @@ type = "write"
         )
         .expect("manifest should parse");
         let error = FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect_err("colon in flow id must be refused");
         assert!(
             error.to_string().contains("must not contain `:`"),
@@ -820,7 +828,7 @@ type = "write"
         )
         .expect("manifest should parse");
         let error = FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect_err("colon in block id must be refused");
         assert!(
             error.to_string().contains("must not contain `:`"),
@@ -858,7 +866,7 @@ action = "fail"
         )
         .expect("manifest should parse");
         let error = FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect_err("block on_fail must be refused");
         assert!(
             error.to_string().contains("cannot declare on_fail"),
@@ -919,7 +927,7 @@ on_indeterminate = "fail"
         )
         .expect("manifest should parse");
         let error = FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect_err("three-layer product 20 must be refused");
         assert!(
             error.to_string().contains("total retry product"),
@@ -974,7 +982,7 @@ on_indeterminate = "fail"
         )
         .expect("manifest should parse");
         FlowNodeRule
-            .validate(&manifest)
+            .validate(&manifest, &policy::OperationalLimits::default())
             .expect("three-layer product 16 must validate");
     }
 }

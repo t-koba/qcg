@@ -648,7 +648,8 @@ pub(crate) fn pin_test_package(source: &Utf8Path, run_dir: &Utf8Path) -> String 
     let sha =
         crate::package::package_identity_sha256(source, &crate::package::PackageLimits::default())
             .expect("package identity");
-    crate::run_package::copy(source, run_dir, &sha).expect("pin test package");
+    crate::run_package::copy(source, run_dir, &sha, &policy::OperationalLimits::default())
+        .expect("pin test package");
     sha
 }
 

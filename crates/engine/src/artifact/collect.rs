@@ -11,6 +11,9 @@ pub(crate) const MAX_ARTIFACT_GLOB_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_PATH_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_GLOB_STATES: usize = 4 * 1024 * 1024;
 
+/// Default-policy convenience for tests. Production callers construct
+/// `OutputLimits` from the active contract and operational limits.
+#[cfg(any(test, feature = "test-support"))]
 pub fn collect_outputs(
     workspace: &Utf8Path,
     manifest: &Manifest,
@@ -22,7 +25,10 @@ pub fn collect_outputs(
         manifest,
         vars,
         templates,
-        OutputLimits::from_runtime(&manifest.runtime)?,
+        OutputLimits::from_runtime_with_limits(
+            &manifest.runtime,
+            &policy::OperationalLimits::default(),
+        )?,
     )
 }
 
@@ -145,15 +151,24 @@ pub struct OutputLimits {
 
 impl OutputLimits {
     /// Only the file scan cap follows current deployment policy after admission.
-    pub(crate) fn with_scan_limit(mut self, runtime: &RuntimeLimits) -> io::Result<Self> {
+    pub(crate) fn with_scan_limit(
+        mut self,
+        runtime: &RuntimeLimits,
+        limits: &policy::OperationalLimits,
+    ) -> io::Result<Self> {
         self.file_count = runtime
-            .resolved_file_count_limit()
+            .resolved_file_count_limit_with(limits)
             .map_err(io::Error::other)?;
         Ok(self)
     }
 
-    pub(crate) fn from_runtime(runtime: &RuntimeLimits) -> Result<Self, std::io::Error> {
-        let limits = runtime.collection_limits().map_err(io::Error::other)?;
+    pub fn from_runtime_with_limits(
+        runtime: &RuntimeLimits,
+        operational_limits: &policy::OperationalLimits,
+    ) -> Result<Self, std::io::Error> {
+        let limits = runtime
+            .collection_limits_with(operational_limits)
+            .map_err(io::Error::other)?;
         let to_u64 = |name, value: Option<usize>| {
             value
                 .map(u64::try_from)
@@ -166,6 +181,13 @@ impl OutputLimits {
             total_bytes: to_u64("output_total_limit_bytes", limits.output_total_limit_bytes)?,
             artifact_count: limits.output_artifact_limit,
         })
+    }
+
+    /// Default-policy convenience for tests. Production callers resolve bounds
+    /// from the active contract's operational limits.
+    #[cfg(test)]
+    pub(crate) fn from_runtime(runtime: &RuntimeLimits) -> Result<Self, std::io::Error> {
+        Self::from_runtime_with_limits(runtime, &policy::OperationalLimits::default())
     }
 
     fn check_candidate_bytes(&self, used_bytes: u64, bytes: u64) -> io::Result<u64> {

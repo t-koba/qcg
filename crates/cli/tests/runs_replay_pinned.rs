@@ -59,7 +59,11 @@ fn seed_run(runs: &Utf8PathBuf, id: &str, generator_path: &Utf8PathBuf, pinned: 
         )
         .unwrap()
     });
-    let bounds = engine::RunReadBounds::from_manifest(&contract.manifest).unwrap();
+    let bounds = engine::RunReadBounds::from_manifest_with_operational_limits(
+        &contract.manifest,
+        &contract.operational_limits,
+    )
+    .unwrap();
     let journal = engine::JournalWriter::create_with_limits(
         &meta.join("journal.jsonl"),
         id,

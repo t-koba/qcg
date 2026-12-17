@@ -24,7 +24,12 @@ impl LocalService {
                     .authoritative_state(run_dir)
                     .await
                     .map_err(RunFailure::journal("fold_run_journal"))?;
-                crate::run_package::load(run_dir, &state).map_err(RunFailure::internal(
+                crate::run_package::load(
+                    run_dir,
+                    &state,
+                    &self.inner.llm_runtime.operational_limits,
+                )
+                .map_err(RunFailure::internal(
                     "load_run_package",
                     "generator-package",
                 ))?;

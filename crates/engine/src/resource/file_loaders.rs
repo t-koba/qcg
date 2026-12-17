@@ -106,7 +106,7 @@ impl ResourceLoader for DirResourceLoader {
             EngineError::Failed(format!("directory resource `{name}` requires path"))
         })?;
         let full_path = resolve_resource_path_for_engine(context, name, path)?;
-        let limits = directory_limits(name, resource)
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)
             .map_err(|error| EngineError::Failed(error.to_string()))?;
         let (sha256, files) = hash_resource_dir(&full_path, limits)?;
         validate_resource_pin(name, resource, &sha256)?;
@@ -144,7 +144,7 @@ impl ResourceLoader for DirResourceLoader {
                 field: "path",
             })?;
         let root = resolve_resource_path(context, name, path)?;
-        let limits = directory_limits(name, resource)?;
+        let limits = directory_limits(name, resource, &context.contract.operational_limits)?;
         match selector {
             None | Some(ResourceSelector::File { .. }) => {}
             Some(ResourceSelector::Named(selector))

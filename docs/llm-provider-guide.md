@@ -360,10 +360,11 @@ agent `fs.read` tool; an omitted limit defaults to 200 lines or the lower ceilin
 `[runtime].file_input_limit_bytes` remains an independent byte bound.
 The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a
-resource can only tighten that scan further. The ceiling is installed before
-contracts are validated (CLI local runs preload it before `Contract::load`;
-`serve` installs it while resolving server policy) and frozen when the registry
-is parsed, so validation and execution observe the same values for the process.
+resource can only tighten that scan further. The ceiling is resolved from the
+provider registry once per operation and carried explicitly: CLI operations use
+the resolved runtime or registry limits for both contract validation and
+execution, while server boot carries the runtime resolved during preflight.
+Validation and execution therefore observe the same values for that operation.
 `retry_backoff_ms = 0` means no delay and is valid.
 
 Run admission accepts up to `max_run_labels` metadata labels per run.

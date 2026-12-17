@@ -88,17 +88,22 @@ mod generator_asset_read_tests {
     }
 }
 
-pub(crate) fn load_contract(root: &camino::Utf8Path) -> Result<Contract, ApiError> {
+pub(crate) fn load_contract(
+    root: &camino::Utf8Path,
+    limits: &policy::OperationalLimits,
+) -> Result<Contract, ApiError> {
     use api::GeneratorFailure::*;
-    Contract::load_classified(root, None).map_err(|(error, rule)| ApiError::Generator {
-        path: root.join(contract::MANIFEST_FILE).into_string(),
-        failure: match error {
-            ContractError::Read { source, .. } => Read(source),
-            ContractError::Parse { source, .. } => Parse(source.span().map(|span| span.start)),
-            ContractError::Invalid(_) | ContractError::PayloadTooLarge { .. } => Manifest(rule),
-            ContractError::Graph(_) => Graph(rule),
+    Contract::load_classified_with_operational_limits(root, None, limits).map_err(
+        |(error, rule)| ApiError::Generator {
+            path: root.join(contract::MANIFEST_FILE).into_string(),
+            failure: match error {
+                ContractError::Read { source, .. } => Read(source),
+                ContractError::Parse { source, .. } => Parse(source.span().map(|span| span.start)),
+                ContractError::Invalid(_) | ContractError::PayloadTooLarge { .. } => Manifest(rule),
+                ContractError::Graph(_) => Graph(rule),
+            },
         },
-    })
+    )
 }
 
 fn generator_error(path: impl ToString, failure: Failure) -> ApiError {
@@ -149,7 +154,7 @@ impl LocalService {
                 }
                 let path = Utf8PathBuf::from_path_buf(path)
                     .map_err(|path| generator_error(path.display(), Failure::DirectoryNonUtf8))?;
-                let contract = load_contract(&path)?;
+                let contract = load_contract(&path, &self.inner.llm_runtime.operational_limits)?;
                 if seen.insert(contract.manifest.generator.id.clone()) {
                     generators.push(GeneratorSummary {
                         id: contract.manifest.generator.id,

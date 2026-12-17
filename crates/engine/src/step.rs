@@ -817,7 +817,7 @@ impl StepContext<'_> {
                 .contract
                 .manifest
                 .runtime
-                .resolved_file_count_limit()
+                .resolved_file_count_limit_with(&self.run.contract.operational_limits)
                 .step_err(&node.id)?,
             output_file_limit_bytes: bytes(output.file_bytes)?,
             output_total_limit_bytes: bytes(output.total_bytes)?,

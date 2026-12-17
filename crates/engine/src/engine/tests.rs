@@ -55,6 +55,7 @@ pub(super) fn test_contract(root: &Utf8Path, manifest: Manifest) -> Contract {
         manifest,
         graph,
         sha256: "test".into(),
+        operational_limits: policy::OperationalLimits::default(),
     }
 }
 
@@ -146,8 +147,13 @@ async fn resumed_file_inputs_reject_untracked_changes() {
             order: Vec::new(),
         },
         sha256: "sha256".into(),
+        operational_limits: policy::OperationalLimits::default(),
     };
-    let fs = crate::FsGateway::new(root.join("workspace"), &contract.manifest.permissions);
+    let fs = crate::FsGateway::new_with_operational_limits(
+        root.join("workspace"),
+        &contract.manifest.permissions,
+        contract.operational_limits,
+    );
     let canonical = canonical_file_inputs(
         &contract,
         BTreeMap::from([(
@@ -351,6 +357,7 @@ api_key_env = "SECURE_API_KEY"
         graph: Graph::build(&manifest).expect("empty graph should build"),
         manifest,
         sha256: "test".into(),
+        operational_limits: policy::OperationalLimits::default(),
     };
 
     let mut registry = StepRegistry::new();
@@ -2809,6 +2816,7 @@ async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
             manifest: manifest.clone(),
             graph,
             sha256: "test".into(),
+            operational_limits: policy::OperationalLimits::default(),
         };
         Engine::new(registry.clone())
             .run_with_id(
@@ -2852,6 +2860,7 @@ async fn journal_replay_rejects_contract_drift_before_executing_steps() {
                 manifest: manifest.clone(),
                 graph: graph.clone(),
                 sha256: "original".into(),
+                operational_limits: policy::OperationalLimits::default(),
             },
             BTreeMap::new(),
             options(),
@@ -2867,6 +2876,7 @@ async fn journal_replay_rejects_contract_drift_before_executing_steps() {
                 manifest,
                 graph,
                 sha256: "changed".into(),
+                operational_limits: policy::OperationalLimits::default(),
             },
             BTreeMap::new(),
             options(),
@@ -4985,6 +4995,7 @@ async fn file_input_update_survives_resume_end_to_end() {
             manifest: base_manifest.clone(),
             graph: base_graph.clone(),
             sha256: "test".into(),
+            operational_limits: policy::OperationalLimits::default(),
         },
         BTreeMap::from([(
             "config_file".to_string(),
@@ -5004,6 +5015,7 @@ async fn file_input_update_survives_resume_end_to_end() {
                 manifest: base_manifest.clone(),
                 graph: base_graph.clone(),
                 sha256: "test".into(),
+                operational_limits: policy::OperationalLimits::default(),
             },
             canonical.clone(),
             run_options(run_dir.join("workspace")),
@@ -5024,6 +5036,7 @@ async fn file_input_update_survives_resume_end_to_end() {
                 manifest: base_manifest,
                 graph: base_graph,
                 sha256: "test".into(),
+                operational_limits: policy::OperationalLimits::default(),
             },
             canonical,
             run_options(run_dir.join("workspace")),
@@ -6856,35 +6869,32 @@ fn assert_fail_fast_provenance(dir: &Utf8PathBuf) {
 
 #[tokio::test]
 async fn raised_retry_ceiling_accepts_twenty_attempts_at_validation_and_execution() {
-    // The configured values are the effective ceilings: raising retry_attempts
-    // above the default must let a contract declare twenty attempts and run.
-    // Single installation for this test binary; the combined ceiling matches
-    // the llm-steps regression so every binary observes one frozen value.
+    // The contract's explicit limits are the effective ceilings: raising
+    // retry_attempts above the default must let a contract declare twenty
+    // attempts and run under an independent explicit policy.
     let raised = policy::OperationalLimits {
-        agent_tool_calls: 20,
-        agent_iterations: 64,
-        fallback_models: 16,
-        web_search_results: 40,
         retry_attempts: 32,
-        retry_backoff_ms: 120_000,
-        patch_target_bytes: 16 * 1024 * 1024,
-        audit_tool_value_bytes: 128 * 1024,
-        direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
     };
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
-    }
-    assert_eq!(policy::operational_limits().retry_attempts, 32);
 
     for attempts in [20, 33] {
         let dir = temp_run_dir(&format!("raised-retry-{attempts}"));
         let _guard = TempGuard(dir.clone());
         let flow = manifest(vec![retry_node("flaky", "test.pass", attempts, 0, None)]);
-        let validation = flow.validate();
-        let execution = run_manifest(flow, dir, 1).await;
+        let validation = flow.validate_with_operational_limits(&raised);
+        let contract = Contract {
+            operational_limits: raised,
+            ..test_contract(&dir, flow)
+        };
+        let execution = Engine::new(test_registry())
+            .run_with_id(
+                format!("raised-retry-{attempts}"),
+                dir.join("meta"),
+                contract,
+                BTreeMap::new(),
+                run_options(dir.join("workspace")),
+            )
+            .await;
         if attempts == 20 {
             validation.expect("twenty attempts must validate with the raised ceiling");
             execution.expect("twenty-attempt budget must execute with the raised ceiling");
@@ -6894,6 +6904,47 @@ async fn raised_retry_ceiling_accepts_twenty_attempts_at_validation_and_executio
                 execution.unwrap_err().to_string(),
             ] {
                 assert!(error.contains("between 1 and 32"), "{error}");
+            }
+        }
+    }
+
+    // Distinct contracts keep distinct policies: the same contract executes
+    // under the default ceiling while an explicit lowered ceiling refuses it.
+    let default_limits = policy::OperationalLimits::default();
+    let lowered = policy::OperationalLimits {
+        retry_attempts: 4,
+        ..default_limits
+    };
+    for (name, limits, succeeds) in [
+        ("retry-default-contract", default_limits, true),
+        ("retry-lowered-contract", lowered, false),
+    ] {
+        let dir = temp_run_dir(name);
+        let _guard = TempGuard(dir.clone());
+        let flow = manifest(vec![retry_node("flaky", "test.pass", 5, 0, None)]);
+        let validation = flow.validate_with_operational_limits(&limits);
+        let contract = Contract {
+            operational_limits: limits,
+            ..test_contract(&dir, flow)
+        };
+        let execution = Engine::new(test_registry())
+            .run_with_id(
+                name.to_string(),
+                dir.join("meta"),
+                contract,
+                BTreeMap::new(),
+                run_options(dir.join("workspace")),
+            )
+            .await;
+        if succeeds {
+            validation.expect("five attempts fit the default contract ceiling");
+            execution.expect("five attempts execute under the default contract ceiling");
+        } else {
+            for error in [
+                validation.unwrap_err().to_string(),
+                execution.unwrap_err().to_string(),
+            ] {
+                assert!(error.contains("between 1 and 4"), "{error}");
             }
         }
     }

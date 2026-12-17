@@ -578,8 +578,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(try_lock_run_admission(&dir).unwrap().is_none());
-        let (records, candidates) =
-            rehydrate_runs_with_effects(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+        let (records, candidates) = rehydrate_runs_with_effects(
+            &runs,
+            8,
+            8,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         assert!(records.is_empty());
         assert_eq!(
             candidates,
@@ -613,8 +619,14 @@ mod tests {
         assert!(pending(&startup).is_empty());
         // A later scan legitimately rediscovers the still-open intent, but
         // its pass resolves it without deleting anything or journaling closure.
-        let (_, rescanned) =
-            rehydrate_runs_with_effects(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+        let (_, rescanned) = rehydrate_runs_with_effects(
+            &runs,
+            8,
+            8,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         assert_eq!(
             rescanned,
             BTreeMap::from([(dir.clone(), EffectProvenance::ConfirmedEffects)])
@@ -769,8 +781,14 @@ mod tests {
             .await
             .is_err()
         );
-        let scan =
-            refresh_runs_with_effects(&runs, 8, 8, policy::LIVE_EVENT_CHANNEL_CAPACITY).unwrap();
+        let scan = refresh_runs_with_effects(
+            &runs,
+            8,
+            8,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         assert_eq!(scan.failures, 1);
         assert_eq!(
             scan.effects,

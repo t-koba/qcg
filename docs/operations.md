@@ -122,8 +122,8 @@ identity cannot be established, stop; the run cannot be converted safely.
    present and the contract digest before using any limits.
 3. Add `read_bounds` to those three keys. Reproduce the **admission-time**
    deployment ceilings and defaults, not the current ones. The reference
-   conversion is `engine::RunReadBounds::from_manifest` on the verified
-   manifest with those operational limits installed. For forks copy the
+   conversion is `engine::RunReadBounds::from_manifest_with_operational_limits`
+   on the verified manifest with those operational limits. For forks copy the
    source admission's bounds. Include every field below; numbers are positive
    integers, sizes in bytes:
    - `journal`: `max_event_bytes`, `max_total_bytes`, `max_event_count`,

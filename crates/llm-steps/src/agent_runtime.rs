@@ -561,7 +561,7 @@ pub(crate) fn resolve_patch_limits(
     node: &NodeDef,
 ) -> Result<files::PatchLimits, StepError> {
     let runtime = &ctx.run.contract.manifest.runtime;
-    let deployment_limits = policy::operational_limits();
+    let deployment_limits = &ctx.run.contract.operational_limits;
     let max_edits = deployment_limits
         .resolve_patch_hunks_limit(runtime.patch_hunks_limit)
         .map_err(|error| StepError::failed(&node.id, error))?;
@@ -575,12 +575,12 @@ pub(crate) fn resolve_patch_limits(
         .unwrap_or(policy::DEFAULT_LLM_CONTEXT_LIMIT_BYTES);
     // Q01: the effective patch target ceiling applies regardless of higher
     // caller output limits; fail fast with the ceiling displayed.
-    if max_result_bytes > policy::operational_limits().patch_target_bytes {
+    if max_result_bytes > deployment_limits.patch_target_bytes {
         return Err(StepError::failed(
             &node.id,
             format!(
                 "resolved output limit {max_result_bytes} exceeds the effective patch target ceiling {}",
-                policy::operational_limits().patch_target_bytes
+                deployment_limits.patch_target_bytes
             ),
         ));
     }
@@ -1392,7 +1392,10 @@ pub(crate) async fn execute_agent_tool(
                 .unwrap_or(1)
                 .max(1) as usize;
             let configured_limit = args.get("limit").and_then(Value::as_u64);
-            let limit = policy::operational_limits()
+            let limit = ctx
+                .run
+                .contract
+                .operational_limits
                 .resolve_anchored_read_lines_limit(configured_limit)
                 .map_err(|error| StepError::failed(&node.id, error))?;
             let target = ctx
@@ -1716,6 +1719,7 @@ pub(crate) fn validate_agent_tool_call_args(
     tools: &[ToolDecl],
     call: &ChatToolCall,
     patch_hunks_limit: Option<usize>,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<(), StepError> {
     let tool = tools
         .iter()
@@ -1726,7 +1730,13 @@ pub(crate) fn validate_agent_tool_call_args(
     if matches!(tool, ToolDecl::Mcp { .. }) {
         mcp.validate_args(node, &call.name, &call.args)
     } else {
-        validate_agent_tool_args(node, tool, &call.args, patch_hunks_limit)
+        validate_agent_tool_args(
+            node,
+            tool,
+            &call.args,
+            patch_hunks_limit,
+            operational_limits,
+        )
     }
 }
 
@@ -1886,7 +1896,11 @@ pub(crate) fn recover_agent_tool_call_failure(
             Some(tool_call_error(failure.tool_error_code, error)),
             failure.started,
         ),
-        &ctx.run.contract.manifest.audit,
+        ctx.run
+            .contract
+            .manifest
+            .audit
+            .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
     )?;
     ctx.journal.event("tool_call", event).step_err(&node.id)?;
     Ok(Some(ChatMessage::tool_result(call.id.clone(), encoded)))
@@ -2962,6 +2976,7 @@ mod approval_e2e {
                 manifest,
                 graph,
                 sha256: "approval-e2e".into(),
+                operational_limits: policy::OperationalLimits::default(),
             }
         }
 

@@ -5,8 +5,10 @@
 Contracts can replace shipped fill/agent guardrails and schema-retry prompts.
 Deployment policy can tune bounded file operations, anchored reads, run labels,
 structured command results and interactive inputs; contract limits remain within
-deployment ceilings. Specialist prompts are contract-driven, while schemas,
-tool grants and budgets continue to govern validation and execution.
+deployment ceilings. Each runtime carries its resolved registry limits through
+contract validation, execution and run reads, so independent runtimes do not share
+policy state. Specialist prompts are contract-driven, while schemas, tool grants
+and budgets continue to govern validation and execution.
 
 ## Providers and accounting
 

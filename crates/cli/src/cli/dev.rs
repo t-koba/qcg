@@ -120,12 +120,12 @@ pub(crate) async fn run_dev(
         EvalTarget::new(
             &generators_dir,
             &config.runs_dir,
-            crate::CliDeployment {
-                providers_path: config.providers_path.clone(),
+            crate::CliDeployment::from_runtime(
+                boot.provider_runtime(),
                 container_timeouts,
                 retention,
-                max_total_steps: config.max_total_steps,
-            },
+                config.max_total_steps,
+            ),
             generator_id,
         )
     });

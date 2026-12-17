@@ -7,7 +7,7 @@ pub fn write_identity(meta: &Utf8Path) -> Value {
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators/llm-repair-fake");
     let contract = contract::Contract::load(&path).unwrap();
     let identity = json!({
-        "read_bounds": engine::RunReadBounds::from_manifest(&contract.manifest).unwrap(),
+        "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&contract.manifest, &contract.operational_limits).unwrap(),
         "generator_path": path,
         "package_sha256": null,
         "contract_sha256": contract.sha256,

@@ -359,6 +359,7 @@ pub(crate) async fn execute_specialist_agent(
                     all_tools,
                     &call,
                     ctx.run.contract.manifest.runtime.patch_hunks_limit,
+                    &ctx.run.contract.operational_limits,
                 )
             {
                 record_tool_call_failure(
@@ -511,7 +512,13 @@ pub(crate) async fn execute_specialist_agent(
                             None,
                             tool_started,
                         ),
-                        &ctx.run.contract.manifest.audit,
+                        ctx.run
+                            .contract
+                            .manifest
+                            .audit
+                            .tool_event_value_limit_bytes_with(
+                                &ctx.run.contract.operational_limits,
+                            ),
                     )?;
                     ctx.journal.event("tool_call", event).step_err(&node.id)?;
                     return Ok(AgentToolOutcome::NeedsUser(question));
@@ -529,7 +536,13 @@ pub(crate) async fn execute_specialist_agent(
                             None,
                             tool_started,
                         ),
-                        &ctx.run.contract.manifest.audit,
+                        ctx.run
+                            .contract
+                            .manifest
+                            .audit
+                            .tool_event_value_limit_bytes_with(
+                                &ctx.run.contract.operational_limits,
+                            ),
                     )?;
                     ctx.journal.event("tool_call", event).step_err(&node.id)?;
                     return Ok(AgentToolOutcome::NeedsConfirm(confirm));
@@ -574,7 +587,11 @@ pub(crate) async fn execute_specialist_agent(
                     failed.then(|| tool_reported_error(&value)),
                     tool_started,
                 ),
-                &ctx.run.contract.manifest.audit,
+                ctx.run
+                    .contract
+                    .manifest
+                    .audit
+                    .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
             )?;
             let encoded = serde_json::to_string(&value)?;
             if let Err(error) = scan_llm_text(ctx, node, &encoded) {

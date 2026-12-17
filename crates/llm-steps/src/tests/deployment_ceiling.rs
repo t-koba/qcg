@@ -12,10 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const ELEVENTH_CALL: usize = 11;
 
-/// One installation for this test binary. The value must match the other
-/// raised-ceiling tests in `tests.rs` so repeated installation is idempotent.
-fn install_raised_deployment_limits() {
-    let raised = policy::OperationalLimits {
+fn raised_operational_limits() -> policy::OperationalLimits {
+    policy::OperationalLimits {
         agent_tool_calls: 20,
         agent_iterations: 64,
         fallback_models: 16,
@@ -26,14 +24,7 @@ fn install_raised_deployment_limits() {
         audit_tool_value_bytes: 128 * 1024,
         direct_mcp_tool_value_bytes: 128 * 1024,
         ..policy::OperationalLimits::default()
-    };
-    // Idempotent: the same value may be installed by preload + router.
-    match policy::set_deployment_operational_limits(raised) {
-        Ok(()) => {}
-        Err(_) if policy::operational_limits() == &raised => {}
-        Err(error) => panic!("raised ceiling must install: {error}"),
     }
-    assert_eq!(policy::operational_limits().agent_tool_calls, 20);
 }
 
 struct Fixture(Utf8PathBuf);
@@ -47,7 +38,7 @@ impl Drop for Fixture {
 /// Contract with one bounded agent tool at 11 calls. The tool delegates no
 /// further tools: the specialist path is in-process, network-free and writes
 /// nothing, so eleven dispatches are harmless in the fixture workspace.
-fn fixture() -> (Fixture, Contract) {
+fn fixture(operational_limits: &policy::OperationalLimits) -> (Fixture, Contract) {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
         "llm-steps-raised-ceiling-{}-{}",
         std::process::id(),
@@ -98,7 +89,8 @@ max_tool_calls_total = 11
 "#,
     )
     .expect("manifest");
-    let contract = Contract::load(root.clone()).expect("contract");
+    let contract =
+        Contract::load_with_operational_limits(root.clone(), operational_limits).expect("contract");
     (fixture, contract)
 }
 
@@ -190,12 +182,14 @@ fn audit_events(root: &Utf8PathBuf) -> Vec<Value> {
 
 #[tokio::test]
 async fn eleventh_agent_tool_call_dispatches_under_raised_deployment_ceiling() {
-    install_raised_deployment_limits();
-    let (fixture, contract) = fixture();
+    let raised = raised_operational_limits();
+    let (fixture, contract) = fixture(&raised);
     let root = &fixture.0;
     let provider = Arc::new(EleventhCallProvider::new());
     let mut registry = StepRegistry::new();
-    crate::register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
+    let mut runtime = LlmRuntime::builtins();
+    runtime.operational_limits = raised;
+    crate::register_llm_steps(&mut registry, Arc::new(runtime));
     let options = RunOptions {
         elapsed_budget_mode: Default::default(),
         output_dir: root.join("workspace"),
@@ -281,9 +275,10 @@ async fn eleventh_agent_tool_call_dispatches_under_raised_deployment_ceiling() {
 
 #[test]
 fn deployment_ceiling_keeps_refusing_declarations_above_raised_limits() {
-    install_raised_deployment_limits();
-    let (_fixture, contract) = fixture();
-    let runtime = LlmRuntime::builtins();
+    let raised = raised_operational_limits();
+    let (_fixture, contract) = fixture(&raised);
+    let mut runtime = LlmRuntime::builtins();
+    runtime.operational_limits = raised;
     let node = agent_node(&contract);
     let mut registry = StepRegistry::new();
     crate::register_llm_steps(&mut registry, Arc::new(runtime));
@@ -331,7 +326,7 @@ fn deployment_ceiling_keeps_refusing_declarations_above_raised_limits() {
         on_indeterminate: contract::RetryOnIndeterminate::Fail,
     });
     manifest_twenty
-        .validate()
+        .validate_with_operational_limits(&raised)
         .expect("twenty retry attempts must validate with a raised ceiling");
 
     let mut manifest_over = contract.manifest.clone();
@@ -342,7 +337,7 @@ fn deployment_ceiling_keeps_refusing_declarations_above_raised_limits() {
         on_indeterminate: contract::RetryOnIndeterminate::Fail,
     });
     let error = manifest_over
-        .validate()
+        .validate_with_operational_limits(&raised)
         .expect_err("thirty-three attempts must be refused above the raised ceiling");
     assert!(error.to_string().contains("between 1 and 32"), "{error}");
 }

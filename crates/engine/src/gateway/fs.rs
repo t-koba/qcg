@@ -8,6 +8,7 @@
 //! to `gateway/staging.rs` with no behavior change.
 use camino::{Utf8Path, Utf8PathBuf};
 use contract::{CommandIsolation, Permissions};
+use policy::OperationalLimits;
 
 #[cfg(not(unix))]
 use super::error::FileTreeLimit;
@@ -45,17 +46,6 @@ pub fn open_artifact_file(
     open().map_err(|error: std::io::Error| {
         std::io::Error::new(error.kind(), "artifact could not be opened")
     })
-}
-
-/// Q01: effective patch target ceiling for the commit-time base re-check.
-/// A patch target larger than this is refused instead of replaced, because a
-/// node must never overwrite a file it could not re-read within the same
-/// bound it used to read it. The configured deployment ceiling is the
-/// effective ceiling (defaults preserve today's 8 MiB); callers asking for
-/// more fail fast at admission (see `apply_anchored_patch`) with the same
-/// ceiling.
-fn patch_commit_recheck_bytes() -> usize {
-    policy::operational_limits().patch_target_bytes
 }
 
 // Workspace filesystem isolation boundary (E13). The specialized Windows
@@ -107,10 +97,21 @@ pub struct FsGateway {
     workspace: Utf8PathBuf,
     can_read_workspace: bool,
     can_write_workspace: bool,
+    operational_limits: OperationalLimits,
 }
 
 impl FsGateway {
     pub fn new(workspace: Utf8PathBuf, permissions: &Permissions) -> Self {
+        Self::new_with_operational_limits(workspace, permissions, OperationalLimits::default())
+    }
+
+    /// Construct a gateway whose filesystem policy comes from the current
+    /// contract's explicit operational limits.
+    pub fn new_with_operational_limits(
+        workspace: Utf8PathBuf,
+        permissions: &Permissions,
+        operational_limits: OperationalLimits,
+    ) -> Self {
         Self {
             workspace,
             can_read_workspace: permissions.fs_read.iter().any(|scope| scope == "workspace"),
@@ -118,7 +119,17 @@ impl FsGateway {
                 .fs_write
                 .iter()
                 .any(|scope| scope == "workspace"),
+            operational_limits,
         }
+    }
+
+    /// Q01: effective patch target ceiling for the commit-time base re-check.
+    /// A patch target larger than this is refused instead of replaced, because
+    /// a node must never overwrite a file it could not re-read within the same
+    /// bound it used to read it. Callers asking for more fail fast at admission
+    /// (see `apply_anchored_patch`) with the same ceiling.
+    fn patch_commit_recheck_bytes(&self) -> usize {
+        self.operational_limits.patch_target_bytes
     }
 
     /// Default owner-only mode for staged files. One constant serves every
@@ -1539,10 +1550,10 @@ impl FsGateway {
         use std::io::Read as _;
         // Q01: fail fast when the caller asks for more than the effective
         // patch ceiling instead of failing later at the commit re-check.
-        if limits.max_result_bytes > patch_commit_recheck_bytes() {
+        if limits.max_result_bytes > self.patch_commit_recheck_bytes() {
             return Err(files::AnchoredPatchError::ResultTooLarge {
                 bytes: limits.max_result_bytes,
-                limit: patch_commit_recheck_bytes(),
+                limit: self.patch_commit_recheck_bytes(),
             }
             .into());
         }
@@ -1655,15 +1666,15 @@ impl FsGateway {
             Err(error) => return Err(error),
         };
         let mut bytes = Vec::new();
-        file.take(patch_commit_recheck_bytes().saturating_add(1) as u64)
+        file.take(self.patch_commit_recheck_bytes().saturating_add(1) as u64)
             .read_to_end(&mut bytes)
             .map_err(GatewayError::from)?;
-        if bytes.len() > patch_commit_recheck_bytes() {
+        if bytes.len() > self.patch_commit_recheck_bytes() {
             // Too large to hash within the commit bound: refuse rather than
             // claim a base this node never read.
             return Err(files::AnchoredPatchError::ResultTooLarge {
                 bytes: bytes.len(),
-                limit: patch_commit_recheck_bytes(),
+                limit: self.patch_commit_recheck_bytes(),
             }
             .into());
         }
@@ -2687,7 +2698,15 @@ mod unix_staging_tests {
         std::fs::create_dir_all(workspace.join("out")).expect("workspace");
         let mut permissions = contract::Permissions::default();
         permissions.fs_write.push("workspace".into());
-        let gateway = FsGateway::new(workspace.clone(), &permissions);
+        let ceiling = 128;
+        let gateway = FsGateway::new_with_operational_limits(
+            workspace.clone(),
+            &permissions,
+            OperationalLimits {
+                patch_target_bytes: ceiling,
+                ..OperationalLimits::default()
+            },
+        );
         let target = gateway.resolve_write("out/data.txt").expect("target");
         std::fs::write(workspace.join("out/data.txt"), b"hello").expect("seed");
         let anchor = files::anchor_for(1, "hello");
@@ -2695,9 +2714,38 @@ mod unix_staging_tests {
         let over = files::PatchLimits {
             max_edits: 8,
             max_patch_bytes: 1024,
-            max_result_bytes: policy::operational_limits().patch_target_bytes + 1,
+            max_result_bytes: ceiling + 1,
         };
         let error = gateway
+            .apply_anchored_patch(
+                &target,
+                Some(&files::base_sha256("hello")),
+                vec![files::PatchEdit {
+                    op: files::PatchOp::Replace,
+                    anchor_line: 1,
+                    anchor_hash: hash.clone(),
+                    lines: vec!["hi".into()],
+                }],
+                over,
+            )
+            .await
+            .expect_err("over-ceiling limits must fail fast");
+        assert!(
+            error.to_string().contains(&ceiling.to_string()),
+            "the ceiling must be displayed: {error}"
+        );
+
+        // A second gateway owns its own explicit policy; the raised ceiling
+        // must not inherit the first gateway's lower bound.
+        let raised = FsGateway::new_with_operational_limits(
+            workspace.clone(),
+            &permissions,
+            OperationalLimits {
+                patch_target_bytes: ceiling * 2,
+                ..OperationalLimits::default()
+            },
+        );
+        raised
             .apply_anchored_patch(
                 &target,
                 Some(&files::base_sha256("hello")),
@@ -2710,13 +2758,7 @@ mod unix_staging_tests {
                 over,
             )
             .await
-            .expect_err("over-ceiling limits must fail fast");
-        assert!(
-            error
-                .to_string()
-                .contains(&policy::operational_limits().patch_target_bytes.to_string()),
-            "the ceiling must be displayed: {error}"
-        );
+            .expect("a gateway with a raised explicit ceiling must accept the patch");
     }
 
     #[tokio::test]

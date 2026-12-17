@@ -46,6 +46,7 @@ pub struct LlmRouter {
     pub(crate) search: SearchRuntime,
     pub(crate) mcp: mcp::McpRuntime,
     pub(crate) catalog: Arc<CatalogService>,
+    pub(crate) operational_limits: policy::OperationalLimits,
 }
 
 impl std::fmt::Debug for LlmRouter {
@@ -113,19 +114,19 @@ impl LlmRouter {
         Ok(None)
     }
 
-    /// Installs `[operational_limits]` from the providers registry before any
-    /// contract is validated. This is the boot choke point for CLI local runs
-    /// and `serve`: it resolves the same registry file as [`Self::load_optional`]
-    /// and installs its deployment ceiling so a tightened or raised ceiling is
-    /// already effective when `Contract::load` runs. A missing file is a no-op
-    /// (the later registry load reports a missing explicit or `PROVIDERS`
-    /// path, and policy resolution reports an empty path); a file that exists
-    /// but is unreadable or unparsable refuses boot fail-closed. Repeated
-    /// installation of the same value is a no-op; a conflicting value is
-    /// refused instead of changing policy mid-process.
-    pub fn preload_operational_limits(explicit: Option<&Utf8Path>) -> Result<(), RegistryError> {
+    /// Resolves `[operational_limits]` from the providers registry as an
+    /// explicit value. Missing files (including an explicit or `PROVIDERS` path
+    /// that is absent or not a regular file) resolve to the shipped defaults;
+    /// an existing regular file that is unreadable, unparsable, or has invalid
+    /// limits refuses fail-closed.
+    pub fn resolve_operational_limits(
+        explicit: Option<&Utf8Path>,
+    ) -> Result<policy::OperationalLimits, RegistryError> {
         if let Some(path) = explicit {
-            return Self::install_limits_from_file(path);
+            if path.as_str().is_empty() || !path.is_file() {
+                return Ok(policy::OperationalLimits::default());
+            }
+            return Self::operational_limits_from_file(path);
         }
         if let Some(env_path) = std::env::var_os("PROVIDERS") {
             let path =
@@ -134,51 +135,29 @@ impl LlmRouter {
                         message: format!("`PROVIDERS` is not valid UTF-8: {env_path:?}"),
                     }
                 })?;
-            return Self::install_limits_from_file(path.as_path());
+            if path.as_str().is_empty() || !path.is_file() {
+                return Ok(policy::OperationalLimits::default());
+            }
+            return Self::operational_limits_from_file(path.as_path());
         }
         for candidate in candidate_paths(false) {
             if candidate.is_file() {
-                return Self::install_limits_from_file(&candidate);
+                return Self::operational_limits_from_file(&candidate);
             }
         }
-        Ok(())
+        Ok(policy::OperationalLimits::default())
     }
 
-    fn install_limits_from_file(path: &Utf8Path) -> Result<(), RegistryError> {
-        // Missing files are a no-op here: the later `load_optional` /
-        // `load_llm_runtime` reports a missing explicit or `PROVIDERS` path,
-        // and `resolve_server_policy` reports an empty path. Preload only
-        // refuses a file that exists but is unreadable or unparsable, so a
-        // tightened or raised ceiling is installed before validation without
-        // moving the existing missing-file failure later in boot.
-        if path.as_str().is_empty() || !path.is_file() {
-            return Ok(());
-        }
-        let read_error = |source| RegistryError::Read {
-            path: path.to_path_buf(),
-            source,
-        };
-        let mut file = File::open(path).map_err(read_error)?;
-        let metadata = file.metadata().map_err(read_error)?;
-        if !metadata.is_file() {
-            return Err(RegistryError::Invalid {
-                message: format!("providers registry `{path}` is not a regular file"),
-            });
-        }
-        let mut bytes = Vec::new();
-        file.by_ref().read_to_end(&mut bytes).map_err(read_error)?;
-        let text = String::from_utf8(bytes).map_err(|error| RegistryError::Invalid {
-            message: format!("providers registry `{path}` is not valid UTF-8: {error}"),
-        })?;
+    fn operational_limits_from_file(
+        path: &Utf8Path,
+    ) -> Result<policy::OperationalLimits, RegistryError> {
+        let text = read_registry_text(path)?;
         let parse_error = |message| RegistryError::Parse {
             path: path.to_path_buf(),
             message,
         };
         let file = ProvidersFile::parse(&text).map_err(parse_error)?;
-        if let Some(limits) = file.operational_limits {
-            policy::set_deployment_operational_limits(limits).map_err(parse_error)?;
-        }
-        Ok(())
+        Ok(file.operational_limits.unwrap_or_default())
     }
 
     pub fn from_file(path: &Utf8Path) -> Result<Self, RegistryError> {
@@ -188,7 +167,7 @@ impl LlmRouter {
 
     /// Resolves standalone subscription OIDC inputs from provider registry
     /// data. Missing fields inherit the complete shipped `[subscription_auth]`
-    /// table; parsing installs no operational limits and builds no runtime.
+    /// table; parsing applies no operational limits and builds no runtime.
     pub fn subscription_auth_config(
         explicit: Option<&Utf8Path>,
     ) -> Result<policy::SubscriptionAuthConfig, RegistryError> {
@@ -216,9 +195,7 @@ impl LlmRouter {
             message,
         };
         let file = ProvidersFile::parse(text).map_err(parse_error)?;
-        if let Some(limits) = file.operational_limits {
-            policy::set_deployment_operational_limits(limits).map_err(parse_error)?;
-        }
+        let operational_limits = file.operational_limits.unwrap_or_default();
         let default_model = file
             .default
             .as_ref()
@@ -235,18 +212,23 @@ impl LlmRouter {
             .map_err(parse_error)?
             .map(mcp::PublicProfiles::into_specs);
         let mcp = mcp::McpRuntime::from_config(public, file.mcp_server).map_err(parse_error)?;
-        let catalog =
-            CatalogService::new(file.provider.clone(), file.catalog).map_err(parse_error)?;
+        let catalog = CatalogService::new_with_operational_limits(
+            file.provider.clone(),
+            file.catalog,
+            &operational_limits,
+        )
+        .map_err(parse_error)?;
         let mut router = Self {
             providers: BTreeMap::new(),
             default_model,
             search: SearchRuntime::from_specs(default_search, file.search_provider),
             mcp,
             catalog: Arc::new(catalog),
+            operational_limits,
         };
         router.register(Arc::new(FakeLlmProvider));
         for spec in file.provider {
-            router.register(Arc::new(HttpProvider::from_spec(spec)));
+            router.register(Arc::new(HttpProvider::from_spec(spec, &operational_limits)));
         }
         Ok(router)
     }
@@ -271,12 +253,18 @@ impl LlmRouter {
         &self.catalog
     }
 
+    pub fn operational_limits(&self) -> &policy::OperationalLimits {
+        &self.operational_limits
+    }
+
     pub fn into_runtime(self) -> LlmRuntime {
+        let operational_limits = self.operational_limits;
         LlmRuntime {
             default_model: self.default_model.clone(),
             search: self.search.clone(),
             mcp: self.mcp.clone(),
             catalog: Arc::clone(&self.catalog),
+            operational_limits,
             provider: Arc::new(self),
             registry_present: true,
         }

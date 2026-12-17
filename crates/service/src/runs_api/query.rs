@@ -1110,11 +1110,15 @@ impl LocalService {
             return Ok(true);
         }
         let directory = run_dir.to_owned();
+        let limits = self.inner.llm_runtime.operational_limits;
         let contract = self
             .blocking_work(move || {
-                Ok(Contract::load(crate::summaries::run_generator_root(
-                    &directory,
-                )?))
+                Ok(Contract::load_with_operational_limits(
+                    crate::summaries::run_generator_root_with_operational_limits(
+                        &directory, &limits,
+                    )?,
+                    &limits,
+                ))
             })
             .await
             .map_err(RunFailure::internal("run_generator_root", "run_metadata"))?
@@ -1366,7 +1370,9 @@ mod tests {
         let diagnostics = crate::tests::cancel_observation::ObservationDiagnostics::default();
         let _subscriber = tracing::subscriber::set_default(diagnostics.clone());
         for operation in ["load_run_contract", "read_manifest"] {
-            let error = Contract::load(root).unwrap_err();
+            let error =
+                Contract::load_with_operational_limits(root, &policy::OperationalLimits::default())
+                    .unwrap_err();
             assert!(error.to_string().contains(manifest.as_str()));
             assert!(!pricing_coverage_or_unpriced(
                 "pricing-run",

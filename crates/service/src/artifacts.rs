@@ -68,7 +68,14 @@ pub(crate) fn collect_verified_with_limits(
         let bounds = crate::read_store::ReadStore::resolve_bounds(run_dir)?;
         engine::read_output_manifest_file_with_bounds(file, bounds.output, limits.max_bytes)?
     } else {
-        engine::read_output_manifest_file(file, limits.max_bytes)?
+        // Standalone workspace exports have no journal or run contract; use
+        // the shipped default operational limits explicitly.
+        let output = engine::OutputLimits::from_runtime_with_limits(
+            &contract::RuntimeLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .map_err(ServiceError::Io)?;
+        engine::read_output_manifest_file_with_bounds(file, output, limits.max_bytes)?
     };
     if let Some(limit) = limits.max_entries
         && manifest.artifacts.len() > limit

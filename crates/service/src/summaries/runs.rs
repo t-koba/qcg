@@ -17,15 +17,26 @@ pub fn read_run_generator_path(run_dir: &Utf8Path) -> Result<Utf8PathBuf, Servic
 }
 
 /// Replay needs verified generator bytes, unlike history reads.
-pub fn run_generator_root(run_dir: &Utf8Path) -> Result<Utf8PathBuf, ServiceError> {
-    Ok(load_run_contract(run_dir)?.root)
+pub fn run_generator_root_with_operational_limits(
+    run_dir: &Utf8Path,
+    limits: &policy::OperationalLimits,
+) -> Result<Utf8PathBuf, ServiceError> {
+    Ok(load_run_contract_with_operational_limits(run_dir, limits)?.root)
 }
 
-pub fn load_run_contract(run_dir: &Utf8Path) -> Result<contract::Contract, ServiceError> {
+pub fn load_run_contract_with_operational_limits(
+    run_dir: &Utf8Path,
+    limits: &policy::OperationalLimits,
+) -> Result<contract::Contract, ServiceError> {
     let events = read_durable_run_events(run_dir)?;
     let (_, started) = run_identity_event(run_dir, &events)?;
     if let Some(expected) = started.package_sha256.as_deref() {
-        return load_identity(run_dir, Some(expected), Some(&started.contract_sha256));
+        return load_identity(
+            run_dir,
+            Some(expected),
+            Some(&started.contract_sha256),
+            limits,
+        );
     }
     // The sidecar records the absolute admission path even when an offline
     // conversion resolved a relative path in the original journal.
@@ -45,7 +56,8 @@ pub fn load_run_contract(run_dir: &Utf8Path) -> Result<contract::Contract, Servi
             "direct generator identity differs from journal".into(),
         ));
     }
-    let contract = contract::Contract::load(path).map_err(ServiceError::invalid)?;
+    let contract = contract::Contract::load_with_operational_limits(path, limits)
+        .map_err(ServiceError::invalid)?;
     if contract.sha256 != started.contract_sha256 {
         return Err(ServiceError::Invalid(
             "recorded generator contract changed: digest mismatch".into(),
@@ -300,7 +312,9 @@ params = {{ content = "x", output_file = "x.txt" }}
             .join(format!("qcg-load-contract-{}", uuid::Uuid::now_v7()));
         let source = root.join("source");
         write_contract(&source, 2.0);
-        let original = Contract::load(&source).unwrap();
+        let original =
+            Contract::load_with_operational_limits(&source, &policy::OperationalLimits::default())
+                .unwrap();
         let package_sha256 = package_identity_sha256(&source, &PackageLimits::default()).unwrap();
         let run = root.join("run");
         let package = run.join("generator-package");
@@ -313,9 +327,16 @@ params = {{ content = "x", output_file = "x.txt" }}
         write_run(&run, &source, Some(&package_sha256), &original.sha256);
 
         write_contract(&source, 5.0);
-        assert_ne!(Contract::load(&source).unwrap().sha256, original.sha256);
+        assert_ne!(
+            Contract::load_with_operational_limits(&source, &policy::OperationalLimits::default())
+                .unwrap()
+                .sha256,
+            original.sha256
+        );
 
-        let loaded = load_run_contract(&run).unwrap();
+        let loaded =
+            load_run_contract_with_operational_limits(&run, &policy::OperationalLimits::default())
+                .unwrap();
         assert_eq!(loaded.sha256, original.sha256);
         assert_eq!(input_rate(&loaded), Some(2.0));
         let _ = std::fs::remove_dir_all(root);
@@ -328,15 +349,32 @@ params = {{ content = "x", output_file = "x.txt" }}
             .join(format!("qcg-load-contract-direct-{}", uuid::Uuid::now_v7()));
         let source = root.join("source");
         write_contract(&source, 2.0);
-        let original = Contract::load(&source).unwrap();
+        let original =
+            Contract::load_with_operational_limits(&source, &policy::OperationalLimits::default())
+                .unwrap();
         let run = root.join("run");
         write_run(&run, &source, None, &original.sha256);
 
-        assert_eq!(input_rate(&load_run_contract(&run).unwrap()), Some(2.0));
-        assert_eq!(run_generator_root(&run).unwrap(), source);
+        assert_eq!(
+            input_rate(
+                &load_run_contract_with_operational_limits(
+                    &run,
+                    &policy::OperationalLimits::default()
+                )
+                .unwrap()
+            ),
+            Some(2.0)
+        );
+        assert_eq!(
+            run_generator_root_with_operational_limits(&run, &policy::OperationalLimits::default())
+                .unwrap(),
+            source
+        );
 
         write_contract(&source, 5.0);
-        let error = load_run_contract(&run).unwrap_err();
+        let error =
+            load_run_contract_with_operational_limits(&run, &policy::OperationalLimits::default())
+                .unwrap_err();
         assert!(error.to_string().contains("digest mismatch"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -348,7 +386,9 @@ params = {{ content = "x", output_file = "x.txt" }}
             .join(format!("qcg-pinned-root-{}", uuid::Uuid::now_v7()));
         let source = root.join("source");
         write_contract(&source, 2.0);
-        let original = Contract::load(&source).unwrap();
+        let original =
+            Contract::load_with_operational_limits(&source, &policy::OperationalLimits::default())
+                .unwrap();
         let package_sha256 = package_identity_sha256(&source, &PackageLimits::default()).unwrap();
         let run = root.join("run");
         let package = run.join("generator-package");
@@ -360,7 +400,11 @@ params = {{ content = "x", output_file = "x.txt" }}
         .unwrap();
         write_run(&run, &source, Some(&package_sha256), &original.sha256);
         std::fs::remove_dir_all(&source).unwrap();
-        assert_eq!(run_generator_root(&run).unwrap(), package);
+        assert_eq!(
+            run_generator_root_with_operational_limits(&run, &policy::OperationalLimits::default())
+                .unwrap(),
+            package
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -371,7 +415,9 @@ params = {{ content = "x", output_file = "x.txt" }}
             .join(format!("qcg-pinned-root-bad-{}", uuid::Uuid::now_v7()));
         let source = root.join("source");
         write_contract(&source, 2.0);
-        let original = Contract::load(&source).unwrap();
+        let original =
+            Contract::load_with_operational_limits(&source, &policy::OperationalLimits::default())
+                .unwrap();
         let package_sha256 = package_identity_sha256(&source, &PackageLimits::default()).unwrap();
         let run = root.join("run");
         let package = run.join("generator-package");
@@ -383,7 +429,10 @@ params = {{ content = "x", output_file = "x.txt" }}
         .unwrap();
         write_run(&run, &source, Some(&package_sha256), &original.sha256);
         write_contract(&package, 5.0);
-        assert!(run_generator_root(&run).is_err());
+        assert!(
+            run_generator_root_with_operational_limits(&run, &policy::OperationalLimits::default())
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -317,8 +317,11 @@ async fn shutting_down_service_refuses_new_admissions() {
     );
     // A spawn raced past the admission gate is refused at the engine
     // entry itself instead of starting doomed work (E05).
-    let contract = contract::Contract::load(generators.join("ask-user"))
-        .expect("fixture contract should load");
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("fixture contract should load");
     let run_dir = runs.join("shutdown-spawn-1");
     let (events, _) = broadcast::channel(8);
     let task = Arc::new(Mutex::new(None));
@@ -1215,8 +1218,11 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs = root.join("runs");
-    let contract =
-        contract::Contract::load(generators.join("ask-user")).expect("contract should load");
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract should load");
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators.clone()],
         runs.clone(),

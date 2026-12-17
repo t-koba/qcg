@@ -6,8 +6,8 @@ use model::{NodePath, RunMetrics};
 use serde::Serialize;
 use serde_json::{Value, json};
 use service::{
-    RunSummary, list_run_summaries, load_run_contract, read_run_events, resolve_run_dir,
-    run_summary, terminal_metrics, terminal_run_summary,
+    RunSummary, list_run_summaries, load_run_contract_with_operational_limits, read_run_events,
+    resolve_run_dir, run_summary, terminal_metrics, terminal_run_summary,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,10 +165,11 @@ pub(crate) fn compare_runs(
     reference_id: &str,
     candidate_id: &str,
     allow_variant: bool,
+    operational_limits: &policy::OperationalLimits,
     json_output: bool,
 ) -> Result<()> {
-    let reference = read_completed_run(runs_dir, reference_id, "reference")?;
-    let candidate = read_completed_run(runs_dir, candidate_id, "candidate")?;
+    let reference = read_completed_run(runs_dir, reference_id, "reference", operational_limits)?;
+    let candidate = read_completed_run(runs_dir, candidate_id, "candidate", operational_limits)?;
     let comparison = compare_completed(&reference, &candidate, allow_variant, &mut None)?;
     if json_output {
         let mut report = serde_json::to_value(comparison)?;
@@ -191,6 +192,7 @@ pub(crate) fn compare_run_set(
     reference_id: &str,
     candidate_ids: &[String],
     allow_variant: bool,
+    operational_limits: &policy::OperationalLimits,
     json_output: bool,
 ) -> Result<()> {
     let mut ids = BTreeSet::new();
@@ -200,7 +202,7 @@ pub(crate) fn compare_run_set(
             "repeated run ID {id:?}"
         );
     }
-    let reference = read_completed_run(runs_dir, reference_id, "reference")?;
+    let reference = read_completed_run(runs_dir, reference_id, "reference", operational_limits)?;
     let reference_report = RunReport::from(&reference.summary);
     let mut reference_nodes = None;
     let mut candidates = Vec::new();
@@ -212,7 +214,7 @@ pub(crate) fn compare_run_set(
         write_effect_warning(&mut text, "reference", reference_report)?;
     }
     for id in ids {
-        let candidate = read_completed_run(runs_dir, id, "candidate")?;
+        let candidate = read_completed_run(runs_dir, id, "candidate", operational_limits)?;
         let comparison =
             compare_completed(&reference, &candidate, allow_variant, &mut reference_nodes)?;
         if let Some(first) = &comparison.first_divergence {
@@ -499,12 +501,17 @@ fn run_metrics_comparison(
     })
 }
 
-fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<CompletedRun> {
+fn read_completed_run(
+    runs_dir: &Utf8Path,
+    id: &str,
+    side: &str,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<CompletedRun> {
     // Comparisons are meaningful only for the exact recorded package. Keep
     // journal and package errors generic because malformed values may be unsafe.
     let dir = resolve_run_dir(runs_dir, id)
         .map_err(|_| anyhow::anyhow!("cannot resolve {side} run {id:?}"))?;
-    load_run_contract(&dir)
+    load_run_contract_with_operational_limits(&dir, operational_limits)
         .map_err(|_| anyhow::anyhow!("cannot read {side} run journal for {id:?}"))?;
     let events = read_run_events(&dir)
         .map_err(|_| anyhow::anyhow!("cannot read {side} run journal for {id:?}"))?;
@@ -1229,6 +1236,7 @@ pub(crate) fn show_costs(
     state_filter: &Option<String>,
     generator_filter: &Option<String>,
     by_model: bool,
+    operational_limits: &policy::OperationalLimits,
     json_output: bool,
 ) -> Result<()> {
     #[derive(Debug, Default)]
@@ -1340,7 +1348,7 @@ pub(crate) fn show_costs(
             Some(metrics) => metrics,
             None => continue,
         };
-        let contract = load_run_contract(&run_dir).ok();
+        let contract = load_run_contract_with_operational_limits(&run_dir, operational_limits).ok();
         let mut unpriced = false;
         for event in read_run_events(&run_dir)? {
             // An unrepresentable failed charge journals its liability FIRST

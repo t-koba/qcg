@@ -6,7 +6,6 @@
 //! these constants only fix the numeric policy, never its interpretation.
 
 use serde::Deserialize;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Default maximum directory entries scanned when listing run or
@@ -371,7 +370,33 @@ const fn default_direct_mcp_tool_value_bytes() -> usize {
 
 impl Default for OperationalLimits {
     fn default() -> Self {
-        DEFAULT_DEPLOYMENT_LIMITS
+        Self {
+            agent_tool_calls: default_agent_tool_calls(),
+            agent_iterations: default_agent_iterations(),
+            fallback_models: default_fallback_models(),
+            max_skill_library_entries: default_max_skill_library_entries(),
+            max_run_labels: default_max_run_labels(),
+            max_run_label_bytes: default_max_run_label_bytes(),
+            max_command_result_files: default_max_command_result_files(),
+            max_interactive_input_bytes: default_interactive_input_bytes(),
+            foreach_iterations: default_foreach_iterations(),
+            foreach_parallelism: default_foreach_parallelism(),
+            web_search_results: default_web_search_results(),
+            retry_attempts: default_retry_attempts(),
+            retry_backoff_ms: default_retry_backoff_ms(),
+            provider_request_timeout_seconds: default_provider_request_timeout_seconds(),
+            catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
+            patch_hunks_limit: default_patch_hunks_limit(),
+            patch_bytes_limit: default_patch_bytes_limit(),
+            anchored_read_lines_limit: default_anchored_read_lines_limit(),
+            patch_target_bytes: default_patch_target_bytes(),
+            audit_tool_value_bytes: default_audit_tool_value_bytes(),
+            direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
+            file_count_limit: None,
+            output_file_limit_bytes: None,
+            output_total_limit_bytes: None,
+            output_artifact_limit: None,
+        }
     }
 }
 
@@ -508,68 +533,9 @@ fn resolve_limit(
     }
 }
 
-/// Default deployment ceiling, used until a registry installs its own.
-/// Preserves today's values; kept as a `const` so reads never freeze the
-/// process-wide installation (see `operational_limits`).
-const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
-    agent_tool_calls: default_agent_tool_calls(),
-    agent_iterations: default_agent_iterations(),
-    fallback_models: default_fallback_models(),
-    max_skill_library_entries: default_max_skill_library_entries(),
-    max_run_labels: default_max_run_labels(),
-    max_run_label_bytes: default_max_run_label_bytes(),
-    max_command_result_files: default_max_command_result_files(),
-    max_interactive_input_bytes: default_interactive_input_bytes(),
-    foreach_iterations: default_foreach_iterations(),
-    foreach_parallelism: default_foreach_parallelism(),
-    web_search_results: default_web_search_results(),
-    retry_attempts: default_retry_attempts(),
-    retry_backoff_ms: default_retry_backoff_ms(),
-    provider_request_timeout_seconds: default_provider_request_timeout_seconds(),
-    catalog_fetch_timeout_seconds: default_catalog_fetch_timeout_seconds(),
-    patch_hunks_limit: default_patch_hunks_limit(),
-    patch_bytes_limit: default_patch_bytes_limit(),
-    anchored_read_lines_limit: default_anchored_read_lines_limit(),
-    patch_target_bytes: default_patch_target_bytes(),
-    audit_tool_value_bytes: default_audit_tool_value_bytes(),
-    direct_mcp_tool_value_bytes: default_direct_mcp_tool_value_bytes(),
-    file_count_limit: None,
-    output_file_limit_bytes: None,
-    output_total_limit_bytes: None,
-    output_artifact_limit: None,
-};
-
-static DEPLOYMENT_LIMITS: OnceLock<OperationalLimits> = OnceLock::new();
-
-/// Installs the deployment ceiling once, before contracts are validated.
-/// Repeated installation of the same value is a no-op (a registry may be
-/// parsed more than once, and CLI preload plus router install observe the
-/// same file); a conflicting value is refused instead of changing policy
-/// mid-process. Reads via `operational_limits` never install, so validation
-/// before installation observes defaults without freezing a later install.
-pub fn set_deployment_operational_limits(limits: OperationalLimits) -> Result<(), String> {
-    limits.validate()?;
-    match DEPLOYMENT_LIMITS.set(limits) {
-        Ok(()) => Ok(()),
-        Err(_) if DEPLOYMENT_LIMITS.get() == Some(&limits) => Ok(()),
-        Err(_) => Err("operational limits are already frozen for this process".into()),
-    }
-}
-
-/// Effective deployment ceiling. Unset means today's defaults; never an
-/// unrestricted value. Every operational check reads through this accessor.
-/// A read alone never installs: only `set_deployment_operational_limits`
-/// freezes the process value, so tests and boot paths that validate before
-/// installing still observe defaults without blocking a later install.
-pub fn operational_limits() -> &'static OperationalLimits {
-    DEPLOYMENT_LIMITS
-        .get()
-        .unwrap_or(&DEFAULT_DEPLOYMENT_LIMITS)
-}
-
 /// Effective completion timeout for one provider row: its explicit
-/// `timeout_seconds`, else the deployment default. Callers pass the resolved
-/// limits so the precedence is testable without freezing policy.
+/// `timeout_seconds`, else the supplied operational limits. Callers pass the
+/// resolved limits so the precedence is explicit and testable.
 pub fn effective_provider_timeout_seconds(
     configured: Option<u64>,
     limits: &OperationalLimits,
@@ -936,22 +902,24 @@ mod operational_limits_tests {
     }
 
     #[test]
-    fn deployment_ceiling_is_frozen_for_the_process() {
+    fn explicit_policies_remain_independent() {
         let narrowed = OperationalLimits {
             agent_tool_calls: 3,
             retry_attempts: 4,
             ..OperationalLimits::default()
         };
-        set_deployment_operational_limits(narrowed).expect("first installation wins");
-        set_deployment_operational_limits(narrowed)
-            .expect("repeated registry parsing must not change policy");
-        assert_eq!(operational_limits().agent_tool_calls, 3);
-        assert_eq!(operational_limits().retry_attempts, 4);
-        let conflicting = OperationalLimits {
-            agent_tool_calls: 4,
-            ..narrowed
+        let raised = OperationalLimits {
+            agent_tool_calls: 12,
+            retry_attempts: 32,
+            ..OperationalLimits::default()
         };
-        assert!(set_deployment_operational_limits(conflicting).is_err());
+        assert_eq!(narrowed.agent_tool_calls, 3);
+        assert_eq!(narrowed.retry_attempts, 4);
+        assert_eq!(raised.agent_tool_calls, 12);
+        assert_eq!(raised.retry_attempts, 32);
+        let defaults = OperationalLimits::default();
+        assert_eq!(defaults.agent_tool_calls, MAX_AGENT_TOOL_CALLS);
+        assert_eq!(defaults.retry_attempts, MAX_RETRY_ATTEMPTS);
     }
 
     #[test]

@@ -247,6 +247,10 @@ impl StepExecutor for AskUserStep {
             &params.options,
             params.default_answer.as_deref(),
             &title,
+            ctx.run
+                .contract
+                .operational_limits
+                .max_interactive_input_bytes,
         )?;
         ctx.journal
             .event("user_interaction", json!({ "node": node.id }))
@@ -425,6 +429,7 @@ fn prompt_for_answer(
     options: &[String],
     default: Option<&str>,
     title: &str,
+    max_interactive_input_bytes: usize,
 ) -> Result<String, StepError> {
     eprintln!("{title}");
     if !options.is_empty() {
@@ -440,11 +445,8 @@ fn prompt_for_answer(
     std::io::stderr()
         .flush()
         .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-    let answer = read_bounded_line(
-        &mut std::io::stdin().lock(),
-        policy::operational_limits().max_interactive_input_bytes,
-    )
-    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+    let answer = read_bounded_line(&mut std::io::stdin().lock(), max_interactive_input_bytes)
+        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
     let answer = match (answer.trim(), default) {
         ("", Some(default)) => default.to_string(),
         (answer, _) => answer.to_string(),
@@ -902,6 +904,7 @@ fields_from = "steps.x.output.fields"
             graph: Graph::build(&manifest).expect("empty graph should build"),
             manifest,
             sha256: "test".into(),
+            operational_limits: policy::OperationalLimits::default(),
         }
     }
 }

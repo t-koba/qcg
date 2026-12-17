@@ -1962,6 +1962,7 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
         DEFAULT_MAX_TRACKED_RUNS,
         policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
         policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
     )
     .expect("rehydrate should succeed");
     let waiting = pending.get(&run_id).expect("run should rehydrate");
@@ -1978,6 +1979,7 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
         DEFAULT_MAX_TRACKED_RUNS,
         policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
         policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
     )
     .expect("rehydrate should succeed");
     let queued = pending.get(&run_id).expect("run should rehydrate");
@@ -2009,6 +2011,7 @@ fn rehydrated_live_events_use_the_configured_channel_capacity() {
             DEFAULT_MAX_TRACKED_RUNS,
             policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
             capacity,
+            &policy::OperationalLimits::default(),
         )
         .expect("rehydrate should succeed");
         let record = &recovered[&run_id];

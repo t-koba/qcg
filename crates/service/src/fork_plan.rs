@@ -359,8 +359,11 @@ mod tests {
             source_manifest.runtime.output_artifact_limit = Some(2);
             let mut identity = crate::read_store::ReadStore::resolve_identity(&source.run_dir)
                 .expect("source identity should exist");
-            identity.read_bounds = engine::RunReadBounds::from_manifest(&source_manifest)
-                .expect("source manifest bounds should resolve");
+            identity.read_bounds = engine::RunReadBounds::from_manifest_with_operational_limits(
+                &source_manifest,
+                &source.contract.operational_limits,
+            )
+            .expect("source manifest bounds should resolve");
             let identity_bytes = engine::serialize_bounded(
                 &identity,
                 Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
@@ -950,6 +953,7 @@ mod tests {
             &crate::run_package::package_dir(&source.run_dir),
             &target,
             source.package_sha256.as_deref().unwrap(),
+            &policy::OperationalLimits::default(),
         )
         .unwrap();
         let events = crate::summaries::read_journal_events(&target).unwrap();
@@ -998,6 +1002,7 @@ mod tests {
             &crate::run_package::package_dir(&source.run_dir),
             &target,
             source.package_sha256.as_deref().unwrap(),
+            &policy::OperationalLimits::default(),
         )
         .unwrap();
         let staged = staged.unwrap();

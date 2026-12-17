@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::common::require;
 use contract::Contract;
-pub(crate) struct ForeachStep;
+pub(crate) struct ForeachStep {
+    pub(crate) operational_limits: OperationalLimits,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +27,7 @@ impl StepExecutor for ForeachStep {
     engine::step_type_id!("foreach");
 
     fn params_schema(&self) -> Option<Value> {
-        Some(foreach_params_schema(policy::operational_limits()))
+        Some(foreach_params_schema(&self.operational_limits))
     }
 
     fn traits(&self) -> StepTraits {
@@ -35,8 +37,8 @@ impl StepExecutor for ForeachStep {
         }
     }
 
-    fn validate(&self, node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
-        foreach_params(node, policy::operational_limits()).map(|_| ())
+    fn validate(&self, node: &NodeDef, contract: &Contract) -> Result<(), StepError> {
+        foreach_params(node, &contract.operational_limits).map(|_| ())
     }
 
     async fn execute(

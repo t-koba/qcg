@@ -4,7 +4,8 @@ use contract::{
     validate_json_number_tokens,
 };
 use engine::{
-    ResourceSelector, ResultExt, StepContext, StepError, discover_skill_docs, select_resource,
+    ResourceSelector, ResultExt, StepContext, StepError,
+    discover_skill_docs_with_operational_limits, select_resource,
 };
 use jsonschema::error::ValidationErrorKind;
 use llm::{ChatContent, ChatMessage, StopReason};
@@ -850,7 +851,13 @@ fn single_skill_name(
             )
         })
         .ok()?;
-    let discovered = discover_skill_docs(resource_name, resource, &root).ok()?;
+    let discovered = discover_skill_docs_with_operational_limits(
+        resource_name,
+        resource,
+        &root,
+        &ctx.run.contract.operational_limits,
+    )
+    .ok()?;
     discovered.into_iter().next().map(|item| item.doc.name)
 }
 

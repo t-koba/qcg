@@ -390,6 +390,7 @@ impl LocalService {
             record.clear_prompt();
             record.artifacts = None;
         }
+        let operational_limits = self.inner.llm_runtime.operational_limits;
         self.blocking_work(move || {
             #[cfg(any(test, feature = "test-hooks"))]
             if let Some(before_settle) = before_settle {
@@ -409,7 +410,7 @@ impl LocalService {
                 mark_phase("fold_run_journal", journal_object.clone());
                 let state = crate::summaries::fold_run_state(&directory)?;
                 mark_phase("load_run_package", package_object.clone());
-                crate::run_package::load(&directory, &state)?;
+                crate::run_package::load(&directory, &state, &operational_limits)?;
             }
             mark_phase("settle_confirmed_denial", journal_object.clone());
             crate::run_dirs::settle_confirmed_denial(&directory, &confirmation, limits, sender)

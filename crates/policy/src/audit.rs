@@ -148,13 +148,15 @@ pub struct AuditConfig {
 }
 
 impl AuditConfig {
-    /// Resolves the per-value tool-call event threshold under the effective
-    /// deployment ceiling. An explicit value is honored as configured;
+    /// Resolves the per-value tool-call event threshold under the default
+    /// operational limits. An explicit value is honored as configured;
     /// contract validation refuses values above the ceiling instead of
     /// clamping them. Unset resolves to the lower of the shipped 32 KiB
-    /// default and `[operational_limits].audit_tool_value_bytes`.
+    /// default and `OperationalLimits::default().audit_tool_value_bytes`.
+    /// Production callers with a runtime policy use
+    /// [`Self::tool_event_value_limit_bytes_with`].
     pub fn tool_event_value_limit_bytes(&self) -> usize {
-        self.tool_event_value_limit_bytes_with(crate::operational_limits())
+        self.tool_event_value_limit_bytes_with(&crate::OperationalLimits::default())
     }
 
     pub fn tool_event_value_limit_bytes_with(&self, limits: &crate::OperationalLimits) -> usize {
@@ -162,13 +164,15 @@ impl AuditConfig {
             .unwrap_or_else(|| TOOL_EVENT_VALUE_LIMIT_BYTES.min(limits.audit_tool_value_bytes))
     }
 
-    /// Resolves the direct `mcp.call` event detail limit. An explicit
-    /// `max_tool_value_bytes` is honored even above the shipped default when
-    /// the deployment ceiling allows it. Unset resolves to the lower of the
-    /// shipped 64 KiB default and
-    /// `[operational_limits].direct_mcp_tool_value_bytes`.
+    /// Resolves the direct `mcp.call` event detail limit under the default
+    /// operational limits. An explicit `max_tool_value_bytes` is honored even
+    /// above the shipped default when the deployment ceiling allows it. Unset
+    /// resolves to the lower of the shipped 64 KiB default and
+    /// `OperationalLimits::default().direct_mcp_tool_value_bytes`. Production
+    /// callers with a runtime policy use
+    /// [`Self::direct_tool_event_value_limit_bytes_with`].
     pub fn direct_tool_event_value_limit_bytes(&self) -> usize {
-        self.direct_tool_event_value_limit_bytes_with(crate::operational_limits())
+        self.direct_tool_event_value_limit_bytes_with(&crate::OperationalLimits::default())
     }
 
     pub fn direct_tool_event_value_limit_bytes_with(
@@ -230,9 +234,18 @@ impl Default for AuditPolicy {
 }
 
 impl AuditPolicy {
-    /// Validates class keys and resolves the preset. Durable kinds are
-    /// rejected: accepting them would claim a filter that cannot exist.
+    /// Validates class keys and resolves the preset under the default
+    /// operational limits. Durable kinds are rejected: accepting them would
+    /// claim a filter that cannot exist. Production callers with a runtime
+    /// policy use [`Self::from_config_with_limits`].
     pub fn from_config(config: &AuditConfig) -> Result<Self, String> {
+        Self::from_config_with_limits(config, &crate::OperationalLimits::default())
+    }
+
+    pub fn from_config_with_limits(
+        config: &AuditConfig,
+        limits: &crate::OperationalLimits,
+    ) -> Result<Self, String> {
         if config
             .max_bytes
             .is_some_and(|value| value == 0 || value > DEFAULT_MAX_AUDIT_TOTAL_BYTES)
@@ -252,12 +265,12 @@ impl AuditPolicy {
         }
         if config.max_tool_value_bytes.is_some_and(|value| {
             value == 0
-                || value > crate::operational_limits().audit_tool_value_bytes
-                || value > crate::operational_limits().direct_mcp_tool_value_bytes
+                || value > limits.audit_tool_value_bytes
+                || value > limits.direct_mcp_tool_value_bytes
         }) {
-            let effective = crate::operational_limits()
+            let effective = limits
                 .audit_tool_value_bytes
-                .min(crate::operational_limits().direct_mcp_tool_value_bytes);
+                .min(limits.direct_mcp_tool_value_bytes);
             return Err(format!(
                 "audit max_tool_value_bytes must be between 1 and {effective}"
             ));

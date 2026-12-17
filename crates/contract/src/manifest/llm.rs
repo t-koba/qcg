@@ -441,38 +441,61 @@ fn resolve(
 }
 
 impl RuntimeLimits {
-    pub fn resolved_file_count_limit(&self) -> Result<Option<usize>, ContractError> {
+    pub fn resolved_file_count_limit_with(
+        &self,
+        limits: &policy::OperationalLimits,
+    ) -> Result<Option<usize>, ContractError> {
         resolve(
             "file_count_limit",
             self.file_count_limit,
-            policy::operational_limits().file_count_limit,
+            limits.file_count_limit,
         )
     }
 
+    /// Explicit operational-limits resolution for collection bounds.
+    pub fn collection_limits_with(
+        &self,
+        limits: &policy::OperationalLimits,
+    ) -> Result<CollectionLimits, ContractError> {
+        self.collection_limits_with_outputs(limits, true)
+    }
+
+    /// Default-policy convenience for tests. Production callers pass the
+    /// active contract's operational limits explicitly.
+    #[cfg(test)]
+    pub fn resolved_file_count_limit(&self) -> Result<Option<usize>, ContractError> {
+        self.resolved_file_count_limit_with(&policy::OperationalLimits::default())
+    }
+
+    /// Default-policy convenience for tests. Production callers pass the
+    /// active contract's operational limits explicitly.
+    #[cfg(test)]
     pub fn collection_limits(&self) -> Result<CollectionLimits, ContractError> {
-        self.collection_limits_with_outputs(Some(policy::operational_limits()))
+        self.collection_limits_with(&policy::OperationalLimits::default())
     }
 
     pub(super) fn collection_limits_with_outputs(
         &self,
-        ceilings: Option<&policy::OperationalLimits>,
+        limits: &policy::OperationalLimits,
+        enforce_output_ceilings: bool,
     ) -> Result<CollectionLimits, ContractError> {
+        let output_ceilings = enforce_output_ceilings.then_some(limits);
         Ok(CollectionLimits {
-            file_count_limit: self.resolved_file_count_limit()?,
+            file_count_limit: self.resolved_file_count_limit_with(limits)?,
             output_file_limit_bytes: resolve(
                 "output_file_limit_bytes",
                 self.output_file_limit_bytes,
-                ceilings.and_then(|c| c.output_file_limit_bytes),
+                output_ceilings.and_then(|c| c.output_file_limit_bytes),
             )?,
             output_total_limit_bytes: resolve(
                 "output_total_limit_bytes",
                 self.output_total_limit_bytes,
-                ceilings.and_then(|c| c.output_total_limit_bytes),
+                output_ceilings.and_then(|c| c.output_total_limit_bytes),
             )?,
             output_artifact_limit: resolve(
                 "output_artifact_limit",
                 self.output_artifact_limit,
-                ceilings.and_then(|c| c.output_artifact_limit),
+                output_ceilings.and_then(|c| c.output_artifact_limit),
             )?,
         })
     }

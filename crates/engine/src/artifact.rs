@@ -159,7 +159,8 @@ label = "extra"
                     &RuntimeLimits {
                         output_file_limit_bytes: Some(4096),
                         ..RuntimeLimits::default()
-                    }
+                    },
+                    &policy::OperationalLimits::default(),
                 )
                 .is_err()
             );
@@ -316,6 +317,7 @@ label = "extra"
                 output_artifact_limit: Some(1),
                 ..RuntimeLimits::default()
             },
+            &policy::OperationalLimits::default(),
         )
         .unwrap_err();
         assert!(
@@ -329,6 +331,7 @@ label = "extra"
                 output_total_limit_bytes: Some(1),
                 ..RuntimeLimits::default()
             },
+            &policy::OperationalLimits::default(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("output bytes exceed 1"));
@@ -356,6 +359,7 @@ label = "extra"
                 output_file_limit_bytes: Some(1024),
                 ..RuntimeLimits::default()
             },
+            &policy::OperationalLimits::default(),
         )
         .unwrap_err();
         assert!(
@@ -386,8 +390,13 @@ label = "extra"
             output_file_limit_bytes: Some(2),
             ..RuntimeLimits::default()
         };
-        let error = write_output_manifest_with_limits(&workspace, &manifest, &runtime)
-            .expect_err("oversized output artifact must be rejected");
+        let error = write_output_manifest_with_limits(
+            &workspace,
+            &manifest,
+            &runtime,
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("oversized output artifact must be rejected");
         assert!(error.to_string().contains("output artifact `large.bin`"));
         assert!(!workspace.join("outputs.json").exists());
     }

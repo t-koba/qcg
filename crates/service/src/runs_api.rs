@@ -416,7 +416,7 @@ pub(crate) fn fork_checkpoint_inputs(
     })?;
     contract
         .manifest
-        .resolve_inputs(inputs)
+        .resolve_inputs_with_operational_limits(inputs, &contract.operational_limits)
         .and_then(|resolved| {
             engine::canonical_file_inputs(contract, resolved)
                 .map_err(|error| ContractError::Invalid(format!("invalid file input: {error}")))

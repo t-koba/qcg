@@ -665,6 +665,7 @@ mod tests {
                 &crate::run_package::package_dir(&source.run_dir),
                 &child.run_dir,
                 source.package_sha256.as_deref().unwrap(),
+                &policy::OperationalLimits::default(),
             )
             .unwrap();
             std::fs::create_dir_all(child.run_dir.join("workspace/nested/empty")).unwrap();

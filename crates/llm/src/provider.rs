@@ -83,7 +83,7 @@ pub trait LlmProvider: Send + Sync {
     /// (120 seconds shipped); providers backed by reasoning models override
     /// this through their registry row (`timeout_seconds`).
     fn timeout_seconds(&self) -> u64 {
-        policy::operational_limits().provider_request_timeout_seconds
+        policy::DEFAULT_PROVIDER_REQUEST_TIMEOUT_SECONDS
     }
     /// Provider-owned failure decisions. The router enforces attempt and
     /// stream-emission guards; policy never grants route authorization.
@@ -192,6 +192,9 @@ pub struct LlmRuntime {
     /// Registry-derived model catalog shared by validation, the HTTP API, and
     /// the CLI. External sources and discovery are metadata only.
     pub catalog: Arc<crate::catalog::CatalogService>,
+    /// Resolved deployment ceilings owned by this runtime: the registry's
+    /// `[operational_limits]` when present, defaults otherwise.
+    pub operational_limits: policy::OperationalLimits,
     /// Whether a providers registry file was resolved for this process. When
     /// false only the built-in `fake` provider is registered, and
     /// validation errors for other ids carry registry-setup guidance.
@@ -204,12 +207,14 @@ impl LlmRuntime {
     /// test contracts and public MCP-backed generators remain self-contained.
     pub fn builtins() -> Self {
         let router = LlmRouter::parse_text("").expect("an empty registry is valid");
+        let operational_limits = router.operational_limits;
         Self {
             provider: Arc::new(router),
             default_model: None,
             search: SearchRuntime::unavailable(),
             mcp: mcp::McpRuntime::public_defaults(),
             catalog: Arc::new(crate::catalog::CatalogService::empty()),
+            operational_limits,
             registry_present: false,
         }
     }

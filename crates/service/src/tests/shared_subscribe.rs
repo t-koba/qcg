@@ -51,7 +51,11 @@ output_file = "result.txt"
 content = "done""#,
     )
     .expect("generator manifest should be written");
-    let contract = contract::Contract::load(&generator_dir).expect("contract should load");
+    let contract = contract::Contract::load_with_operational_limits(
+        &generator_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract should load");
     std::fs::create_dir_all(crate::summaries::run_meta_dir(&run_dir))
         .expect("meta dir should be created");
     let package_sha256 = pin_test_package(&generator_dir, &run_dir);
@@ -1044,7 +1048,11 @@ params = { content = "done", output_file = "result.txt" }
 "#,
     )
     .expect("generator manifest should be written");
-    let contract = contract::Contract::load(&generator_dir).expect("contract should load");
+    let contract = contract::Contract::load_with_operational_limits(
+        &generator_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract should load");
     let run_id = format!("handoff-{}", uuid::Uuid::now_v7());
     let run_dir = runs.join(&run_id);
     let meta = crate::summaries::run_meta_dir(&run_dir);

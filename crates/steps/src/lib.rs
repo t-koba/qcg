@@ -32,20 +32,31 @@ use http::HttpStep;
 use mcp::McpRuntime;
 use mcp_call::McpCallStep;
 use patch::{PatchStep, ReadAnchoredStep};
+use policy::OperationalLimits;
 use std::sync::Arc;
 use transform::TransformStep;
 
 pub fn deterministic_registry() -> StepRegistry {
-    deterministic_registry_with_mcp(Arc::new(McpRuntime::public_defaults()))
+    deterministic_registry_with_mcp_and_operational_limits(
+        Arc::new(McpRuntime::public_defaults()),
+        OperationalLimits::default(),
+    )
 }
 
 pub fn deterministic_registry_with_mcp(mcp: Arc<McpRuntime>) -> StepRegistry {
+    deterministic_registry_with_mcp_and_operational_limits(mcp, OperationalLimits::default())
+}
+
+pub fn deterministic_registry_with_mcp_and_operational_limits(
+    mcp: Arc<McpRuntime>,
+    operational_limits: OperationalLimits,
+) -> StepRegistry {
     let mut registry = StepRegistry::new();
     registry.register(RenderStep);
     registry.register(WriteStep);
     registry.register(CopyStep);
-    registry.register(ReadAnchoredStep);
-    registry.register(PatchStep);
+    registry.register(ReadAnchoredStep { operational_limits });
+    registry.register(PatchStep { operational_limits });
     registry.register(TransformStep);
     registry.register(CommandStep);
     registry.register(HttpStep);
@@ -57,7 +68,7 @@ pub fn deterministic_registry_with_mcp(mcp: Arc<McpRuntime>) -> StepRegistry {
     registry.register(CheckToolStep);
     registry.register(CheckContainerStep);
     registry.register(CheckContractStep);
-    registry.register(ForeachStep);
+    registry.register(ForeachStep { operational_limits });
     registry.register(FailStep);
     registry.register(AwaitStep);
     registry

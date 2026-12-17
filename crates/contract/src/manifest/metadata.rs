@@ -8,7 +8,11 @@ use super::validate::Manifest;
 pub(crate) struct GeneratorMetadataRule;
 
 impl GeneratorMetadataRule {
-    pub(crate) fn validate(&self, manifest: &Manifest) -> Result<(), ContractError> {
+    pub(crate) fn validate(
+        &self,
+        manifest: &Manifest,
+        limits: &policy::OperationalLimits,
+    ) -> Result<(), ContractError> {
         if manifest.generator.id.trim().is_empty() {
             return Err(ContractError::Invalid("generator.id is required".into()));
         }
@@ -345,7 +349,7 @@ impl GeneratorMetadataRule {
                 policy::MAX_JOURNAL_SCAN_WINDOW_BYTES
             )));
         }
-        validate_patch_limits(&manifest.runtime, policy::operational_limits())?;
+        validate_patch_limits(&manifest.runtime, limits)?;
         Ok(())
     }
 }

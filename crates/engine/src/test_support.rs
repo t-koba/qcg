@@ -111,12 +111,13 @@ pub fn stage_reset_child(
     child_run_id: &str,
     registry: &crate::StepRegistry,
     limits: crate::JournalLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<crate::ResetPlanCandidate, String> {
     use crate::ForkTraceProjection;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
 
-    let plan = crate::plan_continuation(source_run_dir, registry, limits)
+    let plan = crate::plan_continuation(source_run_dir, registry, limits, operational_limits)
         .map_err(|refusal| refusal.reason().to_owned())?;
     let source_journal = source_run_dir.join("meta").join("journal.jsonl");
     let events = crate::read_journal_values(&source_journal, limits)

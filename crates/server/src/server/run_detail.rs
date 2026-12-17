@@ -1400,7 +1400,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             journal.with_file_name("journal-identity.json"),
-            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap()}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
         )
         .expect("identity sidecar fixture should be written");
         let shutdown_marker = shutdown_marker_body(41).await;
@@ -1541,7 +1541,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             handler_journal.with_file_name("journal-identity.json"),
-            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap()}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
         )
         .expect("identity sidecar fixture should be written");
         std::fs::write(
@@ -1948,7 +1948,7 @@ mod tests {
             "generator_path": started["generator_path"],
             "package_sha256": null,
             "contract_sha256": started["contract_sha256"],
-            "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap(),
+            "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap(),
         });
         std::fs::write(meta.join("journal-identity.json"), identity.to_string()).unwrap();
         let journal = format!("{started}\n").into_bytes();
@@ -3366,7 +3366,7 @@ mod tests {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             run_dir.join("meta/journal-identity.json"),
-            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap()}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
         )
         .unwrap();
         std::fs::write(run_dir.join("workspace/a.bin"), b"data").unwrap();

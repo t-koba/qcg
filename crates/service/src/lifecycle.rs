@@ -375,6 +375,7 @@ impl LocalService {
             max_tracked_runs,
             policy.max_directory_scan_entries,
             policy.live_event_channel_capacity,
+            &llm_runtime.operational_limits,
         )?;
         Ok(Self {
             inner: Arc::new(LocalServiceInner {
@@ -752,6 +753,7 @@ impl LocalService {
             self.inner.max_tracked_runs,
             self.inner.deployment_policy.max_directory_scan_entries,
             self.inner.deployment_policy.live_event_channel_capacity,
+            &self.inner.llm_runtime.operational_limits,
         ) {
             Ok(recovered) => recovered,
             Err(error) => {
@@ -1284,6 +1286,7 @@ impl LocalService {
                 self.inner.max_tracked_runs,
                 self.inner.deployment_policy.max_directory_scan_entries,
                 self.inner.deployment_policy.live_event_channel_capacity,
+                &self.inner.llm_runtime.operational_limits,
             ) {
                 Ok((disk, effects)) => {
                     self.merge_effect_candidates(effects);
@@ -1658,7 +1661,10 @@ impl LocalService {
         for root in &self.inner.generator_roots {
             let path = root.join(id);
             if crate::catalog::has_manifest(path.as_std_path())? {
-                let mut contract = crate::catalog::load_contract(&path)?;
+                let mut contract = crate::catalog::load_contract(
+                    &path,
+                    &self.inner.llm_runtime.operational_limits,
+                )?;
                 contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
                 return Ok(contract);
             }
@@ -2179,15 +2185,19 @@ impl LocalService {
                 // Never execute the installed package, even if the snapshot vanished.
                 #[cfg(test)]
                 crate::tests::support::queue_checkpoint(&run_dir, "package_load").await;
-                let pinned =
-                    crate::run_package::load(&run_dir, &package_state).and_then(|pinned| {
-                        if pinned.sha256 != contract.sha256 {
-                            return Err(crate::types::ServiceError::Invalid(
-                                "staged contract differs from pinned contract".into(),
-                            ));
-                        }
-                        Ok(pinned)
-                    });
+                let pinned = crate::run_package::load(
+                    &run_dir,
+                    &package_state,
+                    &service.inner.llm_runtime.operational_limits,
+                )
+                .and_then(|pinned| {
+                    if pinned.sha256 != contract.sha256 {
+                        return Err(crate::types::ServiceError::Invalid(
+                            "staged contract differs from pinned contract".into(),
+                        ));
+                    }
+                    Ok(pinned)
+                });
                 let mut contract = match pinned {
                     Ok(pinned) => pinned,
                     Err(error) => {
@@ -2481,25 +2491,32 @@ impl LocalService {
             })?;
             current_dir.join(&run.generator_path)
         };
-        let mut contract = crate::catalog::load_contract(&generator_path)?;
+        let mut contract = crate::catalog::load_contract(
+            &generator_path,
+            &self.inner.llm_runtime.operational_limits,
+        )?;
         contract.apply_audit_floor(self.inner.deployment_policy.audit_floor);
         // Admission canonicalization matches the API path so memory records
         // and journal execution observe identical inputs.
-        let canonical_direct_inputs = match contract.manifest.resolve_inputs(run.inputs.clone()) {
-            Ok(resolved) => engine::canonical_file_inputs(&contract, resolved)
-                .map_err(|error| ApiError::invalid_field("inputs", error.to_string()))?,
-            Err(contract::ContractError::PayloadTooLarge {
-                actual_bytes,
-                limit_bytes,
-                ..
-            }) => {
-                return Err(ApiError::TooLarge {
+        let canonical_direct_inputs =
+            match contract.manifest.resolve_inputs_with_operational_limits(
+                run.inputs.clone(),
+                &contract.operational_limits,
+            ) {
+                Ok(resolved) => engine::canonical_file_inputs(&contract, resolved)
+                    .map_err(|error| ApiError::invalid_field("inputs", error.to_string()))?,
+                Err(contract::ContractError::PayloadTooLarge {
                     actual_bytes,
                     limit_bytes,
-                });
-            }
-            Err(error) => return Err(ApiError::invalid_field("inputs", error.to_string())),
-        };
+                    ..
+                }) => {
+                    return Err(ApiError::TooLarge {
+                        actual_bytes,
+                        limit_bytes,
+                    });
+                }
+                Err(error) => return Err(ApiError::invalid_field("inputs", error.to_string())),
+            };
         let runtime = Arc::clone(&self.inner.llm_runtime);
         let run_id = direct_run_id(&run.output_dir);
         let metadata_dir = direct_run_meta_dir(&run.output_dir);
@@ -2627,8 +2644,12 @@ impl LocalService {
         // the current deployment policy would let a MAX_TOTAL_STEPS change
         // diverge enforcement from the journal (E04).
         let journal_path = metadata_dir.join("journal.jsonl");
-        let run_bounds = crate::run_dirs::resolve_write_bounds(run_dir, &contract.manifest)
-            .map_err(api_internal)?;
+        let run_bounds = crate::run_dirs::resolve_write_bounds(
+            run_dir,
+            &contract.manifest,
+            &contract.operational_limits,
+        )
+        .map_err(api_internal)?;
         let journal_limits = run_bounds.journal;
         if !journal_path.exists() {
             // `append_single_event_if` needs an existing file; initialize it

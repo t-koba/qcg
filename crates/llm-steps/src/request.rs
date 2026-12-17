@@ -8,7 +8,6 @@ use model::StructuredOutputMode;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::agent_tools::agent_tool_schema;
 use crate::mcp_tools::{McpAgentTools, McpToolOffer};
 use crate::prompting::{read_bytes_bounded, resolve_workspace_read};
 use crate::request_policy::{
@@ -425,6 +424,10 @@ fn local_tool_spec(ctx: &StepContext<'_>, tool: &ToolDecl) -> Result<ToolSpec, S
             .description()
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("agent tool kind={}", tool.kind())),
-        input_schema: agent_tool_schema(tool, ctx.run.contract.manifest.runtime.patch_hunks_limit)?,
+        input_schema: crate::agent_tools::agent_tool_schema_with_limits(
+            tool,
+            ctx.run.contract.manifest.runtime.patch_hunks_limit,
+            &ctx.run.contract.operational_limits,
+        )?,
     })
 }

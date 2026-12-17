@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::common::require;
 
-pub(crate) struct ReadAnchoredStep;
+pub(crate) struct ReadAnchoredStep {
+    pub(crate) operational_limits: OperationalLimits,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,14 +26,14 @@ impl StepExecutor for ReadAnchoredStep {
     engine::step_type_id!("read_anchored");
 
     fn params_schema(&self) -> Option<Value> {
-        Some(read_anchored_params_schema(policy::operational_limits()))
+        Some(read_anchored_params_schema(&self.operational_limits))
     }
 
     engine::parallel_step_traits!();
 
-    fn validate(&self, node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
+    fn validate(&self, node: &NodeDef, contract: &Contract) -> Result<(), StepError> {
         let params = read_anchored_params(node)?;
-        resolve_read_anchored_limit(&node.id, params.limit, policy::operational_limits())?;
+        resolve_read_anchored_limit(&node.id, params.limit, &contract.operational_limits)?;
         Ok(())
     }
 
@@ -48,8 +50,11 @@ impl StepExecutor for ReadAnchoredStep {
             .resolve_read(&path)
             .map_err(|error| StepError::from_gateway(&node.id, error))?;
         let offset = params.offset.unwrap_or(1).max(1) as usize;
-        let limit =
-            resolve_read_anchored_limit(&node.id, params.limit, policy::operational_limits())?;
+        let limit = resolve_read_anchored_limit(
+            &node.id,
+            params.limit,
+            &ctx.run.contract.operational_limits,
+        )?;
         let max_bytes = ctx.run.contract.manifest.runtime.file_input_limit_bytes;
         let snapshot = ctx
             .run
@@ -102,7 +107,9 @@ fn read_anchored_params(node: &NodeDef) -> Result<ReadAnchoredParams, StepError>
     Ok(params)
 }
 
-pub(crate) struct PatchStep;
+pub(crate) struct PatchStep {
+    pub(crate) operational_limits: OperationalLimits,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,7 +137,7 @@ impl StepExecutor for PatchStep {
     engine::step_type_id!("patch");
 
     fn params_schema(&self) -> Option<Value> {
-        Some(patch_params_schema(policy::operational_limits()))
+        Some(patch_params_schema(&self.operational_limits))
     }
 
     engine::parallel_step_traits!();
@@ -161,7 +168,8 @@ impl StepExecutor for PatchStep {
                 "patch requires permissions.fs_write to include workspace",
             ));
         }
-        let max_edits = policy::operational_limits()
+        let max_edits = contract
+            .operational_limits
             .resolve_patch_hunks_limit(contract.manifest.runtime.patch_hunks_limit)
             .map_err(|error| StepError::failed(&node.id, error))?;
         if params.edits.len() > max_edits {
@@ -281,7 +289,7 @@ fn patch_params(node: &NodeDef) -> Result<PatchParams, StepError> {
 
 fn patch_limits(ctx: &StepContext<'_>, node: &NodeDef) -> Result<files::PatchLimits, StepError> {
     let runtime = &ctx.run.contract.manifest.runtime;
-    let deployment_limits = policy::operational_limits();
+    let deployment_limits = &ctx.run.contract.operational_limits;
     let max_edits = deployment_limits
         .resolve_patch_hunks_limit(runtime.patch_hunks_limit)
         .map_err(|error| StepError::failed(&node.id, error))?;
@@ -384,9 +392,11 @@ edits = [
  { op = "append", anchor = "b", lines = ["two"] },
 ]"#,
         );
-        PatchStep
-            .validate(&at_limit, &contract)
-            .expect("a patch within the contract limit must validate");
+        PatchStep {
+            operational_limits: defaults,
+        }
+        .validate(&at_limit, &contract)
+        .expect("a patch within the contract limit must validate");
 
         let above_limit = package_node(
             "patch-above-limit",
@@ -399,9 +409,11 @@ edits = [
  { op = "prepend", anchor = "c", lines = ["three"] },
 ]"#,
         );
-        let error = PatchStep
-            .validate(&above_limit, &contract)
-            .expect_err("a node above its contract runtime limit must fail validation");
+        let error = PatchStep {
+            operational_limits: defaults,
+        }
+        .validate(&above_limit, &contract)
+        .expect_err("a node above its contract runtime limit must fail validation");
         assert!(error.to_string().contains("through 2"), "{error}");
         let _ = std::fs::remove_dir_all(root);
     }

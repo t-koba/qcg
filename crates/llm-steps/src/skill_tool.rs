@@ -1,7 +1,8 @@
 use api::{SkillReadEventData, SkillReadExposure, SkillReadSelector};
 use contract::{Contract, NodeDef, ResourceKind, ToolDecl};
 use engine::{
-    ResourceSelector, ResultExt, StepContext, StepError, discover_skill_docs, select_resource,
+    ResourceSelector, ResultExt, StepContext, StepError,
+    discover_skill_docs_with_operational_limits, select_resource,
 };
 use llm::ToolSpec;
 use serde_json::{Value, json};
@@ -437,8 +438,13 @@ fn collect_bindings(
         // All discovery reads go through the engine's bounded no-follow
         // path so configured `ResourceDef.params` limits apply here exactly
         // as they do in snapshot/select; no direct filesystem reads remain.
-        let discovered = discover_skill_docs(resource_name, resource, &root)
-            .map_err(|error| error.to_string())?;
+        let discovered = discover_skill_docs_with_operational_limits(
+            resource_name,
+            resource,
+            &root,
+            &contract.operational_limits,
+        )
+        .map_err(|error| error.to_string())?;
         for item in discovered {
             let name = item
                 .library_dir

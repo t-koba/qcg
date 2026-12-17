@@ -220,23 +220,23 @@ pub(crate) fn validate_agent_tool(
                     format!("agent tool `{name}` requires non-empty instructions"),
                 ));
             }
-            if *max_calls == 0 || *max_calls > policy::operational_limits().agent_tool_calls {
+            if *max_calls == 0 || *max_calls > contract.operational_limits.agent_tool_calls {
                 return Err(StepError::failed(
                     &node.id,
                     format!(
                         "agent tool `{name}` max_calls must be between 1 and {}",
-                        policy::operational_limits().agent_tool_calls
+                        contract.operational_limits.agent_tool_calls
                     ),
                 ));
             }
             if *max_iterations == 0
-                || *max_iterations > policy::operational_limits().agent_iterations
+                || *max_iterations > contract.operational_limits.agent_iterations
             {
                 return Err(StepError::failed(
                     &node.id,
                     format!(
                         "agent tool `{name}` max_iterations must be between 1 and {}",
-                        policy::operational_limits().agent_iterations
+                        contract.operational_limits.agent_iterations
                     ),
                 ));
             }
@@ -269,12 +269,12 @@ pub(crate) fn validate_agent_tool(
                     ));
                 }
             }
-            if fallback_models.len() > policy::operational_limits().fallback_models {
+            if fallback_models.len() > contract.operational_limits.fallback_models {
                 return Err(StepError::failed(
                     &node.id,
                     format!(
                         "agent tool `{name}` declares more than {} fallback models",
-                        policy::operational_limits().fallback_models
+                        contract.operational_limits.fallback_models
                     ),
                 ));
             }
@@ -561,8 +561,9 @@ pub(crate) fn validate_agent_tool_args(
     tool: &ToolDecl,
     args: &Value,
     patch_hunks_limit: Option<usize>,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<(), StepError> {
-    let schema = agent_tool_schema(tool, patch_hunks_limit)?;
+    let schema = agent_tool_schema_with_limits(tool, patch_hunks_limit, operational_limits)?;
     validate_json_schema_step(&node.id, &schema, args, "tool arguments").map_err(|_| {
         StepError::failed(
             &node.id,
@@ -595,14 +596,19 @@ pub(crate) fn validate_agent_tool_args(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn agent_tool_schema(
     tool: &ToolDecl,
     patch_hunks_limit: Option<usize>,
 ) -> Result<Value, StepError> {
-    agent_tool_schema_with_limits(tool, patch_hunks_limit, policy::operational_limits())
+    agent_tool_schema_with_limits(
+        tool,
+        patch_hunks_limit,
+        &policy::OperationalLimits::default(),
+    )
 }
 
-fn agent_tool_schema_with_limits(
+pub(crate) fn agent_tool_schema_with_limits(
     tool: &ToolDecl,
     patch_hunks_limit: Option<usize>,
     limits: &policy::OperationalLimits,
@@ -897,10 +903,23 @@ mod tests {
         );
 
         let node = agent_node();
-        validate_agent_tool_args(&node, &tool, &patch_args(2), Some(2))
-            .expect("calls at the effective contract limit must validate");
+        validate_agent_tool_args(
+            &node,
+            &tool,
+            &patch_args(2),
+            Some(2),
+            &policy::OperationalLimits::default(),
+        )
+        .expect("calls at the effective contract limit must validate");
         assert!(
-            validate_agent_tool_args(&node, &tool, &patch_args(3), Some(2)).is_err(),
+            validate_agent_tool_args(
+                &node,
+                &tool,
+                &patch_args(3),
+                Some(2),
+                &policy::OperationalLimits::default(),
+            )
+            .is_err(),
             "calls above the effective contract limit must fail schema validation"
         );
     }
@@ -917,8 +936,14 @@ mod tests {
         let node = agent_node();
         let tool = ask_user_tool();
         let args = json!({"question": "city?", "notes": "billing"});
-        validate_agent_tool_args(&node, &tool, &args, None)
-            .expect("notes-carrying call must pass real schema validation");
+        validate_agent_tool_args(
+            &node,
+            &tool,
+            &args,
+            None,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("notes-carrying call must pass real schema validation");
         // The identity path binds notes: different notes separate.
         let canonical = crate::agent_runtime::canonical_agent_registry_args(
             &tool_decl_for(&tool),
@@ -953,14 +978,21 @@ mod tests {
         .expect("question id should build");
         assert_ne!(first, second, "notes change must alter the question id");
         // No-notes calls still validate, and unknown fields still fail.
-        validate_agent_tool_args(&node, &tool, &json!({"question": "city?"}), None)
-            .expect("no-notes call must still validate");
+        validate_agent_tool_args(
+            &node,
+            &tool,
+            &json!({"question": "city?"}),
+            None,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("no-notes call must still validate");
         assert!(
             validate_agent_tool_args(
                 &node,
                 &tool,
                 &json!({"question": "city?", "bogus": 1}),
-                None
+                None,
+                &policy::OperationalLimits::default(),
             )
             .is_err(),
             "unknown fields must still be rejected"
@@ -971,7 +1003,8 @@ mod tests {
                 &node,
                 &tool,
                 &json!({"question": "city?", "notes": 42}),
-                None
+                None,
+                &policy::OperationalLimits::default(),
             )
             .is_err(),
             "non-string notes must fail schema validation"

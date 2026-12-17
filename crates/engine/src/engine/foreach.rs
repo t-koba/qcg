@@ -58,7 +58,7 @@ impl Engine {
             &node.id,
             params.max_iterations,
             params.parallel,
-            policy::operational_limits(),
+            &context.contract.operational_limits,
         )?;
         let items_ref = params.items.as_str();
         let items_value = match vars.get_path(items_ref) {

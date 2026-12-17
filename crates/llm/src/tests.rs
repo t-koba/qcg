@@ -959,7 +959,7 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
 async fn circuit_breaker_opens_after_declared_failures() {
     let mut spec = spec_with_base_url("guarded", "http://127.0.0.1:1/v1/");
     spec.circuit_breaker_failures = Some(2);
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     for _ in 0..2 {
         provider.record_request_result::<()>(&Err(LlmError {
             message: "unavailable".into(),
@@ -1514,7 +1514,10 @@ fn spec_with_base_url(id: &str, base_url: &str) -> ProviderSpec {
 
 #[test]
 fn endpoint_uses_flavor_default_path() {
-    let provider = HttpProvider::from_spec(spec_with_base_url("x", "http://host/v1/"));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("x", "http://host/v1/"),
+        &policy::OperationalLimits::default(),
+    );
     assert_eq!(
         provider
             .endpoint_for("m")
@@ -1538,7 +1541,7 @@ fn endpoint_supports_path_template_and_query_interpolation() {
     // SAFETY: lock held.
     unsafe { std::env::remove_var("LLM_AZURE_VERSION_TEST") };
 
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
 
     assert_eq!(
         provider
@@ -1553,7 +1556,7 @@ fn endpoint_supports_path_template_and_query_interpolation() {
 fn endpoint_expands_model_as_path_segments() {
     let mut spec = spec_with_base_url("x", "https://resource.example/v1");
     spec.path_template = Some("deployments/{model}/chat".into());
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
 
     // `{model}` expands as segments so namespaced models such as
     // `typesafe/jev` address `.../run/typesafe/jev`. Delimiters that would
@@ -1722,7 +1725,7 @@ fn base_url_rejects_userinfo_query_and_fragment() {
     ] {
         let mut spec = spec_with_base_url("unsafe", base_url);
         spec.api_key_env = None;
-        let provider = HttpProvider::from_spec(spec);
+        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
         let error = provider
             .configuration_error_for("unsafe")
             .expect("unsafe base URL should be rejected");
@@ -1738,7 +1741,7 @@ fn credentialed_http_requires_https_except_for_loopback() {
     }
     let mut remote = spec_with_base_url("remote", "http://example.test/v1");
     remote.api_key_env = Some("LLM_HTTP_REMOTE_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(remote);
+    let provider = HttpProvider::from_spec(remote, &policy::OperationalLimits::default());
     let error = provider
         .configuration_error_for("remote")
         .expect("remote credentialed HTTP should be rejected");
@@ -1750,7 +1753,7 @@ fn credentialed_http_requires_https_except_for_loopback() {
     unsafe { std::env::set_var("LLM_HTTP_LOOPBACK_KEY_XYZ", "loopback-secret") };
     let mut loopback = spec_with_base_url("loopback", "http://127.0.0.7:8080/v1");
     loopback.api_key_env = Some("LLM_HTTP_LOOPBACK_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(loopback);
+    let provider = HttpProvider::from_spec(loopback, &policy::OperationalLimits::default());
     assert!(
         provider.configuration_error_for("loopback").is_none(),
         "loopback HTTP should be allowed"
@@ -1770,7 +1773,7 @@ fn credential_env_names_expose_names_without_values() {
     unsafe { std::env::set_var("LLM_ENV_NAME_ONLY_XYZ", "do-not-expose") };
     let mut spec = spec_with_base_url("keyed", "https://example.test/v1");
     spec.api_key_env = Some("LLM_ENV_NAME_ONLY_XYZ".into());
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     assert_eq!(
         provider.credential_env_names(),
         vec!["LLM_ENV_NAME_ONLY_XYZ".to_owned()]
@@ -1786,7 +1789,10 @@ async fn redirects_are_not_followed() {
         "upstream redirect body must stay private".into(),
         "Location: http://127.0.0.1:1/redirected\r\n".into(),
     );
-    let provider = HttpProvider::from_spec(spec_with_base_url("redirect", &base_url));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("redirect", &base_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut request = sample_request();
     request.seed = None;
 
@@ -1803,7 +1809,10 @@ async fn redirects_are_not_followed() {
 async fn non_success_body_is_not_returned_in_error() {
     let (base_url, server) =
         spawn_http_response(401, "sensitive upstream error details".into(), "".into());
-    let provider = HttpProvider::from_spec(spec_with_base_url("status", &base_url));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("status", &base_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut request = sample_request();
     request.seed = None;
 
@@ -1831,7 +1840,7 @@ async fn reflected_credential_is_never_returned() {
     let (base_url, server) = spawn_http_response(200, body, "".into());
     let mut spec = spec_with_base_url("reflection", &base_url);
     spec.api_key_env = Some("LLM_REFLECTION_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     let mut request = sample_request();
     request.seed = None;
 
@@ -1852,7 +1861,7 @@ async fn oversized_response_body_is_rejected_before_json_parsing() {
     let (base_url, server) = spawn_http_response(200, body, "".into());
     let mut spec = spec_with_base_url("bounded", &base_url);
     spec.response_body_limit_bytes = Some(8);
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     let mut request = sample_request();
     request.seed = None;
 
@@ -1868,10 +1877,10 @@ async fn oversized_response_body_is_rejected_before_json_parsing() {
 
 #[tokio::test]
 async fn reqwest_errors_do_not_expose_endpoint_url() {
-    let provider = HttpProvider::from_spec(spec_with_base_url(
-        "network",
-        "http://127.0.0.1:9/llm-network-test",
-    ));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("network", "http://127.0.0.1:9/llm-network-test"),
+        &policy::OperationalLimits::default(),
+    );
     let mut request = sample_request();
     request.seed = None;
 
@@ -1894,7 +1903,7 @@ fn unresolved_base_url_placeholder_is_a_configuration_error() {
     // Simulate an env override that is absent so the literal placeholder path runs.
     spec.base_url_env = Some("LLM_MISSING_OVERRIDE_XYZ".into());
 
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
 
     let error = provider
         .configuration_error_for("cloudy")
@@ -2462,7 +2471,10 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
             "\n[[provider]]\nid = \"anthropic-wire\"\napi = \"anthropic_messages\"\nbase_url = \"{base_url}\"\napi_version = \"{expected}\"\n"
         );
         let file = ProvidersFile::parse(&source).expect("wire row must validate");
-        let provider = HttpProvider::from_spec(file.provider.into_iter().next().expect("row"));
+        let provider = HttpProvider::from_spec(
+            file.provider.into_iter().next().expect("row"),
+            &policy::OperationalLimits::default(),
+        );
         let request = ChatRequest {
             provider: "anthropic-wire".into(),
             model: "wire-model".into(),
@@ -3103,7 +3115,10 @@ async fn router_retries_retryable_provider_error() {
 
 #[test]
 fn default_retry_bounds_have_floor_and_cap() {
-    let provider = HttpProvider::from_spec(spec_with_base_url("defaults", "http://host/v1"));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("defaults", "http://host/v1"),
+        &policy::OperationalLimits::default(),
+    );
     assert_eq!(
         provider.retry_rate_limit_floor(),
         Duration::from_millis(5000)
@@ -3142,7 +3157,7 @@ fn explicit_retry_bounds_override_defaults() {
     spec.retry_backoff_exponent_cap = Some(2);
     spec.validate()
         .expect("in-range retry bounds must validate");
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     assert_eq!(provider.retry_rate_limit_floor(), Duration::ZERO);
     assert_eq!(provider.retry_backoff_exponent_cap(), 2);
     let base = provider.retry_base_backoff();
@@ -3662,7 +3677,7 @@ async fn unsupported_cache_controls_fail_before_network() {
     let mut spec = spec_with_base_url("openai", "http://127.0.0.1:9/v1/");
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     for (cache_write, cache_retention, reason) in [
         (CacheWritePolicy::Forbid, None, "cannot disable caching"),
         (
@@ -3690,7 +3705,7 @@ async fn anthropic_write_disable_fails_before_network_even_without_markers() {
     spec.api_version = Some("2023-06-01".into());
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::CacheControlAuto);
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     for cache in [PromptCache::Off, PromptCache::Auto] {
         let mut request = sample_request();
         request.provider = "anthropic".into();
@@ -3716,7 +3731,7 @@ async fn retention_requires_auto_and_allow_before_network() {
     spec.capabilities.prompt_cache = true;
     spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     spec.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     for (prompt_cache, cache_write, reason) in [
         (
             PromptCache::Off,
@@ -3747,7 +3762,7 @@ async fn system_one_rejects_advanced_cache_before_network() {
     let mut spec = spec_with_base_url("decisions", "http://127.0.0.1:9/v1/");
     spec.api = ApiFlavor::SystemOne;
     spec.capabilities = Capabilities::default();
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     for (prompt_cache, cache_write, cache_retention, hint) in [
         (
             PromptCache::Auto,
@@ -3790,11 +3805,11 @@ fn fallback_routes_are_revalidated_per_route() {
     supported.capabilities.prompt_cache = true;
     supported.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     supported.prompt_cache_explicit_mode = true;
-    let primary = HttpProvider::from_spec(supported);
+    let primary = HttpProvider::from_spec(supported, &policy::OperationalLimits::default());
     let mut missing = spec_with_base_url("fallback", "http://127.0.0.1:9/v1/");
     missing.capabilities.prompt_cache = true;
     missing.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let fallback = HttpProvider::from_spec(missing);
+    let fallback = HttpProvider::from_spec(missing, &policy::OperationalLimits::default());
     let capabilities = Capabilities {
         prompt_cache: true,
         ..Capabilities::default()
@@ -3826,7 +3841,7 @@ fn supported_forbid_and_retention_validate_per_route() {
     spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     spec.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
     spec.prompt_cache_explicit_mode = true;
-    let provider = HttpProvider::from_spec(spec);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     let capabilities = provider.capabilities_for_model("model");
     let mut forbid = sample_request();
     forbid.model = "model".into();
@@ -4083,6 +4098,47 @@ output_artifact_limit = 16
             output_artifact_limit: Some(16),
             ..Default::default()
         })
+    );
+}
+
+#[test]
+fn parsed_routers_retain_their_own_operational_limits() {
+    let first = LlmRouter::parse_text(
+        "[operational_limits]\nprovider_request_timeout_seconds = 45\ncatalog_fetch_timeout_seconds = 5\n",
+    )
+    .expect("first router");
+    let second = LlmRouter::parse_text(
+        "[operational_limits]\nprovider_request_timeout_seconds = 90\ncatalog_fetch_timeout_seconds = 15\n",
+    )
+    .expect("second router with different limits");
+    assert_eq!(
+        first.operational_limits().provider_request_timeout_seconds,
+        45
+    );
+    assert_eq!(
+        second.operational_limits().provider_request_timeout_seconds,
+        90
+    );
+    assert_eq!(first.operational_limits().catalog_fetch_timeout_seconds, 5);
+    assert_eq!(
+        second.operational_limits().catalog_fetch_timeout_seconds,
+        15
+    );
+
+    let runtime = second.into_runtime();
+    assert_eq!(
+        runtime.operational_limits.provider_request_timeout_seconds,
+        90
+    );
+    assert_eq!(
+        first.operational_limits().provider_request_timeout_seconds,
+        45
+    );
+    assert_eq!(
+        LlmRouter::parse_text("")
+            .expect("empty registry")
+            .operational_limits(),
+        &policy::OperationalLimits::default()
     );
 }
 

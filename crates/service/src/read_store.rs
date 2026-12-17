@@ -1299,7 +1299,11 @@ side_effects_scope = "invocation"
 enabled = false"#,
         )
         .unwrap();
-        let contract = contract::Contract::load(&dir).expect("fixture package must load");
+        let contract = contract::Contract::load_with_operational_limits(
+            &dir,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("fixture package must load");
         let sha256 = contract.sha256.clone();
         (dir, sha256)
     }
@@ -1805,7 +1809,11 @@ enabled = false"#,
         let mut direct_text = std::fs::read_to_string(&direct_manifest).unwrap();
         direct_text.push_str("\n[runtime]\noutput_file_limit_bytes = 1024\n");
         std::fs::write(&direct_manifest, direct_text).unwrap();
-        let direct_contract = contract::Contract::load(&direct_package).unwrap();
+        let direct_contract = contract::Contract::load_with_operational_limits(
+            &direct_package,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         let direct_dir = runs.join("direct");
         std::fs::create_dir_all(run_meta_dir(&direct_dir)).unwrap();
         let direct_writer = engine::JournalWriter::create_with_limits(
@@ -1813,7 +1821,11 @@ enabled = false"#,
             "direct",
             false,
             None,
-            engine::RunReadBounds::from_manifest(&direct_contract.manifest).unwrap(),
+            engine::RunReadBounds::from_manifest_with_operational_limits(
+                &direct_contract.manifest,
+                &direct_contract.operational_limits,
+            )
+            .unwrap(),
         )
         .unwrap();
         direct_writer
@@ -1900,10 +1912,12 @@ enabled = false"#,
             .unwrap()
             .write_all(&[b' '; 4096])
             .unwrap();
-        crate::summaries::rehydrate_runs(&runs, 8, 100, 16).unwrap();
+        crate::summaries::rehydrate_runs(&runs, 8, 100, 16, &policy::OperationalLimits::default())
+            .unwrap();
         assert!(staging.exists());
         std::fs::write(state, original).unwrap();
-        crate::summaries::rehydrate_runs(&runs, 8, 100, 16).unwrap();
+        crate::summaries::rehydrate_runs(&runs, 8, 100, 16, &policy::OperationalLimits::default())
+            .unwrap();
         assert!(!staging.exists());
 
         let path = meta.join("journal.jsonl");
@@ -2230,7 +2244,11 @@ enabled = false"#,
     fn read_cache_re_resolves_when_identity_replaced_after_hit() {
         let root = crate::tests::support::temp_run_dir("read-cache-identity-replaced");
         let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
-        let contract = contract::Contract::load(&package).unwrap();
+        let contract = contract::Contract::load_with_operational_limits(
+            &package,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         let directory = root.join("big");
         let path = run_meta_dir(&directory).join("journal.jsonl");
         let raised = engine::JournalLimits::from(&contract.manifest.runtime);
@@ -2333,7 +2351,11 @@ enabled = false"#,
     fn engine_only_identity_resolves_limits_below_and_above_default_total() {
         let root = crate::tests::support::temp_run_dir("engine-only");
         let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
-        let contract = contract::Contract::load(&package).unwrap();
+        let contract = contract::Contract::load_with_operational_limits(
+            &package,
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap();
         let directory = root.join("run");
         let path = run_meta_dir(&directory).join("journal.jsonl");
         let raised = engine::JournalLimits::from(&contract.manifest.runtime);
@@ -2406,7 +2428,11 @@ enabled = false{runtime}"#
             ),
         )
         .unwrap();
-        contract::Contract::load(&dir).expect("fixture package must load");
+        contract::Contract::load_with_operational_limits(
+            &dir,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("fixture package must load");
         dir
     }
     /// Run directory with one padded state-free event, written under raised
@@ -2422,7 +2448,11 @@ enabled = false{runtime}"#
         pad_identity: bool,
     ) -> Utf8PathBuf {
         let directory = root.join(name);
-        let contract = contract::Contract::load(package).expect("fixture package must load");
+        let contract = contract::Contract::load_with_operational_limits(
+            package,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("fixture package must load");
         let package_sha256 = crate::package::package_identity_sha256(
             package,
             &crate::package::PackageLimits::default(),
@@ -2430,9 +2460,18 @@ enabled = false{runtime}"#
         .expect("fixture package identity must hash");
         std::fs::create_dir_all(run_meta_dir(&directory)).unwrap();
         // Pin the generator package into the run exactly as admission does.
-        crate::run_package::copy(package, &directory, &package_sha256)
-            .expect("fixture package must pin");
-        let writer_limits = engine::RunReadBounds::from_manifest(&contract.manifest).unwrap();
+        crate::run_package::copy(
+            package,
+            &directory,
+            &package_sha256,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("fixture package must pin");
+        let writer_limits = engine::RunReadBounds::from_manifest_with_operational_limits(
+            &contract.manifest,
+            &contract.operational_limits,
+        )
+        .unwrap();
         let writer = engine::JournalWriter::create_with_limits(
             &run_meta_dir(&directory).join("journal.jsonl"),
             name,

@@ -2412,12 +2412,26 @@ mod tests {
             std::fs::create_dir_all(&run_dir).expect("fresh run directory");
             let expected = package_identity_sha256(&source, &PackageLimits::default())
                 .expect("source package identity");
-            let original = contract::Contract::load(&source).expect("source contract");
-            let pinned = crate::run_package::copy(&source, &run_dir, &expected)
-                .unwrap_or_else(|_| panic!("{name} snapshot copy failed"));
+            let original = contract::Contract::load_with_operational_limits(
+                &source,
+                &policy::OperationalLimits::default(),
+            )
+            .expect("source contract");
+            let pinned = crate::run_package::copy(
+                &source,
+                &run_dir,
+                &expected,
+                &policy::OperationalLimits::default(),
+            )
+            .unwrap_or_else(|_| panic!("{name} snapshot copy failed"));
             assert_eq!(pinned.sha256, original.sha256, "{name}");
-            crate::run_package::load_identity(&run_dir, Some(&expected), Some(&original.sha256))
-                .unwrap_or_else(|_| panic!("{name} snapshot reload failed"));
+            crate::run_package::load_identity(
+                &run_dir,
+                Some(&expected),
+                Some(&original.sha256),
+                &policy::OperationalLimits::default(),
+            )
+            .unwrap_or_else(|_| panic!("{name} snapshot reload failed"));
 
             std::fs::write(pinned.root.join(nested_file), b"tampered")
                 .expect("tamper with nested snapshot file");
@@ -2425,6 +2439,7 @@ mod tests {
                 &run_dir,
                 Some(&expected),
                 Some(&original.sha256),
+                &policy::OperationalLimits::default(),
             )
             .expect_err("tampered snapshot must refuse loading");
             assert!(

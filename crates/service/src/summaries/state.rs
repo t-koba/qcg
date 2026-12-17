@@ -137,12 +137,14 @@ pub(crate) fn rehydrate_runs(
     max_tracked_runs: usize,
     max_scan_entries: usize,
     live_event_channel_capacity: usize,
+    limits: &policy::OperationalLimits,
 ) -> Result<BTreeMap<String, RunRecord>, ServiceError> {
     rehydrate_runs_with_effects(
         runs_dir,
         max_tracked_runs,
         max_scan_entries,
         live_event_channel_capacity,
+        limits,
     )
     .map(|(runs, _)| runs)
 }
@@ -155,6 +157,7 @@ pub(crate) fn rehydrate_runs_with_effects(
     max_tracked_runs: usize,
     max_scan_entries: usize,
     live_event_channel_capacity: usize,
+    limits: &policy::OperationalLimits,
 ) -> Result<(BTreeMap<String, RunRecord>, EffectCandidates), ServiceError> {
     let mut effects = EffectCandidates::new();
     scan_runs(
@@ -164,6 +167,7 @@ pub(crate) fn rehydrate_runs_with_effects(
         live_event_channel_capacity,
         false,
         &mut effects,
+        limits,
     )
     .map(|(runs, _)| (runs, effects))
 }
@@ -179,12 +183,14 @@ pub(crate) fn refresh_runs(
     max_tracked_runs: usize,
     max_scan_entries: usize,
     live_event_channel_capacity: usize,
+    limits: &policy::OperationalLimits,
 ) -> Result<(BTreeMap<String, RunRecord>, usize), ServiceError> {
     refresh_runs_with_effects(
         runs_dir,
         max_tracked_runs,
         max_scan_entries,
         live_event_channel_capacity,
+        limits,
     )
     .map(|scan| (scan.runs, scan.failures))
 }
@@ -202,6 +208,7 @@ pub(crate) fn refresh_runs_with_effects(
     max_tracked_runs: usize,
     max_scan_entries: usize,
     live_event_channel_capacity: usize,
+    limits: &policy::OperationalLimits,
 ) -> Result<RefreshedRuns, ServiceError> {
     let mut effects = EffectCandidates::new();
     scan_runs(
@@ -211,6 +218,7 @@ pub(crate) fn refresh_runs_with_effects(
         live_event_channel_capacity,
         true,
         &mut effects,
+        limits,
     )
     .map(|(runs, failures)| RefreshedRuns {
         runs,
@@ -226,6 +234,7 @@ fn scan_runs(
     live_event_channel_capacity: usize,
     tolerate_entry_errors: bool,
     effects: &mut EffectCandidates,
+    limits: &policy::OperationalLimits,
 ) -> Result<(BTreeMap<String, RunRecord>, usize), ServiceError> {
     let mut records = BTreeMap::new();
     let mut failures = 0;
@@ -261,6 +270,7 @@ fn scan_runs(
                     &mut nonterminal_runs,
                     live_event_channel_capacity,
                     effects,
+                    limits,
                 );
                 if recovered.is_err() {
                     effects
@@ -307,6 +317,7 @@ fn rehydrate_run(
     nonterminal_runs: &mut usize,
     live_event_channel_capacity: usize,
     effects: &mut EffectCandidates,
+    limits: &policy::OperationalLimits,
 ) -> Result<Option<(String, RunRecord)>, ServiceError> {
     // Serialize with preparation before even probing the journal. Contention
     // (including a shard collision) skips this entry, never a half-built prefix.
@@ -360,7 +371,7 @@ fn rehydrate_run(
     } else {
         record_state
     };
-    let mut contract = crate::run_package::load(run_dir, &state)?;
+    let mut contract = crate::run_package::load(run_dir, &state, limits)?;
     // H02: re-apply the journaled per-run raise so a restart does not
     // drop it. The deployment floor is re-applied at spawn time from
     // the current policy (see `spawn_engine_run`); both are idempotent.

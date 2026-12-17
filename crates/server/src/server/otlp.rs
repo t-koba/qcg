@@ -700,7 +700,7 @@ pub(super) mod tests {
     pub(crate) fn observation_identity(meta: &camino::Utf8Path) {
         std::fs::write(
             meta.join("journal-identity.json"),
-            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap()}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
         )
         .unwrap();
     }

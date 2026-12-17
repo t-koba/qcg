@@ -22,12 +22,13 @@ pub(crate) fn read_declared_artifact(
     manifest: &OutputManifest,
     path: &str,
     runtime: &RuntimeLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<Vec<u8>, String> {
     let artifact = declared_artifact(manifest, path)?;
     let declared = usize::try_from(artifact.bytes)
         .map_err(|_| format!("artifact `{path}` byte count does not fit this platform"))?;
     let limits = runtime
-        .collection_limits()
+        .collection_limits_with(operational_limits)
         .map_err(|error| error.to_string())?;
     if let Some(limit) = limits.output_file_limit_bytes
         && artifact.bytes > limit as u64

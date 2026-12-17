@@ -66,8 +66,11 @@ impl StepExecutor for CheckContractStep {
             )
             .map_err(|error| StepError::from_gateway(&node.id, error))
             .and_then(|()| {
-                Contract::load(&snapshot)
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))
+                Contract::load_with_operational_limits(
+                    &snapshot,
+                    &ctx.run.contract.operational_limits,
+                )
+                .map_err(|error| StepError::failed(&node.id, error.to_string()))
             });
         // Temp cleanup failures propagate fail-closed (E13-9): a leftover
         // snapshot must surface instead of silently accumulating.

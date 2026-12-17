@@ -54,15 +54,25 @@ mod positive_limit {
 }
 
 impl RunReadBounds {
-    pub fn from_manifest(manifest: &contract::Manifest) -> std::io::Result<Self> {
+    pub fn from_manifest_with_operational_limits(
+        manifest: &contract::Manifest,
+        limits: &policy::OperationalLimits,
+    ) -> std::io::Result<Self> {
         let audit = AuditLimits::from_config(&manifest.audit);
         Ok(Self {
             journal: JournalLimits::from(&manifest.runtime),
-            output: crate::OutputLimits::from_runtime(&manifest.runtime)?,
+            output: crate::OutputLimits::from_runtime_with_limits(&manifest.runtime, limits)?,
             audit_total_bytes: audit.max_total_bytes,
             audit_event_bytes: audit.max_event_bytes,
             audit_event_count: audit.max_event_count,
         })
+    }
+
+    /// Default-policy convenience for tests. Production callers pass the
+    /// active contract's operational limits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_manifest(manifest: &contract::Manifest) -> std::io::Result<Self> {
+        Self::from_manifest_with_operational_limits(manifest, &policy::OperationalLimits::default())
     }
 
     pub fn audit(&self) -> JournalLimits {
@@ -100,13 +110,17 @@ impl RunReadBounds {
     }
 }
 
-// Low-level writers without a contract admit under deployment limits.
+// Low-level writers without a contract use shipped defaults; run paths pass
+// captured bounds derived from the active contract's operational limits.
 impl From<JournalLimits> for RunReadBounds {
     fn from(journal: JournalLimits) -> Self {
         Self {
             journal,
-            output: crate::OutputLimits::from_runtime(&RuntimeLimits::default())
-                .expect("validated deployment limits"),
+            output: crate::OutputLimits::from_runtime_with_limits(
+                &RuntimeLimits::default(),
+                &policy::OperationalLimits::default(),
+            )
+            .expect("validated default limits"),
             audit_total_bytes: Some(policy::DEFAULT_MAX_AUDIT_TOTAL_BYTES),
             audit_event_bytes: Some(DEFAULT_MAX_JOURNAL_EVENT_BYTES),
             audit_event_count: Some(DEFAULT_MAX_JOURNAL_EVENT_COUNT),

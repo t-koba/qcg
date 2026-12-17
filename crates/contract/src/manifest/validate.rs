@@ -70,14 +70,16 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn resolve_inputs(
+    /// Resolve inputs under a contract's explicit operational limits.
+    pub fn resolve_inputs_with_operational_limits(
         &self,
         mut values: BTreeMap<String, Value>,
+        limits: &policy::OperationalLimits,
     ) -> Result<BTreeMap<String, Value>, ContractError> {
         // HTTP/CLI raw JSON number bounds are enforced before conversion to
         // `Value`; callers supplying pre-parsed values have lost token text.
         validate_input_sizes(&values, &self.runtime)?;
-        let file_count_limit = self.runtime.resolved_file_count_limit()?;
+        let file_count_limit = self.runtime.resolved_file_count_limit_with(limits)?;
         // Only files in active stages count; inactive stages never materialize.
         let mut file_inputs = 0_usize;
         for stage in &self.inputs.stages {
@@ -135,14 +137,35 @@ impl Manifest {
         Ok(values)
     }
 
+    /// Default-policy convenience for tests. Production callers pass the
+    /// active contract's operational limits explicitly.
+    #[cfg(test)]
+    pub fn resolve_inputs(
+        &self,
+        values: BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>, ContractError> {
+        self.resolve_inputs_with_operational_limits(values, &policy::OperationalLimits::default())
+    }
+
+    /// Validate against the default operational limits. Production callers
+    /// with an explicit policy use [`Self::validate_with_operational_limits`].
     pub fn validate(&self) -> Result<(), ContractError> {
-        self.validate_classified(Some(policy::operational_limits()))
+        self.validate_with_operational_limits(&policy::OperationalLimits::default())
+    }
+
+    /// Validate against explicit operational limits.
+    pub fn validate_with_operational_limits(
+        &self,
+        limits: &policy::OperationalLimits,
+    ) -> Result<(), ContractError> {
+        self.validate_classified(limits, true)
             .map_err(|(error, _)| error)
     }
 
     pub(super) fn validate_classified(
         &self,
-        output_ceilings: Option<&policy::OperationalLimits>,
+        limits: &policy::OperationalLimits,
+        enforce_output_ceilings: bool,
     ) -> Result<(), (ContractError, LoadRule)> {
         let mut errors = Vec::new();
         let mut first_rule = None;
@@ -154,22 +177,22 @@ impl Manifest {
         };
         check(
             LoadRule::Audit,
-            policy::AuditPolicy::from_config(&self.audit)
+            policy::AuditPolicy::from_config_with_limits(&self.audit, limits)
                 .map(|_| ())
                 .map_err(ContractError::Invalid),
         );
         check(
             LoadRule::GeneratorMetadata,
-            GeneratorMetadataRule.validate(self).and_then(|_| {
+            GeneratorMetadataRule.validate(self, limits).and_then(|_| {
                 self.runtime
-                    .collection_limits_with_outputs(output_ceilings)
+                    .collection_limits_with_outputs(limits, enforce_output_ceilings)
                     .map(|_| ())
             }),
         );
         check(LoadRule::Inputs, InputRule.validate(self));
         check(LoadRule::Resources, ResourceRule.validate(self));
-        check(LoadRule::Flow, FlowNodeRule.validate(self));
-        check(LoadRule::Hooks, HooksRule::validate(self));
+        check(LoadRule::Flow, FlowNodeRule.validate(self, limits));
+        check(LoadRule::Hooks, HooksRule::validate(self, limits));
         check(
             LoadRule::CommandPermission,
             CommandPermissionRule.validate(self),
@@ -491,6 +514,7 @@ impl From<ContractError> for ResourceError {
 pub(super) fn validate_resource_files(
     root: &Utf8Path,
     resources: &BTreeMap<String, ResourceDef>,
+    limits: &policy::OperationalLimits,
 ) -> Result<(), ResourceError> {
     for (name, resource) in resources {
         let selected_byte_limit = resource_selected_byte_limit(name, resource)?;
@@ -522,7 +546,9 @@ pub(super) fn validate_resource_files(
         }
         match resource.kind.as_str() {
             "skill" => validate_skill_resource(name, &resolved, selected_byte_limit)?,
-            "skill_library" => validate_skill_library(name, &resolved, selected_byte_limit)?,
+            "skill_library" => {
+                validate_skill_library(name, &resolved, selected_byte_limit, limits)?
+            }
             _ => {}
         }
     }
@@ -619,11 +645,12 @@ fn validate_skill_library(
     name: &str,
     root: &Utf8Path,
     selected_byte_limit: Option<usize>,
+    limits: &policy::OperationalLimits,
 ) -> Result<(), ContractError> {
     // One deployment-owned ceiling, shared with the engine's bounded skill
     // library walk. A local CLI contract load and a served admission use the
     // same resolved value; a registry override applies to both.
-    let ceiling = policy::operational_limits().max_skill_library_entries;
+    let ceiling = limits.max_skill_library_entries;
     count_library_entries(name, root, ceiling)?;
     let entries = std::fs::read_dir(root).map_err(|error| {
         ContractError::Invalid(format!(
@@ -1108,7 +1135,8 @@ mod tests {
 
     #[test]
     fn skill_library_validation_uses_the_deployment_ceiling() {
-        let ceiling = policy::operational_limits().max_skill_library_entries;
+        let limits = policy::OperationalLimits::default();
+        let ceiling = limits.max_skill_library_entries;
         let root = camino::Utf8PathBuf::from_path_buf(
             std::env::temp_dir().join(format!("qcg-skill-library-ceiling-{}", std::process::id())),
         )
@@ -1119,10 +1147,10 @@ mod tests {
             std::fs::create_dir(root.join(format!("e{index}")))
                 .expect("library entry should be created");
         }
-        validate_skill_library("lib", &root, None)
+        validate_skill_library("lib", &root, None, &limits)
             .expect("exactly the ceiling must still validate");
         std::fs::create_dir(root.join("over")).expect("extra entry should be created");
-        let error = validate_skill_library("lib", &root, None)
+        let error = validate_skill_library("lib", &root, None, &limits)
             .expect_err("one entry over the deployment ceiling must be refused");
         assert!(
             error.to_string().contains(&ceiling.to_string()),
@@ -1133,7 +1161,8 @@ mod tests {
 
     #[test]
     fn skill_library_ceiling_counts_nested_entries_like_execution() {
-        let ceiling = policy::operational_limits().max_skill_library_entries;
+        let limits = policy::OperationalLimits::default();
+        let ceiling = limits.max_skill_library_entries;
         let skill_count = ceiling / 2;
         let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
             "qcg-skill-library-nested-ceiling-{}",
@@ -1151,10 +1180,10 @@ mod tests {
             )
             .expect("SKILL.md should be written");
         }
-        validate_skill_library("lib", &root, None)
+        validate_skill_library("lib", &root, None, &limits)
             .expect("skill dirs and their files exactly at the ceiling must validate");
         std::fs::write(root.join("extra.txt"), "extra").expect("extra entry should be created");
-        validate_skill_library("lib", &root, None)
+        validate_skill_library("lib", &root, None, &limits)
             .expect_err("one recursive entry over the ceiling must be refused");
         std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
     }
@@ -1174,8 +1203,9 @@ mod tests {
             .status()
             .expect("mkfifo should run");
         assert!(status.success(), "mkfifo failed: {status}");
-        let error = validate_skill_library("lib", &root, None)
-            .expect_err("an unsupported entry must be refused before execution sees it");
+        let error =
+            validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
+                .expect_err("an unsupported entry must be refused before execution sees it");
         assert!(
             error.to_string().contains("unsupported"),
             "unexpected refusal: {error}"
@@ -1194,8 +1224,9 @@ mod tests {
         std::fs::create_dir_all(&root).expect("library root should be created");
         std::os::unix::fs::symlink("nowhere", root.join("link"))
             .expect("symlink should be created");
-        let error = validate_skill_library("lib", &root, None)
-            .expect_err("a symlink must be refused before execution sees it");
+        let error =
+            validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
+                .expect_err("a symlink must be refused before execution sees it");
         assert!(
             error.to_string().contains("symbolic link"),
             "unexpected refusal: {error}"
@@ -1224,7 +1255,7 @@ mod tests {
         )
         .expect("valid SKILL.md should be written");
 
-        validate_skill_library("lib", &root, None)
+        validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
             .expect("one malformed member must not invalidate the rest of the library");
         let error = validate_skill_resource("strict", &broken, None)
             .expect_err("an explicit skill must reject the same malformed content");
@@ -1236,7 +1267,7 @@ mod tests {
         // A different content-format fault is isolated the same way.
         std::fs::write(broken.join("SKILL.md"), "---\nname: broken\n---\n")
             .expect("missing-description SKILL.md should be written");
-        validate_skill_library("lib", &root, None)
+        validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
             .expect("a missing description must also be isolated per member");
         let error = validate_skill_resource("strict", &broken, None)
             .expect_err("an explicit skill must reject a missing description");
@@ -1259,8 +1290,9 @@ mod tests {
         std::fs::create_dir_all(&broken).expect("malformed skill directory should be created");
         std::fs::write(broken.join("SKILL.md"), [0xff, 0xfe])
             .expect("non-UTF-8 SKILL.md should be written");
-        let error = validate_skill_library("lib", &root, None)
-            .expect_err("a non-UTF-8 SKILL.md is an I/O fault, not a content fault");
+        let error =
+            validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
+                .expect_err("a non-UTF-8 SKILL.md is an I/O fault, not a content fault");
         assert!(
             error.to_string().contains("cannot read"),
             "unexpected refusal: {error}"
@@ -1350,9 +1382,10 @@ mod tests {
         let len = source.len();
 
         let exact = budgeted_resources("demo", "skill", "skill", len);
-        validate_resource_files(&root, &exact).expect("the exact byte count must validate");
+        validate_resource_files(&root, &exact, &policy::OperationalLimits::default())
+            .expect("the exact byte count must validate");
         let tight = budgeted_resources("demo", "skill", "skill", len - 1);
-        let error = validate_resource_files(&root, &tight)
+        let error = validate_resource_files(&root, &tight, &policy::OperationalLimits::default())
             .expect_err("one byte under the source length must be refused");
         assert!(
             error.to_string().contains("max_selected_bytes"),
@@ -1363,8 +1396,9 @@ mod tests {
         // must report the size fault, not an encoding fault on a valid file.
         let split = source.find('é').expect("source has a multi-byte character");
         let split_budget = budgeted_resources("demo", "skill", "skill", split);
-        let split_error = validate_resource_files(&root, &split_budget)
-            .expect_err("a budget that splits a character must still be refused");
+        let split_error =
+            validate_resource_files(&root, &split_budget, &policy::OperationalLimits::default())
+                .expect_err("a budget that splits a character must still be refused");
         assert!(
             split_error.to_string().contains("max_selected_bytes"),
             "oversize must be reported before decoding: {split_error}"
@@ -1387,14 +1421,14 @@ mod tests {
         let len = source.len();
 
         let tight = budgeted_resources("lib", "skill_library", "lib", len - 1);
-        let error = validate_resource_files(&root, &tight)
+        let error = validate_resource_files(&root, &tight, &policy::OperationalLimits::default())
             .expect_err("an oversized library member must be refused");
         assert!(
             error.to_string().contains("max_selected_bytes"),
             "the error must name the configured budget: {error}"
         );
         let exact = budgeted_resources("lib", "skill_library", "lib", len);
-        validate_resource_files(&root, &exact)
+        validate_resource_files(&root, &exact, &policy::OperationalLimits::default())
             .expect("an exact-bound library member must validate");
         std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
     }
@@ -1410,12 +1444,13 @@ mod tests {
 
         std::fs::write(&skill_file, "plain markdown, no frontmatter\n")
             .expect("readable malformed SKILL.md should be written");
-        validate_resource_files(&root, &resources)
+        validate_resource_files(&root, &resources, &policy::OperationalLimits::default())
             .expect("content parsing stays with the engine, not admission");
 
         std::fs::write(&skill_file, [0xff, 0xfe]).expect("non-UTF-8 SKILL.md should be written");
-        let error = validate_resource_files(&root, &resources)
-            .expect_err("non-UTF-8 SKILL.md remains a hard error");
+        let error =
+            validate_resource_files(&root, &resources, &policy::OperationalLimits::default())
+                .expect_err("non-UTF-8 SKILL.md remains a hard error");
         assert!(
             error.to_string().contains("cannot read"),
             "unexpected refusal: {error}"

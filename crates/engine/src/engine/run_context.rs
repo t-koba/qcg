@@ -1819,6 +1819,7 @@ mod tests {
             graph: Graph::build(&manifest).expect("empty graph should build"),
             manifest,
             sha256: "test".into(),
+            operational_limits: policy::OperationalLimits::default(),
         };
         let node = contract::NodeDef {
             id: "resend-node".into(),
@@ -1835,14 +1836,23 @@ mod tests {
             reuse: None,
             params: Default::default(),
         };
-        let read_bounds = crate::RunReadBounds::from_manifest(&contract.manifest).unwrap();
+        let read_bounds = crate::RunReadBounds::from_manifest_with_operational_limits(
+            &contract.manifest,
+            &contract.operational_limits,
+        )
+        .unwrap();
+        let operational_limits = contract.operational_limits;
         let ctx = RunContext {
             run_id: run_id.into(),
             contract,
             read_bounds,
             workspace: workspace.clone(),
             metadata: metadata.clone(),
-            fs: crate::FsGateway::new(workspace.clone(), &permissions),
+            fs: crate::FsGateway::new_with_operational_limits(
+                workspace.clone(),
+                &permissions,
+                operational_limits,
+            ),
             cmd: crate::CmdGateway::new(permissions.clone(), workspace.clone()),
             http: crate::HttpGateway::new(permissions, Duration::from_secs(5), None, None)
                 .expect("test HTTP gateway should build"),

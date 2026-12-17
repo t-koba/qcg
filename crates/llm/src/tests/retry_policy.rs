@@ -896,7 +896,10 @@ async fn loopback_error_code_and_retry_after_roundtrip() {
     }})
     .to_string();
     let (base_url, server) = spawn_http_response(429, body, "Retry-After: 120\r\n".into());
-    let provider = HttpProvider::from_spec(spec_with_base_url("loopback", &base_url));
+    let provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &base_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut request = sample_request();
     request.seed = None;
     let error = provider.complete(request).await.expect_err("429 must fail");
@@ -913,7 +916,10 @@ async fn loopback_error_code_and_retry_after_roundtrip() {
     // Identical status, distinct quota code.
     let quota_body = serde_json::json!({"error": {"code": "insufficient_quota"}}).to_string();
     let (quota_url, quota_server) = spawn_http_response(429, quota_body, "".into());
-    let quota_provider = HttpProvider::from_spec(spec_with_base_url("loopback", &quota_url));
+    let quota_provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &quota_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut quota_request = sample_request();
     quota_request.seed = None;
     let quota_error = quota_provider
@@ -929,7 +935,10 @@ async fn loopback_error_code_and_retry_after_roundtrip() {
 
     // Missing code shape preserves current behavior.
     let (plain_url, plain_server) = spawn_http_response(429, r#"{"oops": true}"#.into(), "".into());
-    let plain_provider = HttpProvider::from_spec(spec_with_base_url("loopback", &plain_url));
+    let plain_provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &plain_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut plain_request = sample_request();
     plain_request.seed = None;
     let plain_error = plain_provider
@@ -946,7 +955,10 @@ async fn loopback_malformed_and_oversized_bodies_yield_no_code() {
     // Malformed JSON keeps the status without a code.
     let (bad_url, bad_server) =
         spawn_http_response(429, "not-json{{{".into(), "Retry-After: 3\r\n".into());
-    let bad_provider = HttpProvider::from_spec(spec_with_base_url("loopback", &bad_url));
+    let bad_provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &bad_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut bad_request = sample_request();
     bad_request.seed = None;
     let bad_error = bad_provider
@@ -968,7 +980,10 @@ async fn loopback_malformed_and_oversized_bodies_yield_no_code() {
         "x".repeat(16 * 1024)
     );
     let (big_url, big_server) = spawn_http_response(429, big_body, "Retry-After: 4\r\n".into());
-    let big_provider = HttpProvider::from_spec(spec_with_base_url("loopback", &big_url));
+    let big_provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &big_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut big_request = sample_request();
     big_request.seed = None;
     let big_error = big_provider
@@ -988,7 +1003,10 @@ async fn loopback_malformed_and_oversized_bodies_yield_no_code() {
         serde_json::json!({"error": {"code": "slow_down"}}).to_string(),
         "Retry-After: soon\r\n".into(),
     );
-    let invalid_provider = HttpProvider::from_spec(spec_with_base_url("loopback", &invalid_url));
+    let invalid_provider = HttpProvider::from_spec(
+        spec_with_base_url("loopback", &invalid_url),
+        &policy::OperationalLimits::default(),
+    );
     let mut invalid_request = sample_request();
     invalid_request.seed = None;
     let invalid_error = invalid_provider
@@ -1016,7 +1034,7 @@ async fn loopback_reflected_credential_never_becomes_a_code() {
     );
     let mut raw_spec = spec_with_base_url("loopback", &raw_url);
     raw_spec.api_key_env = Some("LLM_CODE_CRED_XYZ".into());
-    let raw_provider = HttpProvider::from_spec(raw_spec);
+    let raw_provider = HttpProvider::from_spec(raw_spec, &policy::OperationalLimits::default());
     let mut raw_request = sample_request();
     raw_request.seed = None;
     let raw_error = raw_provider
@@ -1033,7 +1051,7 @@ async fn loopback_reflected_credential_never_becomes_a_code() {
     let (frag_url, frag_server) = spawn_http_response(429, fragmented, "".into());
     let mut frag_spec = spec_with_base_url("loopback", &frag_url);
     frag_spec.api_key_env = Some("LLM_CODE_CRED_XYZ".into());
-    let frag_provider = HttpProvider::from_spec(frag_spec);
+    let frag_provider = HttpProvider::from_spec(frag_spec, &policy::OperationalLimits::default());
     let mut frag_request = sample_request();
     frag_request.seed = None;
     let frag_error = frag_provider

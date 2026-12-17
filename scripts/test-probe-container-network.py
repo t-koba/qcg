@@ -322,7 +322,7 @@ class QcgDiagnostics(unittest.TestCase):
         ("Error: direct run event stream diverged from journal in `/data/runs/probe`",
          "event_divergence"),
         ("Error: direct run collected no events", "event_divergence"),
-        # Providers registry / provider resolution (preload and engine run).
+        # Providers registry / provider resolution (registry load and engine run).
         ("Error: invalid providers registry: providers registry file was not found",
          "registry_error"),
         ("Error: run failed: unknown provider `openai`", "registry_error"),

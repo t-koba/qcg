@@ -144,13 +144,18 @@ pub(crate) fn read_manifest_bytes_pinned(
 }
 
 /// Builds a `Contract` from already-pinned manifest bytes without
-/// re-opening the file. Runs the public manifest validation so behavior
-/// matches `Contract::load` for the fields installers rely on.
-pub(crate) fn contract_from_pinned_bytes(root: &Utf8Path, source: &str) -> Result<Contract> {
+/// re-opening the file. Runs the public manifest validation under the
+/// caller-resolved operational limits so behavior matches `Contract::load`
+/// for the fields installers rely on.
+pub(crate) fn contract_from_pinned_bytes(
+    root: &Utf8Path,
+    source: &str,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<Contract> {
     let manifest: contract::Manifest =
         toml::from_str(source).with_context(|| format!("failed to parse manifest in `{root}`"))?;
     manifest
-        .validate()
+        .validate_with_operational_limits(operational_limits)
         .map_err(|error| anyhow::anyhow!("invalid manifest in `{root}`: {error}"))?;
     let graph = Graph::build(&manifest)
         .map_err(|error| anyhow::anyhow!("invalid graph in `{root}`: {error}"))?;
@@ -160,6 +165,7 @@ pub(crate) fn contract_from_pinned_bytes(root: &Utf8Path, source: &str) -> Resul
         manifest,
         graph,
         sha256,
+        operational_limits: *operational_limits,
     })
 }
 
@@ -170,13 +176,14 @@ pub(crate) fn contract_from_pinned_bytes(root: &Utf8Path, source: &str) -> Resul
 pub(crate) fn load_verified_contract(
     root: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<Contract> {
     service::package::verify_installed_package(root, limits).map_err(|error| {
         anyhow::anyhow!("installed generator failed inventory verification: {error}")
     })?;
     let manifest_path = root.join(contract::MANIFEST_FILE);
     let source = read_manifest_bytes_pinned(&manifest_path, limits)?;
-    let contract = contract_from_pinned_bytes(root, &source)?;
+    let contract = contract_from_pinned_bytes(root, &source, operational_limits)?;
     // Cross-check: the pinned bytes must hash to the SBOM-listed digest for
     // qcg.toml, proving the bytes we parsed are the bytes that verified.
     let sbom_path = root.join("SBOM.spdx.json");
@@ -218,13 +225,14 @@ pub(crate) fn load_verified_contract(
 pub(crate) fn load_staged_manifest(
     staged: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<Contract> {
     if !path_exists(&staged.join("SBOM.spdx.json"))? {
         anyhow::bail!(
             "package in `{staged}` is missing SBOM.spdx.json; refusing to install without supply-chain metadata"
         );
     }
-    load_verified_contract(staged, limits)
+    load_verified_contract(staged, limits, operational_limits)
 }
 
 /// Loads the installed manifest: SBOM is REQUIRED (fail-closed, E14).
@@ -233,20 +241,21 @@ pub(crate) fn load_staged_manifest(
 pub(crate) fn load_installed_manifest(
     root: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<contract::Manifest> {
     if !path_exists(&root.join("SBOM.spdx.json"))? {
         anyhow::bail!(
             "installed generator in `{root}` is missing SBOM.spdx.json; refusing to trust it without supply-chain metadata"
         );
     }
-    Ok(load_verified_contract(root, limits)?.manifest)
+    Ok(load_verified_contract(root, limits, operational_limits)?.manifest)
 }
 
 /// Shared install options so the recursive install chain does not need
 /// seven-argument signatures.
 #[derive(Clone, Copy)]
 pub(crate) struct InstallConfig<'a> {
-    pub(crate) providers_path: Option<&'a Utf8Path>,
+    pub(crate) runtime: &'a std::sync::Arc<service::LlmRuntime>,
     pub(crate) generators_dir: &'a Utf8Path,
     pub(crate) yes: bool,
     pub(crate) force: bool,
@@ -266,6 +275,7 @@ pub(crate) fn install_registry_package<'a>(
             generators_dir,
             force,
             limits,
+            runtime,
             ..
         } = config;
         ensure_safe_install_id(id)?;
@@ -279,9 +289,12 @@ pub(crate) fn install_registry_package<'a>(
         // E14-1 single verified load: version and manifest come from the
         // SAME pinned bytes, never two opens (no TOCTOU between
         // version-check and use).
-        if let Some((installed, manifest)) =
-            load_installed_version_and_manifest(generators_dir, id, limits)?
-        {
+        if let Some((installed, manifest)) = load_installed_version_and_manifest(
+            generators_dir,
+            id,
+            limits,
+            &runtime.operational_limits,
+        )? {
             if requirement.matches(&installed) {
                 println!("generator `{id}@{installed}` already satisfies `{requirement}`");
                 // A satisfied version is not a trustworthy install: the
@@ -355,6 +368,7 @@ pub(crate) async fn install_registry_package_inner<'a>(
             .as_deref()
             .zip(public_key.as_deref()),
         limits,
+        &config.runtime.operational_limits,
     )
     .await?;
     // The staged contract was parsed once at stage time; verify it claims
@@ -470,6 +484,7 @@ pub(crate) fn stage_closure_for_manifest<'a>(
                 config.generators_dir,
                 dependency,
                 config.limits,
+                &config.runtime.operational_limits,
             )? {
                 if requirement.matches(&installed) {
                     // Verified reuse, then walk its own closure for transitive
@@ -536,6 +551,7 @@ pub(crate) fn stage_single_with_closure<'a>(
                 .as_deref()
                 .zip(public_key.as_deref()),
             config.limits,
+            &config.runtime.operational_limits,
         )
         .await?;
         // The staged contract was parsed once at stage time; verify it claims
@@ -588,6 +604,7 @@ pub(crate) fn load_installed_version_and_manifest(
     generators_dir: &Utf8Path,
     id: &str,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<Option<(semver::Version, contract::Manifest)>> {
     let manifest_path = generators_dir.join(id).join(contract::MANIFEST_FILE);
     if !path_exists(&manifest_path)? {
@@ -595,7 +612,7 @@ pub(crate) fn load_installed_version_and_manifest(
     }
     // Verified load (SBOM required, see `load_installed_manifest`): the
     // version gate must not trust unverified bytes (E14).
-    let manifest = load_installed_manifest(&generators_dir.join(id), limits)?;
+    let manifest = load_installed_manifest(&generators_dir.join(id), limits, operational_limits)?;
     let version = semver::Version::parse(&manifest.generator.version)
         .with_context(|| format!("installed generator `{id}` has an invalid version"))?;
     Ok(Some((version, manifest)))
@@ -606,6 +623,7 @@ pub(crate) async fn stage_install_source(
     expected_sha256: Option<&str>,
     signature: Option<(&str, &str)>,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<StagedInstall> {
     let mut cleanup = CleanupPaths::default();
     // All archive bytes stage inside a private per-process subdir (0700),
@@ -640,7 +658,7 @@ pub(crate) async fn stage_install_source(
         // and every dependency name must be safe install ids, and the tree
         // must contain no symlinks or unsafe paths; malicious dep names
         // cannot reach the registry.
-        validate_direct_source_dir(&source_path, limits)?;
+        validate_direct_source_dir(&source_path, limits, operational_limits)?;
         // Never return the live directory: copy the verified tree into
         // private staging and return the staged copy, so a mutation of the
         // live source between validation and commit cannot redirect the
@@ -649,7 +667,7 @@ pub(crate) async fn stage_install_source(
         cleanup.push(stage.clone());
         service::package::copy_dir_all(&source_path, &stage, limits)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let contract = load_staged_manifest(&stage, limits)?;
+        let contract = load_staged_manifest(&stage, limits, operational_limits)?;
         return Ok(StagedInstall {
             path: stage,
             contract,
@@ -693,7 +711,7 @@ pub(crate) async fn stage_install_source(
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     // Parse the staged manifest once here; callers thread `contract`
     // through commit without re-opening or re-parsing (E14-1).
-    let contract = load_staged_manifest(&stage, limits)?;
+    let contract = load_staged_manifest(&stage, limits, operational_limits)?;
     Ok(StagedInstall {
         path: stage,
         contract,
@@ -710,10 +728,11 @@ pub(crate) async fn stage_install_source(
 pub(crate) fn validate_direct_source_dir(
     source: &Utf8Path,
     limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
     // Verified load (SBOM required): a directory source without an SBOM
     // fails closed here, never staging via pinned-only compat.
-    let contract = load_verified_contract(source, limits).map_err(|error| {
+    let contract = load_verified_contract(source, limits, operational_limits).map_err(|error| {
         anyhow::anyhow!(
             "direct directory source in `{source}` failed supply-chain verification: {error}"
         )

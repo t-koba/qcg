@@ -49,9 +49,8 @@ pub(crate) fn tool_call_event(
     call: &ChatToolCall,
     result: &Value,
     outcome: ToolCallEventOutcome,
-    audit: &policy::AuditConfig,
+    value_limit_bytes: usize,
 ) -> Result<Value, serde_json::Error> {
-    let value_limit_bytes = audit.tool_event_value_limit_bytes();
     let sources = tool_call_sources(result);
     // Journaled arguments never carry plaintext secrets: HTTP query,
     // credential headers, and bodies plus `fs.write` contents and
@@ -170,7 +169,11 @@ pub(crate) fn record_tool_call_failure(
             error: Some(error),
             duration: started.elapsed(),
         },
-        &ctx.run.contract.manifest.audit,
+        ctx.run
+            .contract
+            .manifest
+            .audit
+            .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
     )?;
     ctx.journal.event("tool_call", event).step_err(&node.id)
 }
@@ -1374,7 +1377,8 @@ mod tests {
                 None,
                 Instant::now(),
             ),
-            &policy::AuditConfig::default(),
+            policy::AuditConfig::default()
+                .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
         )
         .expect("event should build");
         let event_str = event.to_string();
@@ -1409,7 +1413,8 @@ mod tests {
                 None,
                 Instant::now(),
             ),
-            &policy::AuditConfig::default(),
+            policy::AuditConfig::default()
+                .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
         )
         .expect("patch event should build");
         let patch_str = patch_event.to_string();

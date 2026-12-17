@@ -326,7 +326,11 @@ type = "test.probe"
             .unwrap()["inputs"]
     }
     fn fs(&self) -> FsGateway {
-        FsGateway::new(self.workspace.clone(), &self.contract.manifest.permissions)
+        FsGateway::new_with_operational_limits(
+            self.workspace.clone(),
+            &self.contract.manifest.permissions,
+            self.contract.operational_limits,
+        )
     }
     fn analyze(&self) -> Result<ResetPlanCandidate, Refusal> {
         let registry = if self.metered {
@@ -2547,7 +2551,13 @@ async fn ordinary_fork_does_not_require_reset_executor_proofs() {
 async fn public_entry_plans_only_from_the_sealed_source_run_layout() {
     let f = Fixture::with_package(Some("1"), true).await;
     let run_dir = f.path.parent().unwrap().parent().unwrap();
-    let planned = plan_continuation(run_dir, &registry(), JournalLimits::default()).unwrap();
+    let planned = plan_continuation(
+        run_dir,
+        &registry(),
+        JournalLimits::default(),
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(&planned).unwrap(),
         serde_json::to_value(f.analyze().unwrap()).unwrap()
@@ -2567,7 +2577,13 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
     let marker = crate::journal::writer::clean_shutdown_marker_path(&f.path);
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(
-        plan_continuation(run_dir, &registry(), JournalLimits::default()).unwrap_err(),
+        plan_continuation(
+            run_dir,
+            &registry(),
+            JournalLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap_err(),
         ContinuationRefusal::Unsealed
     );
     let mut events = f.events.clone();
@@ -2586,7 +2602,13 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
     .unwrap();
     crate::journal::writer::write_clean_shutdown_marker(&f.path).unwrap();
     assert_eq!(
-        plan_continuation(run_dir, &registry(), JournalLimits::default()).unwrap_err(),
+        plan_continuation(
+            run_dir,
+            &registry(),
+            JournalLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap_err(),
         ContinuationRefusal::NotFailed
     );
     assert_eq!(
@@ -2602,7 +2624,13 @@ async fn public_entry_refuses_a_changed_executor_declaration() {
     let mut changed = StepRegistry::new();
     changed.register(Probe(None));
     assert_eq!(
-        plan_continuation(run_dir, &changed, JournalLimits::default()).unwrap_err(),
+        plan_continuation(
+            run_dir,
+            &changed,
+            JournalLimits::default(),
+            &policy::OperationalLimits::default(),
+        )
+        .unwrap_err(),
         ContinuationRefusal::Executor
     );
 }

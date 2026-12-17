@@ -557,7 +557,7 @@ impl LocalService {
         }
         // Run metadata is metadata only: it never confers authorization and
         // is bounded so a request cannot grow journals without limit.
-        validate_run_labels(&req.labels, policy::operational_limits())?;
+        validate_run_labels(&req.labels, &self.inner.llm_runtime.operational_limits)?;
         // A run may raise its audit level; the contract and deployment
         // floor keep their ability to raise it further.
         if req.audit_level == Some(policy::AuditLevel::Standard)
@@ -568,7 +568,10 @@ impl LocalService {
         // Resolve defaults and FileValue normalization once at admission and
         // persist the canonical inputs everywhere (A10). Raw requests never
         // reach the journal or the engine.
-        let canonical_inputs = match contract.manifest.resolve_inputs(req.inputs.clone()) {
+        let canonical_inputs = match contract.manifest.resolve_inputs_with_operational_limits(
+            req.inputs.clone(),
+            &contract.operational_limits,
+        ) {
             Ok(resolved) => engine::canonical_file_inputs(&contract, resolved)
                 .map_err(|error| ApiError::invalid_field("inputs", error.to_string()))?,
             Err(ContractError::PayloadTooLarge {
@@ -617,7 +620,8 @@ impl LocalService {
                 .state
                 .as_ref()
                 .ok_or_else(|| api_internal("missing adoption state"))?;
-            crate::run_package::load(&run_dir, state).map_err(api_internal)?;
+            crate::run_package::load(&run_dir, state, &self.inner.llm_runtime.operational_limits)
+                .map_err(api_internal)?;
         }
         if self.live_run_record(&run_id).await {
             // A live record holds the task, token, and channel: reuse it
@@ -662,15 +666,20 @@ impl LocalService {
         }
         let created_fresh = !adopted;
         if created_fresh {
-            let pinned = crate::run_package::copy(&generator_path, &run_dir, &package_sha256)
-                .and_then(|pinned| {
-                    if pinned.sha256 != contract.sha256 {
-                        return Err(crate::types::ServiceError::Invalid(
-                            "generator contract changed during admission".into(),
-                        ));
-                    }
-                    Ok(pinned)
-                });
+            let pinned = crate::run_package::copy(
+                &generator_path,
+                &run_dir,
+                &package_sha256,
+                &self.inner.llm_runtime.operational_limits,
+            )
+            .and_then(|pinned| {
+                if pinned.sha256 != contract.sha256 {
+                    return Err(crate::types::ServiceError::Invalid(
+                        "generator contract changed during admission".into(),
+                    ));
+                }
+                Ok(pinned)
+            });
             match pinned {
                 Ok(pinned) => {
                     contract = pinned;
@@ -696,6 +705,7 @@ impl LocalService {
                     .state
                     .as_ref()
                     .ok_or_else(|| api_internal("missing adoption state"))?,
+                &self.inner.llm_runtime.operational_limits,
             )
             .map_err(api_internal)?;
             contract
@@ -860,7 +870,12 @@ impl LocalService {
             return Err(ContinuationRefusal::Source);
         }
         // The existing loader verifies the pinned package bytes and contract.
-        crate::run_package::load(&source_dir, &state).map_err(|_| ContinuationRefusal::Source)?;
+        crate::run_package::load(
+            &source_dir,
+            &state,
+            &self.inner.llm_runtime.operational_limits,
+        )
+        .map_err(|_| ContinuationRefusal::Source)?;
         let limits = crate::read_store::ReadStore::resolve_journal_limits(&source_dir)
             .map_err(|_| ContinuationRefusal::Source)?;
         let registry = crate::run_dirs::app_registry(self.inner.llm_runtime.clone());
@@ -873,7 +888,12 @@ impl LocalService {
                 .fork_source_copy_lease(source_id, &source_dir)
                 .await
                 .map_err(|_| ContinuationRefusal::InFlight)?;
-            let candidate = engine::plan_continuation(&source_dir, &registry, limits)?;
+            let candidate = engine::plan_continuation(
+                &source_dir,
+                &registry,
+                limits,
+                &self.inner.llm_runtime.operational_limits,
+            )?;
             let prepared = prepare_plan(&source_dir, &candidate)?;
             let fingerprint = plan_fingerprint(&candidate)?;
             (candidate, prepared, fingerprint)
@@ -883,6 +903,7 @@ impl LocalService {
         let recheck_registry = registry;
         let recheck_fingerprint = fingerprint;
         let recheck_limits = limits;
+        let recheck_operational_limits = self.inner.llm_runtime.operational_limits;
         // Keep the prepared fork's large async state machine off the small
         // default Tokio/test stack when composing the continuation handler.
         Box::pin(self.fork_run_prepared(
@@ -895,9 +916,13 @@ impl LocalService {
             Some(&prepared),
             || {
                 // Runs under the target admission and source execution lease.
-                let current =
-                    engine::plan_continuation(&recheck_dir, &recheck_registry, recheck_limits)
-                        .map_err(|refusal| ApiError::invalid(refusal.reason()))?;
+                let current = engine::plan_continuation(
+                    &recheck_dir,
+                    &recheck_registry,
+                    recheck_limits,
+                    &recheck_operational_limits,
+                )
+                .map_err(|refusal| ApiError::invalid(refusal.reason()))?;
                 let rechecked = plan_fingerprint(&current)
                     .map_err(|refusal| ApiError::invalid(refusal.reason()))?;
                 if rechecked != recheck_fingerprint {
@@ -1005,7 +1030,12 @@ impl LocalService {
         } else {
             let source_dir = self.run_dir_for(source_id).await?;
             let state = crate::summaries::fold_run_state(&source_dir).map_err(api_internal)?;
-            let contract = crate::run_package::load(&source_dir, &state).map_err(api_internal)?;
+            let contract = crate::run_package::load(
+                &source_dir,
+                &state,
+                &self.inner.llm_runtime.operational_limits,
+            )
+            .map_err(api_internal)?;
             let run_id = format!(
                 "{}-fork-{}",
                 contract.manifest.generator.id,
@@ -1077,7 +1107,12 @@ impl LocalService {
                 .generator_path
                 .clone()
                 .ok_or_else(|| api_internal("fork target has no original generator path"))?;
-            let contract = crate::run_package::load(&run_dir, state).map_err(api_internal)?;
+            let contract = crate::run_package::load(
+                &run_dir,
+                state,
+                &self.inner.llm_runtime.operational_limits,
+            )
+            .map_err(api_internal)?;
             (package_sha256, generator_path, contract, None)
         } else {
             let (source_dir, state, contract) = match preloaded_source {
@@ -1086,8 +1121,12 @@ impl LocalService {
                     let source_dir = self.run_dir_for(source_id).await?;
                     let state =
                         crate::summaries::fold_run_state(&source_dir).map_err(api_internal)?;
-                    let contract =
-                        crate::run_package::load(&source_dir, &state).map_err(api_internal)?;
+                    let contract = crate::run_package::load(
+                        &source_dir,
+                        &state,
+                        &self.inner.llm_runtime.operational_limits,
+                    )
+                    .map_err(api_internal)?;
                     (source_dir, state, contract)
                 }
             };
@@ -1155,6 +1194,7 @@ impl LocalService {
                 &run_dir,
                 &package_sha256,
                 &contract.sha256,
+                &self.inner.llm_runtime.operational_limits,
             );
             match copied {
                 Ok(pinned) => contract = pinned,
@@ -1420,6 +1460,7 @@ mod fork_protocol_tests {
             &crate::run_package::package_dir(&source.run_dir),
             &child.run_dir,
             source.package_sha256.as_deref().unwrap(),
+            &policy::OperationalLimits::default(),
         )
         .unwrap();
         let mut events = summaries::read_journal_events(&child.run_dir).unwrap();
