@@ -6,122 +6,91 @@ use llm::{
 };
 use policy::LlmCostBudget;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// Per-run pending LLM reservations shared across parallel tasks in this
-/// process. Each entry tracks estimated tokens and cost that have not yet
+/// Per-journal pending LLM reservations shared across parallel tasks using
+/// the same journal. Tracks estimated tokens and cost that have not yet
 /// settled into the journal budget. Reservations are estimated preflight
 /// admission: they reduce (but do not bound) joint parallel overspend.
 /// Enforcement is post-hoc from reported usage, not a hard upstream
 /// spending cap.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
+pub(crate) struct LlmReservations {
+    pending: PendingReservation,
+    unresolved_cost_writes: u64,
+    unresolved_cost_poisoned: bool,
+    /// Test probe: records whether the transient unresolved-cost gate was
+    /// active immediately before the first durable write of an
+    /// unrepresentable failed charge.
+    #[cfg(test)]
+    gate_probe: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PendingReservation {
     tokens: u64,
     cost_microusd: u64,
-    unresolved_cost_writes: u64,
-    unresolved_cost_poisoned: bool,
 }
 
-fn reservations() -> &'static Mutex<BTreeMap<String, PendingReservation>> {
-    static RESERVATIONS: OnceLock<Mutex<BTreeMap<String, PendingReservation>>> = OnceLock::new();
-    RESERVATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-#[cfg(test)]
-pub(super) fn has_unresolved_reservation_for_test(run_id: &str) -> bool {
-    reservations()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(run_id)
-        .is_some_and(|entry| entry.unresolved_cost_writes > 0 || entry.unresolved_cost_poisoned)
-}
-
-fn begin_unresolved_cost_write(run_id: &str) -> bool {
-    let mut map = reservations()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = map.entry(run_id.to_owned()).or_default();
-    if let Some(count) = entry.unresolved_cost_writes.checked_add(1) {
-        entry.unresolved_cost_writes = count;
-        true
-    } else {
-        entry.unresolved_cost_poisoned = true;
-        false
+impl LlmReservations {
+    fn unresolved_gate(&self) -> bool {
+        self.unresolved_cost_writes > 0 || self.unresolved_cost_poisoned
     }
-}
 
-fn finish_unresolved_cost_write(run_id: &str, tracked: bool, durable: bool) {
-    let mut map = reservations()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(entry) = map.get_mut(run_id) else {
-        return;
-    };
-    if tracked {
-        if let Some(count) = entry.unresolved_cost_writes.checked_sub(1) {
-            entry.unresolved_cost_writes = count;
+    fn begin_unresolved_cost_write(&mut self) -> bool {
+        if let Some(count) = self.unresolved_cost_writes.checked_add(1) {
+            self.unresolved_cost_writes = count;
+            true
         } else {
-            entry.unresolved_cost_poisoned = true;
+            self.unresolved_cost_poisoned = true;
+            false
         }
     }
-    if !durable {
-        entry.unresolved_cost_poisoned = true;
+
+    fn finish_unresolved_cost_write(&mut self, tracked: bool, durable: bool) {
+        if tracked {
+            if let Some(count) = self.unresolved_cost_writes.checked_sub(1) {
+                self.unresolved_cost_writes = count;
+            } else {
+                self.unresolved_cost_poisoned = true;
+            }
+        }
+        if !durable {
+            self.unresolved_cost_poisoned = true;
+        }
     }
-    if entry.tokens == 0
-        && entry.cost_microusd == 0
-        && entry.unresolved_cost_writes == 0
-        && !entry.unresolved_cost_poisoned
-    {
-        map.remove(run_id);
+
+    fn release_pending(&mut self, reservation: &PendingReservation) {
+        self.pending.tokens = self.pending.tokens.saturating_sub(reservation.tokens);
+        self.pending.cost_microusd = self
+            .pending
+            .cost_microusd
+            .saturating_sub(reservation.cost_microusd);
+    }
+
+    #[cfg(test)]
+    fn record_gate_probe(&mut self) {
+        self.gate_probe = Some(self.unresolved_gate());
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_gate_probe(&mut self) -> Option<bool> {
+        self.gate_probe.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn unresolved_gate_active(&self) -> bool {
+        self.unresolved_gate()
     }
 }
 
-/// Test probe: records whether the transient unresolved-cost gate was active
-/// immediately before the first durable write of an unrepresentable failed
-/// charge. Keyed by run id so concurrent tests never observe each other.
-/// Production builds compile this away entirely.
-#[cfg(test)]
-static UNREPRESENTABLE_GATE_PROBE: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
-
-#[cfg(test)]
-fn unrepresentable_gate_probe() -> &'static Mutex<BTreeMap<String, bool>> {
-    UNREPRESENTABLE_GATE_PROBE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-#[cfg(test)]
-fn record_unrepresentable_gate_probe_for_test(run_id: &str) {
-    let active = reservations()
+fn lock_reservations(journal: &JournalWriter) -> std::sync::MutexGuard<'_, LlmReservations> {
+    journal
+        .llm_reservations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(run_id)
-        .is_some_and(|entry| entry.unresolved_cost_writes > 0 || entry.unresolved_cost_poisoned);
-    unrepresentable_gate_probe()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(run_id.to_owned(), active);
-}
-
-#[cfg(test)]
-pub(super) fn take_unrepresentable_gate_probe_for_test(run_id: &str) -> Option<bool> {
-    unrepresentable_gate_probe()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(run_id)
-}
-
-pub(super) fn release_terminal_reservations(journal: &JournalWriter) {
-    let state = journal.state();
-    if state.terminal.is_some()
-        && let Some(run_id) = state.run_id
-    {
-        reservations()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&run_id);
-    }
 }
 
 /// A route owns its retries and backoff; accounting and journal writes happen after it returns.
@@ -142,8 +111,8 @@ async fn timed_route<T>(
     (result, timing)
 }
 
-struct DecisionReservationGuard {
-    run_id: String,
+struct DecisionReservationGuard<'a> {
+    reservations: &'a Mutex<LlmReservations>,
     reservation: PendingReservation,
 }
 
@@ -172,36 +141,13 @@ impl StreamAccumulator {
     }
 }
 
-impl Drop for DecisionReservationGuard {
+impl Drop for DecisionReservationGuard<'_> {
     fn drop(&mut self) {
-        release_pending(&self.run_id, &self.reservation);
+        self.reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_pending(&self.reservation);
     }
-}
-
-fn release_pending(run_id: &str, reservation: &PendingReservation) {
-    let mut map = reservations()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(entry) = map.get_mut(run_id) {
-        entry.tokens = entry.tokens.saturating_sub(reservation.tokens);
-        entry.cost_microusd = entry
-            .cost_microusd
-            .saturating_sub(reservation.cost_microusd);
-        if entry.tokens == 0
-            && entry.cost_microusd == 0
-            && entry.unresolved_cost_writes == 0
-            && !entry.unresolved_cost_poisoned
-        {
-            map.remove(run_id);
-        }
-    }
-}
-
-fn run_id_of(journal: &JournalWriter) -> String {
-    // Pre-admission journals carry no run id yet; reservations then share
-    // the empty key. That only over-accounts (fail-closed toward earlier
-    // BudgetExceeded), never under-accounts across runs.
-    journal.state().run_id.clone().unwrap_or_default()
 }
 
 use super::merge::merge_event_extra;
@@ -348,12 +294,10 @@ impl<'a> LlmGateway<'a> {
         let reservation = PendingReservation {
             tokens,
             cost_microusd: settled.microusd,
-            unresolved_cost_writes: 0,
-            unresolved_cost_poisoned: false,
         };
-        self.try_reserve(Some(reservation.clone()))?;
+        self.try_reserve(Some(reservation))?;
         let _guard = DecisionReservationGuard {
-            run_id: run_id_of(self.journal),
+            reservations: &self.journal.llm_reservations,
             reservation,
         };
         let trace = RetryTrace::default();
@@ -624,7 +568,7 @@ impl<'a> LlmGateway<'a> {
         // calls each pass and overspend N-fold; the estimate itself is not
         // a bound on real spend.
         let mut reservation = self.estimate_reservation(node, request, routes)?;
-        self.try_reserve(reservation.clone())?;
+        self.try_reserve(reservation)?;
         let complete_result = self
             .complete_inner(
                 node,
@@ -776,18 +720,12 @@ impl<'a> LlmGateway<'a> {
         Ok(bounded.then_some(PendingReservation {
             tokens,
             cost_microusd,
-            unresolved_cost_writes: 0,
-            unresolved_cost_poisoned: false,
         }))
     }
 
     fn try_reserve(&self, reservation: Option<PendingReservation>) -> Result<(), StepError> {
-        let run_id = run_id_of(self.journal);
-        let mut map = reservations()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = map.get(&run_id).cloned().unwrap_or_default();
-        if current.unresolved_cost_writes > 0 || current.unresolved_cost_poisoned {
+        let mut reservations = lock_reservations(self.journal);
+        if reservations.unresolved_gate() {
             return Err(StepError::failed(
                 "budget",
                 "run has unresolved LLM cost liability; refusing further spend",
@@ -826,31 +764,22 @@ impl<'a> LlmGateway<'a> {
         let spent_cost = state.budget.cost_microusd;
         let next_tokens = checked_budget_add(
             "pending token reservations",
-            current.tokens,
+            reservations.pending.tokens,
             reservation.tokens,
         )?;
         let next_cost = checked_budget_add(
             "pending cost reservations",
-            current.cost_microusd,
+            reservations.pending.cost_microusd,
             reservation.cost_microusd,
         )?;
         let projected_tokens =
             checked_budget_add("projected token usage", spent_tokens, next_tokens)?;
         let projected_cost = checked_budget_add("projected cost usage", spent_cost, next_cost)?;
         self.check_budget_values(projected_tokens, projected_cost)?;
-        if next_tokens == 0 && next_cost == 0 {
-            map.remove(&run_id);
-        } else {
-            map.insert(
-                run_id,
-                PendingReservation {
-                    tokens: next_tokens,
-                    cost_microusd: next_cost,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
-                },
-            );
-        }
+        reservations.pending = PendingReservation {
+            tokens: next_tokens,
+            cost_microusd: next_cost,
+        };
         Ok(())
     }
 
@@ -865,12 +794,8 @@ impl<'a> LlmGateway<'a> {
         held: &mut Option<PendingReservation>,
         next: Option<PendingReservation>,
     ) -> Result<(), StepError> {
-        let run_id = run_id_of(self.journal);
-        let mut map = reservations()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = map.get(&run_id).cloned().unwrap_or_default();
-        if current.unresolved_cost_writes > 0 || current.unresolved_cost_poisoned {
+        let mut reservations = lock_reservations(self.journal);
+        if reservations.unresolved_gate() {
             return Err(StepError::failed(
                 "budget",
                 "run has unresolved LLM cost liability; refusing further spend",
@@ -898,7 +823,8 @@ impl<'a> LlmGateway<'a> {
                 "run has unresolved hosted search cost; refusing blind spend",
             ));
         }
-        let (held_snapshot, next_snapshot) = (held.clone(), next.clone());
+        let current = reservations.pending;
+        let (held_snapshot, next_snapshot) = (*held, next);
         match (held_snapshot, next_snapshot) {
             (None, None) => Ok(()),
             (None, Some(next_reservation)) => {
@@ -923,19 +849,10 @@ impl<'a> LlmGateway<'a> {
                 let projected_cost =
                     checked_budget_add("projected cost usage", spent_cost, next_cost)?;
                 self.check_budget_values(projected_tokens, projected_cost)?;
-                if next_tokens == 0 && next_cost == 0 {
-                    map.remove(&run_id);
-                } else {
-                    map.insert(
-                        run_id,
-                        PendingReservation {
-                            tokens: next_tokens,
-                            cost_microusd: next_cost,
-                            unresolved_cost_writes: 0,
-                            unresolved_cost_poisoned: false,
-                        },
-                    );
-                }
+                reservations.pending = PendingReservation {
+                    tokens: next_tokens,
+                    cost_microusd: next_cost,
+                };
                 *held = next;
                 Ok(())
             }
@@ -966,19 +883,10 @@ impl<'a> LlmGateway<'a> {
                 let projected_cost =
                     checked_budget_add("projected cost usage", spent_cost, new_cost)?;
                 self.check_budget_values(projected_tokens, projected_cost)?;
-                if new_tokens == 0 && new_cost == 0 {
-                    map.remove(&run_id);
-                } else {
-                    map.insert(
-                        run_id,
-                        PendingReservation {
-                            tokens: new_tokens,
-                            cost_microusd: new_cost,
-                            unresolved_cost_writes: 0,
-                            unresolved_cost_poisoned: false,
-                        },
-                    );
-                }
+                reservations.pending = PendingReservation {
+                    tokens: new_tokens,
+                    cost_microusd: new_cost,
+                };
                 *held = next;
                 Ok(())
             }
@@ -989,7 +897,7 @@ impl<'a> LlmGateway<'a> {
         let Some(reservation) = reservation else {
             return;
         };
-        release_pending(&run_id_of(self.journal), &reservation);
+        lock_reservations(self.journal).release_pending(&reservation);
     }
 
     async fn complete_inner<F>(
@@ -1266,6 +1174,8 @@ impl<'a> LlmGateway<'a> {
         if unknown_search {
             payload["web_search"] = json!({"calls": null, "cost_microusd": null});
         }
+        #[cfg(test)]
+        lock_reservations(self.journal).record_gate_probe();
         self.journal
             .event("llm_cost_unresolved", payload)
             .step_err(&node.id)
@@ -1278,11 +1188,10 @@ impl<'a> LlmGateway<'a> {
         model: &str,
         usage: &TokenUsage,
     ) -> Result<(), StepError> {
-        let run_id = run_id_of(self.journal);
-        let tracked = begin_unresolved_cost_write(&run_id);
+        let tracked = lock_reservations(self.journal).begin_unresolved_cost_write();
         let write_result =
             self.write_unrepresentable_liability_event(node, provider, model, usage, false);
-        finish_unresolved_cost_write(&run_id, tracked, write_result.is_ok());
+        lock_reservations(self.journal).finish_unresolved_cost_write(tracked, write_result.is_ok());
         if let Err(error) = write_result {
             return Err(StepError::failed(
                 &node.id,
@@ -1456,10 +1365,7 @@ impl<'a> LlmGateway<'a> {
         // the success path, which journals only the liability for an
         // unrepresentable charge and never a call record before it.
         if let Some(aggregate) = unrepresentable_tokens {
-            let run_id = run_id_of(self.journal);
-            let tracked = begin_unresolved_cost_write(&run_id);
-            #[cfg(test)]
-            record_unrepresentable_gate_probe_for_test(&run_id);
+            let tracked = lock_reservations(self.journal).begin_unresolved_cost_write();
             let liability_result = self.write_unrepresentable_liability_event(
                 node,
                 &route.provider,
@@ -1469,7 +1375,7 @@ impl<'a> LlmGateway<'a> {
             );
             let liability_durable = liability_result.is_ok();
             if let Err(error) = liability_result {
-                finish_unresolved_cost_write(&run_id, tracked, false);
+                lock_reservations(self.journal).finish_unresolved_cost_write(tracked, false);
                 return Err(StepError::failed(
                     &node.id,
                     format!(
@@ -1484,7 +1390,8 @@ impl<'a> LlmGateway<'a> {
             // The gate clears once the liability is durable: the folded
             // `unresolved_llm_cost` flag then refuses spend on its own. A
             // failed audit append still surfaces, but cannot re-admit spend.
-            finish_unresolved_cost_write(&run_id, tracked, liability_durable);
+            lock_reservations(self.journal)
+                .finish_unresolved_cost_write(tracked, liability_durable);
             route_result?;
             return Ok(());
         }
@@ -1727,6 +1634,7 @@ mod decision_tests {
     use super::*;
     use camino::Utf8PathBuf;
     use llm::{DecisionRequest, LlmRouter};
+    use std::collections::BTreeMap;
 
     struct Fixture {
         journal: JournalWriter,
@@ -1808,12 +1716,11 @@ api_key_env = "{credential_env}"
         }
 
         fn assert_released(&self) {
-            assert!(
-                !reservations()
-                    .lock()
-                    .unwrap()
-                    .contains_key(&run_id_of(&self.journal))
-            );
+            let reservations = self.journal.llm_reservations.lock().unwrap();
+            assert_eq!(reservations.pending.tokens, 0);
+            assert_eq!(reservations.pending.cost_microusd, 0);
+            assert_eq!(reservations.unresolved_cost_writes, 0);
+            assert!(!reservations.unresolved_cost_poisoned);
         }
 
         fn assert_no_events(&self) {
@@ -2012,7 +1919,6 @@ mod budget_overflow_tests {
         .expect("temporary path must be UTF-8");
         let journal = JournalWriter::create(&root.join("journal.jsonl"), &run_id, false, None)
             .expect("test journal should open");
-        journal.state.lock().unwrap().run_id = Some(run_id.clone());
         let secrets = SecretStore::default();
         let gateway = LlmGateway::new(
             Arc::new(UnusedProvider),
@@ -2040,12 +1946,17 @@ mod budget_overflow_tests {
                 .try_reserve(Some(PendingReservation {
                     tokens: 1,
                     cost_microusd: 0,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
                 }))
                 .is_err()
         );
-        assert!(!reservations().lock().unwrap().contains_key(&run_id));
+        let pending = || {
+            let reservations = journal.llm_reservations.lock().unwrap();
+            (
+                reservations.pending.tokens,
+                reservations.pending.cost_microusd,
+            )
+        };
+        assert_eq!(pending(), (0, 0));
         journal.state.lock().unwrap().budget.tokens_input = 0;
 
         for (first, second) in [
@@ -2053,37 +1964,29 @@ mod budget_overflow_tests {
                 PendingReservation {
                     tokens: u64::MAX,
                     cost_microusd: 0,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
                 },
                 PendingReservation {
                     tokens: 1,
                     cost_microusd: 0,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
                 },
             ),
             (
                 PendingReservation {
                     tokens: 0,
                     cost_microusd: u64::MAX,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
                 },
                 PendingReservation {
                     tokens: 0,
                     cost_microusd: 1,
-                    unresolved_cost_writes: 0,
-                    unresolved_cost_poisoned: false,
                 },
             ),
         ] {
             gateway
-                .try_reserve(Some(first.clone()))
+                .try_reserve(Some(first))
                 .expect("exactly representable cap is allowed");
             assert!(gateway.try_reserve(Some(second)).is_err());
             gateway.release_reservation(Some(first));
-            assert!(!reservations().lock().unwrap().contains_key(&run_id));
+            assert_eq!(pending(), (0, 0));
         }
 
         drop(gateway);
@@ -2100,7 +2003,6 @@ mod budget_overflow_tests {
         .expect("temporary path must be UTF-8");
         let journal = JournalWriter::create(&root.join("journal.jsonl"), &run_id, false, None)
             .expect("test journal should open");
-        journal.state.lock().unwrap().run_id = Some(run_id.clone());
         let secrets = SecretStore::default();
         let mut gateway = LlmGateway::new(
             Arc::new(UnusedProvider),
@@ -2118,15 +2020,10 @@ mod budget_overflow_tests {
         let held = || PendingReservation {
             tokens: 40,
             cost_microusd: 0,
-            unresolved_cost_writes: 0,
-            unresolved_cost_poisoned: false,
         };
         let aggregate_tokens = || {
-            reservations()
-                .lock()
-                .unwrap()
-                .get(&run_id)
-                .map(|entry| (entry.tokens, entry.cost_microusd))
+            let pending = journal.llm_reservations.lock().unwrap().pending;
+            (pending.tokens, pending.cost_microusd)
         };
 
         // Two segments on the same run each hold 40 tokens (aggregate 80).
@@ -2136,7 +2033,7 @@ mod budget_overflow_tests {
         gateway
             .try_reserve(Some(held()))
             .expect("second segment reserves");
-        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        assert_eq!(aggregate_tokens(), (80, 0));
         let mut held_a = Some(held());
         let held_b = Some(held());
 
@@ -2157,7 +2054,7 @@ mod budget_overflow_tests {
             "transfer over budget must be rejected, got {rejected:?}"
         );
         // Rejection leaves the concurrent reservation byte-identical.
-        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        assert_eq!(aggregate_tokens(), (80, 0));
         assert!(
             matches!(
                 &held_a,
@@ -2171,7 +2068,7 @@ mod budget_overflow_tests {
         gateway
             .transfer_reservation(&mut held_a, Some(held()))
             .expect("transfer within budget is admitted");
-        assert_eq!(aggregate_tokens(), Some((80, 0)));
+        assert_eq!(aggregate_tokens(), (80, 0));
         assert!(
             matches!(
                 &held_a,
@@ -2182,9 +2079,9 @@ mod budget_overflow_tests {
 
         // Normal release drains each segment exactly once.
         gateway.release_reservation(held_a);
-        assert_eq!(aggregate_tokens(), Some((40, 0)));
+        assert_eq!(aggregate_tokens(), (40, 0));
         gateway.release_reservation(held_b);
-        assert!(!reservations().lock().unwrap().contains_key(&run_id));
+        assert_eq!(aggregate_tokens(), (0, 0));
 
         drop(gateway);
         drop(journal);

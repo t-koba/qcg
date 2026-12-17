@@ -465,7 +465,13 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
     assert_eq!(marker["model"], "test");
     assert_eq!(marker["tokens"]["input"], 3_000_000_000_u64);
     assert_eq!(marker["liability"], "actual_cost_unrepresentable");
-    assert!(!super::super::complete::has_unresolved_reservation_for_test(&run_id));
+    assert!(
+        !journal
+            .llm_reservations
+            .lock()
+            .unwrap()
+            .unresolved_gate_active()
+    );
 
     drop(gateway);
     drop(journal);
@@ -593,9 +599,13 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
     );
     assert!(!journal.state().budget.unresolved_llm_cost);
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(super::super::complete::has_unresolved_reservation_for_test(
-        &run_id
-    ));
+    assert!(
+        journal
+            .llm_reservations
+            .lock()
+            .unwrap()
+            .unresolved_gate_active()
+    );
 
     let node = test_node();
     let routes = [liability_pricing()];
@@ -613,9 +623,13 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
         );
     }
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(super::super::complete::has_unresolved_reservation_for_test(
-        &run_id
-    ));
+    assert!(
+        journal
+            .llm_reservations
+            .lock()
+            .unwrap()
+            .unresolved_gate_active()
+    );
 
     drop(gateway);
     drop(journal);
@@ -626,8 +640,6 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
             json!({ "status": "failed", "failures": [], "metrics": model::RunMetrics::default() }),
         )
         .unwrap();
-    super::super::complete::release_terminal_reservations(&terminal);
-    assert!(!super::super::complete::has_unresolved_reservation_for_test(&run_id));
 
     let terminal_gateway = LlmGateway::new(
         provider.clone(),

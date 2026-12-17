@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::broadcast;
 
+use crate::llm_gateway::LlmReservations;
 use crate::mcp_url_pending::{self, PrivateMcpInteraction};
 
 use super::metrics_index::{self, WriteGuard};
@@ -708,11 +709,11 @@ impl JournalWriter {
                 "journal run_id mismatch: expected `{run_id}`, found `{existing}`"
             )));
         }
-        // Seed identity at creation: budget reservations and other
-        // run-keyed maps must never observe an ownerless state, even before
-        // the first event folds. The audit seq is recovered from the
-        // observation stream alone: durable and audit seqs share one space,
-        // but only audit records advance `audit_seq`.
+        // Seed identity at creation: folded run state never observes an
+        // ownerless identity, even before the first event folds. The audit
+        // seq is recovered from the observation stream alone: durable and
+        // audit seqs share one space, but only audit records advance
+        // `audit_seq`.
         state.run_id = Some(run_id.clone());
         // A crash between updating the private sidecar and committing its
         // reference (or between retiring a reference and deleting the payload)
@@ -766,6 +767,7 @@ impl JournalWriter {
             journal_path: path.to_owned(),
             file: Arc::new(Mutex::new(file)),
             state: Arc::new(Mutex::new(state)),
+            llm_reservations: Arc::new(Mutex::new(LlmReservations::default())),
             state_path,
             mirror_stdout,
             event_sender,
@@ -1504,6 +1506,7 @@ impl JournalWriter {
             journal_path: self.journal_path.clone(),
             file: Arc::clone(&self.file),
             state: Arc::clone(&self.state),
+            llm_reservations: Arc::clone(&self.llm_reservations),
             state_path: self.state_path.clone(),
             mirror_stdout: self.mirror_stdout,
             event_sender: self.event_sender.clone(),

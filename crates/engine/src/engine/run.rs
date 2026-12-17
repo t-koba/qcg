@@ -247,7 +247,6 @@ impl Engine {
                 )?;
             }
             cancellation.cancel();
-            crate::release_terminal_reservations(&journal);
         }
         result
     }
@@ -1521,7 +1520,6 @@ impl Engine {
                 "run_finished",
                 json!({ "status": "failed", "failures": failed }),
             )?;
-            crate::release_terminal_reservations(&journal);
             // Distinct execution errors keep their classification (E11)
             // after hooks observed the failure (F07-01): hooks ran, the
             // journal shows the failure, but the caller still sees the
@@ -1572,7 +1570,6 @@ impl Engine {
         #[cfg(feature = "test-support")]
         crate::test_support::pause_before_success_commit(&metadata_dir).await;
         journal.event("run_finished", json!({ "status": "success" }))?;
-        crate::release_terminal_reservations(&journal);
         Ok(outputs)
         }.await;
         // Bounded normal retirement: clean only this run's tree. Failures

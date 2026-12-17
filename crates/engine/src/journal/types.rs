@@ -11,6 +11,8 @@ use std::fs::File;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
+use crate::llm_gateway::LlmReservations;
+
 /// Admission evidence written atomically beside the durable journal.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -317,6 +319,9 @@ pub struct JournalWriter {
     pub(crate) journal_path: Utf8PathBuf,
     pub(crate) file: Arc<Mutex<File>>,
     pub(crate) state: Arc<Mutex<crate::RunState>>,
+    /// Per-journal LLM reservation accounting, shared by writers cloned for
+    /// parallel tasks and every gateway over them.
+    pub(crate) llm_reservations: Arc<Mutex<LlmReservations>>,
     pub(crate) state_path: Utf8PathBuf,
     pub(crate) mirror_stdout: bool,
     pub(crate) event_sender: Option<broadcast::Sender<RunEvent>>,

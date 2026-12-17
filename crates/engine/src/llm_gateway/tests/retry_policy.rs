@@ -1027,17 +1027,17 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     // Unrepresentable (not Invalid/unpriced) takes this branch.
     let UnrepresentableFailedFixture {
         dir,
-        run_id,
         journal,
         primary,
         fallback,
         secrets,
+        ..
     } = run_unrepresentable_failed_charge("failed-unrepresentable-liability").await;
     // seq913: the transient gate must be active before the first durable
     // write covering this liability, so concurrent admission cannot slip in
     // during either append.
     assert_eq!(
-        super::super::complete::take_unrepresentable_gate_probe_for_test(&run_id),
+        journal.llm_reservations.lock().unwrap().take_gate_probe(),
         Some(true),
         "unresolved-cost gate must be active before the first durable write"
     );

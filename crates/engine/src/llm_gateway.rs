@@ -10,10 +10,7 @@ pub use complete::{CompletionFailure, CompletionOutcome};
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
-/// Release in-process reservations once a run's terminal state is durable.
-pub(crate) fn release_terminal_reservations(journal: &crate::JournalWriter) {
-    complete::release_terminal_reservations(journal);
-}
+pub(crate) use complete::LlmReservations;
 
 #[cfg(test)]
 mod tests {
