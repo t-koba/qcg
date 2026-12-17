@@ -1236,7 +1236,7 @@ impl JournalWriter {
         run_id: &str,
         kind: &str,
         payload: Value,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
         event_sender: Option<broadcast::Sender<RunEvent>>,
     ) -> Result<RunEvent, JournalError> {
         Self::append_single_event_if(

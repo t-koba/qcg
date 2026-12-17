@@ -10,34 +10,35 @@ impl LocalService {
         run_dir: &Utf8Path,
         operation_id: &str,
     ) -> Result<Option<bool>, RunFailure> {
-        let tracked = self.inner.runs.read().await.get(id).map(|record| {
-            (
-                engine::JournalLimits::from(&record.contract.manifest.runtime),
-                Some(record.events.clone()),
-            )
-        });
-        let (limits, events) = match tracked {
-            Some(tracked) => tracked,
+        let tracked = self
+            .inner
+            .runs
+            .read()
+            .await
+            .get(id)
+            .map(|record| record.events.clone());
+        let events = match tracked {
+            Some(events) => Some(events),
             None => {
                 let state = self
                     .authoritative_state(run_dir)
                     .await
                     .map_err(RunFailure::journal("fold_run_journal"))?;
-                let contract = crate::run_package::load(run_dir, &state).map_err(
-                    RunFailure::internal("load_run_package", "generator-package"),
-                )?;
-                (
-                    engine::JournalLimits::from(&contract.manifest.runtime),
-                    None,
-                )
+                crate::run_package::load(run_dir, &state).map_err(RunFailure::internal(
+                    "load_run_package",
+                    "generator-package",
+                ))?;
+                None
             }
         };
+        let bounds = crate::read_store::ReadStore::resolve_bounds(run_dir)
+            .map_err(RunFailure::journal("resolve_journal_identity"))?;
         match crate::run_dirs::request_remote_cancel_with_id(
             run_dir,
             id,
             &self.inner.owner_id,
             operation_id,
-            limits,
+            bounds,
             events,
             true,
         ) {
@@ -45,7 +46,7 @@ impl LocalService {
             Err(CancelFailure::Journal(engine::JournalError::PreconditionFailed(_))) => {
                 let state = engine::RunState::fold_journal_with_limits(
                     &crate::summaries::run_meta_dir(run_dir).join("journal.jsonl"),
-                    limits,
+                    bounds.journal,
                 )
                 .map_err(ServiceError::journal)
                 .map_err(RunFailure::journal("fold_journal_with_limits"))?;

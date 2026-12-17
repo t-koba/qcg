@@ -344,7 +344,7 @@ impl LocalService {
                 );
                 return Err(api_internal(error));
             }
-            let (state, limits) = match self.settlement_state(&run_dir).await {
+            let (state, bounds) = match self.settlement_state(&run_dir).await {
                 Ok(result) => result,
                 Err(error) => {
                     crate::lifecycle::lifecycle_failure!(
@@ -373,7 +373,7 @@ impl LocalService {
                 &id,
                 false,
                 None,
-                limits,
+                bounds,
             ) {
                 Ok(journal) => journal,
                 Err(error) => {

@@ -342,22 +342,14 @@ impl LocalService {
         run_dir: &Utf8Path,
         confirmation_id: &str,
     ) -> Result<(), ApiError> {
-        let (sender, limits, package_sha256) = self
+        let (sender, package_sha256) = self
             .inner
             .runs
             .read()
             .await
             .get(id)
-            .map(|record| {
-                (
-                    Some(record.events.clone()),
-                    Some(engine::JournalLimits::from(
-                        &record.contract.manifest.runtime,
-                    )),
-                    record.package_sha256.clone(),
-                )
-            })
-            .unwrap_or((None, None, None));
+            .map(|record| (Some(record.events.clone()), record.package_sha256.clone()))
+            .unwrap_or((None, None));
         let directory = run_dir.to_owned();
         let confirmation = confirmation_id.to_owned();
         let journal_object = policy::sanitize_diagnostic_value(
@@ -403,25 +395,22 @@ impl LocalService {
             if let Some(before_settle) = before_settle {
                 before_settle();
             }
-            let limits = match limits {
-                Some(limits) => {
-                    if let Some(expected) = package_sha256 {
-                        mark_phase("verify_run_package", package_object.clone());
-                        crate::run_package::verify(
-                            &crate::run_package::package_dir(&directory),
-                            &expected,
-                        )?;
-                    }
-                    limits
-                }
-                None => {
-                    mark_phase("fold_run_journal", journal_object.clone());
-                    let state = crate::summaries::fold_run_state(&directory)?;
-                    mark_phase("load_run_package", package_object.clone());
-                    let contract = crate::run_package::load(&directory, &state)?;
-                    engine::JournalLimits::from(&contract.manifest.runtime)
-                }
+            let limits = {
+                mark_phase("resolve_journal_identity", journal_object.clone());
+                crate::read_store::ReadStore::resolve_bounds(&directory)?
             };
+            if let Some(expected) = package_sha256 {
+                mark_phase("verify_run_package", package_object.clone());
+                crate::run_package::verify(
+                    &crate::run_package::package_dir(&directory),
+                    &expected,
+                )?;
+            } else {
+                mark_phase("fold_run_journal", journal_object.clone());
+                let state = crate::summaries::fold_run_state(&directory)?;
+                mark_phase("load_run_package", package_object.clone());
+                crate::run_package::load(&directory, &state)?;
+            }
             mark_phase("settle_confirmed_denial", journal_object.clone());
             crate::run_dirs::settle_confirmed_denial(&directory, &confirmation, limits, sender)
         })

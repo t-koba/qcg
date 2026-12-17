@@ -338,6 +338,7 @@ impl RunOptions {
 pub struct RunContext {
     pub run_id: String,
     pub contract: Contract,
+    pub(crate) read_bounds: crate::RunReadBounds,
     pub workspace: Utf8PathBuf,
     pub metadata: Utf8PathBuf,
     pub fs: FsGateway,

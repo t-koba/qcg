@@ -341,6 +341,124 @@ mod tests {
         serde_json::from_value(json!({"binding_version":1,"plan_digest":"a".repeat(64)})).unwrap()
     }
     #[test]
+    fn fork_writers_and_history_reads_keep_copied_admission_bounds() {
+        let root = temp_root("fork-copied-bounds");
+        let _guard = TempGuard(root.clone());
+        for (index, stored_event_limit, current_event_limit, payload_bytes, accepted) in
+            [(0, 4096, 128, 512, true), (1, 1024, 4096, 2048, false)]
+        {
+            let case_root = root.join(format!("case-{index}"));
+            std::fs::create_dir_all(&case_root).unwrap();
+            let source_id = format!("source-{index}");
+            let child_id = format!("child-{index}");
+            let mut source = synthetic_record(&case_root, &source_id, "ask-user");
+            let mut source_manifest = source.contract.manifest.clone();
+            source_manifest.runtime.journal_event_limit_bytes = Some(stored_event_limit);
+            source_manifest.runtime.output_file_limit_bytes = Some(2048);
+            source_manifest.runtime.output_total_limit_bytes = Some(4096);
+            source_manifest.runtime.output_artifact_limit = Some(2);
+            let mut identity = crate::read_store::ReadStore::resolve_identity(&source.run_dir)
+                .expect("source identity should exist");
+            identity.read_bounds = engine::RunReadBounds::from_manifest(&source_manifest)
+                .expect("source manifest bounds should resolve");
+            let identity_bytes = engine::serialize_bounded(
+                &identity,
+                Some(engine::JOURNAL_IDENTITY_MAX_BYTES),
+                "journal identity",
+            )
+            .expect("source identity should serialize within its intrinsic cap");
+            files::write_sidecar_atomic(
+                &crate::summaries::run_meta_dir(&source.run_dir)
+                    .join(engine::JOURNAL_IDENTITY_FILE),
+                &identity_bytes,
+            )
+            .expect("source identity should update atomically");
+
+            let child_dir = case_root.join("runs").join(&child_id);
+            crate::run_dirs::prepare_checkpoint_fork_prepared(
+                &source.run_dir,
+                &source_id,
+                &child_dir,
+                &child_id,
+                1,
+                &api::ForkStatePatch::default(),
+                None,
+            )
+            .expect("fork projection should copy the source identity");
+            source.run_dir = child_dir.clone();
+            source.contract.manifest.runtime.journal_event_limit_bytes = Some(current_event_limit);
+            source.contract.manifest.runtime.output_file_limit_bytes = Some(128);
+            source.contract.manifest.runtime.output_total_limit_bytes = Some(128);
+            source.contract.manifest.runtime.output_artifact_limit = Some(1);
+
+            let copied = crate::read_store::ReadStore::resolve_bounds(&child_dir)
+                .expect("fork identity should remain readable");
+            assert_eq!(copied.journal.max_event_bytes, Some(stored_event_limit));
+            let outputs = model::OutputManifest {
+                artifacts: vec![model::OutputArtifact {
+                    path: "artifact.bin".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 600,
+                    label: "artifact".into(),
+                    required: true,
+                    mime: None,
+                    description: String::new(),
+                    preview: model::ArtifactPreview::Text,
+                }],
+            };
+            engine::write_output_manifest_with_bounds(
+                &crate::summaries::run_meta_dir(&child_dir),
+                &outputs,
+                copied.output,
+            )
+            .expect("output should be written under copied bounds");
+            assert!(
+                std::fs::metadata(crate::summaries::run_meta_dir(&child_dir).join("outputs.json"))
+                    .unwrap()
+                    .len()
+                    > 128,
+                "current output limit must not accidentally fit the stored manifest"
+            );
+            assert_eq!(
+                crate::summaries::read_run_output_manifest(&child_dir)
+                    .expect("fork output manifest should be readable under copied bounds")
+                    .expect("output manifest should exist")
+                    .artifacts[0]
+                    .bytes,
+                600
+            );
+
+            let warm = crate::read_store::ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+            let before = warm
+                .read(&child_dir)
+                .expect("fresh fork history should read");
+            let event = crate::run_dirs::write_run_event(
+                &source,
+                "run_error",
+                json!({"error": "x".repeat(payload_bytes)}),
+            );
+            if accepted {
+                event.expect("lower current policy must not reject a write within copied bounds");
+            } else {
+                let error = event.expect_err("higher current policy must not exceed copied bounds");
+                assert!(error.to_string().contains("1024 bytes"), "{error}");
+            }
+            let warm_after = warm
+                .read(&child_dir)
+                .expect("warm history should refresh safely");
+            let fresh_after =
+                crate::read_store::ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES)
+                    .read(&child_dir)
+                    .expect("fresh history reader should use copied bounds");
+            assert_eq!(warm_after.state.last_seq, fresh_after.state.last_seq);
+            assert_eq!(
+                warm_after.state.last_seq,
+                before.state.last_seq + u64::from(accepted),
+            );
+        }
+    }
+
+    #[test]
     fn binding_is_strict_and_canonical() {
         for value in [
             json!({"binding_version":2,"plan_digest":"a".repeat(64)}),

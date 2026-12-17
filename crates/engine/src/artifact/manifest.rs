@@ -14,7 +14,14 @@ pub fn write_output_manifest_with_limits(
     manifest: &OutputManifest,
     runtime: &RuntimeLimits,
 ) -> io::Result<()> {
-    let limits = OutputLimits::from_runtime(runtime)?;
+    write_output_manifest_with_bounds(workspace, manifest, OutputLimits::from_runtime(runtime)?)
+}
+
+pub fn write_output_manifest_with_bounds(
+    workspace: &Utf8Path,
+    manifest: &OutputManifest,
+    limits: OutputLimits,
+) -> io::Result<()> {
     validate_output_manifest(manifest, limits)?;
     let path = workspace.join("outputs.json");
     match limits.file_bytes {

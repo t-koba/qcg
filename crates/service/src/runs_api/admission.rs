@@ -852,9 +852,9 @@ impl LocalService {
             return Err(ContinuationRefusal::Source);
         }
         // The existing loader verifies the pinned package bytes and contract.
-        let contract = crate::run_package::load(&source_dir, &state)
+        crate::run_package::load(&source_dir, &state).map_err(|_| ContinuationRefusal::Source)?;
+        let limits = crate::read_store::ReadStore::resolve_journal_limits(&source_dir)
             .map_err(|_| ContinuationRefusal::Source)?;
-        let limits = engine::JournalLimits::from(&contract.manifest.runtime);
         let registry = crate::run_dirs::app_registry(self.inner.llm_runtime.clone());
         // The lease covers live analysis and manifest observation. The
         // prepared-fork machinery takes its own source lease for the copy and
@@ -1124,9 +1124,8 @@ impl LocalService {
                 let at_seq = request.at_seq;
                 let state_patch = request.state_patch.clone();
                 let prepared_owned = prepared.cloned();
-                let limits = engine::JournalLimits::from(&contract.manifest.runtime);
                 self.blocking_work(move || {
-                    crate::run_dirs::prepare_checkpoint_fork_prepared_with_limits(
+                    crate::run_dirs::prepare_checkpoint_fork_prepared(
                         &source_dir_owned,
                         &source_id_owned,
                         &run_dir_owned,
@@ -1134,7 +1133,6 @@ impl LocalService {
                         at_seq,
                         &state_patch,
                         prepared_owned.as_ref(),
-                        limits,
                     )
                 })
                 .await

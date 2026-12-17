@@ -1835,9 +1835,11 @@ mod tests {
             reuse: None,
             params: Default::default(),
         };
+        let read_bounds = crate::RunReadBounds::from_manifest(&contract.manifest).unwrap();
         let ctx = RunContext {
             run_id: run_id.into(),
             contract,
+            read_bounds,
             workspace: workspace.clone(),
             metadata: metadata.clone(),
             fs: crate::FsGateway::new(workspace.clone(), &permissions),

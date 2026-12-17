@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    collect_outputs, read_output_manifest, read_output_manifest_file, write_output_manifest,
+    collect_outputs, read_output_manifest, read_output_manifest_file,
+    read_output_manifest_with_bounds, write_output_manifest,
 };
 
 #[test]
@@ -100,7 +101,7 @@ fn collection_policy_defaults_and_ceilings() {
             &workspace,
             &metadata,
             &files,
-            &manifest.runtime,
+            crate::OutputLimits::from_runtime(&manifest.runtime).unwrap(),
             &accounting(),
         )
         .unwrap();
@@ -172,10 +173,15 @@ fn collection_policy_defaults_and_ceilings() {
             &workspace,
             &metadata,
             &paths,
-            &manifest.runtime,
+            crate::OutputLimits::from_runtime(&manifest.runtime).unwrap(),
             &accounting(),
         );
-        let verified = replay.verify_files(&workspace, &metadata, &manifest.runtime, &accounting());
+        let verified = replay.verify_files(
+            &workspace,
+            &metadata,
+            crate::OutputLimits::from_runtime(&manifest.runtime).unwrap(),
+            &accounting(),
+        );
         let read = read_output_manifest(&metadata);
         let file = std::fs::File::open(metadata.join("outputs.json")).unwrap();
         let capped_read = read_output_manifest_file(file, Some(4096));
@@ -229,4 +235,138 @@ fn assert_refused<T: std::fmt::Debug>(result: Result<T, impl std::fmt::Display>,
         message.contains(expected),
         "expected {expected:?}; got {message:?}"
     );
+}
+
+struct WriteBoundedArtifact;
+
+#[async_trait::async_trait]
+impl crate::StepExecutor for WriteBoundedArtifact {
+    fn type_id(&self) -> &'static str {
+        "test.write_bounded_artifact"
+    }
+
+    async fn execute(
+        &self,
+        context: &mut crate::StepContext<'_>,
+        node: &contract::NodeDef,
+    ) -> Result<crate::StepOutcome, crate::StepError> {
+        let path = context
+            .run
+            .fs
+            .resolve_write("artifact.bin")
+            .map_err(|error| crate::StepError::from_gateway(&node.id, error))?;
+        context
+            .run
+            .fs
+            .write_file_atomic(&path, &vec![b'x'; 600])
+            .await
+            .map_err(|error| crate::StepError::from_gateway(&node.id, error))?;
+        Ok(crate::StepOutcome::Success {
+            output: None,
+            files: vec![path],
+        })
+    }
+}
+
+#[tokio::test]
+async fn execution_uses_captured_journal_and_output_bounds() {
+    async fn execute(
+        name: &str,
+        source_journal_bytes: usize,
+        source_output_bytes: usize,
+        current_journal_bytes: usize,
+        current_output_bytes: usize,
+    ) -> Result<
+        (
+            model::OutputManifest,
+            camino::Utf8PathBuf,
+            crate::RunReadBounds,
+            TempGuard,
+        ),
+        crate::EngineError,
+    > {
+        let root = temp_run_dir(name);
+        let guard = TempGuard(root.clone());
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest: contract::Manifest = toml::from_str(&format!(
+            r#"
+[generator]
+id = "captured-bounds"
+name = "Captured bounds"
+version = "0.1.0"
+[runtime]
+journal_event_limit_bytes = {source_journal_bytes}
+output_file_limit_bytes = {source_output_bytes}
+output_total_limit_bytes = 4096
+output_artifact_limit = 2
+[[flow]]
+id = "write"
+type = "test.write_bounded_artifact"
+artifact = {{ label = "output" }}
+params = {{ output_file = "artifact.bin" }}
+"#
+        ))
+        .unwrap();
+        let mut manifest = manifest;
+        manifest.permissions.fs_write.push("workspace".into());
+        let mut contract = test_contract(&root, manifest);
+        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest).unwrap();
+        contract.manifest.runtime.journal_event_limit_bytes = Some(current_journal_bytes);
+        contract.manifest.runtime.output_file_limit_bytes = Some(current_output_bytes);
+        let workspace = root.join("workspace");
+        let metadata = root.join("meta");
+        let mut registry = crate::StepRegistry::new();
+        registry.register(WriteBoundedArtifact);
+        let result = crate::Engine::new(registry)
+            .run_with_id_and_bounds(
+                format!("{name}-run"),
+                metadata.clone(),
+                contract,
+                std::collections::BTreeMap::new(),
+                bounds,
+                run_options(workspace),
+            )
+            .await;
+        match result {
+            Ok(outputs) => Ok((outputs, metadata, bounds, guard)),
+            Err(error) => Err(error),
+        }
+    }
+
+    // A lower current ceiling cannot prevent a fork/resume from writing data
+    // within the immutable bounds recorded at its admission.
+    let (outputs, metadata, bounds, _guard) =
+        execute("captured-bounds-lower", 4096, 2048, 128, 128)
+            .await
+            .expect("execution should retain admitted journal and output bounds");
+    assert_eq!(outputs.artifacts.len(), 1);
+    assert_eq!(outputs.artifacts[0].bytes, 600);
+    assert_eq!(
+        read_output_manifest_with_bounds(&metadata, bounds.output)
+            .unwrap()
+            .artifacts[0]
+            .bytes,
+        600
+    );
+    assert!(
+        crate::read_journal_values(&metadata.join("journal.jsonl"), bounds.journal)
+            .unwrap()
+            .events
+            .len()
+            > 1
+    );
+
+    // A higher current ceiling cannot enlarge either the journal writer or
+    // the output collector beyond the saved admission bounds.
+    let error = execute("captured-bounds-journal-high", 128, 2048, 4096, 2048)
+        .await
+        .err()
+        .expect("current journal limit must not replace the captured bound");
+    assert!(error.to_string().contains("128 bytes"), "{error}");
+
+    let error = execute("captured-bounds-output-high", 4096, 128, 8192, 2048)
+        .await
+        .err()
+        .expect("current output limit must not replace the captured bound");
+    assert!(error.to_string().contains("128 bytes"), "{error}");
 }

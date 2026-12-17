@@ -3,7 +3,9 @@ use crate::summaries::{read_events_from_meta, run_meta_dir, run_workspace_dir};
 use crate::types::{RunRecord, ServiceError};
 use api::ForkStatePatch;
 use camino::{Utf8Path, Utf8PathBuf};
-use engine::{JournalError, JournalLimits, JournalWriter, RunState};
+#[cfg(test)]
+use engine::JournalLimits;
+use engine::{JournalError, JournalWriter, RunState};
 use policy::is_safe_relative_path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -85,6 +87,31 @@ pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceErro
 
 pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or invalid: pre-sidecar runs and records without valid read_bounds require offline identity conversion (docs/operations.md)";
 
+pub(crate) fn resolve_write_bounds(
+    run_dir: &Utf8Path,
+    manifest: &contract::Manifest,
+) -> Result<engine::RunReadBounds, ServiceError> {
+    let metadata_dir = run_meta_dir(run_dir);
+    let identity_path = metadata_dir.join(engine::JOURNAL_IDENTITY_FILE);
+    match std::fs::symlink_metadata(&identity_path) {
+        Ok(_) => ReadStore::resolve_bounds(run_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let journal_path = metadata_dir.join("journal.jsonl");
+            match std::fs::symlink_metadata(&journal_path) {
+                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => {
+                    Ok(engine::RunReadBounds::from_manifest(manifest)?)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(engine::RunReadBounds::from_manifest(manifest)?)
+                }
+                Ok(_) => Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into())),
+                Err(error) => Err(ServiceError::Io(error)),
+            }
+        }
+        Err(error) => Err(ServiceError::Io(error)),
+    }
+}
+
 fn journal_target(
     record: &RunRecord,
 ) -> Result<(String, Utf8PathBuf, engine::RunReadBounds), ServiceError> {
@@ -94,8 +121,8 @@ fn journal_target(
         .ok_or_else(|| ServiceError::Invalid("run directory must have a run id".into()))?
         .to_string();
     let path = run_meta_dir(&record.run_dir).join("journal.jsonl");
-    let limits = engine::RunReadBounds::from_manifest(&record.contract.manifest)?;
-    Ok((run_id, path, limits))
+    let bounds = resolve_write_bounds(&record.run_dir, &record.contract.manifest)?;
+    Ok((run_id, path, bounds))
 }
 
 /// Settle any active interval at a known service handoff. The caller holds
@@ -181,8 +208,8 @@ pub(crate) fn try_interrupt_admission(
             ));
         }
     }
-    let limits = ReadStore::resolve_journal_limits(run_dir)?;
-    JournalWriter::append_events_with(&journal, run_id, limits, None, |state| {
+    let bounds = ReadStore::resolve_bounds(run_dir)?;
+    JournalWriter::append_events_with(&journal, run_id, bounds, None, |state| {
         if expected_seq.is_some_and(|seq| state.last_seq != seq) {
             return Err(JournalError::PreconditionFailed(
                 "fork journal changed during recovery".into(),
@@ -215,8 +242,8 @@ pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), Service
         .file_name()
         .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
     let journal = run_meta_dir(run_dir).join("journal.jsonl");
-    let limits = ReadStore::resolve_journal_limits(run_dir)?;
-    JournalWriter::append_events_with(&journal, run_id, limits, None, |state| {
+    let bounds = ReadStore::resolve_bounds(run_dir)?;
+    JournalWriter::append_events_with(&journal, run_id, bounds, None, |state| {
         Ok(if state.terminal.is_none() {
             // The diagnostic leads the batch so every durable prefix already
             // exposes the derived `unresolved_effect` flag
@@ -343,14 +370,15 @@ fn map_settle_denial_error(error: JournalError) -> ServiceError {
 pub(crate) fn settle_confirmed_denial(
     run_dir: &Utf8Path,
     confirmation_id: &str,
-    limits: JournalLimits,
+    bounds: impl Into<engine::RunReadBounds>,
     event_sender: Option<tokio::sync::broadcast::Sender<api::RunEvent>>,
 ) -> Result<(), ServiceError> {
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid("run directory has no file name".into()))?;
     let path = run_meta_dir(run_dir).join("journal.jsonl");
-    JournalWriter::append_events_with(&path, run_id, limits, event_sender, |state| {
+    let bounds = bounds.into();
+    JournalWriter::append_events_with(&path, run_id, bounds, event_sender, |state| {
         let ambiguous = || {
             JournalError::PreconditionFailed(
                 "accepted denial identity or settlement is ambiguous".into(),
@@ -377,7 +405,7 @@ pub(crate) fn settle_confirmed_denial(
         // Reconstruct the exact prompt at acceptance, not a current generator
         // or an id-only guess. The extra bounded scan is only for denial
         // settlement; ordinary reads and approvals do not retain this history.
-        let values = engine::read_journal_values(&path, limits)?.events;
+        let values = engine::read_journal_values(&path, bounds.journal)?.events;
         let mut prefix = RunState::default();
         let mut accepted = None;
         for (index, value) in values.iter().enumerate() {
@@ -1120,7 +1148,6 @@ pub(crate) fn prepare_checkpoint_fork(
     .map(|(created, _)| created)
 }
 
-#[cfg(test)]
 pub(crate) fn prepare_checkpoint_fork_prepared(
     source_dir: &Utf8Path,
     source_id: &str,
@@ -1129,29 +1156,6 @@ pub(crate) fn prepare_checkpoint_fork_prepared(
     at_seq: u64,
     patch: &ForkStatePatch,
     prepared: Option<&crate::PreparedForkPlan>,
-) -> Result<(bool, Option<crate::fork_plan::StagedSource>), ServiceError> {
-    prepare_checkpoint_fork_prepared_with_limits(
-        source_dir,
-        source_id,
-        target_dir,
-        target_id,
-        at_seq,
-        patch,
-        prepared,
-        JournalLimits::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)] // One explicit admission boundary, including its journal limits.
-pub(crate) fn prepare_checkpoint_fork_prepared_with_limits(
-    source_dir: &Utf8Path,
-    source_id: &str,
-    target_dir: &Utf8Path,
-    target_id: &str,
-    at_seq: u64,
-    patch: &ForkStatePatch,
-    prepared: Option<&crate::PreparedForkPlan>,
-    limits: JournalLimits,
 ) -> Result<(bool, Option<crate::fork_plan::StagedSource>), ServiceError> {
     // A reset candidate was analyzed against the original inputs and outcomes.
     // Reject changes before creating or writing any child admission state.
@@ -1181,7 +1185,6 @@ pub(crate) fn prepare_checkpoint_fork_prepared_with_limits(
             at_seq,
             patch,
             prepared,
-            limits,
         )?;
         Ok(staged)
     });
@@ -1200,7 +1203,6 @@ fn fork_patch_is_empty(patch: &ForkStatePatch) -> bool {
     patch.inputs.is_empty() && patch.step_outputs.is_empty() && patch.step_statuses.is_empty()
 }
 
-#[allow(clippy::too_many_arguments)] // These source, target and policy inputs define one fork projection.
 fn populate_checkpoint_fork(
     source_dir: &Utf8Path,
     source_id: &str,
@@ -1209,12 +1211,13 @@ fn populate_checkpoint_fork(
     at_seq: u64,
     patch: &ForkStatePatch,
     prepared: Option<&crate::PreparedForkPlan>,
-    limits: JournalLimits,
 ) -> Result<(), ServiceError> {
     let overlay = prepared
         .map(crate::PreparedForkPlan::reset_overlay)
         .transpose()?
         .flatten();
+    let identity = ReadStore::resolve_identity(source_dir)?;
+    let source_limits = identity.read_bounds.journal;
     let source_meta = run_meta_dir(source_dir);
     let source_events = read_events_from_meta(&source_meta)?;
     // Zero names the initial state: the sequence of the first `run_started`.
@@ -1274,8 +1277,6 @@ fn populate_checkpoint_fork(
 
     // Optional private evidence follows only selected durable journal events.
     // Audit records are merged later and can never supply source identity.
-    let identity = ReadStore::resolve_identity(source_dir)?;
-    let source_limits = identity.read_bounds.journal;
     let mut trace_projection = engine::ForkTraceProjection::new(
         &source_meta.join("journal.jsonl"),
         &selected,
@@ -1587,7 +1588,7 @@ fn populate_checkpoint_fork(
             "span_id": api::span_id_for_seq(next_seq), "overlay": overlay,
         });
         let bytes = serde_json::to_vec(&event)?;
-        if limits
+        if source_limits
             .max_event_bytes
             .is_some_and(|maximum| bytes.len() > maximum)
         {
@@ -1612,10 +1613,13 @@ fn populate_checkpoint_fork(
     // run_queued event is appended during admission; reset_queue_required is
     // still set here. Fold with the pre-queue admission rule (trace restore
     // included) so the persisted snapshot represents that pending state.
-    let state = RunState::fold_journal_admission_with_limits(&journal_path, limits)
+    let state = RunState::fold_journal_admission_with_limits(&journal_path, source_limits)
         .map_err(ServiceError::invalid)?;
     state
-        .persist_atomic_with_limits(&target_meta.join("state.json"), limits.max_state_bytes)
+        .persist_atomic_with_limits(
+            &target_meta.join("state.json"),
+            source_limits.max_state_bytes,
+        )
         .map_err(ServiceError::invalid)?;
     Ok(())
 }
@@ -2541,7 +2545,7 @@ pub(crate) fn request_remote_cancel(
         run_id,
         requester,
         &operation_id,
-        limits,
+        engine::RunReadBounds::from(limits),
         None,
         false,
     )?;
@@ -2554,13 +2558,14 @@ pub(crate) fn request_remote_cancel_with_id(
     run_id: &str,
     requester: &str,
     operation_id: &str,
-    limits: JournalLimits,
+    bounds: impl Into<engine::RunReadBounds>,
     event_sender: Option<tokio::sync::broadcast::Sender<api::RunEvent>>,
     journal_acceptance: bool,
 ) -> Result<bool, CancelFailure> {
     if !uuid::Uuid::parse_str(operation_id).is_ok_and(|id| id.to_string() == operation_id) {
         return Err(ServiceError::Invalid("invalid cancel operation identity".into()).into());
     }
+    let bounds = bounds.into();
     let dir = control_dir(run_dir);
     ensure_run_directory(run_dir)?;
     create_directory_if_missing(&run_meta_dir(run_dir))?;
@@ -2712,7 +2717,7 @@ pub(crate) fn request_remote_cancel_with_id(
     let checked = JournalWriter::append_events_with(
         &path_journal,
         run_id,
-        limits,
+        bounds,
         event_sender,
         |state| {
             if state.confirmations.values().any(|approved| !approved) {

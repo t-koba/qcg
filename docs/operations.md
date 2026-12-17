@@ -100,10 +100,12 @@ limits](host-process-crash-recovery.md).
 
 ## Pre-install journal identity conversion
 
-Journal, summary and artifact reads use the admission record in
-`meta/journal-identity.json`, not today's generator files or deployment
-settings. Missing or invalid records are refused, even if a generator is
-available. Loading a contract for execution still requires verification.
+Journal, summary and artifact reads and fork execution use the admission
+record in `meta/journal-identity.json`, not today's generator files or
+deployment settings. Forks preserve the source run's bounds for child writes,
+replay and output collection. Missing or invalid records are refused, even if a
+generator is available. Loading a contract for execution still requires
+verification.
 
 Before installing, **rewrite existing identity-only sidecars** as well as
 creating missing ones. This offline conversion is the only permitted manual

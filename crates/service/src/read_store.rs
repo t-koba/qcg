@@ -1146,14 +1146,14 @@ impl LocalService {
     pub(crate) async fn settlement_state(
         &self,
         directory: &Utf8Path,
-    ) -> Result<(RunState, engine::JournalLimits), ServiceError> {
+    ) -> Result<(RunState, engine::RunReadBounds), ServiceError> {
         #[cfg(test)]
         crate::tests::cancel_observation::fail_observation(directory, "fold")?;
         let directory = directory.to_owned();
         self.blocking_work(move || {
             let path = run_meta_dir(&directory).join("journal.jsonl");
-            let limits = match ReadStore::resolve_journal_limits(&directory) {
-                Ok(limits) => limits,
+            let bounds = match ReadStore::resolve_bounds(&directory) {
+                Ok(bounds) => bounds,
                 Err(error) => {
                     // A vanished or not-yet-admitted directory is not a pre-sidecar run.
                     if crate::run_dirs::journal_is_empty(&path)? {
@@ -1170,9 +1170,9 @@ impl LocalService {
                     return Err(error);
                 }
             };
-            let state =
-                RunState::fold_journal_with_limits(&path, limits).map_err(ServiceError::journal)?;
-            Ok((state, limits))
+            let state = RunState::fold_journal_with_limits(&path, bounds.journal)
+                .map_err(ServiceError::journal)?;
+            Ok((state, bounds))
         })
         .await
     }

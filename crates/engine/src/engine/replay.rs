@@ -1,5 +1,4 @@
 use crate::{FilePin, JournalWriter, NodeOutcome, OutputLimits, RunState, StepError};
-use contract::RuntimeLimits;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -46,10 +45,9 @@ impl JournalReplay {
         &self,
         workspace: &camino::Utf8Path,
         metadata: &camino::Utf8Path,
-        runtime: &RuntimeLimits,
+        limits: OutputLimits,
         accounting: &Arc<Mutex<CheckpointAccounting>>,
     ) -> Result<BTreeMap<String, String>, EngineError> {
-        let limits = OutputLimits::from_runtime(runtime)?;
         // One collection walk over successful steps and historical pins
         // builds the deduplicated blob set, the workspace-projection set,
         // and the success set together (E06). Verification then runs in two
@@ -547,6 +545,7 @@ mod tests {
     use super::*;
     use crate::{NodeOutcome, RunState};
     use camino::Utf8PathBuf;
+    use contract::RuntimeLimits;
     use model::NodePath;
     use sha2::{Digest as _, Sha256};
 
@@ -632,7 +631,12 @@ mod tests {
         accounting: &Arc<Mutex<CheckpointAccounting>>,
         runtime: &RuntimeLimits,
     ) -> Result<BTreeMap<String, String>, EngineError> {
-        replay.verify_files(&dirs.workspace, &dirs.metadata, runtime, accounting)
+        replay.verify_files(
+            &dirs.workspace,
+            &dirs.metadata,
+            OutputLimits::from_runtime(runtime)?,
+            accounting,
+        )
     }
 
     /// One pass under default runtime limits, charging `accounting`.

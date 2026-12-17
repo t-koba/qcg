@@ -18,6 +18,8 @@ impl RunContext {
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
         let runtime = contract.manifest.runtime.clone();
+        let read_bounds = crate::RunReadBounds::from_manifest(&contract.manifest)
+            .map_err(|error| error.to_string())?;
         let fs = crate::FsGateway::new(workspace.clone(), &contract.manifest.permissions);
         let cmd = crate::CmdGateway::new(contract.manifest.permissions.clone(), workspace.clone());
         let http = crate::HttpGateway::new(
@@ -32,6 +34,7 @@ impl RunContext {
         Ok(Self {
             run_id,
             contract,
+            read_bounds,
             workspace: workspace.clone(),
             metadata: metadata.clone(),
             fs,

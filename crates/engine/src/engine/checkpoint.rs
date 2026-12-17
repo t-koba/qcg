@@ -1,6 +1,5 @@
 use crate::{FilePin, OutputLimits, ResourceSnapshot, RunState};
 use camino::Utf8PathBuf;
-use contract::RuntimeLimits;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -414,10 +413,9 @@ pub(crate) fn pin_files(
     workspace: &camino::Utf8Path,
     metadata: &camino::Utf8Path,
     files: &[Utf8PathBuf],
-    runtime: &RuntimeLimits,
+    limits: OutputLimits,
     accounting: &Arc<Mutex<CheckpointAccounting>>,
 ) -> Result<Vec<FilePin>, EngineError> {
-    let limits = OutputLimits::from_runtime(runtime)?;
     let canonical_workspace = dunce::canonicalize(workspace)?;
     let canonical_workspace = Utf8PathBuf::from_path_buf(canonical_workspace).map_err(|path| {
         EngineError::Failed(format!(
@@ -499,7 +497,7 @@ pub(crate) fn pin_attempt_files(
         &context.workspace,
         &context.metadata,
         files,
-        &context.contract.manifest.runtime,
+        context.read_bounds.output,
         &context.checkpoint_accounting,
     )
 }
@@ -675,6 +673,7 @@ pub(crate) fn verify_resource_pins(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contract::RuntimeLimits;
 
     struct CountingReader<R> {
         input: R,
@@ -1582,7 +1581,7 @@ mod tests {
             &workspace,
             &metadata,
             std::slice::from_ref(&source),
-            &RuntimeLimits::default(),
+            OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap(),
             &accounting,
         );
         assert!(
@@ -1614,7 +1613,7 @@ mod tests {
                 &workspace,
                 &metadata,
                 &[file.clone(), file],
-                &RuntimeLimits::default(),
+                OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap(),
                 &accounting,
             )
             .is_err()

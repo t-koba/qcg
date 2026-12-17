@@ -17,7 +17,22 @@ pub fn collect_outputs(
     vars: &ValueBag,
     templates: &crate::TemplateService,
 ) -> Result<OutputManifest, std::io::Error> {
-    let limits = OutputLimits::from_runtime(&manifest.runtime)?;
+    collect_outputs_with_limits(
+        workspace,
+        manifest,
+        vars,
+        templates,
+        OutputLimits::from_runtime(&manifest.runtime)?,
+    )
+}
+
+pub fn collect_outputs_with_limits(
+    workspace: &Utf8Path,
+    manifest: &Manifest,
+    vars: &ValueBag,
+    templates: &crate::TemplateService,
+    limits: OutputLimits,
+) -> Result<OutputManifest, std::io::Error> {
     let mut collection = OutputCollection {
         limits,
         artifacts: BTreeMap::new(),
@@ -129,6 +144,15 @@ pub struct OutputLimits {
 }
 
 impl OutputLimits {
+    /// Replace only the persisted manifest bounds, retaining the current
+    /// deployment's file-scan cap used while collecting glob matches.
+    pub(crate) fn with_read_bounds(mut self, bounds: Self) -> Self {
+        self.file_bytes = bounds.file_bytes;
+        self.total_bytes = bounds.total_bytes;
+        self.artifact_count = bounds.artifact_count;
+        self
+    }
+
     pub(crate) fn from_runtime(runtime: &RuntimeLimits) -> Result<Self, std::io::Error> {
         let limits = runtime.collection_limits().map_err(io::Error::other)?;
         let to_u64 = |name, value: Option<usize>| {

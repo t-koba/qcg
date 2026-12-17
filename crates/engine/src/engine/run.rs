@@ -1,8 +1,8 @@
 use crate::{
     CmdGateway, CommandBounds, ContinuationReadCoverage, ContinuationSafety, FsGateway,
-    HttpGateway, JournalLimits, JournalWriter, NodeOutcome, SecretStore, StepError, StepOutcome,
-    StepRegistry, TemplateService, collect_outputs, collect_resource_hashes, required_input_field,
-    write_output_manifest_with_limits,
+    HttpGateway, JournalWriter, NodeOutcome, SecretStore, StepError, StepOutcome, StepRegistry,
+    TemplateService, collect_outputs_with_limits, collect_resource_hashes, required_input_field,
+    write_output_manifest_with_bounds,
 };
 use api::{FormSpec, RunNodeFailureEventData};
 use camino::Utf8PathBuf;
@@ -24,15 +24,40 @@ use super::replay::{BudgetTracker, ExecutionEnv, JournalReplay};
 
 /// Resolves the contract audit configuration into a writer policy. Invalid
 /// class keys (durable records) fail before any record is written.
-fn audit_policies(
-    contract: &Contract,
-) -> Result<(policy::AuditPolicy, policy::AuditLimits), crate::EngineError> {
-    let policy = policy::AuditPolicy::from_config(&contract.manifest.audit)
-        .map_err(crate::EngineError::Failed)?;
-    Ok((
-        policy,
-        policy::AuditLimits::from_config(&contract.manifest.audit),
-    ))
+fn audit_policy(contract: &Contract) -> Result<policy::AuditPolicy, crate::EngineError> {
+    policy::AuditPolicy::from_config(&contract.manifest.audit).map_err(crate::EngineError::Failed)
+}
+
+fn validate_run_bounds(bounds: &crate::RunReadBounds) -> Result<(), EngineError> {
+    let journal = bounds.journal;
+    if [
+        journal.max_event_bytes,
+        journal.max_total_bytes,
+        journal.max_event_count,
+        journal.max_state_bytes,
+        journal.scan_window_bytes,
+    ]
+    .into_iter()
+    .any(|limit| !limit.is_some_and(|value| value > 0))
+    {
+        return Err(EngineError::Failed(
+            "run identity has incomplete or zero journal bounds".into(),
+        ));
+    }
+    let audit = bounds.audit_limits();
+    if [
+        audit.max_event_bytes,
+        audit.max_total_bytes,
+        audit.max_event_count,
+    ]
+    .into_iter()
+    .any(|limit| !limit.is_some_and(|value| value > 0))
+    {
+        return Err(EngineError::Failed(
+            "run identity has incomplete or zero audit bounds".into(),
+        ));
+    }
+    Ok(())
 }
 use super::types::{
     Engine, EngineError, Progress, RunContext, RunFailure, RunOptions, RunSnapshotSource,
@@ -134,55 +159,9 @@ impl Engine {
     ) -> Result<OutputManifest, EngineError> {
         let run_id = Uuid::now_v7().to_string();
         let metadata_dir = default_metadata_dir(&options.output_dir, &run_id);
-        let journal_limits = JournalLimits::from(&contract.manifest.runtime);
-        let (audit_policy, audit_limits) = audit_policies(&contract)?;
-        let cancellation = options.cancellation.clone();
-        let event_sender = options.event_sender.clone();
-        let shutdown = options.shutdown.clone();
-        let result = self
-            .run_inner(
-                contract,
-                inputs,
-                options,
-                run_id.clone(),
-                metadata_dir.clone(),
-            )
-            .await;
-        if result.as_ref().is_err_and(|error| error.is_canceled()) {
-            let journal = JournalWriter::create_with_policies(
-                &metadata_dir.join("journal.jsonl"),
-                run_id,
-                false,
-                event_sender,
-                journal_limits,
-                audit_policy,
-                audit_limits,
-            )?;
-            // Shutdown-aware settlement at settle time (E05): when the
-            // service shutdown token is already cancelled, settle as
-            // Interrupted, not Canceled. Direct runs (no shutdown token)
-            // keep settling as Canceled.
-            let shutting_down = shutdown.as_ref().is_some_and(|token| token.is_cancelled());
-            if shutting_down {
-                if journal.state().terminal.is_none() {
-                    journal.event(
-                        "run_interrupted",
-                        json!({ "reason": FailureDetail::new(FailureCode::Interrupted, "service shutdown") }),
-                    )?;
-                }
-            } else if !matches!(
-                journal.state().terminal,
-                Some(crate::TerminalState::Canceled)
-            ) {
-                journal.event(
-                    "run_canceled",
-                    json!({ "reason": FailureDetail::new(FailureCode::Canceled, "cancellation requested") }),
-                )?;
-            }
-            cancellation.cancel();
-            crate::release_terminal_reservations(&journal);
-        }
-        result
+        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
+        self.run_with_id_and_bounds(run_id, metadata_dir, contract, inputs, bounds, options)
+            .await
     }
 
     pub async fn run_with_id(
@@ -193,9 +172,27 @@ impl Engine {
         inputs: BTreeMap<String, serde_json::Value>,
         options: RunOptions,
     ) -> Result<OutputManifest, EngineError> {
+        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
+        self.run_with_id_and_bounds(run_id, metadata_dir, contract, inputs, bounds, options)
+            .await
+    }
+
+    /// Execute under the read and write bounds captured by run admission.
+    /// Service callers use this when resuming an immutable run identity;
+    /// direct engine callers derive fresh bounds through `run_with_id`.
+    pub async fn run_with_id_and_bounds(
+        &self,
+        run_id: String,
+        metadata_dir: Utf8PathBuf,
+        contract: Contract,
+        inputs: BTreeMap<String, serde_json::Value>,
+        bounds: crate::RunReadBounds,
+        options: RunOptions,
+    ) -> Result<OutputManifest, EngineError> {
+        validate_run_bounds(&bounds)?;
         let cancellation = options.cancellation.clone();
-        let journal_limits = JournalLimits::from(&contract.manifest.runtime);
-        let (audit_policy, audit_limits) = audit_policies(&contract)?;
+        let audit_policy = audit_policy(&contract)?;
+        let audit_limits = bounds.audit_limits();
         let event_sender = options.event_sender.clone();
         let shutdown = options.shutdown.clone();
         let result = self
@@ -205,15 +202,16 @@ impl Engine {
                 options,
                 run_id.clone(),
                 metadata_dir.clone(),
+                bounds,
             )
             .await;
         if result.as_ref().is_err_and(|error| error.is_canceled()) {
             let journal = JournalWriter::create_with_policies(
                 &metadata_dir.join("journal.jsonl"),
-                run_id,
+                &run_id,
                 false,
                 event_sender,
-                journal_limits,
+                bounds,
                 audit_policy,
                 audit_limits,
             )?;
@@ -252,10 +250,30 @@ impl Engine {
         inputs: BTreeMap<String, serde_json::Value>,
         options: RunOptions,
     ) -> Progress {
-        match self
-            .run_with_id(run_id, metadata_dir, contract, inputs, options)
-            .await
-        {
+        Self::progress_from_result(
+            self.run_with_id(run_id, metadata_dir, contract, inputs, options)
+                .await,
+        )
+    }
+
+    /// Advance a service-owned run under the limits recorded at admission.
+    pub async fn advance_with_id_and_bounds(
+        &self,
+        run_id: String,
+        metadata_dir: Utf8PathBuf,
+        contract: Contract,
+        inputs: BTreeMap<String, serde_json::Value>,
+        bounds: crate::RunReadBounds,
+        options: RunOptions,
+    ) -> Progress {
+        Self::progress_from_result(
+            self.run_with_id_and_bounds(run_id, metadata_dir, contract, inputs, bounds, options)
+                .await,
+        )
+    }
+
+    fn progress_from_result(result: Result<OutputManifest, EngineError>) -> Progress {
+        match result {
             Ok(manifest) => Progress::Done(manifest),
             Err(EngineError::Yielded) => Progress::Yielded,
             Err(EngineError::NeedsUser { question, .. }) => {
@@ -470,9 +488,10 @@ impl Engine {
         options: RunOptions,
         requested_run_id: String,
         metadata_dir: Utf8PathBuf,
+        bounds: crate::RunReadBounds,
     ) -> Result<OutputManifest, EngineError> {
-        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
-        let (audit_policy, audit_limits) = audit_policies(&contract)?;
+        let audit_policy = audit_policy(&contract)?;
+        let audit_limits = bounds.audit_limits();
         let mut validation_registry = self.registry.clone();
         if let Some(provider) = options.llm_provider.as_deref() {
             validation_registry.reserve_secret_env_names(provider.credential_env_names());
@@ -646,6 +665,7 @@ impl Engine {
         }
         let context = RunContext {
             run_id: run_id.clone(),
+            read_bounds: bounds,
             elapsed_deadline,
             // Intentional per-gateway clones (C-4): each gateway owns its
             // config for its lifetime (`FsGateway` borrows only at
@@ -778,7 +798,7 @@ impl Engine {
         let preverified = replay.verify_files(
             &context.workspace,
             &context.metadata,
-            &context.contract.manifest.runtime,
+            context.read_bounds.output,
             &context.checkpoint_accounting,
         )?;
         verify_resource_pins(&replay.state, &resource_hashes)?;
@@ -1513,16 +1533,21 @@ impl Engine {
         self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_succeeded")
             .await?;
         sync_live_outcomes(&mut vars, &journal);
-        let outputs = collect_outputs(
+        let collection_limits = crate::OutputLimits::from_runtime(
+            &context.contract.manifest.runtime,
+        )?
+        .with_read_bounds(context.read_bounds.output);
+        let outputs = collect_outputs_with_limits(
             &context.workspace,
             &context.contract.manifest,
             &vars,
             &context.templates,
+            collection_limits,
         )?;
-        write_output_manifest_with_limits(
+        write_output_manifest_with_bounds(
             &metadata_dir,
             &outputs,
-            &context.contract.manifest.runtime,
+            context.read_bounds.output,
         )?;
         for artifact in &outputs.artifacts {
             journal.event("artifact", artifact)?;

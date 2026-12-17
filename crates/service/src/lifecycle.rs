@@ -1800,7 +1800,7 @@ impl LocalService {
                 let _execution_lock = execution_lock;
                 // Refuse journal-observation failures before cleanup without
                 // changing the last-known queued state or interaction.
-                let (state, journal_limits) = match service.settlement_state(&run_dir).await {
+                let (state, run_bounds) = match service.settlement_state(&run_dir).await {
                     Ok(state) => state,
                     Err(error) => {
                         lifecycle_failure!(
@@ -1899,11 +1899,10 @@ impl LocalService {
                 if let Some((confirmation_id, _)) =
                     state.confirmations.iter().find(|(_, approved)| !**approved)
                 {
-                    let limits = engine::JournalLimits::from(&contract.manifest.runtime);
                     if let Err(error) = crate::run_dirs::settle_confirmed_denial(
                         &run_dir,
                         confirmation_id,
-                        limits,
+                        run_bounds,
                         Some(events.clone()),
                     ) {
                         lifecycle_failure!(
@@ -1935,7 +1934,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             serde_json::json!({"error": OWNERSHIP_REENTRY_REFUSAL}),
-                            journal_limits,
+                            run_bounds,
                             Some(events.clone()),
                         )
                     {
@@ -2205,7 +2204,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             serde_json::json!({"error": "pinned generator verification failed; refusing execution"}),
-                            journal_limits,
+                            run_bounds,
                             None,
                         ) {
                             log_append_failure!(
@@ -2297,7 +2296,7 @@ impl LocalService {
                             &run_id,
                             "run_error",
                             payload,
-                            journal_limits,
+                            run_bounds,
                             None,
                         ) {
                             log_append_failure!(
@@ -2327,11 +2326,12 @@ impl LocalService {
                 // displays, or outcome content.
                 let operation_completion_record_failed = Arc::new(AtomicBool::new(false));
                 let progress = engine
-                    .advance_with_id(
+                    .advance_with_id_and_bounds(
                         run_id.clone(),
                         run_meta_dir(&run_dir),
                         contract,
                         inputs,
+                        run_bounds,
                         RunOptions {
                             elapsed_budget_mode: self.inner.deployment_policy.elapsed_budget_mode,
                             output_dir: run_workspace_dir(&run_dir),
@@ -2627,7 +2627,9 @@ impl LocalService {
         // the current deployment policy would let a MAX_TOTAL_STEPS change
         // diverge enforcement from the journal (E04).
         let journal_path = metadata_dir.join("journal.jsonl");
-        let journal_limits = engine::JournalLimits::from(&contract.manifest.runtime);
+        let run_bounds = crate::run_dirs::resolve_write_bounds(run_dir, &contract.manifest)
+            .map_err(api_internal)?;
+        let journal_limits = run_bounds.journal;
         if !journal_path.exists() {
             // `append_single_event_if` needs an existing file; initialize it
             // with the same limits and identity the engine will later open.
@@ -2636,7 +2638,7 @@ impl LocalService {
                 &run_id,
                 false,
                 None,
-                journal_limits,
+                run_bounds,
             )
             .map_err(|error| api_internal(format!("cannot create direct run journal: {error}")))?;
         }
@@ -2674,6 +2676,7 @@ impl LocalService {
             let journal_path_for_admission = journal_path.clone();
             let run_id_for_admission = run_id.clone();
             let contract_for_admission = contract.clone();
+            let bounds_for_admission = run_bounds;
             let inputs_for_admission = canonical_direct_inputs.clone();
             let answers_for_admission = run.answers.clone();
             let confirmations_for_admission = run.confirmations.clone();
@@ -2704,7 +2707,7 @@ impl LocalService {
                         &run_id_for_admission,
                         "run_queued",
                         payload,
-                        engine::RunReadBounds::from_manifest(&contract_for_admission.manifest)?,
+                        bounds_for_admission,
                         Some(events_for_admission.clone()),
                         |state| {
                             if state.last_seq == 0 {
@@ -2766,11 +2769,12 @@ impl LocalService {
         let result = async {
             loop {
                 let (question_id, question) = match engine
-                    .run_with_id(
+                    .run_with_id_and_bounds(
                         run_id.clone(),
                         metadata_dir.clone(),
                         contract.clone(),
                         canonical_direct_inputs.clone(),
+                        run_bounds,
                         options.clone(),
                     )
                     .await
@@ -2822,7 +2826,7 @@ impl LocalService {
                     &run_id,
                     "user_answered",
                     json!({"question_id": question_id, "values": answer}),
-                    journal_limits,
+                    run_bounds,
                     Some(events.clone()),
                     |state| {
                         let Some(Interaction::Question { question }) = state.settled_pending()

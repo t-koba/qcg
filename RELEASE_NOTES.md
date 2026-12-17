@@ -20,9 +20,10 @@ a tighter deployment ceiling. The existing byte limit remains independent.
 
 ## Run data and compatibility
 
-Journal, summary and artifact reads now use the limits recorded at admission,
-even after a generator is edited, moved or removed or deployment defaults
-change. Resume and contract loading still verify the executable source.
+Journal, summary and artifact reads and fork execution now use the limits
+recorded at admission, even after a generator is edited, moved or removed or
+deployment defaults change. Resume and contract loading still verify the
+executable source.
 Before upgrading, create missing sidecars and rewrite existing ones without
 `read_bounds` using the [offline identity
 conversion](docs/operations.md#pre-install-journal-identity-conversion).
