@@ -11,8 +11,8 @@ use service::{EventCursor, LocalService, MetricsIndexLease, MetricsPendingRuns};
 
 use super::config::AppState;
 use super::otlp::{
-    EXPORT_FAILURES, OtlpConfig, PostError, collector, http_cause, parse_rejections, post_json,
-    string_attribute,
+    EXPORT_FAILURES, OtlpConfig, PostError, collector, http_cause, otlp_client_builder,
+    parse_rejections, post_json, string_attribute,
 };
 
 const BOUNDS: [f64; 12] = [
@@ -48,11 +48,7 @@ pub(super) async fn run_exporter(
     config: OtlpMetricsConfig,
     lease: MetricsLease,
 ) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    let client = match otlp_client_builder(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(

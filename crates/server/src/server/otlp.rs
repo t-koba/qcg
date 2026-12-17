@@ -321,10 +321,10 @@ fn unix_nano(timestamp: &str) -> Result<u64, String> {
     api::otlp_unix_nano(timestamp).ok_or_else(|| format!("invalid OTLP timestamp `{timestamp}`"))
 }
 
-/// OTLP trace data is sent only to the configured collector, never a redirect
-/// target. Tests use this same policy while disabling environment proxies for
-/// loopback collectors.
-fn trace_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+/// OTLP trace and metrics data is sent only to the configured collector, never
+/// a redirect target. Tests use this same policy while disabling environment
+/// proxies for loopback collectors.
+pub(super) fn otlp_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
@@ -334,7 +334,7 @@ fn trace_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
 /// cursor. Transient failures keep the cursor unchanged; non-retryable
 /// responses discard only that batch and advance the cursor.
 pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
-    let client = match trace_client_builder(Duration::from_secs(30)).build() {
+    let client = match otlp_client_builder(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(
@@ -1244,7 +1244,7 @@ pub(super) mod tests {
                 .join(format!("qcg-otlp-cycle-{}", uuid::Uuid::now_v7()));
             let service =
                 crate::tests::single_run_service(root.join("generators"), root.join("runs"));
-            let client = trace_client_builder(Duration::from_secs(2))
+            let client = otlp_client_builder(Duration::from_secs(2))
                 .no_proxy()
                 .build()
                 .unwrap();
@@ -1319,7 +1319,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn collector_http_errors_follow_otlp_retry_statuses() {
-        let client = trace_client_builder(Duration::from_secs(2))
+        let client = otlp_client_builder(Duration::from_secs(2))
             .no_proxy()
             .build()
             .unwrap();
@@ -1367,7 +1367,7 @@ pub(super) mod tests {
         journal
             .event("budget_charged", json!({"amount": 1}))
             .unwrap();
-        let client = trace_client_builder(Duration::from_secs(2))
+        let client = otlp_client_builder(Duration::from_secs(2))
             .no_proxy()
             .build()
             .unwrap();
@@ -1439,7 +1439,7 @@ pub(super) mod tests {
             .unwrap()
             .join(format!("qcg-otlp-read-{}", uuid::Uuid::now_v7()));
         let service = crate::tests::single_run_service(root.join("generators"), root.join("runs"));
-        let client = trace_client_builder(Duration::from_secs(2))
+        let client = otlp_client_builder(Duration::from_secs(2))
             .no_proxy()
             .build()
             .unwrap();
