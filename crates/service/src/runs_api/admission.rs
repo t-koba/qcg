@@ -1,6 +1,33 @@
 //! Admission operations.
 use super::*;
 
+fn validate_run_labels(
+    labels: &BTreeMap<String, String>,
+    limits: &policy::OperationalLimits,
+) -> Result<(), ApiError> {
+    if labels.len() > limits.max_run_labels {
+        return Err(ApiError::invalid_field(
+            "labels",
+            format!("at most {} labels are accepted", limits.max_run_labels),
+        ));
+    }
+    for (key, value) in labels {
+        if key.is_empty()
+            || key.len() > limits.max_run_label_bytes
+            || value.len() > limits.max_run_label_bytes
+        {
+            return Err(ApiError::invalid_field(
+                "labels",
+                format!(
+                    "label keys must be non-empty; keys and values must each be at most {} bytes",
+                    limits.max_run_label_bytes
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_fork_source_identity(state: &engine::RunState, source_id: &str) -> Result<(), ApiError> {
     match state.run_id.as_deref() {
         Some(run_id) if !run_id.is_empty() && run_id == source_id => Ok(()),
@@ -530,26 +557,7 @@ impl LocalService {
         }
         // Run metadata is metadata only: it never confers authorization and
         // is bounded so a request cannot grow journals without limit.
-        if req.labels.len() > policy::MAX_RUN_LABELS {
-            return Err(ApiError::invalid_field(
-                "labels",
-                format!("at most {} labels are accepted", policy::MAX_RUN_LABELS),
-            ));
-        }
-        for (key, value) in &req.labels {
-            if key.is_empty()
-                || key.len() > policy::MAX_RUN_LABEL_BYTES
-                || value.len() > policy::MAX_RUN_LABEL_BYTES
-            {
-                return Err(ApiError::invalid_field(
-                    "labels",
-                    format!(
-                        "label keys and values must be non-empty and at most {} bytes",
-                        policy::MAX_RUN_LABEL_BYTES
-                    ),
-                ));
-            }
-        }
+        validate_run_labels(&req.labels, policy::operational_limits())?;
         // A run may raise its audit level; the contract and deployment
         // floor keep their ability to raise it further.
         if req.audit_level == Some(policy::AuditLevel::Standard)
@@ -1344,6 +1352,38 @@ impl LocalService {
         staged.queued_at = adopted_queued_at.or(fresh_queued_at);
         self.finish_prepared_admission(run_id, staged, fork_snapshot, created_fresh, queued_payload)
             .await
+    }
+}
+
+#[test]
+fn run_label_admission_respects_deployment_limits() {
+    for (config, count, bytes) in [
+        (json!({}), 32, 256),
+        (json!({"max_run_labels": 1, "max_run_label_bytes": 2}), 1, 2),
+        (
+            json!({"max_run_labels": 33, "max_run_label_bytes": 258}),
+            33,
+            258,
+        ),
+    ] {
+        let limits: policy::OperationalLimits = serde_json::from_value(config).unwrap();
+        limits.validate().unwrap();
+        let boundary = "é".repeat(bytes / 2);
+        let mut labels: BTreeMap<_, _> =
+            (1..count).map(|i| (i.to_string(), String::new())).collect();
+        labels.insert(boundary.clone(), boundary.clone());
+        validate_run_labels(&labels, &limits).unwrap();
+        labels.insert("x".into(), String::new());
+        for invalid in [
+            labels,
+            BTreeMap::from([(String::new(), String::new())]),
+            BTreeMap::from([(format!("{boundary}x"), String::new())]),
+            BTreeMap::from([("x".into(), format!("{boundary}x"))]),
+        ] {
+            assert!(
+                matches!(validate_run_labels(&invalid, &limits), Err(ApiError::Invalid { field: Some(field), .. }) if field == "labels")
+            );
+        }
     }
 }
 

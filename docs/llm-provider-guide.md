@@ -318,6 +318,8 @@ agent_tool_calls = 10       # includes web.search max_calls
 agent_iterations = 32
 fallback_models = 8
 max_skill_library_entries = 4096 # skill_library directory scan ceiling
+max_run_labels = 32
+max_run_label_bytes = 256
 max_command_result_files = 1024 # files in one structured command result
 max_interactive_input_bytes = 65536 # bytes in one ask_user response line
 web_search_results = 20
@@ -363,6 +365,10 @@ contracts are validated (CLI local runs preload it before `Contract::load`;
 `serve` installs it while resolving server policy) and frozen when the registry
 is parsed, so validation and execution observe the same values for the process.
 `retry_backoff_ms = 0` means no delay and is valid.
+
+Run admission accepts up to `max_run_labels` metadata labels per run.
+`max_run_label_bytes` applies separately to each key and value in UTF-8 bytes.
+Keys must be nonempty; values may be empty. Labels never grant access.
 
 Four optional `[operational_limits]` keys set collection and checkpoint
 bounds: `file_count_limit`, `output_file_limit_bytes`,

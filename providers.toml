@@ -102,6 +102,8 @@
 # agent_iterations = 32
 # fallback_models = 8
 # max_skill_library_entries = 4096
+# max_run_labels = 32       # metadata labels per run
+# max_run_label_bytes = 256 # UTF-8 bytes per key or value
 # max_command_result_files = 1024
 # max_interactive_input_bytes = 65536
 # web_search_results = 20

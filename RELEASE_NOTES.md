@@ -1,5 +1,11 @@
 # Release notes
 
+## Run labels
+
+Deployments can set `max_run_labels` and `max_run_label_bytes` under
+`[operational_limits]` in `providers.toml`. The defaults remain 32 labels per
+run and 256 UTF-8 bytes per key or value.
+
 ## Structured command outputs
 
 Deployments can set `[operational_limits].max_command_result_files` in

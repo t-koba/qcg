@@ -91,12 +91,6 @@ pub const DEFAULT_GC_KEEP_FAILED: usize = 10;
 /// Default seconds between automatic retention sweeps (24 hours).
 pub const DEFAULT_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
-/// Maximum free-form run metadata labels accepted per run.
-pub const MAX_RUN_LABELS: usize = 32;
-
-/// Maximum bytes for one run label key or value.
-pub const MAX_RUN_LABEL_BYTES: usize = 256;
-
 /// Default ceiling for LLM agent tool iterations per call.
 /// The effective ceiling is `OperationalLimits::agent_iterations`.
 pub const MAX_AGENT_ITERATIONS: usize = 32;
@@ -241,6 +235,12 @@ pub struct OperationalLimits {
     /// the 4096-entry value contract validation has always enforced.
     #[serde(default = "default_max_skill_library_entries")]
     pub max_skill_library_entries: usize,
+    /// Maximum metadata labels per run.
+    #[serde(default = "default_max_run_labels")]
+    pub max_run_labels: usize,
+    /// Maximum UTF-8 bytes per run label key or value.
+    #[serde(default = "default_max_run_label_bytes")]
+    pub max_run_label_bytes: usize,
     /// Maximum files listed in one structured command result.
     #[serde(default = "default_max_command_result_files")]
     pub max_command_result_files: usize,
@@ -316,6 +316,12 @@ const fn default_fallback_models() -> usize {
 }
 const fn default_max_skill_library_entries() -> usize {
     DEFAULT_MAX_SKILL_LIBRARY_ENTRIES
+}
+const fn default_max_run_labels() -> usize {
+    32
+}
+const fn default_max_run_label_bytes() -> usize {
+    256
 }
 const fn default_max_command_result_files() -> usize {
     DEFAULT_MAX_COMMAND_RESULT_FILES
@@ -437,6 +443,8 @@ impl OperationalLimits {
             ("agent_iterations", self.agent_iterations),
             ("fallback_models", self.fallback_models),
             ("max_skill_library_entries", self.max_skill_library_entries),
+            ("max_run_labels", self.max_run_labels),
+            ("max_run_label_bytes", self.max_run_label_bytes),
             ("max_command_result_files", self.max_command_result_files),
             (
                 "max_interactive_input_bytes",
@@ -508,6 +516,8 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     agent_iterations: default_agent_iterations(),
     fallback_models: default_fallback_models(),
     max_skill_library_entries: default_max_skill_library_entries(),
+    max_run_labels: default_max_run_labels(),
+    max_run_label_bytes: default_max_run_label_bytes(),
     max_command_result_files: default_max_command_result_files(),
     max_interactive_input_bytes: default_interactive_input_bytes(),
     foreach_iterations: default_foreach_iterations(),
@@ -988,6 +998,8 @@ mod operational_limits_tests {
             "agent_tool_calls",
             "agent_iterations",
             "fallback_models",
+            "max_run_labels",
+            "max_run_label_bytes",
             "max_skill_library_entries",
             "web_search_results",
             "retry_attempts",
