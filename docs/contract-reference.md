@@ -4727,9 +4727,12 @@ against the current file contents.
   `tools`, invocation bound `max_calls`, `max_iterations`, `max_tokens_total`, required
   `max_tool_calls_total`, optional `input_schema` and package-relative
   `output_schema`, an optional `model`, typed `on_failure`, and an optional `handoff`. Specialist
-  agents cannot delegate other agent tools. The output schema is applied to
-  provider-native structured output when supported and is always validated
-  locally. A normal result is returned to the parent as agent-as-tool data;
+  agents cannot delegate other agent tools. The optional specialist
+  `request.system` is followed by `instructions` as system text, and delegated
+  arguments are sent as user content. When `output_schema` is set, provider-native
+  structured output is used when supported and the result is always validated
+  locally; without a schema, plain-text final output is retained as `{text: ...}`.
+  A normal result is returned to the parent as agent-as-tool data;
   `handoff = true` makes the specialist result the node's final output.
 - `skill`: activates declared `skill` or `skill_library` resources by name.
   The tool description carries the `{name, description}` catalog, and the

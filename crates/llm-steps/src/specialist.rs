@@ -68,14 +68,16 @@ pub(crate) async fn execute_specialist_agent(
         args,
     } = spec;
     let mut invocation_policy = specialist_request.clone();
-    invocation_policy.system = Some(match specialist_request.system.as_deref() {
-        Some(system) => format!(
-            "{system}\n\nYou are the bounded specialist `{agent_name}`. Follow only these specialist instructions:\n{instructions}"
-        ),
-        None => format!(
-            "You are the bounded specialist `{agent_name}`. Follow only these specialist instructions:\n{instructions}"
-        ),
-    });
+    invocation_policy.system = Some(
+        match specialist_request
+            .system
+            .as_deref()
+            .filter(|system| !system.trim().is_empty())
+        {
+            Some(system) => format!("{system}\n\n{instructions}"),
+            None => instructions.to_owned(),
+        },
+    );
     let delegated_tools = delegated_names
         .iter()
         .map(|name| {
@@ -97,9 +99,7 @@ pub(crate) async fn execute_specialist_agent(
     let task = serde_json::to_string(args)?;
     let mut messages = vec![ChatMessage::text(
         "user",
-        format!(
-            "Complete the delegated task under your specialist instructions. Return the final result as JSON when possible.\n\nDelegated arguments:\n{task}"
-        ),
+        format!("Delegated arguments:\n{task}"),
     )];
     let mut tokens_total = 0_u64;
     let mut tool_calls_total = 0_usize;

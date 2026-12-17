@@ -10,6 +10,13 @@ from the bundled provider registry. Deployment registries can override these
 values; omitted fields inherit the shipped table, while issuer-anchored HTTPS
 discovery and request validation remain enforced.
 
+## Contract-driven generation
+
+Specialist agents no longer receive fixed role or JSON prompt framing from qcg;
+task text comes from the contract's `request.system` and `instructions`.
+Configured schemas, tool grants and budgets continue to govern validation and
+execution.
+
 ## Bounded file operations
 
 Deployment policy sets maximum patch hunks and payload size, defaulting to 128

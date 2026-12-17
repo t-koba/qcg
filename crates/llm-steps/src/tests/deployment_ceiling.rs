@@ -153,7 +153,7 @@ impl LlmProvider for EleventhCallProvider {
         if request
             .system
             .as_deref()
-            .is_some_and(|system| system.contains("bounded specialist"))
+            .is_some_and(|system| system.contains("Return a short benign answer."))
         {
             self.specialist_turns.fetch_add(1, Ordering::SeqCst);
             return Ok(text_response("specialist complete"));
