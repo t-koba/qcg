@@ -500,9 +500,12 @@ fn run_metrics_comparison(
 }
 
 fn read_completed_run(runs_dir: &Utf8Path, id: &str, side: &str) -> Result<CompletedRun> {
-    // Do not surface reader errors verbatim: malformed values can appear in them.
+    // Comparisons are meaningful only for the exact recorded package. Keep
+    // journal and package errors generic because malformed values may be unsafe.
     let dir = resolve_run_dir(runs_dir, id)
         .map_err(|_| anyhow::anyhow!("cannot resolve {side} run {id:?}"))?;
+    load_run_contract(&dir)
+        .map_err(|_| anyhow::anyhow!("cannot read {side} run journal for {id:?}"))?;
     let events = read_run_events(&dir)
         .map_err(|_| anyhow::anyhow!("cannot read {side} run journal for {id:?}"))?;
     // Require settlement in both the merged event view and the durable state.

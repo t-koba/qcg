@@ -80,6 +80,9 @@ estimated when candidate prices differ or are incomplete. Extended prompt-cache
 TTL write prices use `prompt_cache_ttl_write_multiplier`; required-pricing calls
 refuse an extended TTL without it.
 
+`runs compare` and `compare-set` verify each recorded generator package before
+producing a report; malformed or changed snapshots are refused.
+
 Selected cleanup, recovery, filesystem, MCP, container, and metrics warnings
 now include actionable operation, cause, and affected-object context.
 Credential-like paths stay redacted, and caller- and model-visible outputs

@@ -670,22 +670,30 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
 
 #[test]
 fn refuses_equal_invalid_package_identities() {
-    for digest in ["", "not-a-sha256"] {
+    let mut digests = vec![String::new(), "not-a-sha256".to_owned()];
+    let mut mismatch = identity()["package_sha256"].as_str().unwrap().to_owned();
+    let replacement = if mismatch.starts_with('0') { "1" } else { "0" };
+    mismatch.replace_range(0..1, replacement);
+    digests.push(mismatch);
+
+    for digest in digests {
         let runs = Runs::new();
         let mut invalid = identity();
         invalid["package_sha256"] = json!(digest);
         for id in [REFERENCE, CANDIDATE] {
             runs.seed(id, invalid.clone(), &[], Some("failed"));
         }
-        // The pinned contract must verify before either comparison can read the journal.
-        for allow_variant in [false, true] {
-            let output = runs.run_compare("compare", &[CANDIDATE], allow_variant, true);
-            assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("cannot read reference run journal")
-            );
+        // The pinned package must verify before either comparison can read the journal.
+        for command in ["compare", "compare-set"] {
+            for allow_variant in [false, true] {
+                let output = runs.run_compare(command, &[CANDIDATE], allow_variant, true);
+                assert!(!output.status.success());
+                assert!(output.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("cannot read reference run journal")
+                );
+            }
         }
     }
 }
