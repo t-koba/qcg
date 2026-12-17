@@ -113,24 +113,24 @@ fn records(dir: &Utf8Path) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn fork_traces_follow_journal_not_audit_ties_and_exclude_later_records() {
-    let root = temp_run_dir("fork-traces-ties");
+async fn fork_traces_follow_journal_and_exclude_later_records() {
+    let root = temp_run_dir("fork-traces-later");
     let _guard = TempGuard(root.clone());
     let source = source(&root).await;
-    // An earlier audit tie shifts the durable outcome by one child sequence.
-    // An identical durable-looking event in audit must not consume its record.
+    // A later observation is outside this checkpoint and cannot change the
+    // child's sequence allocation or the durable trace projection.
     let events = read_journal_events(&source).unwrap();
     let source_outcome = events
         .iter()
         .find(|event| event["t"] == "step_finished" && event["node"] == "node")
         .unwrap();
-    let audit = [
-        json!({"t":"llm_chunk", "seq":1, "run_id":"source", "text":"audit"}),
-        source_outcome.clone(),
-    ];
+    let last_seq = events.last().unwrap()["seq"].as_u64().unwrap();
+    let later_observation = json!({
+        "t":"llm_chunk", "seq":last_seq + 1, "run_id":"source", "text":"later"
+    });
     std::fs::write(
         run_meta_dir(&source).join("audit.jsonl"),
-        format!("{}\n{}\n", audit[0], audit[1]),
+        format!("{later_observation}\n"),
     )
     .unwrap();
     let target = root.join("child");
@@ -145,7 +145,7 @@ async fn fork_traces_follow_journal_not_audit_ties_and_exclude_later_records() {
         .iter()
         .position(|event| event == source_outcome)
         .unwrap();
-    assert_eq!(target_seq, source_position as u64 + 2);
+    assert_eq!(target_seq, source_position as u64 + 1);
     assert_eq!(outcome["run_id"], "child");
     assert_eq!(outcome["trace_id"], api::trace_id_for_run("child"));
     assert_eq!(outcome["span_id"], api::span_id_for_seq(target_seq));
@@ -172,13 +172,7 @@ async fn fork_traces_follow_journal_not_audit_ties_and_exclude_later_records() {
             .find(|record| record["owner"] == "node")
             .unwrap()["record_digest"]
     );
-    let target_audit = engine::read_journal_values(
-        &run_meta_dir(&target).join("audit.jsonl"),
-        JournalLimits::default(),
-    )
-    .unwrap()
-    .events;
-    assert_eq!(target_audit[1]["seq"], target_seq + 1);
+    assert!(!run_meta_dir(&target).join("audit.jsonl").exists());
     let cache = std::fs::read_to_string(run_meta_dir(&target).join("state.json")).unwrap();
     assert!(!cache.contains("private-node"));
     assert!(!cache.contains("event_digest"));
@@ -197,6 +191,99 @@ async fn fork_traces_follow_journal_not_audit_ties_and_exclude_later_records() {
 }
 
 #[tokio::test]
+async fn checkpoint_fork_rejects_malformed_source_sequences_without_leaving_a_child() {
+    let root = temp_run_dir("fork-malformed-sequences");
+    let _guard = TempGuard(root.clone());
+    let source = source(&root).await;
+    let source_meta = run_meta_dir(&source);
+    let journal_path = source_meta.join("journal.jsonl");
+    let audit_path = source_meta.join("audit.jsonl");
+    let original_journal = std::fs::read_to_string(&journal_path).unwrap();
+    let original_audit = std::fs::read(&audit_path).ok();
+    let events = read_journal_events(&source).unwrap();
+    let first_seq = events.first().unwrap()["seq"].as_u64().unwrap();
+    let last_seq = events.last().unwrap()["seq"].as_u64().unwrap();
+    let checkpoint_seq = cutoff(&source);
+    let malformed = [
+        (
+            "cross-stream-duplicate",
+            None,
+            Some(format!("{}\n", json!({"t":"llm_chunk", "seq":first_seq}))),
+        ),
+        (
+            "audit-out-of-order",
+            None,
+            Some(format!(
+                "{}\n{}\n",
+                json!({"t":"llm_chunk", "seq":last_seq + 2}),
+                json!({"t":"llm_chunk", "seq":last_seq + 1})
+            )),
+        ),
+        (
+            "durable-duplicate",
+            Some(format!(
+                "{}{}{}\n{}\n",
+                original_journal,
+                if original_journal.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                },
+                json!({"t":"run_event", "seq":last_seq + 1}),
+                json!({"t":"run_event", "seq":last_seq + 1})
+            )),
+            None,
+        ),
+        (
+            "durable-out-of-order",
+            Some(format!(
+                "{}{}{}\n{}\n",
+                original_journal,
+                if original_journal.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                },
+                json!({"t":"run_event", "seq":last_seq + 2}),
+                json!({"t":"run_event", "seq":last_seq + 1})
+            )),
+            None,
+        ),
+    ];
+
+    for (name, journal, audit) in malformed {
+        std::fs::write(&journal_path, &original_journal).unwrap();
+        match &original_audit {
+            Some(bytes) => std::fs::write(&audit_path, bytes).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&audit_path);
+            }
+        }
+        if let Some(journal) = journal {
+            std::fs::write(&journal_path, journal).unwrap();
+        }
+        if let Some(audit) = audit {
+            std::fs::write(&audit_path, audit).unwrap();
+        }
+        let target_id = format!("child-{name}");
+        let target = root.join(&target_id);
+        assert!(
+            crate::run_dirs::prepare_checkpoint_fork(
+                &source,
+                "source",
+                &target,
+                &target_id,
+                checkpoint_seq,
+                &ForkStatePatch::default(),
+            )
+            .is_err(),
+            "{name}"
+        );
+        assert!(!target.exists(), "partial fork survived {name}");
+    }
+}
+
+#[tokio::test]
 async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
     for mode in [
         "missing",
@@ -204,7 +291,6 @@ async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
         "duplicate",
         "incomplete",
         "audit_only",
-        "ambiguous",
         "write_failure",
         "permissive",
     ] {
@@ -212,6 +298,7 @@ async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
         let _guard = TempGuard(root.clone());
         let source = source(&root).await;
         let cutoff = cutoff(&source);
+        let mut fork_cutoff = cutoff;
         let trace_path = run_meta_dir(&source).join(TRACES);
         match mode {
             "missing" => std::fs::remove_file(&trace_path).unwrap(),
@@ -232,23 +319,19 @@ async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
                 )
                 .unwrap();
             }
-            "audit_only" | "ambiguous" => {
+            "audit_only" => {
                 let mut events = read_journal_events(&source).unwrap();
                 let index = events
                     .iter()
                     .position(|event| event["seq"] == cutoff)
                     .unwrap();
-                let event = events[index].clone();
-                if mode == "audit_only" {
-                    std::fs::write(
-                        run_meta_dir(&source).join("audit.jsonl"),
-                        format!("{event}\n"),
-                    )
-                    .unwrap();
-                    events[index] = json!({"t":"audit_degraded", "seq":cutoff, "run_id":"source", "ts":"2026-01-01T00:00:00Z"});
-                } else {
-                    events.push(event);
-                }
+                let event = events.remove(index);
+                fork_cutoff = events.last().unwrap()["seq"].as_u64().unwrap();
+                std::fs::write(
+                    run_meta_dir(&source).join("audit.jsonl"),
+                    format!("{event}\n"),
+                )
+                .unwrap();
                 let journal = events
                     .iter()
                     .map(|event| format!("{event}\n"))
@@ -279,7 +362,7 @@ async fn fork_traces_unavailable_evidence_never_changes_ordinary_fork() {
             "source",
             &target,
             "child",
-            cutoff,
+            fork_cutoff,
             &ForkStatePatch::default(),
         )
         .unwrap();

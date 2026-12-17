@@ -1,5 +1,8 @@
 use crate::read_store::ReadStore;
-use crate::summaries::{read_events_from_meta, run_meta_dir, run_workspace_dir};
+use crate::summaries::{
+    journal_event_seq, merge_journal_events, read_events_from_meta, run_meta_dir,
+    run_workspace_dir, validate_journal_sequence_stream,
+};
 use crate::types::{RunRecord, ServiceError};
 use api::ForkStatePatch;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1203,6 +1206,38 @@ fn fork_patch_is_empty(patch: &ForkStatePatch) -> bool {
     patch.inputs.is_empty() && patch.step_outputs.is_empty() && patch.step_statuses.is_empty()
 }
 
+fn validate_merged_fork_prefix(
+    durable: &[Value],
+    observed: &[Value],
+    through: u64,
+) -> Result<(), ServiceError> {
+    let (mut durable_index, mut observed_index) = (0, 0);
+    loop {
+        let durable_seq = durable
+            .get(durable_index)
+            .map(journal_event_seq)
+            .transpose()?
+            .filter(|seq| *seq <= through);
+        let observed_seq = observed
+            .get(observed_index)
+            .map(journal_event_seq)
+            .transpose()?
+            .filter(|seq| *seq <= through);
+        match (durable_seq, observed_seq) {
+            (Some(left), Some(right)) if left == right => {
+                return Err(ServiceError::Invalid(
+                    "durable and audit events have duplicate seq".into(),
+                ));
+            }
+            (Some(left), Some(right)) if left < right => durable_index += 1,
+            (Some(_), Some(_)) => observed_index += 1,
+            (Some(_), None) => durable_index += 1,
+            (None, Some(_)) => observed_index += 1,
+            (None, None) => return Ok(()),
+        }
+    }
+}
+
 fn populate_checkpoint_fork(
     source_dir: &Utf8Path,
     source_id: &str,
@@ -1220,6 +1255,16 @@ fn populate_checkpoint_fork(
     let source_limits = identity.read_bounds.journal;
     let source_meta = run_meta_dir(source_dir);
     let source_events = read_events_from_meta(&source_meta)?;
+    validate_journal_sequence_stream(&source_events)?;
+    let source_audit_path = source_meta.join("audit.jsonl");
+    let audit_events = if source_audit_path.exists() {
+        engine::read_journal_values(&source_audit_path, identity.read_bounds.audit())
+            .map(|scan| scan.events)
+            .map_err(ServiceError::invalid)?
+    } else {
+        Vec::new()
+    };
+    validate_journal_sequence_stream(&audit_events)?;
     // Zero names the initial state: the sequence of the first `run_started`.
     let at_seq = match at_seq {
         0 => source_events
@@ -1237,6 +1282,7 @@ fn populate_checkpoint_fork(
             "run `{source_id}` has no checkpoint sequence {at_seq}"
         )));
     }
+    validate_merged_fork_prefix(&source_events, &audit_events, at_seq)?;
     let selected = source_events
         .into_iter()
         .filter(|event| {
@@ -1453,29 +1499,14 @@ fn populate_checkpoint_fork(
     // at once (E06). Durable and observation records are renumbered together
     // in their original seq order and routed back to their own stream, so
     // the fork preserves the merged history the source exposed (ADR 0001).
-    let mut history: Vec<(u64, bool, Value)> = selected
-        .into_iter()
-        .map(|event| {
-            let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
-            (seq, false, event)
-        })
-        .collect();
-    let source_audit_path = source_meta.join("audit.jsonl");
-    if source_audit_path.exists() {
-        let audit_events =
-            engine::read_journal_values(&source_audit_path, identity.read_bounds.audit())
-                .map(|scan| scan.events)
-                .map_err(ServiceError::invalid)?;
-        for event in audit_events {
-            let Some(seq) = event.get("seq").and_then(Value::as_u64) else {
-                continue;
-            };
-            if seq <= at_seq {
-                history.push((seq, true, event));
-            }
+    let durable_history = selected;
+    let mut observed_history = Vec::new();
+    for event in audit_events {
+        if journal_event_seq(&event)? <= at_seq {
+            observed_history.push(event);
         }
     }
-    history.sort_by_key(|(seq, is_audit, _)| (*seq, *is_audit));
+    let history = merge_journal_events(durable_history, observed_history)?;
     // A fork inherits its source admission, not today's deployment defaults.
     let bytes = engine::serialize_bounded(
         &identity,

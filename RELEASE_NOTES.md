@@ -2,8 +2,9 @@
 
 ## Journal integrity
 
-Merged event and raw-journal views now refuse duplicate or reordered sequence
-records instead of silently sorting corrupted history.
+Merged event and raw-journal views, along with checkpoint forks, now refuse
+duplicate or reordered sequence records instead of normalizing corrupted
+history into a plausible timeline.
 
 ## Run labels
 

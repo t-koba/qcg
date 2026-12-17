@@ -257,49 +257,58 @@ pub(super) fn journal_bounds(
     }
 }
 
-fn journal_seq(event: &Value) -> Result<u64, ServiceError> {
+pub(crate) fn journal_event_seq(event: &Value) -> Result<u64, ServiceError> {
     event
         .get("seq")
         .and_then(Value::as_u64)
         .ok_or_else(|| ServiceError::Invalid("journal event has invalid seq".into()))
 }
 
-/// Merge the append-ordered journal streams without normalizing corruption
-/// into a plausible history. A sequence can appear only once across both
-/// streams, and the merged order must be strictly increasing.
-fn merge_journal_events(
-    durable: Vec<Value>,
-    observed: Vec<Value>,
-) -> Result<Vec<Value>, ServiceError> {
-    let mut durable = durable.into_iter().peekable();
-    let mut observed = observed.into_iter().peekable();
-    let mut merged = Vec::with_capacity(durable.len() + observed.len());
+pub(crate) fn validate_journal_sequence_stream(events: &[Value]) -> Result<(), ServiceError> {
     let mut last_seq = 0;
-
-    while durable.peek().is_some() || observed.peek().is_some() {
-        let durable_seq = durable.peek().map(journal_seq).transpose()?;
-        let observed_seq = observed.peek().map(journal_seq).transpose()?;
-        let (seq, event) = match (durable_seq, observed_seq) {
-            (Some(left), Some(right)) if left == right => {
-                return Err(ServiceError::Invalid(
-                    "durable and audit events have duplicate seq".into(),
-                ));
-            }
-            (Some(left), Some(right)) if left < right => {
-                (left, durable.next().expect("peeked durable event"))
-            }
-            (Some(_), Some(right)) => (right, observed.next().expect("peeked audit event")),
-            (Some(seq), None) => (seq, durable.next().expect("peeked durable event")),
-            (None, Some(seq)) => (seq, observed.next().expect("peeked audit event")),
-            (None, None) => unreachable!("at least one stream has an event"),
-        };
+    for event in events {
+        let seq = journal_event_seq(event)?;
         if seq <= last_seq {
             return Err(ServiceError::Invalid(
                 "journal seq is not strictly increasing".into(),
             ));
         }
         last_seq = seq;
-        merged.push(event);
+    }
+    Ok(())
+}
+
+/// Merge the append-ordered journal streams without normalizing corruption
+/// into a plausible history. A sequence can appear only once across both
+/// streams, and the merged order must be strictly increasing.
+pub(crate) fn merge_journal_events(
+    durable: Vec<Value>,
+    observed: Vec<Value>,
+) -> Result<Vec<(u64, bool, Value)>, ServiceError> {
+    validate_journal_sequence_stream(&durable)?;
+    validate_journal_sequence_stream(&observed)?;
+    let mut durable = durable.into_iter().peekable();
+    let mut observed = observed.into_iter().peekable();
+    let mut merged = Vec::with_capacity(durable.len() + observed.len());
+
+    while durable.peek().is_some() || observed.peek().is_some() {
+        let durable_seq = durable.peek().map(journal_event_seq).transpose()?;
+        let observed_seq = observed.peek().map(journal_event_seq).transpose()?;
+        let (seq, is_audit, event) = match (durable_seq, observed_seq) {
+            (Some(left), Some(right)) if left == right => {
+                return Err(ServiceError::Invalid(
+                    "durable and audit events have duplicate seq".into(),
+                ));
+            }
+            (Some(left), Some(right)) if left < right => {
+                (left, false, durable.next().expect("peeked durable event"))
+            }
+            (Some(_), Some(right)) => (right, true, observed.next().expect("peeked audit event")),
+            (Some(seq), None) => (seq, false, durable.next().expect("peeked durable event")),
+            (None, Some(seq)) => (seq, true, observed.next().expect("peeked audit event")),
+            (None, None) => unreachable!("at least one stream has an event"),
+        };
+        merged.push((seq, is_audit, event));
     }
     Ok(merged)
 }
@@ -317,7 +326,10 @@ pub(crate) fn read_merged_events_from_meta(
     let observed = read_journal_values(&audit_path, bounds.audit())
         .map(|scan| scan.events)
         .map_err(ServiceError::invalid)?;
-    let mut events = merge_journal_events(events, observed)?;
+    let mut events = merge_journal_events(events, observed)?
+        .into_iter()
+        .map(|(_, _, event)| event)
+        .collect::<Vec<_>>();
     events.retain(|event| event["t"] != "child_reset_overlay");
     Ok(events)
 }
