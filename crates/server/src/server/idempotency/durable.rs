@@ -42,8 +42,7 @@ pub(crate) struct DurableIdempotencyRecord {
     /// Required committing generation; missing is corrupt, never defaulted.
     pub(crate) generation: u64,
     /// Fresh identity per publication, including when generations restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) publication_id: Option<String>,
+    pub(crate) publication_id: String,
 }
 impl DurableIdempotencyRecord {
     pub(crate) fn expired_at(&self, now: u64, ttl: std::time::Duration) -> bool {
@@ -983,6 +982,20 @@ fn validate_bound_pair(
     }
     Ok(())
 }
+fn require_publication_id(
+    path: &camino::Utf8Path,
+    record: &DurableIdempotencyRecord,
+) -> Result<(), StoreError> {
+    if record.publication_id.trim().is_empty() {
+        return Err(StoreError::invalid(
+            "validate_ready",
+            path,
+            "empty_publication_id",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_ready(
     path: &camino::Utf8Path,
     key: &str,
@@ -994,6 +1007,7 @@ fn parse_ready(
     }
     let record: DurableIdempotencyRecord = serde_json::from_slice(bytes)
         .map_err(|error| StoreError::json("parse_ready", path, error))?;
+    require_publication_id(path, &record)?;
     if record.key != key {
         return Err(StoreError::invalid(
             "validate_ready",
@@ -1220,7 +1234,7 @@ pub(crate) fn store_ready_bound(
     }
     let record = DurableIdempotencyRecord {
         binding: binding.cloned(),
-        publication_id: Some(uuid::Uuid::now_v7().to_string()),
+        publication_id: uuid::Uuid::now_v7().to_string(),
         key: key.to_string(),
         digest: digest.to_string(),
         run_id: run_id.to_string(),
@@ -1784,7 +1798,7 @@ mod tests {
         let created = 1_000_000;
         let record = DurableIdempotencyRecord {
             binding: None,
-            publication_id: Some(uuid::Uuid::now_v7().to_string()),
+            publication_id: uuid::Uuid::now_v7().to_string(),
             key: "near-expired".into(),
             digest: "digest".into(),
             run_id: "run-A".into(),
@@ -2578,7 +2592,7 @@ mod tests {
             run_id: "run".into(),
             created_at_unix: 1,
             generation: 1,
-            publication_id: None,
+            publication_id: uuid::Uuid::now_v7().to_string(),
         };
         let marker = "private-pending-value-sentinel";
         let corrupt = serde_json::to_vec(&serde_json::json!({
@@ -2636,7 +2650,7 @@ mod tests {
             run_id: "run".into(),
             created_at_unix: 1,
             generation: 1,
-            publication_id: None,
+            publication_id: uuid::Uuid::now_v7().to_string(),
         };
         let pending = DurablePendingRecord {
             binding: Some(binding),
@@ -2886,7 +2900,7 @@ mod tests {
             .expect("idempotency dir should be created");
         let ready = |age_secs: u64| DurableIdempotencyRecord {
             binding: None,
-            publication_id: None,
+            publication_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "d".into(),
             run_id: "run-1".into(),
@@ -4021,6 +4035,34 @@ mod plan_binding_tests {
         );
         assert!(find_orphan_run(&fixture.0, "key", policy::IDEMPOTENCY_TTL).is_err());
     }
+    #[test]
+    fn ready_reader_rejects_unconverted_or_empty_publication_identity() {
+        let fixture = Fixture::new();
+        let key = "legacy-key";
+        let path = idempotency_path(&fixture.0, key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old_record = serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": 1,
+            "generation": 1
+        });
+        let empty_id_record = serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": 1,
+            "generation": 1,
+            "publication_id": ""
+        });
+
+        for record in [old_record, empty_id_record] {
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert!(read_ready(&fixture.0, key).is_err());
+        }
+    }
+
     #[test]
     fn bound_records_and_pairs_fail_closed_on_damage() {
         let fixture = Fixture::new();

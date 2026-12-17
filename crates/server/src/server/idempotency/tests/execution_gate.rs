@@ -2123,7 +2123,7 @@ async fn stale_ready_is_revalidated_after_admission_wait() {
         run_id: id,
         generation: 1,
         created_at_unix: durable::now_unix().unwrap(),
-        publication_id: None,
+        publication_id: uuid::Uuid::now_v7().to_string(),
     };
     let request = {
         let state = state.clone();
@@ -2209,7 +2209,7 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
         run_id: "target".into(),
         generation: 1,
         created_at_unix: durable::now_unix().unwrap(),
-        publication_id: Some("publication".into()),
+        publication_id: "publication".into(),
     };
     let mut headers = HeaderMap::new();
     headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
@@ -2254,7 +2254,7 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
     fs::create_dir_all(ready.parent().unwrap()).unwrap();
     // An actually different canonical publication permits re-admission, even
     // when the replacement is already expired under this peer's frozen TTL.
-    expired.publication_id = Some("replacement".into());
+    expired.publication_id = "replacement".into();
     fs::write(&ready, serde_json::to_vec(&expired).unwrap()).unwrap();
     assert!(
         replay_ready(&state, record.clone(), false, "anything")

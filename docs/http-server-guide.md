@@ -390,11 +390,16 @@ its in-flight blocking pass; joining that wrapper does not prove the pass ended.
 Each Ready publication first persists an expiry-index entry under that lock.
 The index identifies the exact publication, including a fresh publication UUID,
 so obsolete work cannot delete a replacement even if its generation restarts.
-New empty stores initialize automatically. Without `idempotency/.expiry-complete`,
-existing stores refuse keyed requests (503) and maintenance. Stop all peers and
-run `qcg runs migrate-idempotency-index --runs-dir <path>` offline. Repair any
-corrupt or misplaced Ready records and retry before restarting. Maintenance
-traverses only bounded due index work, not all Ready files, even after restart.
+New empty stores initialize automatically. Without the current
+`idempotency/.expiry-complete` marker, existing stores refuse keyed requests
+(503) and maintenance. Stop all peers and run
+`qcg runs migrate-idempotency-index --runs-dir <path>` offline. The
+conversion gives older Ready records a publication UUID without changing their
+creation time or TTL; current records remain byte-for-byte unchanged. It also
+retires validated old expiry work for absent or replaced Ready records. Repair
+corrupt or misplaced Ready records or expiry entries and retry before
+restarting. Maintenance traverses only bounded due index work, not all Ready
+files, even after restart.
 Retirement attempts are
 bounded at twice the entry budget, and radix traversal/pruning at 256 steps per
 budget slot (the u64 index has sixteen hex levels). Cursors resume across passes.

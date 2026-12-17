@@ -1122,14 +1122,18 @@ Admission records and run coordination locks are different mechanisms.
   adds pass delays but never extends replay. Downtime or errors extend physical
   cleanup lag. Publication registers byte-exact expiry work, including a new
   publication UUID, before Ready; stale work cannot delete a replacement.
-  New empty stores initialize automatically. For an existing store missing
-  `idempotency/.expiry-complete`, stop all peers and run
+  New empty stores initialize automatically. For an existing store with a
+  missing or older `idempotency/.expiry-complete` marker, stop all peers and run
   `qcg runs migrate-idempotency-index --runs-dir <path> [--json]` before serving.
   Keyed requests return 503 and maintenance refuses the store until conversion.
-  The command holds the metadata lock throughout, indexes exact Ready bytes
-  without renewing TTL, and publishes the marker only after a successful scan.
-  Corrupt or misplaced Ready files remain untouched: repair them and rerun;
-  prior registrations are safe to repeat. JSON reports `converted: true` on
+  The command holds the metadata lock throughout. It gives older Ready records
+  without a publication UUID a fresh identity, preserving their key, digest,
+  binding, run, generation and creation time; current records remain byte-for-byte
+  unchanged. It retires validated legacy expiry work whose Ready record is
+  already absent or replaced, then indexes resulting bytes without renewing TTL and
+  publishes the marker only after a successful scan. Corrupt or misplaced Ready
+  records or expiry entries remain untouched: repair them and rerun; prior
+  registrations are safe to repeat. JSON reports `converted: true` on
   conversion or `converted: false` for a current store. Never mix writer versions.
   The bounded radix cursor prunes due empty branches, including
   failed-publication leftovers; removal/sync failure retains retry position.

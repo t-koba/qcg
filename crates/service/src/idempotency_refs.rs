@@ -18,6 +18,7 @@ struct Association {
     run_id: Option<String>,
     generation: u64,
     created_at_unix: u64,
+    // Ready requires a publication ID; Pending must omit one.
     publication_id: Option<String>,
     owner: Option<String>,
     operation_id: Option<String>,
@@ -96,6 +97,11 @@ fn scan(root: &Utf8Path, max_entries: usize) -> Result<BTreeSet<String>, Service
             })
             || (is_pending && record.owner.as_deref().is_none_or(str::is_empty))
             || (!is_pending && (record.owner.is_some() || record.operation_id.is_some()))
+            || (!is_pending
+                && record
+                    .publication_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty()))
             || (is_pending && record.publication_id.is_some())
         {
             return Err(invalid("unknown or malformed association"));
@@ -175,7 +181,7 @@ mod tests {
         p
     }
     fn record(key: &str) -> serde_json::Value {
-        json!({"key":key,"digest":"digest","run_id":"run","generation":1,"created_at_unix":1})
+        json!({"key":key,"digest":"digest","run_id":"run","generation":1,"created_at_unix":1,"publication_id":format!("publication-{key}")})
     }
     #[test]
     fn physical_ready_and_unresolved_pending_are_independent_pins() {
@@ -183,6 +189,7 @@ mod tests {
         let a = write(&r, "a", false, &record("a"));
         let b = write(&r, "b", false, &record("b"));
         let mut p = record("a");
+        p.as_object_mut().unwrap().remove("publication_id");
         p["owner"] = json!("owner");
         let pending = write(&r, "a", true, &p);
         assert_eq!(
@@ -220,10 +227,16 @@ mod tests {
             retained_runs(&r.0, 1).is_err(),
             "even coordination entries consume scan budget"
         );
+        let mut old_ready = record("key");
+        old_ready.as_object_mut().unwrap().remove("publication_id");
+        let mut empty_id_ready = record("key");
+        empty_id_ready["publication_id"] = json!("");
         for value in [
             json!({}),
             json!({"key":"key","digest":"d","run_id":null,"generation":1,"created_at_unix":1}),
             record("foreign"),
+            old_ready,
+            empty_id_ready,
         ] {
             std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
             assert!(retained_runs(&r.0, 20).is_err());

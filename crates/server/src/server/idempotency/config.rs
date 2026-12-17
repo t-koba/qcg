@@ -159,7 +159,7 @@ mod tests {
         let (completed, _) = tokio::sync::watch::channel(false);
         let record = |key: &str, created| DurableIdempotencyRecord {
             binding: None,
-            publication_id: None,
+            publication_id: uuid::Uuid::now_v7().to_string(),
             key: key.into(),
             digest: "digest".into(),
             run_id: "run".into(),

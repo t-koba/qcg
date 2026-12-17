@@ -185,7 +185,40 @@ pub(super) fn temp_dir(runs: &Utf8PathBuf) -> Result<Utf8PathBuf, StoreError> {
     ensure_dir(&path)?;
     Ok(path)
 }
-// Index before Ready; UUID prevents generation reuse. Preserve exact legacy bytes.
+// Index the exact current Ready bytes; UUID prevents generation reuse.
+fn expiry_path(runs: &Utf8PathBuf, created_at: u64, bytes: &[u8]) -> Utf8PathBuf {
+    format!("{created_at:016x}")
+        .chars()
+        .fold(idempotency_dir(runs).join(".expiry"), |dir, digit| {
+            dir.join(digit.to_string())
+        })
+        .join(hex::encode(Sha256::digest(bytes)))
+}
+
+fn remove_legacy_work(
+    runs: &Utf8PathBuf,
+    record: &DurableIdempotencyRecord,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let path = expiry_path(runs, record.created_at_unix, bytes);
+    match read_bounded_idempotency_file(&path) {
+        BoundedRead::Present(indexed) if indexed == bytes => {
+            fs::remove_file(&path).at("remove_file", &path)?;
+            sync_store_dir(path.parent().unwrap())?;
+        }
+        BoundedRead::Present(_) => {
+            return Err(StoreError::invalid(
+                "validate_expiry",
+                &path,
+                "identity_mismatch",
+            ));
+        }
+        BoundedRead::Absent => {}
+        BoundedRead::Unreadable(error) => return Err(error),
+    }
+    Ok(())
+}
+
 pub(super) fn register(runs: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreError> {
     let record: DurableIdempotencyRecord = serde_json::from_slice(bytes).map_err(|_| {
         StoreError::invalid(
@@ -194,13 +227,14 @@ pub(super) fn register(runs: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreErro
             "invalid_json_record",
         )
     })?;
+    super::require_publication_id(&idempotency_path(runs, &record.key), &record)?;
     let mut dir = idempotency_dir(runs).join(".expiry");
     ensure_dir(&dir)?;
     for digit in format!("{:016x}", record.created_at_unix).chars() {
         dir.push(digit.to_string());
         ensure_dir(&dir)?;
     }
-    let path = dir.join(hex::encode(Sha256::digest(bytes)));
+    let path = expiry_path(runs, record.created_at_unix, bytes);
     publish(runs, &path, bytes)
 }
 fn publish(runs: &Utf8PathBuf, path: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreError> {
@@ -221,6 +255,10 @@ fn required_bytes(path: &camino::Utf8Path) -> Result<Vec<u8>, StoreError> {
         BoundedRead::Unreadable(e) => Err(e),
     }
 }
+const CURRENT_INDEX_VERSION: &[u8] = b"2";
+const PREVIOUS_INDEX_VERSION: &[u8] = b"1";
+const EXPIRY_RADIX_DEPTH: u8 = 16;
+
 const MIGRATION_REQUIRED: &str = concat!(
     "offline conversion required: stop all qcg writers, then run ",
     "qcg runs migrate-idempotency-index --runs-dir <runs-dir>"
@@ -229,7 +267,9 @@ const MIGRATION_REQUIRED: &str = concat!(
 fn complete(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
     let marker = idempotency_dir(runs).join(".expiry-complete");
     match read_bounded_idempotency_file(&marker) {
-        BoundedRead::Present(bytes) if bytes == b"1" => Ok(true),
+        BoundedRead::Present(bytes) if bytes == CURRENT_INDEX_VERSION => Ok(true),
+        // Version 1 indexed legacy Ready bytes; only the offline converter may accept it.
+        BoundedRead::Present(bytes) if bytes == PREVIOUS_INDEX_VERSION => Ok(false),
         BoundedRead::Present(_) => Err(StoreError::invalid(
             "validate_marker",
             &marker,
@@ -272,7 +312,93 @@ fn ensure_current_locked(runs: &Utf8PathBuf) -> Result<(), StoreError> {
             ));
         }
     }
-    publish(runs, &dir.join(".expiry-complete"), b"1")
+    publish(runs, &dir.join(".expiry-complete"), CURRENT_INDEX_VERSION)
+}
+
+fn validate_legacy_expiry_leaf(runs: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
+    let bytes = required_bytes(path)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+    let legacy = !object.contains_key("publication_id");
+    if legacy {
+        // A local placeholder validates the former record shape; it is never stored.
+        object.insert(
+            "publication_id".into(),
+            uuid::Uuid::nil().to_string().into(),
+        );
+    }
+    let record: DurableIdempotencyRecord = serde_json::from_value(value)
+        .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+    if expiry_path(runs, record.created_at_unix, &bytes) != *path {
+        return Err(StoreError::invalid(
+            "validate_expiry",
+            path,
+            "identity_mismatch",
+        ));
+    }
+    if !legacy {
+        return super::require_publication_id(path, &record);
+    }
+    let ready = idempotency_path(runs, &record.key);
+    match read_bounded_idempotency_file(&ready) {
+        BoundedRead::Present(current) if current == bytes => Err(StoreError::invalid(
+            "migrate_expiry",
+            path,
+            "legacy_ready_not_converted",
+        )),
+        BoundedRead::Present(_) | BoundedRead::Absent => remove_legacy_work(runs, &record, &bytes),
+        BoundedRead::Unreadable(error) => Err(error),
+    }
+}
+
+fn scan_legacy_expiry_branch(
+    runs: &Utf8PathBuf,
+    dir: &Utf8PathBuf,
+    depth: u8,
+) -> Result<(), StoreError> {
+    for entry in fs::read_dir(dir).at("read_dir", dir)? {
+        let entry = entry.at("read_entry", dir)?;
+        let path = Utf8PathBuf::from_path_buf(entry.path())
+            .map_err(|_| StoreError::invalid("read_entry", dir, "non_utf8"))?;
+        let name = path.file_name().unwrap_or_default();
+        let meta = fs::symlink_metadata(&path).at("symlink_metadata", &path)?;
+        if depth < EXPIRY_RADIX_DEPTH
+            && meta.is_dir()
+            && name.len() == 1
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            scan_legacy_expiry_branch(runs, &path, depth + 1)?;
+        } else if depth == EXPIRY_RADIX_DEPTH && meta.is_file() {
+            validate_legacy_expiry_leaf(runs, &path)?;
+        } else {
+            return Err(StoreError::invalid(
+                "migrate_expiry",
+                &path,
+                "invalid_radix_entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn migrate_legacy_expiry(runs: &Utf8PathBuf) -> Result<(), StoreError> {
+    let root = idempotency_dir(runs).join(".expiry");
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => scan_legacy_expiry_branch(runs, &root, 0),
+        Ok(_) => Err(StoreError::invalid(
+            "migrate_expiry",
+            &root,
+            "invalid_radix_root",
+        )),
+        Err(error) if error.kind() == NotFound => Ok(()),
+        Err(error) => Err(StoreError::io("symlink_metadata", &root, error)),
+    }
 }
 
 /// Offline conversion. Returns false if the store was already current.
@@ -292,7 +418,8 @@ fn migrate(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
             discover(runs, &temps, &path)?;
         }
     }
-    publish(runs, &dir.join(".expiry-complete"), b"1")?;
+    migrate_legacy_expiry(runs)?;
+    publish(runs, &dir.join(".expiry-complete"), CURRENT_INDEX_VERSION)?;
     Ok(true)
 }
 fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
@@ -306,8 +433,20 @@ fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Resu
         Err(e) => return Err(StoreError::io("symlink_metadata", path, e)),
     };
     if name.strip_suffix(".json").is_some_and(canonical_key_hash) {
-        let bytes = required_bytes(path)?;
-        let record: DurableIdempotencyRecord = serde_json::from_slice(&bytes)
+        let mut bytes = required_bytes(path)?;
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+        let object = legacy
+            .as_object_mut()
+            .ok_or_else(|| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+        let missing_publication_id = !object.contains_key("publication_id");
+        if missing_publication_id {
+            object.insert(
+                "publication_id".into(),
+                uuid::Uuid::now_v7().to_string().into(),
+            );
+        }
+        let record: DurableIdempotencyRecord = serde_json::from_value(legacy.clone())
             .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
         if idempotency_path(runs, &record.key) != *path {
             return Err(StoreError::invalid(
@@ -316,6 +455,13 @@ fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Resu
                 "key_hash_mismatch",
             ));
         }
+        if missing_publication_id {
+            remove_legacy_work(runs, &record, &bytes)?;
+            bytes = serde_json::to_vec(&legacy)
+                .map_err(|error| StoreError::json("serialize_ready", path, error))?;
+            publish(runs, path, &bytes)?;
+        }
+        super::require_publication_id(path, &record)?;
         register(runs, &bytes)?;
     } else if meta.file_type().is_symlink() {
         // Exact generated staging leaves under locked, trusted runs-dir ancestry:
@@ -381,7 +527,7 @@ fn due_work(
             cursor.leaf = None;
         }
         let (dir, next) = cursor.branches.last_mut().unwrap();
-        if *next == 16 {
+        if *next == EXPIRY_RADIX_DEPTH {
             if dir != root {
                 match fs::remove_dir(&*dir) {
                     Ok(()) => {}
@@ -403,16 +549,16 @@ fn due_work(
         let child = dir.join((b"0123456789abcdef"[*next as usize] as char).to_string());
         *next += 1;
         if child > ceiling {
-            *next = 16;
+            *next = EXPIRY_RADIX_DEPTH;
             continue;
         }
         match fs::symlink_metadata(&child) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(StoreError::io("symlink_metadata", &child, e)),
             Ok(meta) if !meta.is_dir() => continue,
-            Ok(_) if cursor.branches.len() == 16 => {
+            Ok(_) if cursor.branches.len() == EXPIRY_RADIX_DEPTH as usize => {
                 cursor.leaf = Some(fs::read_dir(&child).at("read_dir", &child)?);
-                cursor.branches.push((child, 16));
+                cursor.branches.push((child, EXPIRY_RADIX_DEPTH));
             }
             Ok(_) => cursor.branches.push((child, 0)),
         }
@@ -431,12 +577,8 @@ fn reap(runs: &Utf8PathBuf, work: &Utf8PathBuf, now: u64, ttl: Duration) -> Resu
     let scheduled = required_bytes(work)?;
     let record: DurableIdempotencyRecord = serde_json::from_slice(&scheduled)
         .map_err(|_| StoreError::invalid("parse_record", work, "invalid_json_record"))?;
-    let expected = format!("{:016x}", record.created_at_unix)
-        .chars()
-        .fold(idempotency_dir(runs).join(".expiry"), |dir, c| {
-            dir.join(c.to_string())
-        })
-        .join(hex::encode(Sha256::digest(&scheduled)));
+    super::require_publication_id(work, &record)?;
+    let expected = expiry_path(runs, record.created_at_unix, &scheduled);
     if *work != expected {
         return Err(StoreError::invalid(
             "validate_expiry",
@@ -449,6 +591,7 @@ fn reap(runs: &Utf8PathBuf, work: &Utf8PathBuf, now: u64, ttl: Duration) -> Resu
         BoundedRead::Present(bytes) => {
             let current: DurableIdempotencyRecord = serde_json::from_slice(&bytes)
                 .map_err(|_| StoreError::invalid("parse_record", &ready, "invalid_json_record"))?;
+            super::require_publication_id(&ready, &current)?;
             if current.key != record.key {
                 return Err(StoreError::invalid(
                     "validate_ready",
@@ -499,7 +642,7 @@ mod tests {
             run_id: "run".into(),
             created_at_unix: created,
             generation: 1,
-            publication_id: indexed.then(|| uuid::Uuid::now_v7().to_string()),
+            publication_id: uuid::Uuid::now_v7().to_string(),
         };
         let bytes = serde_json::to_vec(&record).unwrap();
         if indexed {
@@ -507,6 +650,19 @@ mod tests {
         }
         let path = idempotency_path(runs, key);
         fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn legacy_ready(runs: &Utf8PathBuf, key: &str, created: u64) -> Utf8PathBuf {
+        let path = idempotency_path(runs, key);
+        let old_record = serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": created,
+            "generation": 1
+        });
+        fs::write(&path, serde_json::to_vec(&old_record).unwrap()).unwrap();
         path
     }
 
@@ -642,7 +798,7 @@ mod tests {
         // even when every operation field and timestamp is identical.
         let mut successor: DurableIdempotencyRecord =
             serde_json::from_slice(&fs::read(&ready).unwrap()).unwrap();
-        successor.publication_id = Some(uuid::Uuid::now_v7().to_string());
+        successor.publication_id = uuid::Uuid::now_v7().to_string();
         fs::write(&ready, serde_json::to_vec(&successor).unwrap()).unwrap();
         reap(&runs, &work, 100, ttl).unwrap();
         assert!(ready.exists());
@@ -685,7 +841,11 @@ mod tests {
             )
             .unwrap();
         }
-        fs::write(idempotency_dir(&runs).join(".expiry-complete"), b"1").unwrap();
+        fs::write(
+            idempotency_dir(&runs).join(".expiry-complete"),
+            CURRENT_INDEX_VERSION,
+        )
+        .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
         for remaining in (0..3).rev() {
             sweep
@@ -708,7 +868,11 @@ mod tests {
         let held = ExecutionGate::try_acquire(&runs, key).unwrap().unwrap();
         let path =
             execution::directory(&runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-        fs::write(idempotency_dir(&runs).join(".expiry-complete"), b"1").unwrap();
+        fs::write(
+            idempotency_dir(&runs).join(".expiry-complete"),
+            CURRENT_INDEX_VERSION,
+        )
+        .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
         let pass = || {
             sweep
@@ -759,27 +923,94 @@ mod tests {
     }
 
     #[test]
-    fn offline_conversion_preserves_bytes_and_bounded_expiry_after_restart() {
+    fn offline_conversion_normalizes_old_ready_and_resumes_bounded_expiry() {
         let runs = runs();
         let ttl = Duration::from_secs(10);
         let old: Vec<_> = (0..5)
-            .map(|i| ready(&runs, &format!("old-{i}"), 90, false))
+            .map(|i| legacy_ready(&runs, &format!("old-{i}"), 90))
             .collect();
+        let old_bytes: Vec<_> = old.iter().map(fs::read).collect::<Result<_, _>>().unwrap();
         let live = ready(&runs, "live", 91, false);
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 2);
         let stop = CancellationToken::new();
         let root = idempotency_dir(&runs).join(".expiry");
         let marker = idempotency_dir(&runs).join(".expiry-complete");
-        fs::remove_file(&marker).unwrap();
+        fs::write(&marker, PREVIOUS_INDEX_VERSION).unwrap();
         let bytes = fs::read(&live).unwrap();
+        let partial = expiry_path(&runs, 90, &old_bytes[0]);
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, &old_bytes[0]).unwrap();
+        let corrupt_index = expiry_path(&runs, 90, &old_bytes[1]);
+        fs::create_dir_all(corrupt_index.parent().unwrap()).unwrap();
+        fs::write(&corrupt_index, b"misplaced index contents").unwrap();
+        let crashed_ready = legacy_ready(&runs, "crash-left", 89);
+        let crashed_bytes = fs::read(&crashed_ready).unwrap();
+        let crashed_work = expiry_path(&runs, 89, &crashed_bytes);
+        fs::create_dir_all(crashed_work.parent().unwrap()).unwrap();
+        fs::write(&crashed_work, &crashed_bytes).unwrap();
+        fs::remove_file(crashed_ready).unwrap();
+        let replaced_bytes = serde_json::to_vec(&serde_json::json!({
+            "key": "live",
+            "digest": "previous-digest",
+            "run_id": "previous-run",
+            "created_at_unix": 90,
+            "generation": 1
+        }))
+        .unwrap();
+        let replaced_work = expiry_path(&runs, 90, &replaced_bytes);
+        fs::create_dir_all(replaced_work.parent().unwrap()).unwrap();
+        fs::write(&replaced_work, &replaced_bytes).unwrap();
         assert_eq!(
             ensure_current(&runs, true).unwrap_err().to_string(),
             MIGRATION_REQUIRED
         );
         assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        assert!(!marker.exists() && !root.exists());
+        assert_eq!(fs::read(&marker).unwrap(), PREVIOUS_INDEX_VERSION);
+        {
+            let _lock = acquire_idempotency_lock(&runs).unwrap();
+            assert!(reap(&runs, &partial, 100, ttl).is_err());
+        }
+        assert!(migrate_idempotency_index(&runs).is_err());
+        assert_eq!(fs::read(&marker).unwrap(), PREVIOUS_INDEX_VERSION);
+        assert_eq!(fs::read(&old[1]).unwrap(), old_bytes[1]);
+        assert_eq!(fs::read(&crashed_work).unwrap(), crashed_bytes);
+        assert_eq!(fs::read(&replaced_work).unwrap(), replaced_bytes);
+        assert_eq!(
+            fs::read(&corrupt_index).unwrap(),
+            b"misplaced index contents"
+        );
+        fs::remove_file(&corrupt_index).unwrap();
+        assert!(migrate_idempotency_index(&runs).unwrap());
+        assert_eq!(fs::read(&marker).unwrap(), CURRENT_INDEX_VERSION);
+        assert!(!partial.exists(), "legacy partial-index work is replaced");
+        assert!(!crashed_work.exists(), "crash-left legacy work is retired");
+        assert!(!replaced_work.exists(), "replaced legacy work is retired");
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        let normalized: Vec<_> = old.iter().map(fs::read).collect::<Result<_, _>>().unwrap();
+        let mut publication_ids = std::collections::HashSet::new();
+        for (i, (path, converted)) in old.iter().zip(&normalized).enumerate() {
+            assert_ne!(converted, &old_bytes[i]);
+            let record: DurableIdempotencyRecord = serde_json::from_slice(converted).unwrap();
+            assert_eq!(record.key, format!("old-{i}"));
+            assert_eq!(record.digest, "digest");
+            assert_eq!(record.run_id, "run");
+            assert_eq!(record.created_at_unix, 90);
+            assert_eq!(record.generation, 1);
+            assert!(publication_ids.insert(record.publication_id));
+            assert!(path.exists());
+        }
+        assert_eq!(index_files(&root).len(), 6);
+        assert!(!migrate_idempotency_index(&runs).unwrap());
+        fs::write(&marker, PREVIOUS_INDEX_VERSION).unwrap();
         assert!(migrate_idempotency_index(&runs).unwrap());
         assert!(!migrate_idempotency_index(&runs).unwrap());
+        assert_eq!(
+            old.iter()
+                .map(fs::read)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            normalized
+        );
         assert_eq!(fs::read(&live).unwrap(), bytes);
         assert_eq!(index_files(&root).len(), 6);
         // A completed migration never re-reads unrelated Ready keys.
@@ -865,7 +1096,7 @@ mod tests {
         let ttl = Duration::from_secs(10);
         let bad = idempotency_path(&runs, "bad");
         fs::write(&bad, b"broken").unwrap();
-        let ready_path = ready(&runs, "old", 90, false);
+        let ready_path = legacy_ready(&runs, "old", 90);
         let marker = idempotency_dir(&runs).join(".expiry-complete");
         fs::remove_file(&marker).unwrap();
         assert!(migrate_idempotency_index(&runs).is_err());
@@ -1233,7 +1464,7 @@ mod tests {
             run_id: "run".into(),
             created_at_unix: 90,
             generation: 1,
-            publication_id: None,
+            publication_id: uuid::Uuid::now_v7().to_string(),
         };
         assert!(register(&runs, &serde_json::to_vec(&record).unwrap()).is_err());
         assert!(index_files(&root).is_empty());

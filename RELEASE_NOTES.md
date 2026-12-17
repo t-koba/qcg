@@ -32,7 +32,9 @@ credential-like values.
 
 Before upgrading an existing run store, stop its writers and follow the
 [operations guide](docs/operations.md) for required journal-identity,
-run-journal budget and idempotency conversions. Older unsupported records are
-not silently adopted. The HTTP API is documented by
+run-journal budget and idempotency conversions. The idempotency conversion
+adds missing Ready publication identities and upgrades its index without
+renewing TTL. Older unsupported records are not silently adopted. The HTTP
+API is documented by
 [OpenAPI](docs/openapi.json); the unused generated TypeScript and Python SDKs
 are no longer shipped.

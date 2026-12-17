@@ -1744,7 +1744,7 @@ async fn matching_pending_start_waits_after_package_removal() {
 
     let ready_record = crate::durable::DurableIdempotencyRecord {
         binding: None,
-        publication_id: None,
+        publication_id: uuid::Uuid::now_v7().to_string(),
         key: key.to_string(),
         digest,
         created_at_unix: crate::durable::now_unix().expect("clock"),
