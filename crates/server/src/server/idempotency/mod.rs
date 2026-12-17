@@ -1807,6 +1807,7 @@ mod tests {
                     "run_id": winner_for_execute,
                     "created_at_unix": now,
                     "generation": 1u64,
+                    "publication_id": uuid::Uuid::now_v7().to_string(),
                 });
                 std::fs::write(
                     ready_path.as_std_path(),
@@ -2024,6 +2025,7 @@ mod tests {
                     "run_id": winner_for_execute,
                     "created_at_unix": now,
                     "generation": 1u64,
+                    "publication_id": uuid::Uuid::now_v7().to_string(),
                 });
                 std::fs::write(
                     ready_path.as_std_path(),
