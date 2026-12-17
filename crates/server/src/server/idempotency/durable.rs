@@ -1175,13 +1175,10 @@ pub(crate) fn store_ready_bound(
         .as_deref()
         .map(|bytes| parse_pending_bytes(runs_dir, key, bytes, u64::MAX))
         .unwrap_or(PendingRead::Absent);
-    if let Some(existing) = &existing {
-        if existing.binding.is_some() {
-            ready_sync(runs_dir)?;
-        }
-        if existing.digest != digest || existing.binding.as_ref() != binding {
-            return Err(StoreReadyError::DigestConflict);
-        }
+    if let Some(existing) = &existing
+        && (existing.digest != digest || existing.binding.as_ref() != binding)
+    {
+        return Err(StoreReadyError::DigestConflict);
     }
     // Only replay permits an absent claim. Damaged evidence always fails closed.
     match pending_read {
@@ -4118,9 +4115,9 @@ mod plan_binding_tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), pending);
         let ready_bytes = std::fs::read(idempotency_path(&fixture.0, "key")).unwrap();
-        // On an existing Ready retry: snapshot sync, replay sync, pre-retirement
-        // sync, then the unlink sync. Its failure restores exact bound Pending.
-        FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(4));
+        // On an existing Ready retry: snapshot sync, pre-retirement sync,
+        // then the unlink sync. Its failure restores exact bound Pending.
+        FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(3));
         let retirement = store_ready_bound(
             &gate,
             "key",
