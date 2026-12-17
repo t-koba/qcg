@@ -163,15 +163,20 @@ the strict reader:
    ```
    The command holds the run's exclusive journal lock, fills only the entry
    records that lack the baseline, validates the complete converted journal
-   through the typed fold, and publishes it with the atomic file writer.
+   through the typed fold, and publishes it with the atomic file writer. For a
+   checkpoint fork, it also verifies that the conversion leaves every byte in
+   the committed journal prefix unchanged; it never re-signs a fork tree.
 4. The command refuses histories without exact ledger proof and leaves them
    byte-for-byte unchanged: a legacy `run-entry` interval whose
    `budget_charged` total differs from its `step_started` count, and any
    `step_retry` or `foreach_iteration` before the first present baseline.
    Conversion is atomic but never reconstructs retry or foreach charges, so
    a refused journal must be retained and handled manually outside the new
-   reader; do not edit it by hand. Install or start the strict reader only
-   after every retained run either converts cleanly or is accounted for
+   reader; do not edit it by hand. If a checkpoint fork is refused because its
+   committed prefix would change, move the entire unchanged run directory to
+   an offline archive outside the configured runs directory. Do not rewrite
+   its commit manifest or edit the journal. Install or start the strict reader
+   only after every retained run either converts cleanly or is accounted for
    outside the reader.
 
 ## Host-process crash containment configuration

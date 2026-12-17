@@ -30,6 +30,18 @@ pub fn run_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, S
     crate::read_store::ReadStore::resolve_journal_limits(run_dir)
 }
 
+/// Offline migration under the run's stored bounds. Forked runs additionally
+/// preserve their committed journal prefix or are refused before replacement.
+pub fn migrate_run_step_budget_baselines(run_dir: &Utf8Path) -> Result<bool, ServiceError> {
+    let limits = run_journal_limits(run_dir)?;
+    let journal = run_meta_dir(run_dir).join("journal.jsonl");
+    engine::migrate_step_budget_baselines(&journal, limits, |events, rewritten| {
+        crate::fork_commit::validate_migration_rewrite(run_dir, events, rewritten)
+            .map_err(|error| error.to_string())
+    })
+    .map_err(ServiceError::journal)
+}
+
 pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceError> {
     read_events_from_meta(&run_meta_dir(run_dir))
 }

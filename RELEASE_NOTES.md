@@ -28,7 +28,9 @@ Before upgrading, create missing sidecars and rewrite existing ones without
 conversion](docs/operations.md#pre-install-journal-identity-conversion).
 Affected runs also need the [step-budget baseline
 conversion](docs/operations.md#pre-install-step-budget-baseline-conversion);
-ambiguous histories are refused rather than estimated.
+ambiguous histories are refused rather than estimated. A step-budget
+conversion that would change a checkpoint fork's committed journal prefix is
+refused without rewriting the run; keep it outside the strict reader.
 
 Before serving an existing idempotency store, stop its peers and run
 `qcg runs migrate-idempotency-index --runs-dir <path>`; keyed requests return

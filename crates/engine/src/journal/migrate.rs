@@ -27,9 +27,14 @@ use super::types::{JournalError, JournalLimits};
 /// an exact ledger with `budget_charged` amount equal to `step_started`
 /// count. Refused journals must be retained and handled manually outside the
 /// new reader; conversion never reconstructs retry/foreach charges.
+/// Runs a caller-owned validation under the exclusive journal lock after the
+/// converted bytes have passed the typed fold, but before any replacement.
+/// The guard receives the original parsed events and complete replacement
+/// bytes; an error leaves the journal unchanged.
 pub fn migrate_step_budget_baselines(
     journal_path: &Utf8Path,
     limits: JournalLimits,
+    guard: impl FnOnce(&[Value], &[u8]) -> Result<(), String>,
 ) -> Result<bool, JournalError> {
     // Serialize all writers out before reading or writing: the same
     // exclusive lock every journal append holds.
@@ -51,6 +56,7 @@ pub fn migrate_step_budget_baselines(
         let event_bytes = serialize_bounded(event, limits.max_event_bytes, "event")?;
         append_serialized_json_line(&mut bytes, event_bytes, &mut stats, limits)?;
     }
+    guard(&scan.events, &bytes).map_err(JournalError::InvalidEvent)?;
     files::write_file_atomic(journal_path, |file| {
         use std::io::Write as _;
         file.write_all(&bytes)
@@ -375,7 +381,7 @@ mod tests {
             ];
             let path = write_journal(&dir, &events);
             let before = std::fs::read(&path).unwrap();
-            assert!(migrate_step_budget_baselines(&path, test_limits()).unwrap());
+            assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).unwrap());
             let scan = read_journal_values(&path, test_limits()).unwrap();
             assert_eq!(scan.events[0]["step_budget_baseline"]["used"], 0);
             assert_eq!(scan.events[0]["step_budget_baseline"]["charged"], 0);
@@ -385,7 +391,7 @@ mod tests {
             // A second run is a no-op and leaves bytes untouched.
             let after_first = std::fs::read(&path).unwrap();
             assert_ne!(before, after_first);
-            assert!(!migrate_step_budget_baselines(&path, test_limits()).unwrap());
+            assert!(!migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).unwrap());
             assert_eq!(std::fs::read(&path).unwrap(), after_first);
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -402,7 +408,7 @@ mod tests {
         ];
         let path = write_journal(&dir, &events);
         let before = std::fs::read(&path).unwrap();
-        assert!(migrate_step_budget_baselines(&path, test_limits()).is_err());
+        assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -421,7 +427,7 @@ mod tests {
             ];
             let path = write_journal(&dir, &events);
             let before = std::fs::read(&path).unwrap();
-            assert!(migrate_step_budget_baselines(&path, test_limits()).is_err());
+            assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), before);
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -442,7 +448,7 @@ mod tests {
         ];
         let path = write_journal(&dir, &events);
         let before = std::fs::read(&path).unwrap();
-        assert!(!migrate_step_budget_baselines(&path, test_limits()).unwrap());
+        assert!(!migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -327,6 +327,101 @@ fn publish_with_sync(
     publication
 }
 
+/// Allows an offline journal conversion only when the exact committed
+/// journal prefix remains unchanged. Called under the migration's exclusive
+/// journal lock, before it atomically replaces the file.
+pub(crate) fn validate_migration_rewrite(
+    run_dir: &Utf8Path,
+    events: &[Value],
+    rewritten: &[u8],
+) -> Result<(), ServiceError> {
+    let manifest_path = run_meta_dir(run_dir).join(MANIFEST);
+    let manifest_present = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let Some((fork_index, fork)) = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| event["t"] == "run_forked")
+    else {
+        return if manifest_present {
+            Err(invalid(
+                "fork commit exists without a fork journal marker; refusing offline migration",
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    if !manifest_present {
+        return Err(invalid(
+            "fork commit manifest is missing; refusing offline migration",
+        ));
+    }
+    if fork["fork_tree_commit_version"].as_u64() != Some(VERSION) {
+        return Err(invalid(
+            "unsupported fork commit protocol; refusing offline migration",
+        ));
+    }
+    let run_id = run_dir
+        .file_name()
+        .ok_or_else(|| invalid("missing run id; refusing offline migration"))?;
+    if fork["run_id"] != run_id {
+        return Err(invalid(
+            "fork marker run identity mismatch; refusing offline migration",
+        ));
+    }
+    let fork_seq = fork["seq"]
+        .as_u64()
+        .ok_or_else(|| invalid("fork marker has no sequence; refusing offline migration"))?;
+    let Some((queue_index, queue)) = events.iter().enumerate().find(|(_, event)| {
+        event["t"] == "run_queued"
+            && event["run_id"] == run_id
+            && event["seq"].as_u64().is_some_and(|seq| seq > fork_seq)
+    }) else {
+        return Err(invalid(
+            "fork child queue is missing; refusing offline migration",
+        ));
+    };
+    validate_reset_admission(fork, queue, events, fork_index, queue_index)?;
+    let commit = read_manifest(run_dir, false)?;
+    if commit.commit_sha256 != commit.checksum()?
+        || commit.version != VERSION
+        || commit.run_id != run_id
+        || Some(commit.queue_seq) != queue["seq"].as_u64()
+    {
+        return Err(invalid(
+            "fork commit identity mismatch; refusing offline migration",
+        ));
+    }
+    if reset_bound(fork) && commit.durability != Durability::Fsync {
+        return Err(invalid(
+            "reset-bound fork lacks required durability; refusing offline migration",
+        ));
+    }
+    let journal_path = run_meta_dir(run_dir).join("journal.jsonl");
+    if hash_file(&journal_path, commit.journal_bytes, false)? != commit.journal_sha256 {
+        return Err(invalid(
+            "fork committed journal prefix is already inconsistent; refusing offline migration",
+        ));
+    }
+    let prefix_len = usize::try_from(commit.journal_bytes)
+        .map_err(|_| invalid("fork committed prefix is not representable"))?;
+    let Some(rewritten_prefix) = rewritten.get(..prefix_len) else {
+        return Err(invalid(
+            "converted journal is shorter than the fork committed prefix; refusing offline migration",
+        ));
+    };
+    if hex::encode(Sha256::digest(rewritten_prefix)) != commit.journal_sha256 {
+        return Err(invalid(
+            "step-budget migration would alter the fork committed journal prefix; refusing conversion and leaving the journal unchanged. Retain this run outside the strict reader",
+        ));
+    }
+    Ok(())
+}
+
 /// Called under admission ownership and again under execution ownership. After
 /// the child's first start, its workspace is mutable: ordinary replay applies.
 /// The immutable journal prefix and commit identity remain required thereafter.
@@ -644,6 +739,111 @@ mod tests {
         run_dirs::mark_fork_admission_pending(&root.0).unwrap();
         validate_reset_admission(&events[0], &events[2], &events, 0, 2).unwrap();
         (root, events)
+    }
+
+    fn write_journal_values(run_dir: &Utf8Path, events: &[Value]) {
+        let mut bytes = Vec::new();
+        for event in events {
+            bytes.extend_from_slice(&serde_json::to_vec(event).unwrap());
+            bytes.push(b'\n');
+        }
+        std::fs::write(run_meta_dir(run_dir).join("journal.jsonl"), bytes).unwrap();
+    }
+
+    fn started_from_identity(identity: &Value, seq: u64, legacy: bool) -> Value {
+        let mut event = identity.clone();
+        event["t"] = serde_json::json!("run_started");
+        event["seq"] = serde_json::json!(seq);
+        event["span_id"] = serde_json::json!(api::span_id_for_seq(seq));
+        if legacy {
+            event["schema_version"] = serde_json::json!(1);
+            event.as_object_mut().unwrap().remove("elapsed_budget_mode");
+            event
+                .as_object_mut()
+                .unwrap()
+                .remove("step_budget_baseline");
+        } else {
+            event["schema_version"] = serde_json::json!(api::JOURNAL_SCHEMA_VERSION);
+            event["elapsed_budget_mode"] = serde_json::json!("wall_clock");
+            event["step_budget_baseline"] =
+                serde_json::to_value(api::StepBudgetBaseline::INITIAL).unwrap();
+        }
+        event
+    }
+
+    #[test]
+    fn migration_refuses_to_rewrite_a_committed_legacy_prefix() {
+        let mut fixture = Fixture::new();
+        let mut events = fixture.events.clone();
+        let fork_index = events
+            .iter()
+            .position(|event| event["t"] == "run_forked")
+            .unwrap();
+        let started = started_from_identity(&events[0], 2, true);
+        for event in events.iter_mut().skip(fork_index) {
+            let seq = event["seq"].as_u64().unwrap() + 1;
+            event["seq"] = serde_json::json!(seq);
+            event["span_id"] = serde_json::json!(api::span_id_for_seq(seq));
+        }
+        events.insert(fork_index, started);
+        fixture.events = events.clone();
+        write_journal_values(fixture.dir(), &events);
+        let queue_seq = events
+            .iter()
+            .rev()
+            .find(|event| event["t"] == "run_queued" && event["run_id"] == "child")
+            .unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        publish(fixture.dir(), "child", queue_seq, false).unwrap();
+        let journal = run_meta_dir(fixture.dir()).join("journal.jsonl");
+        let before = std::fs::read(&journal).unwrap();
+
+        let error = crate::summaries::migrate_run_step_budget_baselines(fixture.dir())
+            .expect_err("the rewrite would alter bytes bound by the fork commit");
+        assert!(
+            error
+                .to_string()
+                .contains("would alter the fork committed journal prefix"),
+            "unexpected refusal: {error}"
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        let events = read_journal_events(fixture.dir()).unwrap();
+        verify(fixture.dir(), "child", &events)
+            .expect("the original fork commitment remains valid");
+        match fixture.adopt() {
+            Ok(_) => panic!("strict adoption must still refuse the legacy missing baseline"),
+            Err(error) => assert!(
+                !error.to_string().contains("journal prefix mismatch"),
+                "adoption must not fail because migration broke the fork commit: {error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn suffix_migration_preserves_committed_prefix_and_adopts() {
+        let fixture = Fixture::new();
+        let events = fixture.events.clone();
+        // Canonicalize the committed prefix exactly as the migration will
+        // serialize it, then publish the commit before the legacy suffix.
+        write_journal_values(fixture.dir(), &events);
+        let queue_seq = events.last().unwrap()["seq"].as_u64().unwrap();
+        publish(fixture.dir(), "child", queue_seq, false).unwrap();
+        let legacy_start = started_from_identity(events.last().unwrap(), queue_seq + 1, true);
+        let mut with_suffix = events;
+        with_suffix.push(legacy_start);
+        write_journal_values(fixture.dir(), &with_suffix);
+
+        assert!(
+            crate::summaries::migrate_run_step_budget_baselines(fixture.dir())
+                .expect("a suffix-only rewrite preserves the commitment")
+        );
+        let events = read_journal_events(fixture.dir()).unwrap();
+        assert!(events.last().unwrap()["step_budget_baseline"].is_object());
+        let adopted = fixture
+            .adopt()
+            .expect("service adoption validates the committed prefix");
+        assert!(adopted.adopted);
     }
 
     #[test]
