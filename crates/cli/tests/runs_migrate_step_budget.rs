@@ -214,7 +214,7 @@ fn idempotency_index_command_reports_conversion_and_noop() {
     );
     assert_eq!(
         std::fs::read(runs.join("idempotency/.expiry-complete")).unwrap(),
-        b"1"
+        b"2"
     );
 
     let again = migrate_idempotency_index(&runs);

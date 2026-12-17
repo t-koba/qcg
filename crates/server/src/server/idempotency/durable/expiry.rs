@@ -1556,7 +1556,7 @@ mod tests {
         assert!(migrate_idempotency_index(&runs).unwrap());
         assert_eq!(
             fs::read(idempotency_dir(&runs).join(".expiry-complete")).unwrap(),
-            b"1"
+            b"2"
         );
         assert_eq!(fs::read(&target).unwrap(), b"untouched");
         assert_eq!(
