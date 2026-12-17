@@ -336,11 +336,12 @@ JSON event output go to stdout.
   `list`, and JSON summaries expose invalidation; `export` includes it in the
   bundle snapshot. There is no un-invalidate. See [operations](operations.md#run-invalidation).
 - `qcg runs migrate-step-budget <id> [--runs-dir dir] [--json]` is an
-  offline, pre-install conversion for run journals missing the required
-  versioned `step_budget_baseline`. Stop qcg first and create any missing
-  journal-identity sidecars before running it. Conversion is atomic; histories
-  without exact ledger proof are refused unchanged and must stay outside the
-  strict reader. See [operations](operations.md#pre-install-step-budget-baseline-conversion).
+  offline, pre-install conversion for older run-entry schemas and missing
+  versioned `step_budget_baseline` records. Stop qcg first and create any
+  missing journal-identity sidecars before running it. Supported schema-1/2
+  identities are rewritten to the current schema; ambiguous modes or budgets
+  are refused unchanged. See
+  [operations](operations.md#pre-install-run-journal-conversion).
 - `qcg runs delete <id> [--runs-dir dir] [--json]` deletes a terminal run
   directory, or discards an inactive direct run paused for input/confirmation.
   It refuses a still-active direct execution owner, including one in another

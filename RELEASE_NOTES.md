@@ -53,14 +53,15 @@ Journal, summary and artifact reads and fork execution now use the limits
 recorded at admission, even after a generator is edited, moved or removed or
 deployment defaults change. Resume and contract loading still verify the
 executable source.
-Before upgrading, create missing sidecars and rewrite existing ones without
-`read_bounds` using the [offline identity
-conversion](docs/operations.md#pre-install-journal-identity-conversion).
-Affected runs also need the [step-budget baseline
-conversion](docs/operations.md#pre-install-step-budget-baseline-conversion);
-ambiguous histories are refused rather than estimated. A step-budget
-conversion that would change a checkpoint fork's committed journal prefix is
-refused without rewriting the run; keep it outside the strict reader.
+Before upgrading, stop all qcg writers, create missing sidecars and rewrite
+existing ones without `read_bounds` using the [offline identity
+conversion](docs/operations.md#pre-install-journal-identity-conversion). Run
+`qcg runs migrate-step-budget` on affected journals: supported schema-1/2
+identity records are rewritten to the current schema, schema-1 absence is
+recorded as historical `wall_clock`, and missing budget baselines are added
+only when exact usage is provable. Ambiguous modes or histories are refused
+unchanged. A conversion that would change a checkpoint fork's committed
+journal prefix is also refused; keep that run outside the strict reader.
 
 Before serving an existing idempotency store, stop its peers and run
 `qcg runs migrate-idempotency-index --runs-dir <path>`; keyed requests return

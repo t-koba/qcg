@@ -812,14 +812,14 @@ impl RunState {
                 "final run cannot accept `{kind}`"
             )));
         }
-        // Identity records declare the schema; schema 1 alone omits wall-clock mode.
+        // Stored identity records are current-form only. Older owned journals
+        // must be converted offline before this reader is installed.
         if matches!(kind, "run_queued" | "run_started")
-            && let Some(version) = event.get("schema_version").and_then(Value::as_u64)
-            && !matches!(version, 1 | 2)
-            && version != u64::from(api::JOURNAL_SCHEMA_VERSION)
+            && event.get("schema_version").and_then(Value::as_u64)
+                != Some(u64::from(api::JOURNAL_SCHEMA_VERSION))
         {
             return Err(crate::JournalError::InvalidEvent(format!(
-                "unsupported journal schema_version {version}; this runtime implements {}",
+                "run identity requires current journal schema_version {}",
                 api::JOURNAL_SCHEMA_VERSION
             )));
         }
@@ -844,27 +844,15 @@ impl RunState {
         }
         match kind {
             "run_queued" | "run_started" => {
-                // Only schema 1 may omit the mode: its historical meaning is WallClock.
-                let version = event
-                    .get("schema_version")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1);
-                let mode = match event.get("elapsed_budget_mode") {
-                    Some(value) => {
-                        serde_json::from_value::<policy::ElapsedBudgetMode>(value.clone())?
-                    }
-                    None if version == 1 => policy::ElapsedBudgetMode::WallClock,
-                    None => {
-                        return Err(crate::JournalError::InvalidEvent(
-                            "missing elapsed_budget_mode".into(),
-                        ));
-                    }
-                };
-                if version == 1 && mode != policy::ElapsedBudgetMode::WallClock {
-                    return Err(crate::JournalError::InvalidEvent(
-                        "schema 1 has only wall-clock accounting".into(),
-                    ));
-                }
+                let mode = event
+                    .get("elapsed_budget_mode")
+                    .ok_or_else(|| {
+                        crate::JournalError::InvalidEvent("missing elapsed_budget_mode".into())
+                    })
+                    .and_then(|value| {
+                        serde_json::from_value::<policy::ElapsedBudgetMode>(value.clone())
+                            .map_err(crate::JournalError::from)
+                    })?;
                 if self.budget.started_at.is_some() && self.budget.elapsed_budget_mode != mode {
                     return Err(crate::JournalError::InvalidEvent(
                         "elapsed budget mode changed within lineage".into(),
@@ -2225,7 +2213,7 @@ mod tests {
             json!({
                 "seq": seq, "t": kind, "run_id": "run", "generator": "test@1",
                 "generator_path": "installed/test", "contract_sha256": "manifest",
-                "package_sha256": package, "inputs": {}, "schema_version": 2,
+                "package_sha256": package, "inputs": {}, "schema_version": api::JOURNAL_SCHEMA_VERSION,
                 "elapsed_budget_mode": "wall_clock",
             })
         };
@@ -2836,7 +2824,7 @@ mod tests {
         state
             .apply(&json!({
                 "t":"run_queued", "seq":5, "run_id":"child", "parent_run_id":"source",
-                "schema_version":1
+                "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"
             }))
             .expect("fork admission should fold");
         assert_eq!(state.budget.step_budget_consumed(), Ok(2));

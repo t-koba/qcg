@@ -1757,7 +1757,7 @@ params = { content = "x", output_file = "x.txt" }
                         "contract_sha256": service::DIRECT_FIXTURE.sha256,
                         "inputs": {},
                         "resource_hashes": [],
-                        "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
+                        "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
                         "retention_days": retention_days,
                     }),
                 )

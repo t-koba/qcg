@@ -125,7 +125,7 @@ mod tests {
             "inputs": {},
             "resource_hashes": [],
 
-            "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
+            "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
         })
     }
 
@@ -535,7 +535,7 @@ mod tests {
         std::fs::write(
             &path,
             concat!(
-                "{\"t\":\"run_started\",\"run_id\":\"tail-test\",\"trace_id\":\"trace\",\"span_id\":\"span\",\"ts\":\"2026-01-01T00:00:00Z\",\"generator\":\"test@1\",\"generator_path\":\"test\",\"contract_sha256\":\"abc\",\"inputs\":{},\"resource_hashes\":[],\"step_budget_baseline\":{\"version\":1,\"used\":0,\"charged\":0},\"schema_version\":1,\"seq\":1}\n",
+                "{\"t\":\"run_started\",\"run_id\":\"tail-test\",\"trace_id\":\"trace\",\"span_id\":\"span\",\"ts\":\"2026-01-01T00:00:00Z\",\"generator\":\"test@1\",\"generator_path\":\"test\",\"contract_sha256\":\"abc\",\"inputs\":{},\"resource_hashes\":[],\"step_budget_baseline\":{\"version\":1,\"used\":0,\"charged\":0},\"schema_version\":3,\"elapsed_budget_mode\":\"wall_clock\",\"seq\":1}\n",
                 "{\"t\":\"step_started\",\"seq\":"
             ),
         )

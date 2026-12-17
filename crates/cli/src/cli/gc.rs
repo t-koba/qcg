@@ -104,7 +104,7 @@ mod tests {
             "t": "run_started", "seq": 1, "ts": started_at, "run_id": run_id,
             "trace_id": trace, "span_id": "cd01", "generator": "llm-repair-fake@0.1.0",
             "generator_path": identity["generator_path"], "contract_sha256": identity["contract_sha256"],
-            "inputs": {}, "resource_hashes": [], "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
+            "inputs": {}, "resource_hashes": [], "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
         });
         if let Some(days) = retention_days {
             started["retention_days"] = days.into();

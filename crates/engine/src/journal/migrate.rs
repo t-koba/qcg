@@ -1,13 +1,12 @@
-//! Offline conversion for journals missing the required `step_budget_baseline`.
+//! Offline conversion of old run-entry schemas and missing step-budget baselines.
 //!
-//! The strict reader never infers this ledger: it is a qcg-owned stored-format
-//! conversion, not a reader fallback. The converter runs offline (no writers),
-//! holds the exclusive journal lock, fills only `run_started`/`run_resumed`
-//! records that lack the baseline, validates the complete transformed journal
-//! through the typed [`crate::RunState::fold_values`] before any write, and
-//! publishes the result with the existing atomic file writer. Validation and
-//! refusal errors leave the source byte-for-byte unchanged; replacement is
-//! atomic, so the journal is never partially written.
+//! The strict reader accepts only the current owned format: this converter runs
+//! offline (no writers), holds the exclusive journal lock, makes historical
+//! wall-clock semantics explicit, upgrades run entries and fills provable
+//! baselines. It validates the complete transformed journal through the typed
+//! [`crate::RunState::fold_values`] before any write, then uses the existing
+//! atomic file writer. Validation and refusal errors leave the source
+//! byte-for-byte unchanged.
 
 use camino::Utf8Path;
 use serde_json::{Value, json};
@@ -17,9 +16,9 @@ use super::serialize::{append_serialized_json_line, serialize_bounded};
 use super::types::WriterResult;
 use super::types::{JournalError, JournalLimits};
 
-/// Converts one journal file in place, adding missing `step_budget_baseline`
-/// records. Returns `true` when the file was rewritten, `false` when every
-/// run entry already carried a baseline and the journal was left untouched.
+/// Converts one journal file in place to the current run-entry schema and
+/// adds any provable missing `step_budget_baseline` records. Returns `true`
+/// when the file was rewritten, `false` when it already had the current form.
 ///
 /// Fails closed on ambiguity: the legacy prefix (before the first baseline
 /// already present in the input) must contain no `step_retry` or
@@ -91,33 +90,99 @@ fn invalid(message: String) -> JournalError {
     JournalError::InvalidEvent(message)
 }
 
+/// Makes a supported historical run identity explicit in the current form.
+/// Schema 1 had only wall-clock accounting; schema 2 pinned the mode but used
+/// an older event shape. Unknown versions and missing schema-2 modes are not
+/// inferable and must be handled outside this converter.
+fn normalize_run_identity(event: &mut Value) -> Result<bool, JournalError> {
+    let version = match event.get("schema_version") {
+        Some(value) => value.as_u64().ok_or_else(|| {
+            invalid("invalid journal schema_version; refusing offline conversion".into())
+        })?,
+        None => 1,
+    };
+    let current = u64::from(api::JOURNAL_SCHEMA_VERSION);
+    if !matches!(version, 1 | 2) && version != current {
+        return Err(invalid(format!(
+            "unsupported journal schema_version {version}; refusing offline conversion"
+        )));
+    }
+    let mode = match event.get("elapsed_budget_mode") {
+        Some(value) => {
+            serde_json::from_value::<policy::ElapsedBudgetMode>(value.clone()).map_err(|error| {
+                invalid(format!(
+                    "invalid elapsed_budget_mode: {error}; refusing offline conversion"
+                ))
+            })?
+        }
+        None if version == 1 => policy::ElapsedBudgetMode::WallClock,
+        None => {
+            return Err(invalid(
+                "missing elapsed_budget_mode in schema 2 or later; refusing offline conversion"
+                    .into(),
+            ));
+        }
+    };
+    if version == 1 && mode != policy::ElapsedBudgetMode::WallClock {
+        return Err(invalid(
+            "schema 1 has only wall-clock accounting; refusing offline conversion".into(),
+        ));
+    }
+    let changed = version != current || event.get("elapsed_budget_mode").is_none();
+    if changed {
+        let object = event.as_object_mut().ok_or_else(|| {
+            invalid("run identity is not an object; refusing offline conversion".into())
+        })?;
+        object.insert("schema_version".into(), json!(current));
+        object.insert("elapsed_budget_mode".into(), json!(mode));
+    }
+    Ok(changed)
+}
+
 /// Pure conversion over already-read values. Returns `None` when every run
-/// entry already carries a baseline.
+/// identity and budget entry already uses the current form.
 pub(crate) fn convert_step_budget_values(
     events: &[Value],
 ) -> Result<Option<Vec<Value>>, JournalError> {
-    let entry_at = |event: &Value| {
+    let is_budget_entry = |event: &Value| {
         matches!(
             event.get("t").and_then(Value::as_str),
             Some("run_started" | "run_resumed")
         )
     };
+    let is_identity = |event: &Value| {
+        matches!(
+            event.get("t").and_then(Value::as_str),
+            Some("run_queued" | "run_started")
+        )
+    };
     let entries: Vec<usize> = events
         .iter()
         .enumerate()
-        .filter(|(_, event)| entry_at(event))
+        .filter(|(_, event)| is_budget_entry(event))
         .map(|(index, _)| index)
         .collect();
-    if entries.is_empty() {
+    if !events.iter().any(is_identity) && entries.is_empty() {
         return Err(invalid(
-            "journal has no run_started or run_resumed entry; refusing offline conversion".into(),
+            "journal has no run identity or budget entry; refusing offline conversion".into(),
         ));
     }
-    let needs_conversion = entries
+    let mut converted = events.to_vec();
+    let mut schema_changed = false;
+    for event in &mut converted {
+        if is_identity(event) {
+            schema_changed |= normalize_run_identity(event)?;
+        }
+    }
+    let needs_baseline = entries
         .iter()
         .any(|index| events[*index].get("step_budget_baseline").is_none());
-    if !needs_conversion {
-        return Ok(None);
+    if !needs_baseline {
+        return if schema_changed {
+            Ok(Some(converted))
+        } else {
+            Ok(None)
+        };
     }
     let first_present = entries
         .iter()
@@ -163,7 +228,6 @@ pub(crate) fn convert_step_budget_values(
         }
     }
     // Fill missing baselines in journal order with overflow-safe counters.
-    let mut converted = events.to_vec();
     let mut steps: u64 = 0;
     let mut charges: u64 = 0;
     // Ledger anchor from the most recent baseline (inserted or already present).
@@ -194,7 +258,7 @@ pub(crate) fn convert_step_budget_values(
                             (used, charges)
                         }
                     };
-                    let mut rewritten = event.clone();
+                    let mut rewritten = converted[index].clone();
                     rewritten["step_budget_baseline"] = json!({
                         "version": api::STEP_BUDGET_BASELINE_VERSION,
                         "used": used,
@@ -310,6 +374,16 @@ mod tests {
         event
     }
 
+    fn legacy_queued(seq: u64, run_id: &str) -> Value {
+        let mut event = envelope(seq, "run_queued", run_id);
+        event["generator"] = json!("test@1");
+        event["generator_path"] = json!("test");
+        event["contract_sha256"] = json!("manifest");
+        event["inputs"] = json!({});
+        event["schema_version"] = json!(1);
+        event
+    }
+
     fn legacy_resumed(seq: u64, run_id: &str) -> Value {
         envelope(seq, "run_resumed", run_id)
     }
@@ -383,6 +457,11 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).unwrap());
             let scan = read_journal_values(&path, test_limits()).unwrap();
+            assert_eq!(
+                scan.events[0]["schema_version"],
+                api::JOURNAL_SCHEMA_VERSION
+            );
+            assert_eq!(scan.events[0]["elapsed_budget_mode"], "wall_clock");
             assert_eq!(scan.events[0]["step_budget_baseline"]["used"], 0);
             assert_eq!(scan.events[0]["step_budget_baseline"]["charged"], 0);
             assert_eq!(scan.events[5]["step_budget_baseline"]["used"], 2);
@@ -434,11 +513,47 @@ mod tests {
     }
 
     #[test]
+    fn converts_legacy_queued_identity_without_a_started_entry() {
+        let dir = temp_dir("queued-only");
+        let path = write_journal(&dir, &[legacy_queued(1, "run")]);
+        assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).unwrap());
+        let scan = read_journal_values(&path, test_limits()).unwrap();
+        assert_eq!(
+            scan.events[0]["schema_version"],
+            api::JOURNAL_SCHEMA_VERSION
+        );
+        assert_eq!(scan.events[0]["elapsed_budget_mode"], "wall_clock");
+        crate::RunState::fold_values(&scan.events).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_unprovable_identity_versions_without_modifying_the_journal() {
+        let mut schema_two_without_mode = legacy_started(1, "run");
+        schema_two_without_mode["schema_version"] = json!(2);
+        let mut schema_one_with_active_mode = legacy_started(1, "run");
+        schema_one_with_active_mode["elapsed_budget_mode"] = json!("active_execution");
+        for (label, event) in [
+            ("schema-two-missing-mode", schema_two_without_mode),
+            ("schema-one-active-mode", schema_one_with_active_mode),
+        ] {
+            let dir = temp_dir(label);
+            let path = write_journal(&dir, &[event]);
+            let before = std::fs::read(&path).unwrap();
+            assert!(migrate_step_budget_baselines(&path, test_limits(), |_, _| Ok(())).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn current_journal_is_a_no_op() {
         let dir = temp_dir("current");
         let events = vec![
             {
                 let mut event = legacy_started(1, "run");
+                event["schema_version"] = json!(api::JOURNAL_SCHEMA_VERSION);
+                event["elapsed_budget_mode"] = json!("wall_clock");
                 event["step_budget_baseline"] = json!({"version": 1, "used": 0, "charged": 0});
                 event
             },

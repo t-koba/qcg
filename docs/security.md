@@ -283,9 +283,12 @@ nodes honor it just like top-level nodes. The deployment's pinned
   refuses instead of being clamped to free time. A forward clock jump may
   overcharge a crashed episode. It cannot extend a running monotonic deadline.
 
-Mode changes cannot reinterpret admitted runs or fork lineage. Schema-1 journals
-without a mode retain historical wall-clock semantics. Direct execution has no
-durable pre-engine queue admission and does not charge that earlier delay.
+Mode changes cannot reinterpret admitted runs or fork lineage. Schema-1
+identity records have historical wall-clock semantics, which the offline
+[run-journal conversion](operations.md#pre-install-run-journal-conversion)
+records explicitly before the current runtime reader accepts them. Direct
+execution has no durable pre-engine queue admission and does not charge that
+earlier delay.
 Service waiting/confirmation is published only after an active episode closes;
 operation idempotency/refusal rules are unchanged by the elapsed policy. See
 [the operations policy](operations.md#elapsed-budget-waiting-policy) for details.

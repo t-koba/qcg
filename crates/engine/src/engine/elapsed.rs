@@ -148,7 +148,7 @@ mod tests {
                 "run_queued",
                 json!({
                     "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
-                    "inputs": {}, "schema_version": 2, "elapsed_budget_mode": "active_execution"
+                    "inputs": {}, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "active_execution"
                 }),
             )
             .unwrap();
@@ -158,7 +158,7 @@ mod tests {
     fn identity(kind: &str) -> Value {
         let mut data = json!({
             "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
-            "inputs": {}, "schema_version": 2, "elapsed_budget_mode": "active_execution"
+            "inputs": {}, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "active_execution"
         });
         if kind == "run_started" {
             data["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
@@ -304,24 +304,38 @@ mod tests {
     }
 
     #[test]
-    fn schema_one_absence_is_explicitly_wall_clock_and_new_schema_requires_mode() {
-        let dir = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("elapsed-legacy-{}", uuid::Uuid::now_v7()));
-        let writer =
-            JournalWriter::create(&dir.join("journal.jsonl"), "legacy", false, None).unwrap();
-        let mut identity = json!({"generator":"test@1", "generator_path":"test", "contract_sha256":"test", "inputs":{}, "schema_version":2});
-        assert!(writer.event("run_queued", identity.clone()).is_err());
-        identity["schema_version"] = json!(1);
-        writer.event("run_queued", identity.clone()).unwrap();
+    fn run_identity_requires_current_schema_and_explicit_elapsed_mode() {
+        let cases = [
+            (None, Some("wall_clock")),
+            (Some(1), None),
+            (Some(2), Some("active_execution")),
+            (Some(api::JOURNAL_SCHEMA_VERSION), None),
+        ];
+        for (schema, mode) in cases {
+            let mut event = json!({"t":"run_queued", "seq":1});
+            if let Some(schema) = schema {
+                event["schema_version"] = json!(schema);
+            }
+            if let Some(mode) = mode {
+                event["elapsed_budget_mode"] = json!(mode);
+            }
+            assert!(
+                crate::RunState::default().apply(&event).is_err(),
+                "old or incomplete identity must be refused: {event}"
+            );
+        }
+        let current = json!({
+            "t":"run_queued", "seq":1,
+            "schema_version":api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode":"wall_clock"
+        });
+        let mut state = crate::RunState::default();
+        state.apply(&current).expect("current identity is accepted");
         assert_eq!(
-            writer.state().budget.elapsed_budget_mode,
+            state.budget.elapsed_budget_mode,
             policy::ElapsedBudgetMode::WallClock
         );
-        assert!(writer.state().budget.elapsed.is_none());
-        identity["elapsed_budget_mode"] = json!("active_execution");
-        assert!(writer.event("run_started", identity).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(state.budget.elapsed.is_none());
     }
 
     #[test]
@@ -344,7 +358,7 @@ mod tests {
                 "run_queued",
                 json!({
                     "generator": "test@1", "generator_path": "test", "contract_sha256": "test",
-                    "inputs": {}, "schema_version": 2, "elapsed_budget_mode": "active_execution"
+                    "inputs": {}, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode": "active_execution"
                 }),
             )
             .unwrap();
@@ -600,7 +614,7 @@ mod tests {
         assert!(remaining(1, 1_000_000_001).is_err());
         assert!(writer.event("run_queued", json!({
             "generator":"test@1", "generator_path":"test", "contract_sha256":"test", "inputs":{},
-            "schema_version":2, "elapsed_budget_mode":"wall_clock"
+            "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"
         })).is_err());
         assert!(
             writer

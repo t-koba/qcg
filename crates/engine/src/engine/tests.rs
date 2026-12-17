@@ -4605,7 +4605,7 @@ async fn pre_baseline_executed_history_refuses_resume_without_inferring_usage() 
         "t":"run_started", "seq":1, "ts":"2026-01-01T00:00:00Z", "run_id":run_id,
         "trace_id":api::trace_id_for_run(run_id), "span_id":api::span_id_for_seq(1),
         "generator":"test@1.0.0", "generator_path":contract.root, "contract_sha256":contract.sha256,
-        "inputs":{}, "schema_version":1
+        "inputs":{}, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"
     });
     std::fs::write(&journal_path, format!("{started}\n")).unwrap();
     let before = std::fs::read(&journal_path).unwrap();
@@ -6776,7 +6776,7 @@ async fn active_elapsed_exhausted_or_crashed_run_starts_no_side_effects() {
         .unwrap();
         journal.event("run_queued", json!({
             "generator":"test@1", "generator_path":contract.root, "contract_sha256":contract.sha256,
-            "inputs":{}, "schema_version":2, "elapsed_budget_mode":"active_execution"
+            "inputs":{}, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"active_execution"
         })).unwrap();
         journal.event("elapsed_accounted", json!({"active_nanoseconds":0,
             "active_started_at": (chrono::Utc::now() - chrono::Duration::seconds(3)).to_rfc3339()

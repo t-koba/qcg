@@ -217,7 +217,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 
 `run_error.run_reference` is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.
 
-Engine-written `run_started` (journal schema 3) and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.
+Stored `run_queued` and `run_started` identities use the current journal schema and always carry `elapsed_budget_mode`; runtime folding refuses older qcg-owned identity formats. Before installing, convert supported older journals with `qcg runs migrate-step-budget` as described in [operations](operations.md#pre-install-run-journal-conversion). Engine-written `run_started` and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.
 <!-- run-events:end -->
 
 ## Durability records

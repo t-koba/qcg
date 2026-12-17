@@ -47,7 +47,7 @@ and exclusive advisory locks. The runs directory is QCG-managed: use QCG
 commands and APIs for changes, not manual additions, edits, or removals (including
 hidden coordination files). The only exceptions are the offline
 [journal identity conversion](#pre-install-journal-identity-conversion) and
-the offline [step-budget baseline conversion](#pre-install-step-budget-baseline-conversion).
+the offline [run-journal conversion](#pre-install-run-journal-conversion).
 Stop all peers before restoring a store from backup
 or upgrading from a version that does not maintain the membership generation.
 Shared-mode startup fails if its coordination metadata cannot be initialized.
@@ -145,13 +145,16 @@ identity cannot be established, stop; the run cannot be converted safely.
    `journal-identity.json`. Reopen and verify the identity and all bounds
    against the admission evidence. Leave the journal unchanged.
 
-## Pre-install step-budget baseline conversion
+## Pre-install run-journal conversion
 
-`run_started` and `run_resumed` records require a versioned
-`step_budget_baseline`. The reader refuses pre-baseline or ambiguous
-histories without estimating usage from step counts. Convert each affected
-run journal offline with the owned qcg command before installing or starting
-the strict reader:
+The strict reader accepts only the current journal schema and explicit
+`elapsed_budget_mode` on `run_queued` and `run_started`. `run_started` and
+`run_resumed` also require a versioned `step_budget_baseline`. Do not let the
+reader reinterpret qcg-owned schema-1/2 journals: convert them offline before
+installing or starting this version. The converter records schema-1's
+historical wall-clock mode explicitly; schema 2 must already contain its
+pinned mode. Missing or unsupported mode values and budget histories that
+cannot prove exact usage are refused unchanged.
 
 1. Stop all writers to the store, including every service, server and direct
    engine process on every host. Keep them stopped through conversion.
@@ -163,11 +166,12 @@ the strict reader:
    ```bash
    qcg runs migrate-step-budget --runs-dir /var/lib/qcg/runs <run-id>
    ```
-   The command holds the run's exclusive journal lock, fills only the entry
-   records that lack the baseline, validates the complete converted journal
-   through the typed fold, and publishes it with the atomic file writer. For a
-   checkpoint fork, it also verifies that the conversion leaves every byte in
-   the committed journal prefix unchanged; it never re-signs a fork tree.
+   The command holds the run's exclusive journal lock, upgrades supported
+   identity entries to the current schema, adds only provable missing budget
+   baselines, validates the complete converted journal through the typed fold,
+   and publishes it with the atomic file writer. For a checkpoint fork, it
+   also verifies that the conversion leaves every byte in the committed
+   journal prefix unchanged; it never re-signs a fork tree.
 4. The command refuses histories without exact ledger proof and leaves them
    byte-for-byte unchanged: a legacy `run-entry` interval whose
    `budget_charged` total differs from its `step_started` count, and any
@@ -1661,12 +1665,13 @@ Fresh admissions pin the resolved mode in `run_queued`; direct execution pins it
 in `run_started`. Requeues repeat that mode, adopted resumes read journal truth,
 and forks inherit the checkpoint's mode, accumulated consumption, and any open
 interval rather than applying today's deployment mode to the source's history.
-Changing deployment configuration cannot reinterpret existing runs. Journal
-schemas 2 and later require the pinned mode; schema-1 absence explicitly means
-historical `wall_clock`, never zero active consumption. Schema 3 requires a
-versioned `step_budget_baseline` at each `run_started` and `run_resumed`.
-Missing or inconsistent baselines block execution before provider dispatch.
-Old folded-state caches are rebuilt
+Changing deployment configuration cannot reinterpret existing runs.
+`run_queued` and `run_started` must use the current journal schema and pin the
+mode explicitly; the pre-install converter rewrites supported schema-1/2
+identity entries before the runtime reader starts. Each `run_started` and
+`run_resumed` also needs a versioned `step_budget_baseline`. Missing or
+inconsistent modes or baselines block execution before provider dispatch. Old
+folded-state caches are rebuilt
 from the journal; caches from newer, unsupported versions are refused.
 
 Active accounting uses one durable `elapsed_accounted` ledger: accumulated

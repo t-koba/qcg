@@ -42,9 +42,9 @@ macro_rules! run_event_data_registry {
         }
         impl RunEventData {
             pub fn parse(kind: &str, data: Value) -> Result<Self, String> {
-                // Explicit schema-1 migration: historical run identity events
-                // omitted the mode and mean wall-clock accounting. Current
-                // schema-2 records must carry the required field.
+                // Public event parsing keeps the older wire form interoperable:
+                // schema-1 identity data omitted the mode and means wall-clock.
+                // Stored journal folding separately requires the current schema.
                 let mut data = data;
                 if matches!(kind, "run_queued" | "run_started")
                     && data.get("schema_version").and_then(Value::as_u64) == Some(1)

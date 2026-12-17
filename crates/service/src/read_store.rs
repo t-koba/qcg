@@ -1314,7 +1314,7 @@ enabled = false"#,
         )
         .unwrap();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":generator_path.as_str(),"contract_sha256":contract_sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":generator_path.as_str(),"contract_sha256":contract_sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         (directory, writer)
     }
@@ -1347,7 +1347,7 @@ enabled = false"#,
         staging_writer
             .event(
                 "run_started",
-                serde_json::json!({"generator":"replaced","generator_path":"replaced","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":1}),
+                serde_json::json!({"generator":"replaced","generator_path":"replaced","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}),
             )
             .unwrap();
         drop(staging_writer);
@@ -1673,7 +1673,7 @@ enabled = false"#,
         store.read(&directory).unwrap();
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), read);
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         assert_eq!(store.read(&directory).unwrap().state.last_seq, 2);
         // Non-Unix rebuilds the view on any change instead of guessing
@@ -1737,7 +1737,7 @@ enabled = false"#,
         let path = run_meta_dir(&directory).join("journal.jsonl");
         let original = std::fs::read(&path).unwrap();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         store.read(&directory).unwrap();
         std::fs::write(&path, &original).unwrap();
@@ -1819,7 +1819,7 @@ enabled = false"#,
         direct_writer
             .event(
                 "run_started",
-                serde_json::json!({"generator":"test","generator_path":direct_package.as_str(),"contract_sha256":direct_contract.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":1}),
+                serde_json::json!({"generator":"test","generator_path":direct_package.as_str(),"contract_sha256":direct_contract.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}),
             )
             .unwrap();
         drop(direct_writer);
@@ -2245,7 +2245,7 @@ enabled = false"#,
                 serde_json::json!({
                     "generator": "test", "generator_path": package,
                     "contract_sha256": contract.sha256,
-                    "inputs": {}, "resource_hashes": [], "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": 1,
+                    "inputs": {}, "resource_hashes": [], "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
                     "effective_policy_origin": "v".repeat(8 * 1024 * 1024 + 64 * 1024)
                 }),
             )
@@ -2343,7 +2343,7 @@ enabled = false"#,
         // over-event readability through the engine record below the total.
         writer.event("run_started", serde_json::json!({
             "generator":"test", "generator_path": package, "contract_sha256": contract.sha256,
-            "inputs":{}, "resource_hashes":[], "step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":1,
+            "inputs":{}, "resource_hashes":[], "step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
             "effective_policy_origin": "v".repeat(8 * 1024 * 1024 + 64 * 1024)
         })).unwrap();
         drop(writer);
@@ -2453,7 +2453,7 @@ enabled = false{runtime}"#
         } else {
             String::new()
         };
-        let payload = serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":1,"effective_policy_origin":identity_origin});
+        let payload = serde_json::json!({"generator":"test","generator_path":package.as_str(),"package_sha256":package_sha256,"contract_sha256":contract.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL,"schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock","effective_policy_origin":identity_origin});
         writer.event("run_started", payload).unwrap();
         let tail = if pad_identity {
             serde_json::json!({"reason":"limit","record":"regression"})
@@ -2495,7 +2495,7 @@ enabled = false{runtime}"#
     fn read_includes_complete_final_value_without_trailing_lf() {
         let (directory, writer) = journal();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         drop(writer);
         let path = run_meta_dir(&directory).join("journal.jsonl");
@@ -2525,7 +2525,7 @@ enabled = false{runtime}"#
     fn read_ignores_incomplete_tail_then_includes_completed_value() {
         let (directory, writer) = journal();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         drop(writer);
         let path = run_meta_dir(&directory).join("journal.jsonl");
@@ -2682,7 +2682,7 @@ enabled = false{runtime}"#
     fn read_skips_blank_and_whitespace_only_lines() {
         let (directory, writer) = journal();
         writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1}))
+            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         drop(writer);
         let path = run_meta_dir(&directory).join("journal.jsonl");
@@ -2750,7 +2750,7 @@ mod benchmarks {
                     None,
                 )
                 .unwrap();
-                writer.event("run_started",serde_json::json!({"generator":"test","generator_path":crate::DIRECT_FIXTURE.root,"contract_sha256":crate::DIRECT_FIXTURE.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":1})).unwrap();
+                writer.event("run_started",serde_json::json!({"generator":"test","generator_path":crate::DIRECT_FIXTURE.root,"contract_sha256":crate::DIRECT_FIXTURE.sha256,"inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"})).unwrap();
             }
             for journal_mib in [1, 16, 64] {
                 let path = run_meta_dir(&directories[0]).join("journal.jsonl");
