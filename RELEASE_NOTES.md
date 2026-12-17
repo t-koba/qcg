@@ -72,6 +72,9 @@ resumed. See [operations](docs/operations.md) for required store conversions.
 
 ## Replay, costs, and diagnostics
 
+OTLP traces are sent only to the configured collector endpoint; redirects are
+not followed, so configure the final endpoint directly.
+
 Replay sidecars require exact settled usage for failed model attempts, including
 zero. Older sidecars are not replayed: ordinary calls go to the provider again,
 while paused continuations are refused to avoid repeating billed work. Measured

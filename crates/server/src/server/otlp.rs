@@ -321,14 +321,20 @@ fn unix_nano(timestamp: &str) -> Result<u64, String> {
     api::otlp_unix_nano(timestamp).ok_or_else(|| format!("invalid OTLP timestamp `{timestamp}`"))
 }
 
+/// OTLP trace data is sent only to the configured collector, never a redirect
+/// target. Tests use this same policy while disabling environment proxies for
+/// loopback collectors.
+fn trace_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+}
+
 /// Resident export loop. Each tick exports only records after the per-run
 /// cursor. Transient failures keep the cursor unchanged; non-retryable
 /// responses discard only that batch and advance the cursor.
 pub(crate) async fn run_exporter(state: Arc<AppState>, config: OtlpConfig) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-    {
+    let client = match trace_client_builder(Duration::from_secs(30)).build() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(
@@ -1195,13 +1201,21 @@ pub(super) mod tests {
                 return request; // Transport error: close without a response.
             }
             let reason = if status == 200 { "OK" } else { "Error" };
+            // The 302 retry-status case is a real redirect: a client that
+            // follows this unusable target fails as a transport retry rather
+            // than being classified as a non-retryable HTTP response.
+            let location = if status == 302 {
+                "location: http://127.0.0.1:0/v1/traces\r\n"
+            } else {
+                ""
+            };
             let _ = stream.write_all(
-            format!(
-                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
-        );
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\n{location}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
             let _ = stream.write_all(body);
             request
         };
@@ -1230,8 +1244,8 @@ pub(super) mod tests {
                 .join(format!("qcg-otlp-cycle-{}", uuid::Uuid::now_v7()));
             let service =
                 crate::tests::single_run_service(root.join("generators"), root.join("runs"));
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
+            let client = trace_client_builder(Duration::from_secs(2))
+                .no_proxy()
                 .build()
                 .unwrap();
             let shutdown = tokio_util::sync::CancellationToken::new();
@@ -1305,9 +1319,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn collector_http_errors_follow_otlp_retry_statuses() {
-        let client = reqwest::Client::builder()
+        let client = trace_client_builder(Duration::from_secs(2))
             .no_proxy()
-            .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         for (status, retryable) in [
@@ -1354,9 +1367,8 @@ pub(super) mod tests {
         journal
             .event("budget_charged", json!({"amount": 1}))
             .unwrap();
-        let client = reqwest::Client::builder()
+        let client = trace_client_builder(Duration::from_secs(2))
             .no_proxy()
-            .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -1427,9 +1439,8 @@ pub(super) mod tests {
             .unwrap()
             .join(format!("qcg-otlp-read-{}", uuid::Uuid::now_v7()));
         let service = crate::tests::single_run_service(root.join("generators"), root.join("runs"));
-        let client = reqwest::Client::builder()
+        let client = trace_client_builder(Duration::from_secs(2))
             .no_proxy()
-            .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let shutdown = tokio_util::sync::CancellationToken::new();

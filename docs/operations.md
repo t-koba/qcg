@@ -1405,11 +1405,12 @@ Unattended limits:
   per-node step spans for offline inspection; the resident exporter does not.
   An OK event span does not mean the enclosing run or step succeeded.
 - For resident OTLP delivery, transport and response-read failures are
-  retried. Among HTTP 4xx and 5xx responses, only 429, 502, 503 and 504
-  are retryable. Non-retryable responses, including 2xx responses with
-  bodies larger than 64 KiB, cause the batch to be logged as discarded and
-  counted in `otlp_export_failures_total`. For traces, discarded spans also
-  count toward `otlp_rejected_spans_total`, and that run's cursor advances
+  retried. Collector redirects are not followed; configure the final endpoint
+  directly. Among HTTP 4xx and 5xx responses, only 429, 502, 503 and 504
+  are retryable. Non-retryable responses, including redirects and 2xx
+  responses with bodies larger than 64 KiB, cause the batch to be logged as
+  discarded and counted in `otlp_export_failures_total`. For traces, discarded
+  spans also count toward `otlp_rejected_spans_total`, and that run's cursor advances
   so later events can export.
 - When a provider route has dispatch evidence and timing, both exporters map
   its event to a `CLIENT` inference span using the OpenTelemetry GenAI semantic
