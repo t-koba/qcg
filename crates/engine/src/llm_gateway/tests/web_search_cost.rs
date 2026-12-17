@@ -708,7 +708,7 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
                     },
                     ..Default::default()
                 },
-                policy::AuditLimits::default(),
+                policy::AuditLimits::from_config(&policy::AuditConfig::default()),
             )
             .unwrap();
             let secrets = test_secret_store();

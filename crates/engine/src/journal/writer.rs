@@ -2193,7 +2193,7 @@ mod tests {
                 default_mode: policy::AuditMode::Off,
                 classes: std::collections::BTreeMap::new(),
             },
-            policy::AuditLimits::default(),
+            policy::AuditLimits::from_config(&policy::AuditConfig::default()),
         );
         journal
             .event(
@@ -2225,7 +2225,7 @@ mod tests {
                 default_mode: policy::AuditMode::Digest,
                 classes: std::collections::BTreeMap::new(),
             },
-            policy::AuditLimits::default(),
+            policy::AuditLimits::from_config(&policy::AuditConfig::default()),
         );
         journal
             .event(
@@ -2345,15 +2345,10 @@ mod tests {
 
     #[test]
     fn audit_limit_breach_degrades_without_failing_the_run() {
-        let (dir, path, journal) = audit_test_journal(
-            "degrade",
-            policy::AuditPolicy::default(),
-            policy::AuditLimits {
-                max_event_bytes: None,
-                max_total_bytes: None,
-                max_event_count: Some(1),
-            },
-        );
+        let mut limits = policy::AuditLimits::from_config(&policy::AuditConfig::default());
+        limits.max_event_count = Some(1);
+        let (dir, path, journal) =
+            audit_test_journal("degrade", policy::AuditPolicy::default(), limits);
         journal
             .event(
                 "llm_delta",
@@ -2403,7 +2398,7 @@ mod tests {
                 default_mode: policy::AuditMode::Full,
                 classes: std::collections::BTreeMap::new(),
             },
-            policy::AuditLimits::default(),
+            policy::AuditLimits::from_config(&policy::AuditConfig::default()),
         );
         let audit_path = super::audit_path_for(&path);
         // A real failure through the writer: a dangling audit symlink reads

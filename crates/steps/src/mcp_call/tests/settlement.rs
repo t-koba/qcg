@@ -1358,7 +1358,7 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
         None,
         engine::JournalLimits::default(),
         audit,
-        policy::AuditLimits::default(),
+        policy::AuditLimits::from_config(&policy::AuditConfig::default()),
     )
     .unwrap();
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
