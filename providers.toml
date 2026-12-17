@@ -114,21 +114,20 @@
 # audit_tool_value_bytes = 32768
 # direct_mcp_tool_value_bytes = 65536
 #
-# `[subscription_auth]` overrides the OIDC inputs used by `qcg auth` (standalone
-# subscription credentials). Every key is optional; the values shown below are
-# the shipped defaults and stay in force when a key or the whole section is
-# absent. `issuer` anchors discovery and every OAuth HTTP request: endpoints are
-# discovered under its HTTPS origin, never from `resource`. `client_id_hint` is
-# the `agent_name_hint` sent during first registration; `registration_client_id`
-# is the registration client id. Unknown keys, non-HTTPS URLs and empty or
-# oversized values refuse registry parsing. No security check is configurable.
-#
-# [subscription_auth]
-# issuer = "https://auth.openai.com"
-# resource = "https://api.openai.com/v1"
-# scopes = ["profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
-# registration_client_id = "dynamic_agent_client"
-# client_id_hint = "qcg"
+# `[subscription_auth]` supplies the shipped OIDC inputs used by `qcg auth`
+# (standalone subscription credentials). Deployment registries may override any
+# key; omitted keys inherit this table. `issuer` anchors discovery and every
+# OAuth HTTP request: endpoints are discovered under its HTTPS origin, never
+# from `resource`. `client_id_hint` is the `agent_name_hint` sent during first
+# registration; `registration_client_id` is the registration client id.
+# Unknown keys, non-HTTPS URLs and empty or oversized values refuse parsing.
+# No security check is configurable.
+[subscription_auth]
+issuer = "https://auth.openai.com"
+resource = "https://api.openai.com/v1"
+scopes = ["profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
+registration_client_id = "dynamic_agent_client"
+client_id_hint = "qcg"
 #
 # `[public_mcp_server.<id>]` rows use the same fields as `[[mcp_server]]`
 # plus `enabled = false` to disable one profile. Only the reserved ids

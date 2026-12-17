@@ -3908,22 +3908,23 @@ fn default_cache_controls_are_omitted_from_serialized_requests() {
 }
 
 #[test]
-fn subscription_auth_section_is_strict_and_keeps_shipped_defaults() {
+fn subscription_auth_section_is_strict_and_retains_partial_overrides() {
     let empty = ProvidersFile::parse("").expect("an empty registry must parse");
     assert_eq!(empty.subscription_auth, None);
     let file = ProvidersFile::parse(
         "[subscription_auth]\nissuer = \"https://issuer.example\"\nresource = \"https://api.example/v1\"\nscopes = [\"custom.read\"]\nclient_id_hint = \"agent\"\n",
     )
     .expect("a configured subscription auth section must parse");
-    let config = file.subscription_auth.expect("section must be retained");
-    assert_eq!(config.issuer(), "https://issuer.example");
-    assert_eq!(config.resource(), "https://api.example/v1");
-    assert_eq!(config.scopes(), vec!["custom.read"]);
-    assert_eq!(config.client_id_hint(), "agent");
+    let overrides = file.subscription_auth.expect("section must be retained");
+    assert_eq!(overrides.issuer.as_deref(), Some("https://issuer.example"));
     assert_eq!(
-        config.registration_client_id(),
-        policy::DEFAULT_REGISTRATION_CLIENT_ID
+        overrides.resource.as_deref(),
+        Some("https://api.example/v1")
     );
+    assert_eq!(overrides.scopes.as_deref().unwrap().len(), 1);
+    assert_eq!(overrides.scopes.as_deref().unwrap()[0], "custom.read");
+    assert_eq!(overrides.client_id_hint.as_deref(), Some("agent"));
+    assert_eq!(overrides.registration_client_id, None);
 
     for source in [
         "[subscription_auth]\nauthorization_endpoint = \"https://issuer.example/authorize\"\n",
@@ -3933,6 +3934,16 @@ fn subscription_auth_section_is_strict_and_keeps_shipped_defaults() {
             ProvidersFile::parse(source).expect_err("refused section must fail the registry");
         assert!(error.contains("invalid providers registry"), "{error}");
     }
+
+    let shipped = ProvidersFile::parse(include_str!("../../../providers.toml"))
+        .expect("the shipped registry must parse");
+    policy::SubscriptionAuthConfig::from_complete(
+        shipped
+            .subscription_auth
+            .as_ref()
+            .expect("shipped defaults are in provider data"),
+    )
+    .expect("shipped defaults must be complete and valid");
 }
 
 #[test]

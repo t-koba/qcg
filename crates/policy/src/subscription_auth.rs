@@ -1,40 +1,20 @@
 //! Deployable OIDC inputs for standalone subscription authentication.
 //!
-//! These values are policy: they select where an issuer lives and which
-//! parameters are requested, not how OIDC validation works. All transport and
-//! signature checks stay in the CLI auth adapter; the discovery endpoint and
-//! every OAuth endpoint remain derived from the configured issuer and are
-//! still constrained to its HTTPS origin.
+//! Issuer, resource, scopes and client identifiers are deployment policy read
+//! from the provider registry. Validation that preserves issuer anchoring and
+//! safe wire values is mechanism and stays here.
 
 use serde::Deserialize;
 use url::Url;
 
-/// Shipped issuer; also the origin anchor for every OIDC HTTP request.
-pub const DEFAULT_ISSUER: &str = "https://auth.openai.com";
-/// Shipped OAuth `resource` parameter.
-pub const DEFAULT_RESOURCE: &str = "https://api.openai.com/v1";
-/// Shipped client id used for first-time dynamic registration.
-pub const DEFAULT_REGISTRATION_CLIENT_ID: &str = "dynamic_agent_client";
-/// Shipped registration name hint (`agent_name_hint`).
-pub const DEFAULT_CLIENT_ID_HINT: &str = "qcg";
-/// Shipped scopes, in wire order (`openid` is added by the OIDC library).
-pub const DEFAULT_SCOPES: &[&str] = &[
-    "profile",
-    "email",
-    "offline_access",
-    "resource.invoke",
-    "chatgpt.tokens.use.direct",
-];
-
 const MAX_VALUE_BYTES: usize = 256;
 const MAX_SCOPES: usize = 32;
 
-/// `[subscription_auth]` section of the providers registry. Every field is
-/// optional: an absent field keeps its shipped value, so today's wire requests
-/// stay byte-identical when the section is absent.
+/// Optional values from a deployment's `[subscription_auth]` table.
+/// Missing fields inherit from the complete shipped table in `providers.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubscriptionAuthConfig {
+#[serde(default, deny_unknown_fields)]
+pub struct SubscriptionAuthOverrides {
     pub issuer: Option<String>,
     pub resource: Option<String>,
     pub scopes: Option<Vec<String>>,
@@ -42,64 +22,133 @@ pub struct SubscriptionAuthConfig {
     pub client_id_hint: Option<String>,
 }
 
-impl SubscriptionAuthConfig {
-    pub fn issuer(&self) -> &str {
-        self.issuer.as_deref().unwrap_or(DEFAULT_ISSUER)
-    }
-
-    pub fn resource(&self) -> &str {
-        self.resource.as_deref().unwrap_or(DEFAULT_RESOURCE)
-    }
-
-    pub fn scopes(&self) -> Vec<String> {
-        self.scopes
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect())
-    }
-
-    pub fn registration_client_id(&self) -> &str {
-        self.registration_client_id
-            .as_deref()
-            .unwrap_or(DEFAULT_REGISTRATION_CLIENT_ID)
-    }
-
-    pub fn client_id_hint(&self) -> &str {
-        self.client_id_hint
-            .as_deref()
-            .unwrap_or(DEFAULT_CLIENT_ID_HINT)
-    }
-
-    /// Refuses values that could turn an issuer-anchored OIDC flow into a
-    /// resource-rooted or credential-leaking one. Endpoint URLs are not
-    /// configurable: discovery finds them under the issuer's HTTPS origin.
+impl SubscriptionAuthOverrides {
+    /// Validate supplied values before they can influence an OIDC request.
     pub fn validate(&self) -> Result<(), String> {
-        validate_https_url("issuer", self.issuer.as_deref())?;
-        validate_https_url("resource", self.resource.as_deref())?;
+        validate_optional_url("issuer", self.issuer.as_deref())?;
+        validate_optional_url("resource", self.resource.as_deref())?;
         validate_value(
             "registration_client_id",
             self.registration_client_id.as_deref(),
         )?;
         validate_value("client_id_hint", self.client_id_hint.as_deref())?;
         if let Some(scopes) = &self.scopes {
-            if scopes.is_empty() || scopes.len() > MAX_SCOPES {
-                return Err(format!(
-                    "subscription_auth scopes must contain 1..={MAX_SCOPES} entries"
-                ));
-            }
-            for scope in scopes {
-                validate_value("scope", Some(scope))?;
-                if scope.chars().any(char::is_whitespace) {
-                    return Err("subscription_auth scope must not contain whitespace".into());
-                }
-            }
+            validate_scopes(scopes)?;
         }
         Ok(())
     }
 }
 
-fn validate_https_url(field: &str, value: Option<&str>) -> Result<(), String> {
+/// Fully resolved OIDC policy passed to the authentication flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionAuthConfig {
+    issuer: String,
+    resource: String,
+    scopes: Vec<String>,
+    registration_client_id: String,
+    client_id_hint: String,
+}
+
+impl SubscriptionAuthConfig {
+    /// Build the shipped configuration from a complete `[subscription_auth]`
+    /// table in the embedded provider registry. No policy values are supplied
+    /// by this code; a missing key is a malformed shipped registry.
+    pub fn from_complete(overrides: &SubscriptionAuthOverrides) -> Result<Self, String> {
+        let config = Self {
+            issuer: required("issuer", overrides.issuer.as_deref())?,
+            resource: required("resource", overrides.resource.as_deref())?,
+            scopes: overrides
+                .scopes
+                .clone()
+                .ok_or_else(|| "shipped subscription_auth must specify scopes".to_owned())?,
+            registration_client_id: required(
+                "registration_client_id",
+                overrides.registration_client_id.as_deref(),
+            )?,
+            client_id_hint: required("client_id_hint", overrides.client_id_hint.as_deref())?,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Apply only explicitly configured values over the shipped policy and
+    /// reject any invalid result before it reaches the OIDC adapter.
+    pub fn with_overrides(
+        defaults: &Self,
+        overrides: &SubscriptionAuthOverrides,
+    ) -> Result<Self, String> {
+        overrides.validate()?;
+        let config = Self {
+            issuer: overrides
+                .issuer
+                .clone()
+                .unwrap_or_else(|| defaults.issuer.clone()),
+            resource: overrides
+                .resource
+                .clone()
+                .unwrap_or_else(|| defaults.resource.clone()),
+            scopes: overrides
+                .scopes
+                .clone()
+                .unwrap_or_else(|| defaults.scopes.clone()),
+            registration_client_id: overrides
+                .registration_client_id
+                .clone()
+                .unwrap_or_else(|| defaults.registration_client_id.clone()),
+            client_id_hint: overrides
+                .client_id_hint
+                .clone()
+                .unwrap_or_else(|| defaults.client_id_hint.clone()),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn resource(&self) -> &str {
+        &self.resource
+    }
+
+    pub fn scopes(&self) -> Vec<String> {
+        self.scopes.clone()
+    }
+
+    pub fn registration_client_id(&self) -> &str {
+        &self.registration_client_id
+    }
+
+    pub fn client_id_hint(&self) -> &str {
+        &self.client_id_hint
+    }
+
+    /// Refuse values that could turn an issuer-anchored OIDC flow into a
+    /// resource-rooted or credential-leaking one. Endpoints remain discovered
+    /// under the configured issuer's HTTPS origin.
+    fn validate(&self) -> Result<(), String> {
+        validate_required_url("issuer", &self.issuer)?;
+        validate_required_url("resource", &self.resource)?;
+        validate_required_value("registration_client_id", &self.registration_client_id)?;
+        validate_required_value("client_id_hint", &self.client_id_hint)?;
+        validate_scopes(&self.scopes)
+    }
+}
+
+fn required(field: &str, value: Option<&str>) -> Result<String, String> {
+    value
+        .map(str::to_owned)
+        .ok_or_else(|| format!("shipped subscription_auth must specify {field}"))
+}
+
+fn validate_optional_url(field: &str, value: Option<&str>) -> Result<(), String> {
     let Some(value) = value else { return Ok(()) };
-    validate_value(field, Some(value))?;
+    validate_required_url(field, value)
+}
+
+fn validate_required_url(field: &str, value: &str) -> Result<(), String> {
+    validate_required_value(field, value)?;
     let Ok(url) = Url::parse(value) else {
         return Err(format!("subscription_auth {field} must be a valid URL"));
     };
@@ -117,8 +166,7 @@ fn validate_https_url(field: &str, value: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_value(field: &str, value: Option<&str>) -> Result<(), String> {
-    let Some(value) = value else { return Ok(()) };
+fn validate_required_value(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > MAX_VALUE_BYTES || value.chars().any(char::is_control) {
         return Err(format!(
             "subscription_auth {field} must contain 1..={MAX_VALUE_BYTES} bytes without control characters"
@@ -127,44 +175,29 @@ fn validate_value(field: &str, value: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_value(field: &str, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value else { return Ok(()) };
+    validate_required_value(field, value)
+}
+
+fn validate_scopes(scopes: &[String]) -> Result<(), String> {
+    if scopes.is_empty() || scopes.len() > MAX_SCOPES {
+        return Err(format!(
+            "subscription_auth scopes must contain 1..={MAX_SCOPES} entries"
+        ));
+    }
+    for scope in scopes {
+        validate_required_value("scope", scope)?;
+        if scope.chars().any(char::is_whitespace) {
+            return Err("subscription_auth scope must not contain whitespace".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shipped_defaults_are_the_values_used_today() {
-        let config = SubscriptionAuthConfig::default();
-        assert_eq!(config.issuer(), "https://auth.openai.com");
-        assert_eq!(config.resource(), "https://api.openai.com/v1");
-        assert_eq!(config.registration_client_id(), "dynamic_agent_client");
-        assert_eq!(config.client_id_hint(), "qcg");
-        assert_eq!(
-            config.scopes(),
-            DEFAULT_SCOPES
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<Vec<_>>()
-        );
-        config.validate().unwrap();
-    }
-
-    #[test]
-    fn configured_values_are_read_and_unknown_keys_are_refused() {
-        let config: SubscriptionAuthConfig = serde_json::from_str(
-            r#"{"issuer":"https://issuer.example/tenant","resource":"https://api.example/v2",
-                "scopes":["one","two"],"registration_client_id":"registration","client_id_hint":"hint"}"#,
-        )
-        .unwrap();
-        assert_eq!(config.issuer(), "https://issuer.example/tenant");
-        assert_eq!(config.resource(), "https://api.example/v2");
-        assert_eq!(config.scopes(), vec!["one", "two"]);
-        assert_eq!(config.registration_client_id(), "registration");
-        assert_eq!(config.client_id_hint(), "hint");
-        config.validate().unwrap();
-        let error =
-            serde_json::from_str::<SubscriptionAuthConfig>(r#"{"unknown":true}"#).unwrap_err();
-        assert!(error.to_string().contains("unknown"), "{error}");
-    }
 
     #[test]
     fn validation_keeps_https_issuer_anchor_and_bounded_values() {
@@ -178,8 +211,8 @@ mod tests {
             r#"{"scopes":[]}"#,
             r#"{"scopes":["bad scope"]}"#,
         ] {
-            let config: SubscriptionAuthConfig = serde_json::from_str(text).unwrap();
-            assert!(config.validate().is_err(), "{text} must be refused");
+            let overrides: SubscriptionAuthOverrides = serde_json::from_str(text).unwrap();
+            assert!(overrides.validate().is_err(), "accepted {text}");
         }
     }
 }

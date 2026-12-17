@@ -5,7 +5,25 @@ use openidconnect::{
     core::{CoreEdDsaPrivateSigningKey, CoreIdToken, CoreIdTokenClaims, CoreJwsSigningAlgorithm},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+// These wire values are asserted against the shipped registry below; the
+// fixtures keep protocol tests independent of a deployment override.
+const DEFAULT_ISSUER: &str = "https://auth.openai.com";
+const DEFAULT_RESOURCE: &str = "https://api.openai.com/v1";
+const REGISTRATION: &str = "dynamic_agent_client";
+
+fn shipped_config() -> SubscriptionAuthConfig {
+    static CONFIG: OnceLock<SubscriptionAuthConfig> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            service::subscription_auth_config(Some(
+                &camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../providers.toml"),
+            ))
+            .expect("shipped provider registry must resolve subscription auth")
+        })
+        .clone()
+}
 
 // Public, deterministic test-only seed (32 zero bytes), never an account key.
 fn signing_key() -> CoreEdDsaPrivateSigningKey {
@@ -203,8 +221,7 @@ impl Mock {
         }
     }
     async fn provider(&self) -> Provider {
-        self.provider_with_config(&SubscriptionAuthConfig::default())
-            .await
+        self.provider_with_config(&shipped_config()).await
     }
 
     async fn provider_with_config(&self, config: &SubscriptionAuthConfig) -> Provider {
@@ -251,7 +268,7 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
         .unwrap();
     let query: std::collections::BTreeMap<_, _> = auth.url.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], REGISTRATION);
-    assert_eq!(query["resource"], oauth::RESOURCE);
+    assert_eq!(query["resource"], DEFAULT_RESOURCE);
     assert_eq!(query["ext_agent_host_id"], "stable-host");
     assert_eq!(query["agent_name_hint"], "qcg");
     assert_eq!(query["response_type"], "code");
@@ -285,7 +302,7 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
     });
     let callback = tokio::time::timeout(
         Duration::from_secs(5),
-        callback(&listener, auth.state.secret(), policy::DEFAULT_ISSUER),
+        callback(&listener, auth.state.secret(), DEFAULT_ISSUER),
     )
     .await
     .unwrap()
@@ -305,7 +322,7 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
     assert_eq!(saved.subject, "test-subject");
     assert!(!saved.pending);
     let form = mock.forms("/token").pop().unwrap();
-    assert_eq!(form["resource"], oauth::RESOURCE);
+    assert_eq!(form["resource"], DEFAULT_RESOURCE);
     assert_eq!(form["client_id"], "issued-client");
     assert_eq!(form["grant_type"], "authorization_code");
     assert_eq!(form["code"], "secret-code");
@@ -355,7 +372,7 @@ fn callback_rejects_state_duplicates_errors_and_unsafe_paths_without_echo() {
         "/auth/callback?state=test&code=secret-code#private-provider-text",
     ] {
         redacted(
-            parse_callback(target, "test", policy::DEFAULT_ISSUER)
+            parse_callback(target, "test", DEFAULT_ISSUER)
                 .err()
                 .unwrap(),
         );
@@ -365,7 +382,7 @@ fn callback_rejects_state_duplicates_errors_and_unsafe_paths_without_echo() {
         "/auth/callback?state=test",
     ] {
         redacted(
-            parse_callback(target, "test", policy::DEFAULT_ISSUER)
+            parse_callback(target, "test", DEFAULT_ISSUER)
                 .unwrap()
                 .code
                 .err()
@@ -376,7 +393,7 @@ fn callback_rejects_state_duplicates_errors_and_unsafe_paths_without_echo() {
         parse_callback(
             "/auth/callback?state=test&code=secret-code",
             "test",
-            policy::DEFAULT_ISSUER
+            DEFAULT_ISSUER
         )
         .is_ok()
     );
@@ -391,7 +408,7 @@ fn callback_refuses_a_foreign_issuer_on_success_and_error_without_echo() {
         let error = parse_callback(
             &target("https%3A%2F%2Fevil.example", extra),
             "test",
-            policy::DEFAULT_ISSUER,
+            DEFAULT_ISSUER,
         )
         .err()
         .unwrap();
@@ -400,12 +417,11 @@ fn callback_refuses_a_foreign_issuer_on_success_and_error_without_echo() {
     }
     let callback = parse_callback(
         &target(
-            &url::form_urlencoded::byte_serialize(policy::DEFAULT_ISSUER.as_bytes())
-                .collect::<String>(),
+            &url::form_urlencoded::byte_serialize(DEFAULT_ISSUER.as_bytes()).collect::<String>(),
             "",
         ),
         "test",
-        policy::DEFAULT_ISSUER,
+        DEFAULT_ISSUER,
     )
     .unwrap();
     assert_eq!(callback.code.unwrap(), "secret-code");
@@ -526,7 +542,7 @@ async fn refresh_requires_and_persists_rotation_before_commit() {
         }
     }
     for form in mock.forms("/token") {
-        assert_eq!(form["resource"], oauth::RESOURCE);
+        assert_eq!(form["resource"], DEFAULT_RESOURCE);
         assert_eq!(form["grant_type"], "refresh_token");
         assert_eq!(form["client_id"], "issued-client");
         assert_eq!(form["refresh_token"], "old-refresh");
@@ -604,7 +620,7 @@ async fn lock_and_reread_serialize_refresh_and_skip_unexpired_credentials() {
 #[tokio::test]
 async fn logout_success_failure_and_local_only_always_clear_locally() {
     let mock = Mock::new().await;
-    let config = SubscriptionAuthConfig::default();
+    let config = shipped_config();
     for status in [200, 400, 500] {
         mock.state.lock().unwrap().revoke_status = status;
         let start = mock.state.lock().unwrap().requests.len();
@@ -615,7 +631,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
             logout(
                 &store,
                 Some(&mock.issuer),
-                &config,
+                Some(&config),
                 store.load().unwrap(),
                 false
             )
@@ -641,7 +657,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
         !logout(
             &store,
             Some(&mock.issuer),
-            &config,
+            Some(&config),
             store.load().unwrap(),
             false
         )
@@ -653,7 +669,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
     let before = mock.state.lock().unwrap().requests.len();
     let store = Memory::new(Some(expired()));
     assert!(
-        !logout(&store, None, &config, store.load().unwrap(), false)
+        !logout(&store, None, Some(&config), store.load().unwrap(), false)
             .await
             .unwrap()
     );
@@ -673,7 +689,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
         !logout(
             &store,
             Some(&mock.issuer),
-            &config,
+            Some(&config),
             store.load().unwrap(),
             false
         )
@@ -689,7 +705,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
         !logout(
             &store,
             Some(&mock.issuer),
-            &config,
+            Some(&config),
             store.load().unwrap(),
             false
         )
@@ -705,7 +721,7 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
     let store = Memory::new(Some(expired()));
     let before = store.load_registration().unwrap().unwrap();
     assert!(
-        !logout(&store, None, &config, store.load().unwrap(), false)
+        !logout(&store, None, Some(&config), store.load().unwrap(), false)
             .await
             .unwrap()
     );
@@ -725,7 +741,11 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
     let query: std::collections::BTreeMap<_, _> = reauth.url.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], retained.client_id);
     assert!(!query.contains_key("agent_name_hint"));
-    assert!(!logout(&store, None, &config, None, true).await.unwrap());
+    assert!(
+        !logout(&store, None, Some(&config), None, true)
+            .await
+            .unwrap()
+    );
     assert!(store.load().unwrap().is_none());
     assert!(store.load_registration().unwrap().is_none());
 }
@@ -749,7 +769,7 @@ async fn bounded_http_refuses_oversized_streams_redirects_and_foreign_origins() 
     redacted(provider.http.send(request).await.err().unwrap().into());
     mock.state.lock().unwrap().metadata["issuer"] = json!("https://evil.example");
     redacted(
-        Provider::discover(&mock.issuer, &SubscriptionAuthConfig::default())
+        Provider::discover(&mock.issuer, &shipped_config())
             .await
             .err()
             .unwrap(),
@@ -854,16 +874,21 @@ async fn lock_is_cross_process_and_released_on_close() {
 #[tokio::test]
 async fn configured_subscription_auth_values_are_used_on_the_wire() {
     let mock = Mock::new().await;
-    let config = SubscriptionAuthConfig {
-        issuer: Some(mock.issuer.clone()),
-        resource: Some("https://resource.example/v9".into()),
-        scopes: Some(vec!["custom.one".into(), "custom.two".into()]),
-        registration_client_id: Some("custom-registration".into()),
-        client_id_hint: Some("custom-agent".into()),
-    };
-    // Discovery follows the configured issuer, never the resource or a
-    // resource-rooted fallback. The loopback mock stands in for its HTTPS host.
-    let provider = Provider::discover(config.issuer(), &config).await.unwrap();
+    let defaults = shipped_config();
+    let config = SubscriptionAuthConfig::with_overrides(
+        &defaults,
+        &policy::SubscriptionAuthOverrides {
+            issuer: None,
+            resource: Some("https://resource.example/v9".into()),
+            scopes: Some(vec!["custom.one".into(), "custom.two".into()]),
+            registration_client_id: Some("custom-registration".into()),
+            client_id_hint: Some("custom-agent".into()),
+        },
+    )
+    .expect("valid subscription auth overrides");
+    // The loopback mock supplies discovery and token endpoints; this test
+    // exercises deployment-selected resource, scope and client parameters.
+    let provider = Provider::discover(&mock.issuer, &config).await.unwrap();
     let redirect = "http://localhost:1455/auth/callback";
     let auth = provider
         .authorize(config.registration_client_id(), "stable-host", redirect)
@@ -908,7 +933,7 @@ async fn configured_subscription_auth_values_are_used_on_the_wire() {
 #[tokio::test]
 async fn discovery_refuses_changed_issuer_and_cross_origin_endpoints() {
     let mock = Mock::new().await;
-    let config = SubscriptionAuthConfig::default();
+    let config = shipped_config();
     mock.state.lock().unwrap().metadata["authorization_endpoint"] =
         json!("https://evil.example/authorize");
     let error = Provider::discover(&mock.issuer, &config)
@@ -944,11 +969,36 @@ async fn discovery_refuses_changed_issuer_and_cross_origin_endpoints() {
 }
 
 #[test]
+fn shipped_subscription_auth_defaults_match_the_existing_wire_contract() {
+    let config = shipped_config();
+    assert_eq!(config.issuer(), DEFAULT_ISSUER);
+    assert_eq!(config.resource(), DEFAULT_RESOURCE);
+    assert_eq!(config.registration_client_id(), REGISTRATION);
+    assert_eq!(config.client_id_hint(), "qcg");
+    assert_eq!(
+        config.scopes(),
+        [
+            "profile",
+            "email",
+            "offline_access",
+            "resource.invoke",
+            "chatgpt.tokens.use.direct",
+        ]
+    );
+}
+
+#[test]
 fn subscription_auth_is_loaded_strictly_from_the_registry() {
     let dir = std::env::temp_dir().join(format!("qcg-auth-config-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("providers.toml");
     let utf8 = camino::Utf8Path::from_path(&path).unwrap();
+    let shipped = shipped_config();
+    std::fs::write(&path, "").unwrap();
+    assert_eq!(
+        service::subscription_auth_config(Some(utf8)).unwrap(),
+        shipped
+    );
     std::fs::write(
         &path,
         "[subscription_auth]\nissuer = \"https://issuer.example\"\nclient_id_hint = \"agent\"\n",
@@ -957,7 +1007,12 @@ fn subscription_auth_is_loaded_strictly_from_the_registry() {
     let config = service::subscription_auth_config(Some(utf8)).unwrap();
     assert_eq!(config.issuer(), "https://issuer.example");
     assert_eq!(config.client_id_hint(), "agent");
-    assert_eq!(config.resource(), oauth::RESOURCE);
+    assert_eq!(config.resource(), shipped.resource());
+    assert_eq!(config.scopes(), shipped.scopes());
+    assert_eq!(
+        config.registration_client_id(),
+        shipped.registration_client_id()
+    );
 
     std::fs::write(&path, "[subscription_auth]\nunknown_key = 1\n").unwrap();
     assert!(service::subscription_auth_config(Some(utf8)).is_err());
@@ -972,9 +1027,9 @@ fn subscription_auth_is_loaded_strictly_from_the_registry() {
     // a failed parse skips remote revocation instead of blocking deletion.
     let (issuer, config) = logout_config(Some(utf8), false);
     assert!(issuer.is_none());
-    assert_eq!(config.issuer(), "https://auth.openai.com");
+    assert!(config.is_none());
     let (issuer, local_config) = logout_config(Some(utf8), true);
     assert!(issuer.is_none());
-    assert_eq!(local_config.issuer(), "https://auth.openai.com");
+    assert!(local_config.is_none());
     std::fs::remove_dir_all(&dir).unwrap();
 }

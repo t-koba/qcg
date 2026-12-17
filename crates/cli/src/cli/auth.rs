@@ -7,8 +7,6 @@ use super::args::AuthCommand;
 use anyhow::{Result, bail};
 use oauth::Provider;
 use openidconnect::{Nonce, OAuth2TokenResponse, core::CoreTokenResponse};
-#[cfg(test)]
-pub(super) use policy::DEFAULT_REGISTRATION_CLIENT_ID as REGISTRATION;
 use policy::SubscriptionAuthConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -381,13 +379,13 @@ async fn refresh(
 async fn logout(
     store: &impl Store,
     issuer: Option<&str>,
-    config: &SubscriptionAuthConfig,
+    config: Option<&SubscriptionAuthConfig>,
     current: Option<Credential>,
     forget: bool,
 ) -> Result<bool> {
     // Keep tokens available for retry if the process stops during revocation.
     // Regardless of the remote outcome, clear local tokens before returning.
-    let confirmed = if let (Some(issuer), Some(current)) = (issuer, current) {
+    let confirmed = if let (Some(issuer), Some(config), Some(current)) = (issuer, config, current) {
         match Provider::discover(issuer, config).await {
             Ok(provider) => {
                 let revoked = provider.revoke(&current.client_id, &current.refresh).await;
@@ -412,18 +410,18 @@ fn subscription_auth(providers_path: Option<&camino::Utf8Path>) -> Result<Subscr
 }
 
 /// Local credential deletion never depends on the registry. A damaged or
-/// unreadable registry skips remote revocation but falls back to the shipped
-/// values so logout can still clear the local record.
+/// unreadable registry skips remote revocation but still clears the local
+/// record.
 fn logout_config(
     providers_path: Option<&camino::Utf8Path>,
     local: bool,
-) -> (Option<String>, SubscriptionAuthConfig) {
+) -> (Option<String>, Option<SubscriptionAuthConfig>) {
     if local {
-        return (None, SubscriptionAuthConfig::default());
+        return (None, None);
     }
     match subscription_auth(providers_path) {
-        Ok(config) => (Some(config.issuer().to_owned()), config),
-        Err(_) => (None, SubscriptionAuthConfig::default()),
+        Ok(config) => (Some(config.issuer().to_owned()), Some(config)),
+        Err(_) => (None, None),
     }
 }
 
@@ -442,7 +440,7 @@ pub(crate) async fn run(
         // A damaged record or registry must not prevent local deletion.
         let current = store.load().ok().flatten();
         let (issuer, config) = logout_config(providers_path, local);
-        let confirmed = logout(&store, issuer.as_deref(), &config, current, forget).await?;
+        let confirmed = logout(&store, issuer.as_deref(), config.as_ref(), current, forget).await?;
         println!(
             "Local credentials cleared; account registration {}. Remote revocation {}.",
             if forget { "forgotten" } else { "retained" },

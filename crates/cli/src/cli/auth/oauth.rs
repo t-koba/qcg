@@ -10,10 +10,6 @@ use serde::Deserialize;
 use std::{io, time::Duration};
 use url::Url;
 
-// Shipped values live in policy; the alias keeps the fixed default visible to
-// the test that pins today's token-request wire format.
-#[cfg(test)]
-pub(super) use policy::DEFAULT_RESOURCE as RESOURCE;
 use policy::SubscriptionAuthConfig;
 
 const BODY_LIMIT: usize = 256 * 1024;

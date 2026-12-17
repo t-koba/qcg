@@ -1132,10 +1132,11 @@ pub struct ProvidersFile {
     /// Optional deployment ceilings for the shared operational limits.
     #[serde(default)]
     pub operational_limits: Option<policy::OperationalLimits>,
-    /// Standalone subscription OIDC inputs. Absent keeps the shipped values;
-    /// endpoint URLs stay derived from `issuer` by issuer-anchored discovery.
+    /// Partial standalone subscription OIDC overrides. Missing fields inherit
+    /// the shipped provider registry; endpoints stay derived from `issuer` by
+    /// issuer-anchored discovery.
     #[serde(default)]
-    pub subscription_auth: Option<policy::SubscriptionAuthConfig>,
+    pub subscription_auth: Option<policy::SubscriptionAuthOverrides>,
 }
 
 impl ProvidersFile {

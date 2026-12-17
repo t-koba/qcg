@@ -186,22 +186,24 @@ impl LlmRouter {
         Self::from_str_at(&text, path)
     }
 
-    /// Reads the standalone subscription OIDC inputs from the same registry
-    /// runs use. A missing registry means all shipped defaults. Parsing checks
-    /// the whole file but installs no operational limits and builds no runtime:
-    /// login and logout only need this one section.
+    /// Resolves standalone subscription OIDC inputs from provider registry
+    /// data. Missing fields inherit the complete shipped `[subscription_auth]`
+    /// table; parsing installs no operational limits and builds no runtime.
     pub fn subscription_auth_config(
         explicit: Option<&Utf8Path>,
     ) -> Result<policy::SubscriptionAuthConfig, RegistryError> {
+        let defaults = shipped_subscription_auth_config()?;
         let Some(path) = optional_registry_path(explicit)? else {
-            return Ok(policy::SubscriptionAuthConfig::default());
+            return Ok(defaults);
         };
         let text = read_registry_text(&path)?;
         let file = ProvidersFile::parse(&text).map_err(|message| RegistryError::Parse {
             path: path.clone(),
             message,
         })?;
-        Ok(file.subscription_auth.unwrap_or_default())
+        let overrides = file.subscription_auth.unwrap_or_default();
+        policy::SubscriptionAuthConfig::with_overrides(&defaults, &overrides)
+            .map_err(|message| RegistryError::Invalid { message })
     }
 
     pub fn parse_text(text: &str) -> Result<Self, RegistryError> {
@@ -491,6 +493,20 @@ fn read_registry_text(path: &Utf8Path) -> Result<String, RegistryError> {
     String::from_utf8(bytes).map_err(|error| RegistryError::Invalid {
         message: format!("providers registry `{path}` is not valid UTF-8: {error}"),
     })
+}
+
+const SHIPPED_PROVIDER_REGISTRY: &str = include_str!("../../../providers.toml");
+
+fn shipped_subscription_auth_config() -> Result<policy::SubscriptionAuthConfig, RegistryError> {
+    let file = ProvidersFile::parse(SHIPPED_PROVIDER_REGISTRY)
+        .map_err(|message| RegistryError::Invalid { message })?;
+    let overrides = file
+        .subscription_auth
+        .ok_or_else(|| RegistryError::Invalid {
+            message: "shipped providers registry has no `[subscription_auth]` table".into(),
+        })?;
+    policy::SubscriptionAuthConfig::from_complete(&overrides)
+        .map_err(|message| RegistryError::Invalid { message })
 }
 
 /// Same resolution as `load_optional`, without loading an LLM runtime.

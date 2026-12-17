@@ -492,8 +492,9 @@ registration_client_id = "dynamic_agent_client"
 client_id_hint = "qcg"
 ```
 
-Every key is optional; the values above are today's defaults and are used
-byte-for-byte when a key is omitted. `client_id_hint` is sent as
+The shipped provider registry supplies these defaults. A missing registry
+uses its embedded table; omitted keys in a deployment table inherit from it.
+`client_id_hint` is sent as
 `agent_name_hint` on first registration, and `registration_client_id` is the
 client id reserved for that registration. Changing the section changes future
 requests, not stored credentials; use a different account label for a different

@@ -301,10 +301,11 @@ registration_client_id = "dynamic_agent_client"
 client_id_hint = "qcg"
 ```
 
-Every key is optional and the values shown are the shipped defaults. Unknown
-keys are refused. Only the issuer may select an authorization server: its HTTPS
-origin anchors discovery and every token/revocation request, and no endpoint
-URL is a registry field.
+The shipped `providers.toml` supplies the complete defaults shown here; an
+absent registry uses that table, and omitted keys in a deployment override
+inherit from it. Unknown keys are refused. Only the issuer may select an
+authorization server: its HTTPS origin anchors discovery and every
+token/revocation request, and no endpoint URL is a registry field.
 
 ## Operational limits
 

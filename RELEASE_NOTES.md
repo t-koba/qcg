@@ -5,6 +5,11 @@
 Every `anthropic_messages` provider row must explicitly set `api_version` in
 `YYYY-MM-DD` form. Rows no longer silently inherit a built-in API version.
 
+`qcg auth` reads its shipped issuer, resource, scopes and client identifiers
+from the bundled provider registry. Deployment registries can override these
+values; omitted fields inherit the shipped table, while issuer-anchored HTTPS
+discovery and request validation remain enforced.
+
 ## Bounded file operations
 
 Deployment policy sets maximum patch hunks and payload size, defaulting to 128
