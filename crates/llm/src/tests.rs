@@ -3949,7 +3949,7 @@ fn subscription_auth_section_is_strict_and_retains_partial_overrides() {
 #[test]
 fn operational_limits_section_is_strict_and_preserves_defaults() {
     let file = ProvidersFile::parse(
-        "[operational_limits]\nagent_tool_calls = 4\nmax_command_result_files = 32\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",
+        "[operational_limits]\nagent_tool_calls = 4\nmax_command_result_files = 32\nmax_interactive_input_bytes = 4096\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",
     )
     .expect("a narrowed deployment ceiling must parse");
     let limits = file
@@ -3960,6 +3960,7 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
         policy::OperationalLimits {
             agent_tool_calls: 4,
             max_command_result_files: 32,
+            max_interactive_input_bytes: 4096,
             foreach_iterations: 12,
             foreach_parallelism: 3,
             patch_hunks_limit: 12,

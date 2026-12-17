@@ -319,6 +319,7 @@ agent_iterations = 32
 fallback_models = 8
 max_skill_library_entries = 4096 # skill_library directory scan ceiling
 max_command_result_files = 1024 # files in one structured command result
+max_interactive_input_bytes = 65536 # bytes in one ask_user response line
 web_search_results = 20
 foreach_iterations = 10000 # per foreach node
 foreach_parallelism = 256 # per foreach node
@@ -352,7 +353,9 @@ clamped. Omitted patch runtime limits use the shipped defaults (32 edits and
 deployment ceiling is the effective default. `anchored_read_lines_limit` is a
 deployment-only ceiling for the per-call `limit` on the `read_anchored` step and
 agent `fs.read` tool; an omitted limit defaults to 200 lines or the lower ceiling.
-The existing `[runtime].file_input_limit_bytes` remains an independent byte bound.
+`max_interactive_input_bytes` bounds one free-form `ask_user` response line; its
+64 KiB default preserves the current input behavior. The existing
+`[runtime].file_input_limit_bytes` remains an independent byte bound.
 The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a
 resource can only tighten that scan further. The ceiling is installed before

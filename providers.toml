@@ -87,7 +87,8 @@
 # contract's own `max_entries` may tighten that scan further. `foreach_iterations`
 # and `foreach_parallelism` bound each declared foreach node at validation and
 # execution. `max_command_result_files` bounds the file list in one structured
-# command result. `patch_hunks_limit` and `patch_bytes_limit` bound contract patch
+# command result; `max_interactive_input_bytes` bounds one free-form `ask_user`
+# response line. `patch_hunks_limit` and `patch_bytes_limit` bound contract patch
 # settings; omitted runtime values use the shipped defaults unless the ceiling
 # is lower. `anchored_read_lines_limit` bounds `read_anchored` and agent
 # `fs.read` windows; omitted per-call limits default to 200 or a tighter ceiling.
@@ -102,6 +103,7 @@
 # fallback_models = 8
 # max_skill_library_entries = 4096
 # max_command_result_files = 1024
+# max_interactive_input_bytes = 65536
 # web_search_results = 20
 # foreach_iterations = 10000
 # foreach_parallelism = 256

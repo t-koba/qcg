@@ -167,8 +167,8 @@ pub const MAX_CONFIRM_INPUT_BYTES: usize = 1024;
 /// Number of synthesized entries in a generated package archive.
 pub const GENERATED_PACKAGE_ENTRIES: usize = 2;
 
-/// Maximum bytes accepted for one interactive step input line.
-pub const MAX_INTERACTIVE_INPUT_BYTES: usize = 64 * 1024;
+/// Shipped default ceiling for one free-form `ask_user` response line.
+const DEFAULT_MAX_INTERACTIVE_INPUT_BYTES: usize = 64 * 1024;
 
 /// Shipped ceiling for the files returned by one structured command result.
 const DEFAULT_MAX_COMMAND_RESULT_FILES: usize = 1024;
@@ -244,6 +244,9 @@ pub struct OperationalLimits {
     /// Maximum files listed in one structured command result.
     #[serde(default = "default_max_command_result_files")]
     pub max_command_result_files: usize,
+    /// Maximum bytes accepted for one free-form `ask_user` response line.
+    #[serde(default = "default_interactive_input_bytes")]
+    pub max_interactive_input_bytes: usize,
     /// Maximum iterations declared on one `foreach` node.
     #[serde(default = "default_foreach_iterations")]
     pub foreach_iterations: usize,
@@ -316,6 +319,9 @@ const fn default_max_skill_library_entries() -> usize {
 }
 const fn default_max_command_result_files() -> usize {
     DEFAULT_MAX_COMMAND_RESULT_FILES
+}
+const fn default_interactive_input_bytes() -> usize {
+    DEFAULT_MAX_INTERACTIVE_INPUT_BYTES
 }
 const fn default_foreach_iterations() -> usize {
     DEFAULT_FOREACH_ITERATIONS
@@ -432,6 +438,10 @@ impl OperationalLimits {
             ("fallback_models", self.fallback_models),
             ("max_skill_library_entries", self.max_skill_library_entries),
             ("max_command_result_files", self.max_command_result_files),
+            (
+                "max_interactive_input_bytes",
+                self.max_interactive_input_bytes,
+            ),
             ("foreach_iterations", self.foreach_iterations),
             ("foreach_parallelism", self.foreach_parallelism),
             ("web_search_results", self.web_search_results),
@@ -499,6 +509,7 @@ const DEFAULT_DEPLOYMENT_LIMITS: OperationalLimits = OperationalLimits {
     fallback_models: default_fallback_models(),
     max_skill_library_entries: default_max_skill_library_entries(),
     max_command_result_files: default_max_command_result_files(),
+    max_interactive_input_bytes: default_interactive_input_bytes(),
     foreach_iterations: default_foreach_iterations(),
     foreach_parallelism: default_foreach_parallelism(),
     web_search_results: default_web_search_results(),
@@ -699,6 +710,7 @@ mod operational_limits_tests {
                 fallback_models: 8,
                 max_skill_library_entries: 4096,
                 max_command_result_files: DEFAULT_MAX_COMMAND_RESULT_FILES,
+                max_interactive_input_bytes: DEFAULT_MAX_INTERACTIVE_INPUT_BYTES,
                 foreach_iterations: DEFAULT_FOREACH_ITERATIONS,
                 foreach_parallelism: DEFAULT_FOREACH_PARALLELISM,
                 web_search_results: 20,
@@ -721,6 +733,33 @@ mod operational_limits_tests {
         assert_eq!(
             serde_json::from_str::<OperationalLimits>("{}").unwrap(),
             OperationalLimits::default()
+        );
+    }
+
+    #[test]
+    fn interactive_input_ceiling_is_deployable_and_positive() {
+        let defaults = OperationalLimits::default();
+        assert_eq!(
+            defaults.max_interactive_input_bytes,
+            DEFAULT_MAX_INTERACTIVE_INPUT_BYTES
+        );
+        for bytes in [1, 1024, DEFAULT_MAX_INTERACTIVE_INPUT_BYTES * 2] {
+            let limits: OperationalLimits = serde_json::from_value(serde_json::json!({
+                "max_interactive_input_bytes": bytes
+            }))
+            .unwrap();
+            limits
+                .validate()
+                .expect("positive input ceilings are valid");
+            assert_eq!(limits.max_interactive_input_bytes, bytes);
+        }
+        let zero = OperationalLimits {
+            max_interactive_input_bytes: 0,
+            ..defaults
+        };
+        assert!(
+            zero.validate().is_err(),
+            "zero input ceiling must be refused"
         );
     }
 

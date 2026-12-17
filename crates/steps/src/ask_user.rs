@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _, Write as _};
 
 use super::common::require;
-use policy::MAX_INTERACTIVE_INPUT_BYTES;
 
 pub(crate) struct AskUserStep;
 
@@ -441,8 +440,11 @@ fn prompt_for_answer(
     std::io::stderr()
         .flush()
         .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-    let answer = read_bounded_line(&mut std::io::stdin().lock(), MAX_INTERACTIVE_INPUT_BYTES)
-        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+    let answer = read_bounded_line(
+        &mut std::io::stdin().lock(),
+        policy::operational_limits().max_interactive_input_bytes,
+    )
+    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
     let answer = match (answer.trim(), default) {
         ("", Some(default)) => default.to_string(),
         (answer, _) => answer.to_string(),
@@ -565,15 +567,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interactive_input_reader_accepts_exact_limit_and_rejects_larger_line() {
-        let mut exact = std::io::Cursor::new(format!("{}\n", "x".repeat(8)));
-        assert_eq!(
-            read_bounded_line(&mut exact, 8).expect("exact limit should pass"),
-            "xxxxxxxx"
-        );
-        let mut excessive = std::io::Cursor::new(format!("{}\n", "x".repeat(9)));
-        let error = read_bounded_line(&mut excessive, 8)
-            .expect_err("line above the limit must be rejected");
+    fn interactive_input_reader_obeys_deployment_ceilings() {
+        let defaults = policy::OperationalLimits::default();
+        assert_eq!(defaults.max_interactive_input_bytes, 64 * 1024);
+        let lowered = policy::OperationalLimits {
+            max_interactive_input_bytes: 8,
+            ..defaults
+        };
+        let raised = policy::OperationalLimits {
+            max_interactive_input_bytes: defaults.max_interactive_input_bytes * 2,
+            ..defaults
+        };
+        for limits in [defaults, lowered, raised] {
+            let max_bytes = limits.max_interactive_input_bytes;
+            let mut exact = std::io::Cursor::new(format!("{}\n", "x".repeat(max_bytes)));
+            assert_eq!(
+                read_bounded_line(&mut exact, max_bytes).expect("exact limit should pass"),
+                "x".repeat(max_bytes)
+            );
+            let mut excessive = std::io::Cursor::new(format!("{}\n", "x".repeat(max_bytes + 1)));
+            let error = read_bounded_line(&mut excessive, max_bytes)
+                .expect_err("line above the limit must be rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(&max_bytes.to_string()));
+        }
+
+        let mut multibyte = std::io::Cursor::new("é\n".as_bytes());
+        let error = read_bounded_line(&mut multibyte, 1)
+            .expect_err("the ceiling counts bytes, not Unicode characters");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 

@@ -6,6 +6,11 @@ Deployments can set `[operational_limits].max_command_result_files` in
 `providers.toml` to tune how many files one structured command result may list;
 the default remains 1,024.
 
+## Interactive step inputs
+
+Deployments can set `[operational_limits].max_interactive_input_bytes` to tune
+one free-form `ask_user` response line; the default remains 65,536 bytes.
+
 ## API clients
 
 The unused generated TypeScript and Python SDKs have been removed. The HTTP
