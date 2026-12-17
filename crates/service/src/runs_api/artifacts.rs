@@ -18,12 +18,12 @@ impl LocalService {
     ) -> Result<(OutputManifest, Utf8PathBuf), ApiError> {
         let run_dir = self.run_dir_for(id).await?;
         let directory = run_dir.clone();
-        let runtime = self
-            .blocking_read(move || crate::read_store::ReadStore::resolve_runtime(&directory))
+        let bounds = self
+            .blocking_read(move || crate::read_store::ReadStore::resolve_bounds(&directory))
             .await?;
         let Some(limits) = limits else {
             return Ok((
-                engine::read_output_manifest_with_limits(&run_meta_dir(&run_dir), &runtime)
+                engine::read_output_manifest_with_bounds(&run_meta_dir(&run_dir), bounds.output)
                     .map_err(api_internal)?,
                 run_dir,
             ));
@@ -34,8 +34,9 @@ impl LocalService {
         let file = std::fs::File::open(&path).map_err(api_internal)?;
         let staged = file.metadata().map_err(api_internal)?.len();
         check_json_size(staged, capped)?;
-        let manifest = engine::read_output_manifest_file_with_runtime(file, &runtime, Some(capped))
-            .map_err(api_internal)?;
+        let manifest =
+            engine::read_output_manifest_file_with_bounds(file, bounds.output, Some(capped))
+                .map_err(api_internal)?;
         if manifest.artifacts.len() > eff.max_entries.unwrap() {
             return Err(ApiError::invalid_field(
                 "artifacts",
@@ -61,16 +62,7 @@ impl LocalService {
         crate::tests::terminal_manifest::after_first_read(&run_dir);
         let artifacts = match memory.as_ref().and_then(|r| r.artifacts.clone()) {
             Some(m) => {
-                // The cached manifest bypasses the deployment-validated disk read, so
-                // enforce the effective per-run size/total/count/path policy here
-                // without mutating the contract or its digest.
-                let runtime = &memory
-                    .as_ref()
-                    .expect("cached manifest implies cached record")
-                    .contract
-                    .manifest
-                    .runtime;
-                engine::validate_output_manifest_with_runtime(&m, runtime).map_err(api_internal)?;
+                engine::validate_output_manifest(&m, view.bounds.output).map_err(api_internal)?;
                 Some(m)
             }
             None => {
@@ -81,9 +73,9 @@ impl LocalService {
                     Ok(f) => {
                         let staged = f.metadata().map_err(api_internal)?.len();
                         check_json_size(staged, limit)?;
-                        let manifest = engine::read_output_manifest_file_with_runtime(
+                        let manifest = engine::read_output_manifest_file_with_bounds(
                             f,
-                            &view.runtime,
+                            view.bounds.output,
                             Some(limit),
                         )
                         .map_err(api_internal)?;
@@ -149,7 +141,7 @@ impl LocalService {
     }
 
     /// Opens the run journal for constant-memory streaming delivery. Limits
-    /// come from the run contract, and a configured total bound is enforced
+    /// come from admission, and a configured total bound is enforced
     /// against the file size before a single content byte is served, so no
     /// path allocates beyond its checked bound.
     pub async fn open_journal_stream(
@@ -157,15 +149,9 @@ impl LocalService {
         id: String,
     ) -> Result<crate::types::JournalStream, ApiError> {
         let run_dir = self.run_dir_for(&id).await?;
-        let state = crate::summaries::fold_run_state(&run_dir).map_err(api_internal)?;
-        let contract = if state.package_sha256.is_some() {
-            crate::run_package::load(&run_dir, &state).map_err(api_internal)?
-        } else {
-            // Read-only access to historical/direct journals is not recovery.
-            let generator_path = read_run_generator_path(&run_dir).map_err(api_internal)?;
-            crate::catalog::load_contract(&generator_path)?
-        };
-        let limits = JournalLimits::from(&contract.manifest.runtime);
+        let bounds =
+            crate::read_store::ReadStore::resolve_bounds(&run_dir).map_err(api_internal)?;
+        let limits = bounds.journal;
         let path = run_meta_dir(&run_dir).join("journal.jsonl");
         let file = tokio::fs::File::open(&path).await.map_err(api_internal)?;
         let len = file.metadata().await.map_err(api_internal)?.len();
@@ -178,8 +164,7 @@ impl LocalService {
             });
         }
         let audit_path = path.with_file_name("audit.jsonl");
-        let audit_limit =
-            policy::AuditLimits::from_config(&contract.manifest.audit).max_total_bytes;
+        let audit_limit = bounds.audit_total_bytes;
         let (audit, audit_len) = match tokio::fs::File::open(&audit_path).await {
             Ok(file) => {
                 let len = file.metadata().await.map_err(api_internal)?.len();

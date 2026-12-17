@@ -1,6 +1,7 @@
 use super::super::types::ServiceError;
 use api::{RunEvent, RunEventData};
 use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(test)]
 use engine::JournalLimits;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
@@ -141,7 +142,7 @@ pub(crate) fn poll_journal_events(
     run_dir: Utf8PathBuf,
     run_id: String,
     mut delivered_seq: u64,
-    limits: JournalLimits,
+    limits: engine::RunReadBounds,
     poll_interval_millis: u64,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> BoxStream<'static, RunEvent> {
@@ -240,7 +241,7 @@ mod tests {
             dir.clone(),
             "run".into(),
             0,
-            JournalLimits::default(),
+            JournalLimits::default().into(),
             policy::JOURNAL_POLL_INTERVAL_MILLIS,
             shutdown,
         );
@@ -287,7 +288,7 @@ mod tests {
             directory.clone(),
             "resumed".into(),
             3,
-            JournalLimits::default(),
+            JournalLimits::default().into(),
             10,
             token.clone(),
         );
@@ -343,7 +344,7 @@ mod tests {
             dir.clone(),
             "corrupt-run".into(),
             0,
-            JournalLimits::default(),
+            JournalLimits::default().into(),
             policy::JOURNAL_POLL_INTERVAL_MILLIS,
             tokio_util::sync::CancellationToken::new(),
         );

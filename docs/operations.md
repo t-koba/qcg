@@ -100,45 +100,48 @@ limits](host-process-crash-recovery.md).
 
 ## Pre-install journal identity conversion
 
-Reads require a valid `journal-identity.json` beside `journal.jsonl`. The
-reader refuses the `pre-sidecar` form by name rather than scanning the journal.
-Limit resolution then verifies the stored contract through that record: a
-pinned run verifies its `generator-package` copy and digest, while a direct
-run (`package_sha256: null`) requires an absolute `generator_path`, loads that
-path, and requires its digest to equal `contract_sha256`. New direct runs
-resolve relative command-line paths against the admission working directory
-before recording them. A missing, changed, or invalid contract refuses
-summary, artifact, and journal reads instead of falling back to default limits.
+Journal, summary and artifact reads use the admission record in
+`meta/journal-identity.json`, not today's generator files or deployment
+settings. Missing or invalid records are refused, even if a generator is
+available. Loading a contract for execution still requires verification.
 
-Before installing, normalize every direct sidecar with a relative path using
-the working directory from that run's admission; verify the contract digest and
-atomically replace the sidecar with the absolute path. Apply the same rule
-while creating a sidecar for a pre-sidecar direct run. If the original working
-directory cannot be established or the digest does not match, stop and do not
-guess: that run remains unreadable. This offline conversion is the only
-permitted manual store edit.
+Before installing, **rewrite existing identity-only sidecars** as well as
+creating missing ones. This offline conversion is the only permitted manual
+store edit. Do not guess any value: if the original contract, policy or
+identity cannot be established, stop; the run cannot be converted safely.
 
-1. Stop all writers to the store, including every service, server and direct
-   engine process on every host. Keep them stopped through installation.
-2. For each run missing the sidecar or having a relative direct path, read
-   `meta/journal.jsonl` in file order. Use the first event whose `t` is
-   `run_queued` or `run_started`. Copy its top-level fields into a JSON object
-   with exactly these three keys:
-   - `generator_path`: nonempty string; for a direct run, make it absolute by
-     resolving a relative event path against the original admission directory.
-   - `package_sha256`: string or `null`. The parser also accepts an omitted
-     key and ignores extra keys, but match the writer: use `null` for an
-     absent or null package digest and include no extra keys.
-   - `contract_sha256`: nonempty string, never `null`.
-3. Write the object as UTF-8 JSON (at most 1 MiB) to a new temporary file in
-   that run's `meta/` directory. Close it and atomically rename it to
-   `journal-identity.json` in the same directory. Leave the journal unchanged.
-4. Reopen and parse each new sidecar. Check the exact keys and types above
-   and compare its package and contract digests with the first identity event,
-   treating an absent package digest as `null`. For a direct run, compare
-   `generator_path` with the event path after resolving it against the original
-   admission directory. If the event is missing or any check fails, stop; do
-   not guess values. Install the sidecar-only build only after every run passes.
+1. Stop every writer on every host and keep them stopped through installation.
+2. For each affected run, take the first `run_queued` or `run_started` event in
+   `meta/journal.jsonl` in file order. Copy its nonempty `generator_path` and
+   `contract_sha256`, and `package_sha256` (use `null` if absent). For a
+   direct run, resolve relative paths against the admission working directory.
+   Obtain the admitted contract from the verified `generator-package` copy
+   or the original direct source or backup. Verify the package digest when
+   present and the contract digest before using any limits.
+3. Add `read_bounds` to those three keys. Reproduce the **admission-time**
+   deployment ceilings and defaults, not the current ones. The reference
+   conversion is `engine::RunReadBounds::from_manifest` on the verified
+   manifest with those operational limits installed. For forks copy the
+   source admission's bounds. Include every field below; numbers are positive
+   integers, sizes in bytes:
+   - `journal`: `max_event_bytes`, `max_total_bytes`, `max_event_count`,
+     `max_state_bytes`, `scan_window_bytes`, respectively from `[runtime]`
+     `journal_event_limit_bytes`, `journal_total_limit_bytes`,
+     `journal_event_count_limit`, `state_limit_bytes`, `journal_scan_window_bytes`.
+     Resolve omissions using the admitting build's defaults (8 MiB, 64 MiB,
+     1,000,000, 16 MiB, 1 MiB respectively in this build).
+   - `audit_event_bytes`, `audit_total_bytes`, `audit_event_count`: effective
+     audit limits (journal event default, `[audit].max_bytes` or 64 MiB,
+     `[audit].max_events` or 1,000,000 in this build).
+   - `output`: `file_bytes`, `total_bytes`, `artifact_count`, respectively
+     from `[runtime]` `output_file_limit_bytes`, `output_total_limit_bytes`,
+     `output_artifact_limit`. For each, reject an explicit value exceeding
+     the corresponding `operational_limits` ceiling. Use the ceiling when
+     omitted and explicit JSON `null` only when both were unset.
+4. Write UTF-8 JSON (at most 1 MiB) to a temporary file in the same `meta/`
+   directory, flush and close it, and atomically rename it over
+   `journal-identity.json`. Reopen and verify the identity and all bounds
+   against the admission evidence. Leave the journal unchanged.
 
 ## Pre-install step-budget baseline conversion
 
@@ -150,10 +153,10 @@ the strict reader:
 
 1. Stop all writers to the store, including every service, server and direct
    engine process on every host. Keep them stopped through conversion.
-2. If an affected run lacks `meta/journal-identity.json`, complete the
+2. If an affected run lacks a current `meta/journal-identity.json`, complete the
    [journal identity conversion](#pre-install-journal-identity-conversion)
    first; the command resolves that run's bounded journal limits from its
-   current identity and contract.
+   admission sidecar.
 3. For each affected run, convert its journal in place:
    ```bash
    qcg runs migrate-step-budget --runs-dir /var/lib/qcg/runs <run-id>

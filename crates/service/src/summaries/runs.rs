@@ -1,11 +1,11 @@
 use super::super::types::ServiceError;
-use crate::run_package::{load_identity, package_dir};
+use crate::run_package::load_identity;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::gc::run_identity_event;
-use super::reads::{journal_with_runtime, read_durable_run_events};
+use super::reads::{journal_with_bounds, read_durable_run_events};
 use super::state::read_optional_output_manifest;
 use super::summary::RunSummary;
 use api::RunEvent;
@@ -16,20 +16,42 @@ pub fn read_run_generator_path(run_dir: &Utf8Path) -> Result<Utf8PathBuf, Servic
     Ok(Utf8PathBuf::from(&started.generator_path))
 }
 
-/// The run's generator root: verified pinned package, or recorded path for legacy runs.
+/// Replay needs verified generator bytes, unlike history reads.
 pub fn run_generator_root(run_dir: &Utf8Path) -> Result<Utf8PathBuf, ServiceError> {
-    let events = read_durable_run_events(run_dir)?;
-    let (_, started) = run_identity_event(run_dir, &events)?;
-    let Some(expected) = started.package_sha256.as_deref() else {
-        return Ok(Utf8PathBuf::from(&started.generator_path));
-    };
-    load_identity(run_dir, Some(expected), Some(&started.contract_sha256))?;
-    Ok(package_dir(run_dir))
+    Ok(load_run_contract(run_dir)?.root)
 }
 
-/// The contract the run used: pinned package bytes, or the recorded path for legacy runs.
 pub fn load_run_contract(run_dir: &Utf8Path) -> Result<contract::Contract, ServiceError> {
-    contract::Contract::load(run_generator_root(run_dir)?).map_err(ServiceError::invalid)
+    let events = read_durable_run_events(run_dir)?;
+    let (_, started) = run_identity_event(run_dir, &events)?;
+    if let Some(expected) = started.package_sha256.as_deref() {
+        return load_identity(run_dir, Some(expected), Some(&started.contract_sha256));
+    }
+    // The sidecar records the absolute admission path even when an offline
+    // conversion resolved a relative path in the original journal.
+    let identity = crate::read_store::ReadStore::resolve_identity(run_dir)?;
+    let path = Utf8Path::new(&identity.generator_path);
+    if !path.is_absolute() {
+        return Err(ServiceError::Invalid(
+            "recorded direct generator contract path is not absolute".into(),
+        ));
+    }
+    let recorded = Utf8Path::new(&started.generator_path);
+    if identity.package_sha256.is_some()
+        || identity.contract_sha256 != started.contract_sha256
+        || (recorded.is_absolute() && recorded != path)
+    {
+        return Err(ServiceError::Invalid(
+            "direct generator identity differs from journal".into(),
+        ));
+    }
+    let contract = contract::Contract::load(path).map_err(ServiceError::invalid)?;
+    if contract.sha256 != started.contract_sha256 {
+        return Err(ServiceError::Invalid(
+            "recorded generator contract changed: digest mismatch".into(),
+        ));
+    }
+    Ok(contract)
 }
 
 pub fn read_run_inputs(run_dir: &Utf8Path) -> Result<BTreeMap<String, Value>, ServiceError> {
@@ -43,8 +65,8 @@ pub fn read_run_inputs(run_dir: &Utf8Path) -> Result<BTreeMap<String, Value>, Se
 pub fn read_run_output_manifest(
     run_dir: &Utf8Path,
 ) -> Result<Option<model::OutputManifest>, ServiceError> {
-    let runtime = crate::read_store::ReadStore::resolve_runtime(run_dir)?;
-    read_optional_output_manifest(run_dir, &runtime)
+    let bounds = crate::read_store::ReadStore::resolve_bounds(run_dir)?;
+    read_optional_output_manifest(run_dir, bounds.output)
 }
 
 pub fn run_summary(run_dir: &Utf8Path) -> Result<RunSummary, ServiceError> {
@@ -61,11 +83,11 @@ pub fn run_summary_with_seq(run_dir: &Utf8Path) -> Result<(RunSummary, u64), Ser
 
 /// Return a summary only for a settled run, without probing execution ownership.
 pub fn terminal_run_summary(run_dir: &Utf8Path) -> Result<Option<RunSummary>, ServiceError> {
-    let (events, state, runtime) = read_summary_state(run_dir)?;
+    let (events, state, bounds) = read_summary_state(run_dir)?;
     if state.terminal.is_none() {
         return Ok(None);
     }
-    let mut summary = run_summary_from_state(run_dir, &events, &state, &runtime)?;
+    let mut summary = run_summary_from_state(run_dir, &events, &state, &bounds)?;
     summary.invalidation = crate::invalidation::read_invalidation(run_dir)?;
     Ok(Some(summary))
 }
@@ -75,22 +97,23 @@ pub fn terminal_run_summary(run_dir: &Utf8Path) -> Result<Option<RunSummary>, Se
 pub(super) fn run_summary_core_with_state(
     run_dir: &Utf8Path,
 ) -> Result<(RunSummary, engine::RunState), ServiceError> {
-    let (events, state, runtime) = read_summary_state(run_dir)?;
-    let summary = run_summary_from_state(run_dir, &events, &state, &runtime)?;
+    let (events, state, bounds) = read_summary_state(run_dir)?;
+    let summary = run_summary_from_state(run_dir, &events, &state, &bounds)?;
     Ok((summary, state))
 }
 
 pub(super) fn read_summary_state(
     run_dir: &Utf8Path,
-) -> Result<(Vec<RunEvent>, engine::RunState, contract::RuntimeLimits), ServiceError> {
-    let (values, runtime) =
-        journal_with_runtime(&super::run_meta_dir(run_dir)).map_err(ServiceError::journal)?;
+) -> Result<(Vec<RunEvent>, engine::RunState, engine::RunReadBounds), ServiceError> {
+    let (values, bounds) = journal_with_bounds(&super::run_meta_dir(run_dir))
+        .map_err(ServiceError::journal)?
+        .ok_or_else(|| ServiceError::Invalid("run journal is missing".into()))?;
     let state = engine::RunState::fold_values(&values).map_err(ServiceError::invalid)?;
     let events = values
         .iter()
         .map(|event| RunEvent::from_flat(event).map_err(ServiceError::Invalid))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((events, state, runtime))
+    Ok((events, state, bounds))
 }
 
 /// Minimal journal projection for run-reference selector discovery. It does
@@ -101,7 +124,7 @@ pub(crate) struct RunSelectorInfo {
     pub generator: String,
     pub status: String,
     pub started_at: String,
-    pub runtime: contract::RuntimeLimits,
+    pub bounds: engine::RunReadBounds,
 }
 
 pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, ServiceError> {
@@ -110,14 +133,14 @@ pub(crate) fn run_selector_info(run_dir: &Utf8Path) -> Result<RunSelectorInfo, S
             "fork admission is not yet visible".into(),
         ));
     }
-    let (events, state, runtime) = read_summary_state(run_dir)?;
+    let (events, state, bounds) = read_summary_state(run_dir)?;
     let (started_event, started) = run_identity_event(run_dir, &events)?;
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid("run directory has no file name".into()))?
         .to_string();
     Ok(RunSelectorInfo {
-        runtime,
+        bounds,
         run_id,
         generator: started.generator.clone(),
         status: status_name_from_state(&state).to_string(),
@@ -151,11 +174,11 @@ pub(crate) fn run_summary_from_state(
     run_dir: &Utf8Path,
     events: &[RunEvent],
     state: &engine::RunState,
-    runtime: &contract::RuntimeLimits,
+    bounds: &engine::RunReadBounds,
 ) -> Result<RunSummary, ServiceError> {
     let (started_event, started) = run_identity_event(run_dir, events)?;
     let status = status_name_from_state(state);
-    let artifacts = read_optional_output_manifest(run_dir, runtime)?
+    let artifacts = read_optional_output_manifest(run_dir, bounds.output)?
         .map(|manifest| manifest.artifacts)
         .unwrap_or_default();
     let retention_days = started

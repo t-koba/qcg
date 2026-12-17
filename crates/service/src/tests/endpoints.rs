@@ -271,7 +271,7 @@ async fn shared_journal_poll_rejects_event_body_above_limit_with_newline() {
         run_dir.clone(),
         "oversized-run".into(),
         0,
-        limits,
+        limits.into(),
         policy::JOURNAL_POLL_INTERVAL_MILLIS,
         CancellationToken::new(),
     );

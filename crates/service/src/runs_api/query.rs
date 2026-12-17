@@ -313,8 +313,8 @@ impl LocalService {
                     .map_err(ServiceError::Io)?
                     .len();
                 check_bundle_limits(j_len, 0, &limits)?;
-                let runtime = crate::read_store::ReadStore::resolve_runtime(&directory)?;
-                let mut journal_limits = engine::JournalLimits::from(&runtime);
+                let bounds = crate::read_store::ReadStore::resolve_bounds(&directory)?;
+                let mut journal_limits = bounds.journal;
                 if let Some(cap) = limits.max_bytes {
                     let cap = usize::try_from(cap)
                         .map_err(|_| ServiceError::Invalid("bundle limit overflow".into()))?;
@@ -341,9 +341,9 @@ impl LocalService {
                         let len = f.metadata().map_err(ServiceError::Io)?.len();
                         check_bundle_limits(len, 0, &limits)?;
                         manifest_len = len;
-                        Some(engine::read_output_manifest_file_with_runtime(
+                        Some(engine::read_output_manifest_file_with_bounds(
                             f,
-                            &runtime,
+                            bounds.output,
                             Some(len),
                         )?)
                     }
@@ -353,7 +353,18 @@ impl LocalService {
                 let audit_len = match std::fs::File::open(meta.join("audit.jsonl")) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(ServiceError::Io(e)),
-                    Ok(f) => Some(f.metadata().map_err(ServiceError::Io)?.len()),
+                    Ok(f) => {
+                        let len = f.metadata()?.len();
+                        if bounds
+                            .audit_total_bytes
+                            .is_some_and(|limit| len > limit as u64)
+                        {
+                            return Err(ServiceError::Invalid(
+                                "run audit journal exceeds byte limit".into(),
+                            ));
+                        }
+                        Some(len)
+                    }
                 };
                 let verified = match &manifest {
                     Some(m) => {
@@ -513,21 +524,13 @@ impl LocalService {
         let directory = run_dir.clone();
         let artifacts = match memory.as_ref().and_then(|record| record.artifacts.clone()) {
             Some(artifacts) => {
-                // In-memory manifests bypass the deployment-validated disk read, so
-                // enforce the effective per-run runtime (explicit or deployment) here
-                // without mutating the contract or its digest.
-                if let Some(record) = memory.as_ref() {
-                    engine::validate_output_manifest_with_runtime(
-                        &artifacts,
-                        &record.contract.manifest.runtime,
-                    )
+                engine::validate_output_manifest(&artifacts, view.bounds.output)
                     .map_err(api_internal)?;
-                }
                 Some(artifacts)
             }
             None => {
-                let runtime = view.runtime.clone();
-                self.blocking_read(move || read_optional_output_manifest(&directory, &runtime))
+                let output = view.bounds.output;
+                self.blocking_read(move || read_optional_output_manifest(&directory, output))
                     .await?
             }
         };

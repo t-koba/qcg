@@ -14,11 +14,11 @@ pub async fn with_acceptance_guard<T>(
 use crate::file_info::FileIdentity;
 #[cfg(not(windows))]
 use crate::file_info::file_identity;
-use crate::run_dirs::JournalIdentity;
 use crate::summaries::{run_identity_event, status_from_journal, status_name_from_state};
 use crate::{LocalService, ServiceError, run_meta_dir};
 use api::{ApiError, RunEvent};
 use camino::{Utf8Path, Utf8PathBuf};
+use engine::JournalIdentity;
 use engine::RunState;
 use serde_json::Value;
 use std::{
@@ -163,9 +163,9 @@ impl Revision {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct RunReadView {
-    pub runtime: contract::RuntimeLimits,
+    pub bounds: engine::RunReadBounds,
     count: usize,
     pub last_started: Option<u64>,
     pub last_queued: Option<u64>,
@@ -775,15 +775,6 @@ impl ReadStore {
         fire_stamp_race_hook(directory);
         Ok((view, revision.into_stamp()))
     }
-    /// Resolve the runtime limits from the sidecar record. Old form:
-    /// `journal.jsonl` only, with the identity only inside the first identity
-    /// event. New form: `journal-identity.json` beside `journal.jsonl`,
-    /// written atomically by the engine writer before the first append;
-    /// operations add the record to existing runs from the first identity
-    /// event before installing this build. A run without a valid record is
-    /// the pre-sidecar form and is refused by name. A valid record whose
-    /// pinned package or recorded contract no longer verifies is refused as
-    /// well: reads never fall back to default limits.
     /// One bounded nofollow read of the sidecar per cached read feeds both
     /// the cache fingerprint and limit resolution, so the two can never
     /// observe different sidecar states. The read uses the same 1MiB bound
@@ -800,56 +791,26 @@ impl ReadStore {
         use sha2::Digest as _;
         sha2::Sha256::digest(bytes).into()
     }
-    fn resolve_runtime_from_bytes(
-        run_dir: &Utf8Path,
-        bytes: Option<&[u8]>,
-    ) -> Result<contract::RuntimeLimits, ServiceError> {
-        let Some(bytes) = bytes else {
-            return Err(ServiceError::Invalid(
-                crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into(),
-            ));
-        };
-        let identity = JournalIdentity::parse(bytes)?;
-        let contract = match identity.package_sha256.as_deref() {
-            Some(package) => crate::run_package::load_identity(
-                run_dir,
-                Some(package),
-                Some(identity.contract_sha256.as_str()),
-            )?,
-            None => {
-                let generator_path = Utf8Path::new(&identity.generator_path);
-                if !generator_path.is_absolute() {
-                    return Err(ServiceError::Invalid(
-                        "recorded direct generator contract path is not absolute; refusing read under default limits".into(),
-                    ));
-                }
-                let contract = contract::Contract::load(generator_path).map_err(|error| {
-                    ServiceError::Invalid(format!(
-                        "recorded generator contract is missing or invalid: {error}"
-                    ))
-                })?;
-                if contract.sha256 != identity.contract_sha256 {
-                    return Err(ServiceError::Invalid(
-                        "recorded generator contract changed: digest mismatch; refusing read under default limits".into(),
-                    ));
-                }
-                contract
-            }
-        };
-        Ok(contract.manifest.runtime)
+    fn identity_from_bytes(bytes: Option<&[u8]>) -> Result<JournalIdentity, ServiceError> {
+        bytes
+            .and_then(|bytes| serde_json::from_slice::<JournalIdentity>(bytes).ok())
+            .filter(|identity| {
+                !identity.generator_path.is_empty() && !identity.contract_sha256.is_empty()
+            })
+            .ok_or_else(|| ServiceError::Invalid(crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into()))
     }
-    pub(crate) fn resolve_runtime(
+    pub(crate) fn resolve_identity(run_dir: &Utf8Path) -> Result<JournalIdentity, ServiceError> {
+        Self::identity_from_bytes(Self::read_identity_bytes(run_dir).as_deref())
+    }
+    pub(crate) fn resolve_bounds(
         run_dir: &Utf8Path,
-    ) -> Result<contract::RuntimeLimits, ServiceError> {
-        let bytes = Self::read_identity_bytes(run_dir);
-        Self::resolve_runtime_from_bytes(run_dir, bytes.as_deref())
+    ) -> Result<engine::RunReadBounds, ServiceError> {
+        Ok(Self::resolve_identity(run_dir)?.read_bounds)
     }
     pub(crate) fn resolve_journal_limits(
         run_dir: &Utf8Path,
     ) -> Result<engine::JournalLimits, ServiceError> {
-        Ok(engine::JournalLimits::from(&Self::resolve_runtime(
-            run_dir,
-        )?))
+        Ok(Self::resolve_bounds(run_dir)?.journal)
     }
     fn read_cached_inner(
         &self,
@@ -906,8 +867,8 @@ impl ReadStore {
             }
             entries.remove(&path)
         };
-        let runtime = Self::resolve_runtime_from_bytes(directory, sidecar.as_deref())?;
-        let limits = engine::JournalLimits::from(&runtime);
+        let bounds = Self::identity_from_bytes(sidecar.as_deref())?.read_bounds;
+        let limits = bounds.journal;
         // Limit resolution succeeded, so the single sidecar read above hit:
         // a stored entry always carries a fingerprint, and only `Some`
         // equals `Some` on the hit path above.
@@ -921,7 +882,15 @@ impl ReadStore {
         // Unix identity makes growth a candidate append.
         // Other platforms rebuild rather than guess replacement semantics.
         use sha2::Digest as _;
-        let mut view = RunReadView::default();
+        let mut view = RunReadView {
+            bounds,
+            count: 0,
+            last_started: None,
+            last_queued: None,
+            events: Vec::new(),
+            state: RunState::default(),
+            offset: 0,
+        };
         let mut prefix_hash = sha2::Sha256::new();
         if let Some(entry) = prior
             && let CachedView::Full(prior_view) = entry.view
@@ -953,7 +922,6 @@ impl ReadStore {
                 prefix_hash = actual_hash;
             }
         }
-        view.runtime = runtime;
         file.seek(std::io::SeekFrom::Start(view.offset))?;
         let mut reader = BufReader::new(file.take(revision.len - view.offset));
         let mut terminated = true;
@@ -1298,7 +1266,7 @@ mod tests {
         journal_at(directory)
     }
     /// Direct-identity fixture: the sidecar records a real generator package
-    /// with a matching digest, so limit resolution loads that contract. The
+    /// with a matching digest. The
     /// package lives inside the run directory and is cleaned with it.
     fn direct_fixture_generator(run_dir: &Utf8Path) -> (Utf8PathBuf, String) {
         let dir = run_dir.join("direct-generator");
@@ -1808,6 +1776,7 @@ enabled = false"#,
         let runs = root.join("runs");
         let service = crate::tests::support::test_service(vec![], runs.clone());
         let directory = big_journal(&runs, "stored", &package, 0, false);
+        std::fs::remove_dir_all(crate::run_package::package_dir(&directory)).unwrap();
         let mut manifest = br#"{"artifacts":[]}"#.to_vec();
         manifest.resize(128 * 1024, b' ');
         std::fs::write(run_meta_dir(&directory).join("outputs.json"), manifest).unwrap();
@@ -1830,7 +1799,7 @@ enabled = false"#,
             assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
         }
         // Direct run: the same stored-contract bound applies through the
-        // recorded generator path, with no pinned package to verify.
+        // admission sidecar, with no pinned package.
         let direct_package = contract_package(&root, "direct-bounded", None);
         let direct_manifest = direct_package.join(contract::MANIFEST_FILE);
         let mut direct_text = std::fs::read_to_string(&direct_manifest).unwrap();
@@ -1839,11 +1808,12 @@ enabled = false"#,
         let direct_contract = contract::Contract::load(&direct_package).unwrap();
         let direct_dir = runs.join("direct");
         std::fs::create_dir_all(run_meta_dir(&direct_dir)).unwrap();
-        let direct_writer = engine::JournalWriter::create(
+        let direct_writer = engine::JournalWriter::create_with_limits(
             &run_meta_dir(&direct_dir).join("journal.jsonl"),
             "direct",
             false,
             None,
+            engine::RunReadBounds::from_manifest(&direct_contract.manifest).unwrap(),
         )
         .unwrap();
         direct_writer
@@ -1853,9 +1823,33 @@ enabled = false"#,
             )
             .unwrap();
         drop(direct_writer);
-        let mut direct_bytes = br#"{"artifacts":[]}"#.to_vec();
-        direct_bytes.resize(128 * 1024, b' ');
-        std::fs::write(run_meta_dir(&direct_dir).join("outputs.json"), direct_bytes).unwrap();
+        let outputs = run_meta_dir(&direct_dir).join("outputs.json");
+        std::fs::write(&outputs, br#"{"artifacts":[]}"#).unwrap();
+        let warm = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+        let seq = warm.read(&direct_dir).unwrap().state.last_seq;
+        service.snapshot("direct".into()).await.unwrap();
+        let moved = root.join("moved");
+        for change in ["edit", "move", "remove"] {
+            match change {
+                "edit" => std::fs::write(&direct_manifest, "invalid [[").unwrap(),
+                "move" => std::fs::rename(&direct_package, &moved).unwrap(),
+                _ => std::fs::remove_dir_all(&moved).unwrap(),
+            }
+            let fresh = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
+            for store in [&warm, &fresh] {
+                assert_eq!(store.read(&direct_dir).unwrap().state.last_seq, seq);
+            }
+            crate::summaries::run_summary(&direct_dir).unwrap();
+            crate::summaries::read_run_output_manifest(&direct_dir)
+                .unwrap()
+                .unwrap();
+            service.snapshot("direct".into()).await.unwrap();
+            service.artifacts("direct".into()).await.unwrap();
+            service.open_journal_stream("direct".into()).await.unwrap();
+        }
+        let mut bytes = br#"{"artifacts":[]}"#.to_vec();
+        bytes.resize(1025, b' ');
+        std::fs::write(outputs, bytes).unwrap();
         for error in [
             service
                 .snapshot("direct".into())
@@ -1866,6 +1860,9 @@ enabled = false"#,
                 .err()
                 .unwrap()
                 .to_string(),
+            crate::summaries::read_run_output_manifest(&direct_dir)
+                .unwrap_err()
+                .to_string(),
             service
                 .artifacts("direct".into())
                 .await
@@ -1873,62 +1870,6 @@ enabled = false"#,
                 .to_string(),
         ] {
             assert!(error.contains("outputs.json exceeds 1024 bytes"), "{error}");
-        }
-        // After the recorded generator contract is changed, reads must refuse
-        // through the same single owner instead of falling back to default
-        // limits and accepting the oversized manifest.
-        let recorded = std::fs::read_to_string(&direct_manifest).unwrap();
-        std::fs::write(&direct_manifest, format!("{recorded}\n# changed\n")).unwrap();
-        // Fresh journal reader: the cached view from the valid-source check
-        // above still carries the old runtime, so re-read through a new
-        // store that must re-resolve instead of serving the warm view.
-        // Summary and artifact reads resolve through the single owner on
-        // every call, so they refuse through the same service.
-        let fresh_store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
-        for error in [
-            crate::summaries::run_summary(&direct_dir)
-                .err()
-                .unwrap()
-                .to_string(),
-            service
-                .artifacts("direct".into())
-                .await
-                .unwrap_err()
-                .to_string(),
-            fresh_store.read(&direct_dir).unwrap_err().to_string(),
-        ] {
-            assert!(
-                error.contains("recorded generator contract"),
-                "changed direct contract must refuse, got: {error}"
-            );
-            assert!(
-                !error.contains("outputs.json exceeds"),
-                "changed direct contract must not fall back to a limit check, got: {error}"
-            );
-        }
-        // A lost contract refuses the same way.
-        std::fs::remove_file(&direct_manifest).unwrap();
-        let lost_store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
-        for error in [
-            crate::summaries::run_summary(&direct_dir)
-                .err()
-                .unwrap()
-                .to_string(),
-            service
-                .artifacts("direct".into())
-                .await
-                .unwrap_err()
-                .to_string(),
-            lost_store.read(&direct_dir).unwrap_err().to_string(),
-        ] {
-            assert!(
-                error.contains("recorded generator contract"),
-                "missing direct contract must refuse, got: {error}"
-            );
-            assert!(
-                !error.contains("outputs.json exceeds"),
-                "missing direct contract must not fall back to a limit check, got: {error}"
-            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2102,115 +2043,6 @@ enabled = false"#,
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// Direct records need an absolute source path and a matching contract;
-    /// a missing, changed, or invalid contract never falls back to defaults.
-    #[test]
-    fn resolve_journal_limits_refuses_invalid_direct_contract_identity() {
-        let (directory, writer) = journal();
-        drop(writer);
-        assert_eq!(
-            ReadStore::resolve_journal_limits(&directory)
-                .expect("valid direct record must resolve"),
-            engine::JournalLimits::default()
-        );
-        let record = run_meta_dir(&directory).join("journal-identity.json");
-        let original_identity = std::fs::read(&record).unwrap();
-        let mut relative_identity: serde_json::Value =
-            serde_json::from_slice(&original_identity).unwrap();
-        relative_identity["generator_path"] = serde_json::Value::String("generator".into());
-        std::fs::write(&record, serde_json::to_vec(&relative_identity).unwrap()).unwrap();
-        let error = ReadStore::resolve_journal_limits(&directory)
-            .expect_err("relative direct paths depend on the reader working directory");
-        assert!(
-            matches!(&error, ServiceError::Invalid(message) if message.contains("path is not absolute")),
-            "relative identity path must be refused, got: {error:?}"
-        );
-        std::fs::write(&record, &original_identity).unwrap();
-        let identity: serde_json::Value = serde_json::from_slice(&original_identity).unwrap();
-        let generator_path =
-            Utf8PathBuf::from(identity["generator_path"].as_str().unwrap().to_owned());
-        let manifest = generator_path.join(contract::MANIFEST_FILE);
-        assert!(manifest.is_file());
-        // Changed contract: any byte change alters the digest, so the stale
-        // record no longer matches and limit resolution must refuse.
-        let original = std::fs::read_to_string(&manifest).unwrap();
-        std::fs::write(&manifest, format!("{original}\n# changed\n")).unwrap();
-        for error in [
-            ReadStore::resolve_journal_limits(&directory).unwrap_err(),
-            ReadStore::resolve_runtime(&directory).unwrap_err(),
-        ] {
-            let message = match &error {
-                ServiceError::Invalid(message) => message,
-                other => panic!("expected direct-contract refusal, got {other:?}"),
-            };
-            assert!(
-                message.contains("recorded generator contract"),
-                "changed contract must name the recorded contract, got: {message}"
-            );
-        }
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-        let error = store
-            .read(&directory)
-            .expect_err("changed direct contract must refuse reads");
-        let message = match &error {
-            ServiceError::Invalid(message) => message,
-            other => panic!("expected direct-contract refusal, got {other:?}"),
-        };
-        assert!(
-            message.contains("recorded generator contract"),
-            "changed contract must refuse reads by name, got: {message}"
-        );
-        // Lost contract: removing the manifest (and then the package dir)
-        // must refuse the same way, not read under default limits.
-        std::fs::remove_file(&manifest).unwrap();
-        let error = ReadStore::resolve_journal_limits(&directory)
-            .expect_err("missing direct contract must refuse");
-        let message = match &error {
-            ServiceError::Invalid(message) => message,
-            other => panic!("expected direct-contract refusal, got {other:?}"),
-        };
-        assert!(
-            message.contains("recorded generator contract"),
-            "missing contract must name the recorded contract, got: {message}"
-        );
-        std::fs::remove_dir_all(&generator_path).unwrap();
-        assert!(
-            matches!(
-                ReadStore::resolve_journal_limits(&directory),
-                Err(ServiceError::Invalid(_))
-            ),
-            "removed direct package must still refuse"
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    /// A pinned record whose package no longer verifies propagates the
-    /// verification failure instead of falling back to default limits.
-    #[test]
-    fn resolve_journal_limits_refuses_when_pinned_package_mismatch() {
-        let root = crate::tests::support::temp_run_dir("pinned-mismatch");
-        let package = contract_package(&root, "pinned", None);
-        let contract = contract::Contract::load(&package).unwrap();
-        let directory = big_journal(&root, "run", &package, 0, false);
-        // Corrupt one pinned byte in place: the recorded package digest no
-        // longer matches, so limit resolution must propagate the mismatch.
-        std::fs::write(
-            crate::run_package::package_dir(&directory).join(contract::MANIFEST_FILE),
-            "invalid toml [[",
-        )
-        .unwrap();
-        let error = ReadStore::resolve_journal_limits(&directory)
-            .expect_err("pinned mismatch must refuse, not fall back to defaults");
-        let message = match &error {
-            ServiceError::Invalid(message) => message,
-            other => panic!("expected pinned refusal, got {other:?}"),
-        };
-        assert!(
-            message.contains("pinned generator"),
-            "pinned failure must name the pinned package, got: {message}"
-        );
-        let _ = contract;
-        std::fs::remove_dir_all(root).unwrap();
-    }
     /// Refusal detail for a run without a usable sidecar record. One stable
     /// string; assert the `journal-identity.json` and `pre-sidecar` markers.
     fn assert_presidecar_refusal(error: &ServiceError) {
@@ -2283,6 +2115,29 @@ enabled = false"#,
         drop(writer);
         let record = run_meta_dir(&directory).join("journal-identity.json");
         let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        for path in [
+            "/read_bounds",
+            "/read_bounds/journal/max_total_bytes",
+            "/read_bounds/output/file_bytes",
+        ] {
+            let mut invalid = original.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            invalid
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            std::fs::write(&record, invalid.to_string()).unwrap();
+            assert_presidecar_refusal(&store.read(&directory).unwrap_err());
+            for bad in [serde_json::json!(0), serde_json::json!("invalid")] {
+                invalid.pointer_mut(parent).unwrap()[key] = bad;
+                std::fs::write(&record, invalid.to_string()).unwrap();
+                assert_presidecar_refusal(&store.read(&directory).unwrap_err());
+            }
+        }
         for contents in [
             b"{".to_vec(),
             b"{}".to_vec(),
@@ -2437,13 +2292,11 @@ enabled = false"#,
         drop(writer);
         let bytes = ReadStore::read_identity_bytes(&directory).expect("record must read");
         let fingerprint = ReadStore::identity_fingerprint(&bytes);
-        let identity = JournalIdentity::parse(&bytes).expect("record bytes must parse");
+        let identity =
+            ReadStore::identity_from_bytes(Some(&bytes)).expect("record bytes must parse");
         assert!(!identity.generator_path.is_empty());
         assert_eq!(
-            engine::JournalLimits::from(
-                &ReadStore::resolve_runtime_from_bytes(&directory, Some(bytes.as_slice()))
-                    .expect("same bytes must resolve")
-            ),
+            identity.read_bounds.journal,
             ReadStore::resolve_journal_limits(&directory).expect("single-read wrapper must agree"),
         );
         assert_eq!(ReadStore::identity_fingerprint(&bytes), fingerprint);
@@ -2454,8 +2307,7 @@ enabled = false"#,
             "corrupt bytes must fingerprint differently"
         );
         assert_presidecar_refusal(
-            &ReadStore::resolve_runtime_from_bytes(&directory, Some(corrupt))
-                .expect_err("corrupt bytes must refuse"),
+            &ReadStore::identity_from_bytes(Some(corrupt)).expect_err("corrupt bytes must refuse"),
         );
         let absent: Option<Vec<u8>> = None;
         let absent_fp: Option<[u8; 32]> = absent
@@ -2468,8 +2320,7 @@ enabled = false"#,
             "an absent sidecar must never equal a stored fingerprint"
         );
         assert_presidecar_refusal(
-            &ReadStore::resolve_runtime_from_bytes(&directory, None)
-                .expect_err("absent bytes must refuse"),
+            &ReadStore::identity_from_bytes(None).expect_err("absent bytes must refuse"),
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2578,17 +2429,10 @@ enabled = false{runtime}"#
         )
         .expect("fixture package identity must hash");
         std::fs::create_dir_all(run_meta_dir(&directory)).unwrap();
-        // Pin the generator package into the run exactly as admission does;
-        // the read path verifies these bytes before trusting their limits.
+        // Pin the generator package into the run exactly as admission does.
         crate::run_package::copy(package, &directory, &package_sha256)
             .expect("fixture package must pin");
-        // Raised writer ceiling: the regression journals the read path must
-        // admit could only ever be produced under a raised contract budget.
-        let writer_limits = engine::JournalLimits {
-            max_event_bytes: Some(pad_bytes + 1024 * 1024),
-            max_total_bytes: Some(pad_bytes + 1024 * 1024),
-            ..engine::JournalLimits::default()
-        };
+        let writer_limits = engine::RunReadBounds::from_manifest(&contract.manifest).unwrap();
         let writer = engine::JournalWriter::create_with_limits(
             &run_meta_dir(&directory).join("journal.jsonl"),
             name,

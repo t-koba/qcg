@@ -49,32 +49,33 @@ pub fn read_output_manifest_with_limits(
     workspace: &Utf8Path,
     runtime: &RuntimeLimits,
 ) -> io::Result<OutputManifest> {
-    let file = std::fs::File::open(workspace.join("outputs.json"))?;
-    read_output_manifest_file_with_runtime(file, runtime, None)
+    read_output_manifest_with_bounds(workspace, OutputLimits::from_runtime(runtime)?)
 }
 
-/// Reads a run's manifest without a contract in hand, applying deployment
-/// bounds and an optional additional byte cap for API or archive reads.
+/// Standalone exports have no admission record.
 pub fn read_output_manifest_file(
     file: std::fs::File,
     max_bytes: Option<u64>,
 ) -> io::Result<OutputManifest> {
-    read_output_manifest_file_with_runtime(file, &RuntimeLimits::default(), max_bytes)
+    read_output_manifest_file_with_bounds(
+        file,
+        OutputLimits::from_runtime(&RuntimeLimits::default())?,
+        max_bytes,
+    )
 }
 
-/// Reads a run's manifest with the cached run's resolved runtime bounds plus
-/// an optional external byte cap (usually the route cap). Reads genuinely
-/// lacking a contract pass `RuntimeLimits::default()` to stay
-/// deployment-bound.
-pub fn read_output_manifest_file_with_runtime(
-    file: std::fs::File,
-    runtime: &RuntimeLimits,
-    max_bytes: Option<u64>,
+pub fn read_output_manifest_with_bounds(
+    workspace: &Utf8Path,
+    limits: OutputLimits,
 ) -> io::Result<OutputManifest> {
-    read_manifest(file, OutputLimits::from_runtime(runtime)?, max_bytes)
+    read_output_manifest_file_with_bounds(
+        std::fs::File::open(workspace.join("outputs.json"))?,
+        limits,
+        None,
+    )
 }
 
-fn read_manifest(
+pub fn read_output_manifest_file_with_bounds(
     file: std::fs::File,
     limits: OutputLimits,
     max_bytes: Option<u64>,
@@ -103,18 +104,6 @@ fn read_manifest(
     Ok(manifest)
 }
 
-/// Validates an in-memory manifest against the effective collection and
-/// checkpoint bounds for `runtime` without mutating the contract or its digest.
-/// Deployment values supply defaults and ceilings; an explicit higher contract
-/// value was already refused at validation and is refused here, never clamped.
-pub fn validate_output_manifest_with_runtime(
-    manifest: &OutputManifest,
-    runtime: &RuntimeLimits,
-) -> io::Result<()> {
-    let limits = OutputLimits::from_runtime(runtime)?;
-    validate_output_manifest(manifest, limits)
-}
-
 pub fn validate_output_manifest_paths(manifest: &OutputManifest) -> io::Result<()> {
     policy::path::validate_path_tree_set(
         manifest.artifacts.iter().map(|a| (a.path.as_str(), false)),
@@ -122,7 +111,7 @@ pub fn validate_output_manifest_paths(manifest: &OutputManifest) -> io::Result<(
     .map_err(|e| io::Error::other(format!("unsafe or duplicate artifact paths: {e}")))
 }
 
-fn validate_output_manifest(manifest: &OutputManifest, limits: OutputLimits) -> io::Result<()> {
+pub fn validate_output_manifest(manifest: &OutputManifest, limits: OutputLimits) -> io::Result<()> {
     if let Some(limit) = limits.artifact_count
         && manifest.artifacts.len() > limit
     {

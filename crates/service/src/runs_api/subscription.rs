@@ -29,7 +29,7 @@ impl LocalService {
         run_dir: Utf8PathBuf,
         run_id: String,
         start_seq: u64,
-        limits: engine::JournalLimits,
+        limits: engine::RunReadBounds,
     ) -> broadcast::Receiver<RunEvent> {
         let (sender, receiver) = self.new_live_event_channel();
         {

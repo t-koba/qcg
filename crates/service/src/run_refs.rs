@@ -192,7 +192,7 @@ pub(crate) fn reuse_source(
 
 #[derive(Debug)]
 struct SourceRun {
-    runtime: contract::RuntimeLimits,
+    bounds: engine::RunReadBounds,
     run_id: String,
     meta_dir: Utf8PathBuf,
 }
@@ -204,7 +204,7 @@ struct SourceArtifact {
 }
 
 struct SourceCandidate {
-    runtime: contract::RuntimeLimits,
+    bounds: engine::RunReadBounds,
     started_at: String,
     run_id: String,
     status: String,
@@ -247,7 +247,7 @@ fn resolve_source_run(
                 ));
             }
             Ok(SourceRun {
-                runtime: summary.runtime,
+                bounds: summary.bounds,
                 run_id: value.to_string(),
                 meta_dir: crate::summaries::run_meta_dir(&source_dir),
             })
@@ -295,7 +295,7 @@ fn resolve_source_run(
                 };
                 if matched {
                     candidates.push(SourceCandidate {
-                        runtime: summary.runtime,
+                        bounds: summary.bounds,
                         started_at: summary.started_at,
                         run_id: summary.run_id,
                         status: summary.status,
@@ -356,7 +356,7 @@ fn resolve_source_run(
                 ));
             }
             Ok(SourceRun {
-                runtime: candidate.runtime,
+                bounds: candidate.bounds,
                 run_id: candidate.run_id,
                 meta_dir: crate::summaries::run_meta_dir(&candidate.run_dir),
             })
@@ -369,7 +369,7 @@ fn read_source_artifact(
     source: &SourceRun,
     params: &contract::RunRefParams,
 ) -> Result<SourceArtifact, String> {
-    let manifest = engine::read_output_manifest_with_limits(&source.meta_dir, &source.runtime)
+    let manifest = engine::read_output_manifest_with_bounds(&source.meta_dir, source.bounds.output)
         .map_err(|error| {
             format!(
                 "source run `{}` has no output manifest: {error}",
@@ -620,7 +620,7 @@ mod tests {
         )
         .expect("output manifest should be written");
         let source = SourceRun {
-            runtime: Default::default(),
+            bounds: engine::JournalLimits::default().into(),
             run_id: "producer-run".into(),
             meta_dir,
         };

@@ -23,13 +23,11 @@ pub fn resolve_run_dir(runs_dir: &Utf8Path, id: &str) -> Result<Utf8PathBuf, Ser
     Ok(run_dir)
 }
 
-/// Bounded journal limits for one run, resolved through the current
-/// identity/contract path without folding the journal. Offline conversions
+/// Bounded journal limits for one run, resolved through the admission
+/// sidecar without folding the journal. Offline conversions
 /// use this so reads and rewrites observe identical bounds.
 pub fn run_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
-    Ok(engine::JournalLimits::from(
-        &crate::read_store::ReadStore::resolve_runtime(run_dir)?,
-    ))
+    crate::read_store::ReadStore::resolve_journal_limits(run_dir)
 }
 
 pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceError> {
@@ -215,28 +213,28 @@ pub(crate) fn read_events_from_meta(meta_dir: &Utf8Path) -> Result<Vec<Value>, S
 }
 
 pub(crate) fn journal_values(meta_dir: &Utf8Path) -> Result<Vec<Value>, engine::JournalError> {
-    journal_with_runtime(meta_dir).map(|(values, _)| values)
+    journal_with_bounds(meta_dir).map(|scan| scan.map_or_else(Vec::new, |(values, _)| values))
 }
 
-pub(super) fn journal_with_runtime(
+pub(super) fn journal_with_bounds(
     meta_dir: &Utf8Path,
-) -> Result<(Vec<Value>, contract::RuntimeLimits), engine::JournalError> {
+) -> Result<Option<(Vec<Value>, engine::RunReadBounds)>, engine::JournalError> {
     let run_dir = meta_dir.parent().ok_or_else(|| {
         engine::JournalError::InvalidEvent(crate::run_dirs::JOURNAL_IDENTITY_REFUSAL.into())
     })?;
     let path = meta_dir.join("journal.jsonl");
-    let Some(runtime) = journal_runtime(run_dir, &path)? else {
-        return Ok(Default::default());
+    let Some(bounds) = journal_bounds(run_dir, &path)? else {
+        return Ok(None);
     };
-    read_journal_values(&path, JournalLimits::from(&runtime)).map(|scan| (scan.events, runtime))
+    read_journal_values(&path, bounds.journal).map(|scan| Some((scan.events, bounds)))
 }
 
-pub(super) fn journal_runtime(
+pub(super) fn journal_bounds(
     run_dir: &Utf8Path,
     path: &Utf8Path,
-) -> Result<Option<contract::RuntimeLimits>, engine::JournalError> {
-    match crate::read_store::ReadStore::resolve_runtime(run_dir) {
-        Ok(runtime) => Ok(Some(runtime)),
+) -> Result<Option<engine::RunReadBounds>, engine::JournalError> {
+    match crate::read_store::ReadStore::resolve_bounds(run_dir) {
+        Ok(bounds) => Ok(Some(bounds)),
         // Only an openable journal can be pre-sidecar. Preserve optional-file
         // semantics and typed open errors without reading unbounded data.
         Err(error) => match std::fs::File::open(path) {
@@ -252,9 +250,13 @@ pub(super) fn journal_runtime(
 pub(crate) fn read_merged_events_from_meta(
     meta_dir: &Utf8Path,
 ) -> Result<Vec<Value>, ServiceError> {
-    let mut events = read_events_from_meta(meta_dir)?;
+    let Some((mut events, bounds)) =
+        journal_with_bounds(meta_dir).map_err(ServiceError::invalid)?
+    else {
+        return Ok(Vec::new());
+    };
     let audit_path = meta_dir.join("audit.jsonl");
-    let mut observed = read_journal_values(&audit_path, JournalLimits::default())
+    let mut observed = read_journal_values(&audit_path, bounds.audit())
         .map(|scan| scan.events)
         .map_err(ServiceError::invalid)?;
     if !observed.is_empty() {

@@ -471,7 +471,7 @@ impl Engine {
         requested_run_id: String,
         metadata_dir: Utf8PathBuf,
     ) -> Result<OutputManifest, EngineError> {
-        let journal_limits = JournalLimits::from(&contract.manifest.runtime);
+        let bounds = crate::RunReadBounds::from_manifest(&contract.manifest)?;
         let (audit_policy, audit_limits) = audit_policies(&contract)?;
         let mut validation_registry = self.registry.clone();
         if let Some(provider) = options.llm_provider.as_deref() {
@@ -503,7 +503,7 @@ impl Engine {
             &requested_run_id,
             options.json_events,
             options.event_sender,
-            journal_limits,
+            bounds,
             audit_policy,
             audit_limits,
         )?;
@@ -671,7 +671,7 @@ impl Engine {
                 .with_effects(Arc::new(crate::JournalEffects::new(
                     &metadata_dir,
                     &run_id,
-                    journal_limits,
+                    bounds.journal,
                 ))),
             http: HttpGateway::new(
                 contract.manifest.permissions.clone(),

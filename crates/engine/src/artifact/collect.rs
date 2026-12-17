@@ -102,11 +102,29 @@ pub fn collect_outputs(
     Ok(outputs)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct OutputLimits {
+// Explicit null records an uncapped dimension, distinct from a missing key.
+fn output_limit<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default + PartialEq,
+{
+    let n = <Option<T> as serde::Deserialize>::deserialize(d)?;
+    if n == Some(T::default()) {
+        return Err(serde::de::Error::custom("zero output limit"));
+    }
+    Ok(n)
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputLimits {
+    #[serde(skip)]
     file_count: Option<usize>,
+    #[serde(deserialize_with = "output_limit")]
     pub(crate) file_bytes: Option<u64>,
+    #[serde(deserialize_with = "output_limit")]
     pub(crate) total_bytes: Option<u64>,
+    #[serde(deserialize_with = "output_limit")]
     pub(crate) artifact_count: Option<usize>,
 }
 

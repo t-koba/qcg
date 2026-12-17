@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Handcrafted histories bypass the writer, so emit its identity record too.
 pub(crate) fn write_fixture_journal(meta: &Utf8Path, lines: &str) {
-    let identity =
-        crate::run_dirs::JournalIdentity::parse(lines.lines().next().unwrap().as_bytes()).unwrap();
+    let first: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    let identity = json!({"generator_path": first["generator_path"], "contract_sha256": first["contract_sha256"], "package_sha256": first["package_sha256"], "read_bounds": engine::RunReadBounds::from(engine::JournalLimits::default())});
     std::fs::write(
         meta.join(engine::JOURNAL_IDENTITY_FILE),
         serde_json::to_vec(&identity).unwrap(),

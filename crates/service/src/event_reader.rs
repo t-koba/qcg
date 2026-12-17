@@ -64,12 +64,12 @@ fn validate_metrics_event(event: &mut Value) -> Result<(), String> {
 impl EventCursor {
     #[cfg(test)]
     fn read(&self, directory: &Utf8Path) -> Result<EventBatch, ServiceError> {
-        self.read_with_limits(directory, engine::JournalLimits::default())
+        self.read_with_limits(directory, engine::JournalLimits::default().into())
     }
     pub(crate) fn read_with_limits(
         &self,
         directory: &Utf8Path,
-        limits: engine::JournalLimits,
+        limits: engine::RunReadBounds,
     ) -> Result<EventBatch, ServiceError> {
         self.read_boundary(directory, limits, None, |_, _, error| error)
     }
@@ -77,13 +77,14 @@ impl EventCursor {
     fn read_boundary<E>(
         &self,
         directory: &Utf8Path,
-        limits: engine::JournalLimits,
+        limits: engine::RunReadBounds,
         through_locked: Option<u64>,
         at: impl Fn(&'static str, &Utf8Path, ServiceError) -> E,
     ) -> Result<EventBatch, E> {
         let meta = run_meta_dir(directory);
         let mut cursor = self.clone();
         let paths = [meta.join("journal.jsonl"), meta.join("audit.jsonl")];
+        let limits = [limits.journal, limits.audit()];
         // Ordinary readers pin both file boundaries, then parse outside the
         // lock. Metrics already holds the lock through parsing and ack.
         let guard = through_locked
@@ -124,13 +125,7 @@ impl EventCursor {
                     cursor.stream_seq[index] = 0;
                 }
                 cursor.identities[index] = Some(identity);
-                let limit = if index == 0 {
-                    limits
-                        .max_total_bytes
-                        .unwrap_or(policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES)
-                } else {
-                    policy::DEFAULT_MAX_AUDIT_TOTAL_BYTES
-                };
+                let limit = limits[index].max_total_bytes.unwrap_or(usize::MAX);
                 if size > limit as u64 {
                     return Err(at(
                         "stream_byte_limit",
@@ -150,12 +145,7 @@ impl EventCursor {
             }
         }
         drop(guard);
-        let max_event = [
-            limits
-                .max_event_bytes
-                .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES),
-            policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES,
-        ];
+        let max_event = limits.map(|limit| limit.max_event_bytes.unwrap_or(usize::MAX));
         let mut next = |index: usize| -> Result<Option<(Value, usize)>, E> {
             let reader = &mut readers[index];
             let max_event = max_event[index];
@@ -223,15 +213,7 @@ impl EventCursor {
             }
             cursor.offsets[index] += size as u64;
             cursor.counts[index] += 1;
-            if cursor.counts[index]
-                > if index == 0 {
-                    limits
-                        .max_event_count
-                        .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_COUNT)
-                } else {
-                    policy::DEFAULT_MAX_JOURNAL_EVENT_COUNT
-                }
-            {
+            if cursor.counts[index] > limits[index].max_event_count.unwrap_or(usize::MAX) {
                 return Err(at(
                     "event_count_limit",
                     &paths[index],
@@ -556,7 +538,7 @@ fn read_pending(
             ));
         }
     }
-    let limits = ReadStore::resolve_journal_limits(&directory)
+    let limits = ReadStore::resolve_bounds(&directory)
         .map_err(|e| at("resolve_journal_limits", &meta, e))?;
     let mut batch = cursor.read_boundary(&directory, limits, Some(*range.end()), at)?;
     batch.events.retain(|event| {
@@ -653,7 +635,7 @@ impl LocalService {
         &self,
         directory: camino::Utf8PathBuf,
         after: u64,
-    ) -> Result<Option<(u64, u64, bool, engine::JournalLimits)>, ApiError> {
+    ) -> Result<Option<(u64, u64, bool, engine::RunReadBounds)>, ApiError> {
         let store = self.inner.read_store.clone();
         self.blocking_read(move || {
             // Open before requiring an identity: an absent journal has no
@@ -667,12 +649,12 @@ impl LocalService {
             let meta = run_meta_dir(&directory);
             let durable = engine::read_last_seq_from_file_tail(
                 &meta.join("journal.jsonl"),
-                engine::JournalLimits::from(&view.runtime),
+                view.bounds.journal,
             )
             .map_err(ServiceError::invalid)?;
             let audit = engine::read_last_seq_from_file_tail(
                 &meta.join("audit.jsonl"),
-                engine::JournalLimits::default(),
+                view.bounds.audit(),
             )
             .map_err(ServiceError::invalid)?;
             let last = durable.max(audit);
@@ -681,7 +663,7 @@ impl LocalService {
                 last,
                 cursor,
                 view.state.terminal.is_some(),
-                engine::JournalLimits::from(&view.runtime),
+                view.bounds,
             )))
         })
         .await
@@ -723,7 +705,7 @@ impl LocalService {
         directory: camino::Utf8PathBuf,
         after: u64,
         through: u64,
-        limits: engine::JournalLimits,
+        limits: engine::RunReadBounds,
         settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> futures_util::stream::BoxStream<'static, RunEvent> {
         use futures_util::StreamExt;
@@ -805,7 +787,7 @@ impl LocalService {
     ) -> Result<EventBatch, ApiError> {
         let directory = self.run_dir_for(id).await?;
         self.blocking_read(move || {
-            let limits = match ReadStore::resolve_journal_limits(&directory) {
+            let limits = match ReadStore::resolve_bounds(&directory) {
                 Ok(limits) => limits,
                 Err(error) => match File::open(run_meta_dir(&directory).join("journal.jsonl")) {
                     Err(io) if io.kind() == std::io::ErrorKind::NotFound => {

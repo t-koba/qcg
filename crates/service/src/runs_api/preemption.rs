@@ -279,7 +279,7 @@ impl LocalService {
         };
         let mut staged = staged;
         let requeue: Result<Option<bool>, RunFailure> = async {
-            let limits = engine::JournalLimits::from(&summary.runtime);
+            let limits = summary.bounds.journal;
             if !boundary {
                 truncate_trailing_canceled_events(&staged.run_dir, limits)?;
             }

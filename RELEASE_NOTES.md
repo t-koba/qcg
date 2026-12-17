@@ -20,10 +20,11 @@ a tighter deployment ceiling. The existing byte limit remains independent.
 
 ## Run data and compatibility
 
-Run readers verify the recorded journal identity and contract instead of
-falling back to defaults. Missing or mismatched identities refuse summary,
-artifact, and journal reads. Existing pre-sidecar or relative direct-path
-records need the [offline identity
+Journal, summary and artifact reads now use the limits recorded at admission,
+even after a generator is edited, moved or removed or deployment defaults
+change. Resume and contract loading still verify the executable source.
+Before upgrading, create missing sidecars and rewrite existing ones without
+`read_bounds` using the [offline identity
 conversion](docs/operations.md#pre-install-journal-identity-conversion).
 Affected runs also need the [step-budget baseline
 conversion](docs/operations.md#pre-install-step-budget-baseline-conversion);

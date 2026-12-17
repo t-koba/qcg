@@ -5,18 +5,127 @@ use policy::{
     AuditLimits, AuditPolicy, DEFAULT_JOURNAL_SCAN_WINDOW_BYTES, DEFAULT_MAX_JOURNAL_EVENT_BYTES,
     DEFAULT_MAX_JOURNAL_EVENT_COUNT, DEFAULT_MAX_JOURNAL_TOTAL_BYTES, DEFAULT_MAX_STATE_BYTES,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Admission evidence written atomically beside the durable journal.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalIdentity {
+    pub generator_path: String,
+    pub package_sha256: Option<String>,
+    pub contract_sha256: String,
+    pub read_bounds: RunReadBounds,
+}
+
+/// Effective limits captured before the first admission append.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunReadBounds {
+    pub journal: JournalLimits,
+    pub output: crate::OutputLimits,
+    #[serde(with = "positive_limit")]
+    pub audit_total_bytes: Option<usize>,
+    #[serde(with = "positive_limit")]
+    audit_event_bytes: Option<usize>,
+    #[serde(with = "positive_limit")]
+    audit_event_count: Option<usize>,
+}
+
+// JournalLimits also serves low-level operations with optional caps. Run
+// records, in contrast, must never contain an unresolved journal limit.
+mod positive_limit {
+    use serde::{Deserialize, Serialize};
+    use std::num::NonZeroUsize;
+
+    pub fn serialize<S: serde::Serializer>(value: &Option<usize>, s: S) -> Result<S::Ok, S::Error> {
+        value
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| serde::ser::Error::custom("missing or zero journal limit"))?
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+        NonZeroUsize::deserialize(d).map(|n| Some(n.get()))
+    }
+}
+
+impl RunReadBounds {
+    pub fn from_manifest(manifest: &contract::Manifest) -> std::io::Result<Self> {
+        let audit = AuditLimits::from_config(&manifest.audit);
+        Ok(Self {
+            journal: JournalLimits::from(&manifest.runtime),
+            output: crate::OutputLimits::from_runtime(&manifest.runtime)?,
+            audit_total_bytes: audit.max_total_bytes,
+            audit_event_bytes: audit.max_event_bytes,
+            audit_event_count: audit.max_event_count,
+        })
+    }
+
+    pub fn audit(&self) -> JournalLimits {
+        JournalLimits {
+            max_event_bytes: self.audit_event_bytes,
+            max_total_bytes: self.audit_total_bytes,
+            max_event_count: self.audit_event_count,
+            max_state_bytes: None,
+            scan_window_bytes: None,
+        }
+    }
+
+    pub(crate) fn audit_limits(&self) -> AuditLimits {
+        AuditLimits {
+            max_event_bytes: self.audit_event_bytes,
+            max_total_bytes: self.audit_total_bytes,
+            max_event_count: self.audit_event_count,
+        }
+    }
+
+    pub(crate) fn set_audit_limits(&mut self, limits: AuditLimits) -> Result<(), JournalError> {
+        self.audit_total_bytes =
+            Some(limits.max_total_bytes.ok_or(JournalError::InvalidLimit {
+                resource: "audit total bytes",
+            })?);
+        self.audit_event_bytes =
+            Some(limits.max_event_bytes.ok_or(JournalError::InvalidLimit {
+                resource: "audit event bytes",
+            })?);
+        self.audit_event_count =
+            Some(limits.max_event_count.ok_or(JournalError::InvalidLimit {
+                resource: "audit event count",
+            })?);
+        Ok(())
+    }
+}
+
+// Low-level writers without a contract admit under deployment limits.
+impl From<JournalLimits> for RunReadBounds {
+    fn from(journal: JournalLimits) -> Self {
+        Self {
+            journal,
+            output: crate::OutputLimits::from_runtime(&RuntimeLimits::default())
+                .expect("validated deployment limits"),
+            audit_total_bytes: Some(policy::DEFAULT_MAX_AUDIT_TOTAL_BYTES),
+            audit_event_bytes: Some(DEFAULT_MAX_JOURNAL_EVENT_BYTES),
+            audit_event_count: Some(DEFAULT_MAX_JOURNAL_EVENT_COUNT),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JournalLimits {
+    #[serde(with = "positive_limit")]
     pub max_event_bytes: Option<usize>,
+    #[serde(with = "positive_limit")]
     pub max_total_bytes: Option<usize>,
+    #[serde(with = "positive_limit")]
     pub max_event_count: Option<usize>,
+    #[serde(with = "positive_limit")]
     pub max_state_bytes: Option<usize>,
+    #[serde(with = "positive_limit")]
     pub scan_window_bytes: Option<usize>,
 }
 
@@ -197,7 +306,7 @@ pub struct JournalWriter {
     pub(crate) state_path: Utf8PathBuf,
     pub(crate) mirror_stdout: bool,
     pub(crate) event_sender: Option<broadcast::Sender<RunEvent>>,
-    pub(crate) limits: JournalLimits,
+    pub(crate) bounds: RunReadBounds,
     pub(crate) stats: Arc<Mutex<JournalStats>>,
     /// Post-repair journal byte length after this writer's last successful
     /// append, unset until the first one. Resync fails closed when the

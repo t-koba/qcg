@@ -83,54 +83,18 @@ pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceErro
     Ok(())
 }
 
-/// Sidecar identity for resolving journal limits before opening a potentially
-/// large journal. Old form: `journal.jsonl` only, with the run identity only
-/// inside its first identity event. New form: a `journal-identity.json`
-/// sibling written atomically by the engine writer before the first append;
-/// operations add the record to existing runs from the journal's first
-/// `run_queued`/`run_started` event before installing this build. The format
-/// bounds one filesystem path and two digests, not events.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct JournalIdentity {
-    pub generator_path: String,
-    pub package_sha256: Option<String>,
-    pub contract_sha256: String,
-}
-
-/// Refusal for a run without a usable sidecar record. One stable string;
-/// tests assert the `journal-identity.json` and `pre-sidecar` substrings.
-pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or unreadable: expected journal-identity.json beside journal.jsonl (fields generator_path/package_sha256/contract_sha256, written by the journal writer before the first append); a run without it is the pre-sidecar form, which this build does not read; add the record from the journal's first run_queued/run_started event (generator_path, package_sha256, contract_sha256) before installing this build";
-
-impl JournalIdentity {
-    /// Parse already-read sidecar bytes. Unparseable bytes are the
-    /// pre-sidecar form and are refused by name. Callers share the single
-    /// bounded sidecar read between fingerprinting and limit resolution, so
-    /// both observe the same bytes; I/O failures (missing, unreadable,
-    /// oversized) never reach this function and are refused by the caller
-    /// from those same bytes.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, ServiceError> {
-        let refused = || ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into());
-        serde_json::from_slice::<Self>(bytes)
-            .ok()
-            .and_then(Self::nonempty)
-            .ok_or_else(refused)
-    }
-
-    fn nonempty(self) -> Option<Self> {
-        (!self.generator_path.is_empty() && !self.contract_sha256.is_empty()).then_some(self)
-    }
-}
+pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or invalid: pre-sidecar runs and records without valid read_bounds require offline identity conversion (docs/operations.md)";
 
 fn journal_target(
     record: &RunRecord,
-) -> Result<(String, Utf8PathBuf, JournalLimits), ServiceError> {
+) -> Result<(String, Utf8PathBuf, engine::RunReadBounds), ServiceError> {
     let run_id = record
         .run_dir
         .file_name()
         .ok_or_else(|| ServiceError::Invalid("run directory must have a run id".into()))?
         .to_string();
     let path = run_meta_dir(&record.run_dir).join("journal.jsonl");
-    let limits = JournalLimits::from(&record.contract.manifest.runtime);
+    let limits = engine::RunReadBounds::from_manifest(&record.contract.manifest)?;
     Ok((run_id, path, limits))
 }
 
@@ -1310,7 +1274,8 @@ fn populate_checkpoint_fork(
 
     // Optional private evidence follows only selected durable journal events.
     // Audit records are merged later and can never supply source identity.
-    let source_limits = ReadStore::resolve_journal_limits(source_dir)?;
+    let identity = ReadStore::resolve_identity(source_dir)?;
+    let source_limits = identity.read_bounds.journal;
     let mut trace_projection = engine::ForkTraceProjection::new(
         &source_meta.join("journal.jsonl"),
         &selected,
@@ -1496,9 +1461,10 @@ fn populate_checkpoint_fork(
         .collect();
     let source_audit_path = source_meta.join("audit.jsonl");
     if source_audit_path.exists() {
-        let audit_events = engine::read_journal_values(&source_audit_path, source_limits)
-            .map(|scan| scan.events)
-            .map_err(ServiceError::invalid)?;
+        let audit_events =
+            engine::read_journal_values(&source_audit_path, identity.read_bounds.audit())
+                .map(|scan| scan.events)
+                .map_err(ServiceError::invalid)?;
         for event in audit_events {
             let Some(seq) = event.get("seq").and_then(Value::as_u64) else {
                 continue;
@@ -1509,30 +1475,7 @@ fn populate_checkpoint_fork(
         }
     }
     history.sort_by_key(|(seq, is_audit, _)| (*seq, *is_audit));
-    // The fork journal is built with plain appends, bypassing the engine
-    // writer, so record the fork identity here before the first append: the
-    // copied first identity event carries the fork's generator package and
-    // contract digests, and every read of the fork resolves its limits from
-    // this record. A fork without it would be refused as the pre-sidecar
-    // form by its own build.
-    let identity = history
-        .iter()
-        .filter(|(_, is_audit, _)| !is_audit)
-        .map(|(_, _, event)| event)
-        .filter(|event| {
-            matches!(
-                event.get("t").and_then(Value::as_str),
-                Some("run_queued" | "run_started")
-            )
-        })
-        .find_map(|event| {
-            serde_json::from_value::<JournalIdentity>(event.clone())
-                .ok()
-                .and_then(JournalIdentity::nonempty)
-        })
-        .ok_or_else(|| {
-            ServiceError::Invalid("checkpoint fork has no usable run identity".into())
-        })?;
+    // A fork inherits its source admission, not today's deployment defaults.
     let bytes = engine::serialize_bounded(
         &identity,
         Some(engine::JOURNAL_IDENTITY_MAX_BYTES),

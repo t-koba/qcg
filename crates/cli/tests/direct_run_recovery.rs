@@ -200,7 +200,7 @@ async fn paused_direct_journals_coexist_resume_and_can_be_discarded() {
 }
 
 #[test]
-fn changed_direct_contract_blocks_reads_until_restored() {
+fn changed_direct_contract_blocks_resume_but_not_history() {
     let fixture = Fixture::new("ask-user");
     fixture.generate("out");
     let runs = fixture.0.join(".data/runs");
@@ -221,11 +221,6 @@ fn changed_direct_contract_blocks_reads_until_restored() {
     assert!(!resumed.status.success());
     let error = String::from_utf8_lossy(&resumed.stderr);
     assert!(error.contains("contract changed"), "{error}");
-    let show = fixture.run(&["runs", "show", &id, "--json"]);
-    assert!(!show.status.success());
-    assert!(String::from_utf8_lossy(&show.stderr).contains("digest mismatch"));
-
-    std::fs::write(manifest, source).unwrap();
     assert_eq!(fixture.show(&id)["status"], "waiting");
     assert!(fixture.run(&["runs", "delete", &id]).status.success());
 }

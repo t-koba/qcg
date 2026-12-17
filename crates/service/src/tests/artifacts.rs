@@ -956,89 +956,23 @@ async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
 
 #[tokio::test]
 async fn in_memory_manifest_above_per_run_bound_fails_both_snapshots() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("snapshot-inmemory-bound");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    let cached = terminal
-        .artifacts
-        .as_ref()
-        .expect("terminal run should cache manifest");
-    assert!(!cached.artifacts.is_empty());
-    let digest_before = terminal.contract_sha256.clone();
-    let actual_bytes = cached.artifacts.iter().map(|a| a.bytes).max().unwrap_or(0);
-    assert!(
-        actual_bytes > 1,
-        "fixture artifact must exceed the 1-byte test bound"
-    );
+    let (service, id) = bounded_output_run(&root).await;
+    wait_for_terminal_snapshot(&service, &id).await;
     {
         let mut map = service.inner.runs.write().await;
-        let record = map.get_mut(&id).expect("record should stay cached");
-        let contract_digest = record.contract.sha256.clone();
-        // Tighten the effective per-run bound below the cached bytes. The digest
-        // stays stale on purpose: the snapshot validator must use the runtime,
-        // never recompute or mutate the digest.
-        record.contract.manifest.runtime.output_file_limit_bytes = Some(1);
-        assert_eq!(record.contract.sha256, contract_digest);
-        assert_eq!(
-            record.contract_sha256.as_str(),
-            digest_before.as_deref().unwrap_or("")
-        );
-        assert!(record.artifacts.is_some());
+        let record = map.get_mut(&id).unwrap();
+        record.artifacts.as_mut().unwrap().artifacts[0].bytes = 4097;
     }
-    let err = service
-        .snapshot(id.clone())
-        .await
-        .expect_err("in-memory manifest above the per-run file bound must fail");
-    assert!(
-        err.to_string().contains("exceeds 1 bytes"),
-        "unexpected snapshot error: {err}"
-    );
-    let err_limited = service
-        .snapshot_with_limits(id.clone(), &ArtifactZipLimits::default())
-        .await
-        .expect_err("limited snapshot must enforce the same per-run bound");
-    assert!(
-        err_limited.to_string().contains("exceeds 1 bytes"),
-        "unexpected limited snapshot error: {err_limited}"
-    );
-    // The failed validations must not mutate the contract digest.
-    {
-        let map = service.inner.runs.read().await;
-        let record = map.get(&id).expect("record should stay cached");
-        assert_eq!(
-            record.contract_sha256.as_str(),
-            digest_before.as_deref().unwrap_or(""),
-            "snapshot validation must not mutate the digest"
-        );
+    for error in [
+        service.snapshot(id.clone()).await.unwrap_err(),
+        service
+            .snapshot_with_limits(id, &ArtifactZipLimits::default())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("exceeds 4096 bytes"), "{error}");
     }
-    // Restoring the bound makes both snapshot paths succeed again.
-    {
-        let mut map = service.inner.runs.write().await;
-        let record = map.get_mut(&id).expect("record should stay cached");
-        record.contract.manifest.runtime.output_file_limit_bytes = None;
-    }
-    service
-        .snapshot(id.clone())
-        .await
-        .expect("snapshot should succeed after restoring the bound");
-    service
-        .snapshot_with_limits(id.clone(), &ArtifactZipLimits::default())
-        .await
-        .expect("limited snapshot should succeed after restoring the bound");
     let _ = std::fs::remove_dir_all(&root);
 }
 

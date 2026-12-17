@@ -9,8 +9,8 @@ use crate::run_dirs::{
 };
 use crate::summaries::{
     fold_run_state, has_remote_cancel_request, read_merged_events_from_meta,
-    read_optional_output_manifest, refresh_runs_with_effects, rehydrate_runs_with_effects,
-    run_meta_dir, run_workspace_dir,
+    read_run_output_manifest, refresh_runs_with_effects, rehydrate_runs_with_effects, run_meta_dir,
+    run_workspace_dir,
 };
 use crate::types::{
     DirectRun, DirectRunEvents, FinishTransition, LocalService, LocalServiceInner, RunRecord,
@@ -2704,7 +2704,7 @@ impl LocalService {
                         &run_id_for_admission,
                         "run_queued",
                         payload,
-                        journal_limits,
+                        engine::RunReadBounds::from_manifest(&contract_for_admission.manifest)?,
                         Some(events_for_admission.clone()),
                         |state| {
                             if state.last_seq == 0 {
@@ -3272,10 +3272,7 @@ impl LocalService {
                 transition.state = Some(RunStatus::Succeeded);
                 transition.artifacts = match progress {
                     Progress::Done(outputs) => Some(outputs.clone()),
-                    _ => match read_optional_output_manifest(
-                        &record.run_dir,
-                        &record.contract.manifest.runtime,
-                    ) {
+                    _ => match read_run_output_manifest(&record.run_dir) {
                         Ok(artifacts) => artifacts,
                         Err(error) => {
                             lifecycle_failure!(

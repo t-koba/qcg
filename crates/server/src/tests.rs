@@ -2760,7 +2760,7 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
         // Current-form run, so it carries the engine writer identity sidecar.
         std::fs::write(
             runs.join("success/meta/journal-identity.json"),
-            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256}).to_string(),
+            serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest(&service::DIRECT_FIXTURE.manifest).unwrap()}).to_string(),
         )
         .unwrap();
         // Generated test-only credential, never an operator credential.

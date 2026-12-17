@@ -3,8 +3,8 @@ use super::super::types::{RunRecord, ServiceError};
 use crate::effects::{EffectCandidates, EffectProvenance};
 use api::{RunEvent, RunStatus};
 use camino::{Utf8Path, Utf8PathBuf};
-use contract::RuntimeLimits;
-use engine::{Interaction, JournalLimits, RunState};
+
+use engine::{Interaction, RunReadBounds, RunState};
 use model::OutputManifest;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -19,10 +19,10 @@ pub(crate) fn fold_run_state(run_dir: &Utf8Path) -> Result<RunState, ServiceErro
 
 pub(crate) fn fold_run_journal(run_dir: &Utf8Path) -> Result<RunState, engine::JournalError> {
     let path = run_meta_dir(run_dir).join("journal.jsonl");
-    let Some(runtime) = super::reads::journal_runtime(run_dir, &path)? else {
+    let Some(bounds) = super::reads::journal_bounds(run_dir, &path)? else {
         return Ok(RunState::default());
     };
-    RunState::fold_journal_with_limits(&path, JournalLimits::from(&runtime))
+    RunState::fold_journal_with_limits(&path, bounds.journal)
 }
 
 /// Latest durable FIFO key: the explicit `queued_at` payload field
@@ -100,9 +100,9 @@ pub(crate) fn audit_raise_from_values(events: &[serde_json::Value]) -> Option<po
 
 pub(crate) fn read_optional_output_manifest(
     run_dir: &Utf8Path,
-    runtime: &RuntimeLimits,
+    output: engine::OutputLimits,
 ) -> Result<Option<OutputManifest>, ServiceError> {
-    match engine::read_output_manifest_with_limits(&run_meta_dir(run_dir), runtime) {
+    match engine::read_output_manifest_with_bounds(&run_meta_dir(run_dir), output) {
         Ok(manifest) => Ok(Some(manifest)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ServiceError::Io(error)),
@@ -314,7 +314,7 @@ fn rehydrate_run(
         effects.insert(run_dir.to_owned(), EffectProvenance::ScanHint);
         return Ok(None);
     };
-    let Some((journal_values, state, limits)) = read_recovery_state(run_dir)? else {
+    let Some((journal_values, state, bounds)) = read_recovery_state(run_dir)? else {
         return Ok(None);
     };
     let run_id = run_dir
@@ -327,7 +327,7 @@ fn rehydrate_run(
     if let Err(error) = engine::JournalWriter::reconcile_mcp_url_pending(
         &run_meta_dir(run_dir).join("journal.jsonl"),
         &state,
-        limits,
+        bounds.journal,
     ) {
         crate::lifecycle::lifecycle_failure!(
             warn,
@@ -382,7 +382,7 @@ fn rehydrate_run(
     Ok(Some((
         run_id,
         RunRecord {
-            artifacts: read_optional_output_manifest(run_dir, &contract.manifest.runtime)?,
+            artifacts: read_optional_output_manifest(run_dir, bounds.output)?,
             contract_sha256: contract.sha256.clone(),
             package_sha256: state.package_sha256.clone(),
             contract,
@@ -422,7 +422,7 @@ fn validate_recovery_events(events: &[Value]) -> Result<(), ServiceError> {
 /// an incomplete fork must never lend its copied effects to cleanup.
 pub(crate) fn read_recovery_state(
     run_dir: &Utf8Path,
-) -> Result<Option<(Vec<Value>, RunState, JournalLimits)>, ServiceError> {
+) -> Result<Option<(Vec<Value>, RunState, RunReadBounds)>, ServiceError> {
     let meta_dir = run_meta_dir(run_dir);
     let journal_path = meta_dir.join("journal.jsonl");
     if !is_regular_directory(run_dir)? || !is_regular_directory(&meta_dir)? {
@@ -444,9 +444,11 @@ pub(crate) fn read_recovery_state(
     // One bounded journal read serves the fold and every derivation
     // below (identity, scheduling, HITL maps, queue key): a restart
     // never pays a scan per field per run.
-    let (journal_values, runtime) =
-        super::reads::journal_with_runtime(&meta_dir).map_err(ServiceError::journal)?;
-    let limits = JournalLimits::from(&runtime);
+    let Some((journal_values, bounds)) =
+        super::reads::journal_with_bounds(&meta_dir).map_err(ServiceError::journal)?
+    else {
+        return Ok(None);
+    };
     let state = RunState::fold_values(&journal_values).map_err(ServiceError::invalid)?;
     let run_id = run_dir
         .file_name()
@@ -472,14 +474,14 @@ pub(crate) fn read_recovery_state(
                     )? {
                         return Err(error);
                     }
-                    let events = engine::read_journal_values(&journal_path, limits)
+                    let events = engine::read_journal_values(&journal_path, bounds.journal)
                         .map_err(ServiceError::journal)?
                         .events;
                     let settled = RunState::fold_values(&events).map_err(ServiceError::invalid)?;
                     if settled.terminal.is_none() {
                         return Err(error);
                     }
-                    return Ok(Some((events, settled, limits)));
+                    return Ok(Some((events, settled, bounds)));
                 }
                 // Keep the manifest and visibility marker untouched. Retried
                 // recovery sees the terminal journal; adoption still fails.
@@ -487,7 +489,7 @@ pub(crate) fn read_recovery_state(
             Err(error) => return Err(error),
         }
     }
-    Ok(Some((journal_values, state, limits)))
+    Ok(Some((journal_values, state, bounds)))
 }
 
 #[cfg(test)]

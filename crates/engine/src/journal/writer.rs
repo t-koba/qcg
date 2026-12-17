@@ -13,7 +13,8 @@ use super::metrics_index::{self, WriteGuard};
 use super::read::{journal_metrics, open_optional, read_journal_values};
 use super::serialize::{append_serialized_json_line, serialize_bounded};
 use super::types::{
-    JournalError, JournalIo, JournalLimits, JournalScan, JournalStats, JournalWriter, WriterResult,
+    JournalError, JournalIo, JournalLimits, JournalScan, JournalStats, JournalWriter,
+    RunReadBounds, WriterResult,
 };
 
 /// Both durable append paths hold the journal lock and have refreshed the
@@ -23,17 +24,17 @@ fn record_initial_identity(
     stats: &JournalStats,
     kind: &str,
     event: &Value,
+    bounds: RunReadBounds,
 ) -> Result<(), JournalError> {
     if stats.bytes != 0 || !matches!(kind, "run_queued" | "run_started") {
         return Ok(());
     }
-    #[derive(Serialize, serde::Deserialize)]
-    struct Identity<'a> {
-        generator_path: &'a str,
-        package_sha256: Option<&'a str>,
-        contract_sha256: &'a str,
-    }
-    let identity: Identity<'_> = serde::Deserialize::deserialize(event)?;
+    let identity = super::JournalIdentity {
+        generator_path: serde::Deserialize::deserialize(&event["generator_path"])?,
+        package_sha256: serde::Deserialize::deserialize(&event["package_sha256"])?,
+        contract_sha256: serde::Deserialize::deserialize(&event["contract_sha256"])?,
+        read_bounds: bounds,
+    };
     let bytes = serialize_bounded(
         &identity,
         Some(super::JOURNAL_IDENTITY_MAX_BYTES),
@@ -629,16 +630,18 @@ impl JournalWriter {
         run_id: impl Into<String>,
         mirror_stdout: bool,
         event_sender: Option<broadcast::Sender<RunEvent>>,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
     ) -> Result<Self, JournalError> {
+        let bounds = limits.into();
+        let audit_limits = bounds.audit_limits();
         Self::create_with_policies(
             path,
             run_id,
             mirror_stdout,
             event_sender,
-            limits,
+            bounds,
             policy::AuditPolicy::default(),
-            policy::AuditLimits::default(),
+            audit_limits,
         )
     }
 
@@ -650,14 +653,17 @@ impl JournalWriter {
         run_id: impl Into<String>,
         mirror_stdout: bool,
         event_sender: Option<broadcast::Sender<RunEvent>>,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
         audit_policy: policy::AuditPolicy,
         audit_limits: policy::AuditLimits,
     ) -> Result<Self, JournalError> {
+        let mut bounds = limits.into();
+        let limits = bounds.journal;
         validate_limits(limits)?;
         if let Err(resource) = audit_limits.validate() {
             return Err(JournalError::InvalidLimit { resource });
         }
+        bounds.set_audit_limits(audit_limits)?;
         let run_id = run_id.into();
         if run_id.trim().is_empty() {
             return Err(JournalError::InvalidEvent(
@@ -761,7 +767,7 @@ impl JournalWriter {
             state_path,
             mirror_stdout,
             event_sender,
-            limits,
+            bounds,
             stats: Arc::new(Mutex::new(scan.stats)),
             // Unset until the first successful append: creation itself
             // repairs, so a create-time length is not a valid floor yet.
@@ -800,7 +806,7 @@ impl JournalWriter {
         {
             return Ok(());
         }
-        let payload = serialize_bounded(&payload, self.limits.max_event_bytes, "event")?;
+        let payload = serialize_bounded(&payload, self.bounds.journal.max_event_bytes, "event")?;
         let mut value = serde_json::from_slice::<Value>(&payload)?;
         if !value.is_object() {
             value = json!({ "value": value });
@@ -814,7 +820,7 @@ impl JournalWriter {
         } else {
             WriteGuard::Unindexed
         };
-        repair_truncated_tail_locked(&self.audit_path, self.limits)?;
+        repair_truncated_tail_locked(&self.audit_path, self.bounds.journal)?;
         let mut outcome = Ok(());
         let event = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -825,7 +831,7 @@ impl JournalWriter {
                 tail = tail
                     .max(read_last_seq_from_file_tail(
                         &self.journal_path,
-                        self.limits,
+                        self.bounds.journal,
                     )?)
                     .max(read_last_seq_from_file_tail(
                         &self.audit_path,
@@ -999,7 +1005,7 @@ impl JournalWriter {
         payload: impl Serialize,
         private_url: Option<(String, Value)>,
     ) -> Result<(), JournalError> {
-        let payload = serialize_bounded(&payload, self.limits.max_event_bytes, "event")?;
+        let payload = serialize_bounded(&payload, self.bounds.journal.max_event_bytes, "event")?;
         let mut value = serde_json::from_slice::<Value>(&payload)?;
         if !value.is_object() {
             value = json!({ "value": value });
@@ -1017,7 +1023,7 @@ impl JournalWriter {
         // crash fragment can never fuse with the next append into an
         // InvalidLine. The file handle uses O_APPEND, so truncation remains
         // correct for subsequent writes.
-        repair_truncated_tail_locked(&self.journal_path, self.limits)?;
+        repair_truncated_tail_locked(&self.journal_path, self.bounds.journal)?;
         let (line, event) = {
             let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1048,14 +1054,14 @@ impl JournalWriter {
             // monotonic even across processes. Any resync failure is
             // fail-closed: continuing with a stale memory seq would risk
             // duplicates and last-writer-wins state.
-            let durable_seq = read_last_seq_from_tail(&self.journal_path, self.limits)?;
+            let durable_seq = read_last_seq_from_tail(&self.journal_path, self.bounds.journal)?;
             if durable_seq > state.last_seq {
                 // Sequence numbers include observations; only the durable
                 // scan measures the events and bytes subject to these limits.
                 (*state, *stats) = resync_durable_state(
                     &self.journal_path,
                     &self.state_path,
-                    self.limits,
+                    self.bounds.journal,
                     durable_seq,
                 )?;
             }
@@ -1118,8 +1124,9 @@ impl JournalWriter {
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             let mut next_state = state.clone();
             next_state.apply(&value)?;
-            let state_bytes = serialize_bounded(&next_state, self.limits.max_state_bytes, "state")?;
-            let bytes = serialize_bounded(&value, self.limits.max_event_bytes, "event")?;
+            let state_bytes =
+                serialize_bounded(&next_state, self.bounds.journal.max_state_bytes, "state")?;
+            let bytes = serialize_bounded(&value, self.bounds.journal.max_event_bytes, "event")?;
             let line = String::from_utf8(bytes.clone()).map_err(|error| {
                 JournalError::InvalidEvent(format!("journal event is not UTF-8: {error}"))
             })?;
@@ -1140,9 +1147,9 @@ impl JournalWriter {
             if let Some((id, entry)) = private_url {
                 mcp_url_pending::put(metadata, id, entry, &state)?;
             }
-            record_initial_identity(&self.journal_path, &stats, kind, &value)?;
+            record_initial_identity(&self.journal_path, &stats, kind, &value, self.bounds)?;
             metrics.before_append(seq);
-            append_serialized_json_line(&mut *file, bytes, &mut stats, self.limits)
+            append_serialized_json_line(&mut *file, bytes, &mut stats, self.bounds.journal)
                 .at("append_journal", &self.journal_path)?;
             drop(metrics);
             super::counters::observe(kind, &value, first_queued);
@@ -1171,7 +1178,7 @@ impl JournalWriter {
                     &value,
                     self.read_recorder.as_ref(),
                     &self.journal_path,
-                    self.limits,
+                    self.bounds.journal,
                     &file,
                 );
             // Advance the truncation checkpoint only after the append and
@@ -1252,7 +1259,7 @@ impl JournalWriter {
         run_id: &str,
         kind: &str,
         payload: Value,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
         event_sender: Option<broadcast::Sender<RunEvent>>,
         check: impl FnOnce(&crate::RunState) -> Result<(), JournalError>,
     ) -> Result<RunEvent, JournalError> {
@@ -1278,7 +1285,7 @@ impl JournalWriter {
         journal_path: &Utf8Path,
         run_id: &str,
         events: Vec<(&str, Value)>,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
         event_sender: Option<broadcast::Sender<RunEvent>>,
         check: impl FnOnce(&crate::RunState) -> Result<(), JournalError>,
     ) -> Result<Vec<RunEvent>, JournalError> {
@@ -1299,10 +1306,12 @@ impl JournalWriter {
     pub fn append_events_with<'a>(
         journal_path: &Utf8Path,
         run_id: &str,
-        limits: JournalLimits,
+        limits: impl Into<RunReadBounds>,
         event_sender: Option<broadcast::Sender<RunEvent>>,
         select: impl FnOnce(&crate::RunState) -> Result<Vec<(&'a str, Value)>, JournalError>,
     ) -> Result<Vec<RunEvent>, JournalError> {
+        let bounds = limits.into();
+        let limits = bounds.journal;
         validate_limits(limits)?;
         if run_id.trim().is_empty() {
             return Err(JournalError::InvalidEvent(
@@ -1424,7 +1433,7 @@ impl JournalWriter {
             let first_queued = kind == "run_queued" && state.queued_at.is_none();
             state.apply(&value)?;
             let bytes = serialize_bounded(&value, limits.max_event_bytes, "event")?;
-            record_initial_identity(journal_path, &stats, kind, &value)?;
+            record_initial_identity(journal_path, &stats, kind, &value, bounds)?;
             if let Some(guard) = guard {
                 guard.before_append(seq);
             }
@@ -1491,7 +1500,7 @@ impl JournalWriter {
             state_path: self.state_path.clone(),
             mirror_stdout: self.mirror_stdout,
             event_sender: self.event_sender.clone(),
-            limits: self.limits,
+            bounds: self.bounds,
             stats: Arc::clone(&self.stats),
             floor_len: Arc::clone(&self.floor_len),
             audit_path: self.audit_path.clone(),
@@ -1785,7 +1794,7 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&original).unwrap(),
             json!({
-                "generator_path":"first", "contract_sha256":"abc", "package_sha256":null
+                "generator_path":"first", "contract_sha256":"abc", "package_sha256":null, "read_bounds": crate::RunReadBounds::from(JournalLimits::default())
             })
         );
         journal.event("run_started", started("second")).unwrap();

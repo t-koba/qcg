@@ -53,6 +53,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn audit_tail_uses_its_own_scan_window() {
+        let (dir, path) = test_journal_paths("audit-read-bounds");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{\"seq\":1}\n").unwrap();
+        let bounds = RunReadBounds::from(JournalLimits {
+            max_state_bytes: Some(1),
+            scan_window_bytes: Some(1),
+            ..JournalLimits::default()
+        });
+        assert_eq!(
+            read_last_seq_from_file_tail(&path, bounds.audit()).unwrap(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn admission_identity_records_the_audit_limits_used_by_the_writer() {
+        let (dir, path) = test_journal_paths("audit-identity-bounds");
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = policy::AuditLimits {
+            max_event_bytes: Some(4096),
+            max_total_bytes: Some(8192),
+            max_event_count: Some(32),
+        };
+        let mut bounds = RunReadBounds::from(JournalLimits::default());
+        bounds.set_audit_limits(expected).unwrap();
+        let writer =
+            JournalWriter::create_with_limits(&path, "audit-identity-bounds", false, None, bounds)
+                .unwrap();
+        writer
+            .event("run_started", run_started_event("audit-bounds"))
+            .unwrap();
+        drop(writer);
+        let identity: JournalIdentity = serde_json::from_slice(
+            &std::fs::read(path.with_file_name(JOURNAL_IDENTITY_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(identity.read_bounds.audit_limits(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A fresh temporary directory and the journal path inside it, named
     /// `journal-<label>` so a leftover from a crashed run is
     /// identifiable. The pid and a v7 uuid keep two concurrent runs of
