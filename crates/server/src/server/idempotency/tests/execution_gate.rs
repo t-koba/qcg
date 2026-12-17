@@ -1651,7 +1651,9 @@ async fn start_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
 
 #[tokio::test]
 async fn fork_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
-    creation_process_crash_at("fork_run", true).await;
+    // This broad accepted-restart scenario exceeds the Windows test harness
+    // thread's stack budget when its async state machine is kept inline.
+    Box::pin(creation_process_crash_at("fork_run", true)).await;
 }
 
 // Process termination on the shared filesystem only, not power-loss durability
