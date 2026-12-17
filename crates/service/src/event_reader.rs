@@ -1085,6 +1085,17 @@ mod tests {
         let meta = run_meta_dir(&directory);
         std::fs::create_dir_all(&meta).unwrap();
         File::create(engine::journal_lock_path(&meta.join("journal.jsonl"))).unwrap();
+        let identity = serde_json::json!({
+            "generator_path": "test",
+            "contract_sha256": "abc",
+            "package_sha256": null,
+            "read_bounds": engine::RunReadBounds::from(engine::JournalLimits::default()),
+        });
+        std::fs::write(
+            meta.join(engine::JOURNAL_IDENTITY_FILE),
+            serde_json::to_vec(&identity).unwrap(),
+        )
+        .unwrap();
         let mut durable = String::new();
         let mut audit = String::new();
         for seq in 1..=600 {
@@ -1120,6 +1131,17 @@ mod tests {
         assert!(cursor.read(&directory).unwrap().events.is_empty());
         writeln!(file).unwrap();
         assert_eq!(cursor.read(&directory).unwrap().events[0]["seq"], 602);
+        let merged = crate::summaries::read_events_with_audit(&directory).unwrap();
+        assert_eq!(merged.last().unwrap()["seq"], 602);
+        for (durable, audit) in [
+            (format!("{}\n{}\n", record(2), record(1)), String::new()),
+            (format!("{}\n", record(1)), format!("{}\n", record(1))),
+        ] {
+            std::fs::write(meta.join("journal.jsonl"), durable).unwrap();
+            std::fs::write(meta.join("audit.jsonl"), audit).unwrap();
+            assert!(EventCursor::default().read(&directory).is_err());
+            assert!(crate::summaries::read_events_with_audit(&directory).is_err());
+        }
         std::fs::write(
             meta.join("audit.jsonl"),
             vec![b'x'; policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES + 2],

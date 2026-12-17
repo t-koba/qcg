@@ -1,5 +1,10 @@
 # Release notes
 
+## Journal integrity
+
+Merged event and raw-journal views now refuse duplicate or reordered sequence
+records instead of silently sorting corrupted history.
+
 ## Run labels
 
 Deployments can set `max_run_labels` and `max_run_label_bytes` under

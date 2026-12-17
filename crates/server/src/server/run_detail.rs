@@ -1424,12 +1424,13 @@ async fn read_pinned_journal(
 
 /// Fixed streaming chunk for merged journal bodies: the merged view never
 /// retains a full merged-body buffer, only the two filtered source buffers,
-/// sorted record indices, and one chunk.
+/// merged record descriptors, and one chunk.
 const MERGED_JOURNAL_CHUNK_BYTES: usize = 8 * 1024;
 
 /// One nonblank NDJSON line owned by either pinned source buffer. `offset`
 /// and `len` index that source (`0` durable, `1` observed); `terminated`
 /// records whether the stored line already ends with `\n`.
+#[derive(Clone, Copy)]
 struct MergedJournalRecord {
     seq: u64,
     source: u8,
@@ -1669,20 +1670,46 @@ fn decode_journal_records(
     Ok(decoded)
 }
 
-/// Merged seq order over both pinned source buffers. Durable records precede
-/// observed records on equal seq via the explicit source tie-breaker; stable
-/// sorting preserves each source's file order among records with equal seq.
-fn sorted_merged_records(
+/// Merge the append-ordered source records by their shared seq space. Reject
+/// duplicate or reordered sequence values instead of inventing a history.
+fn merge_journal_records(
     durable: &[u8],
     observed: &[u8],
 ) -> Result<Vec<MergedJournalRecord>, ApiHttpError> {
-    let mut merged = decode_journal_records(durable, 0)?;
-    merged.extend(decode_journal_records(observed, 1)?);
-    merged.sort_by(|left, right| {
-        left.seq
-            .cmp(&right.seq)
-            .then_with(|| left.source.cmp(&right.source))
-    });
+    let durable = decode_journal_records(durable, 0)?;
+    let observed = decode_journal_records(observed, 1)?;
+    let mut merged = Vec::with_capacity(durable.len() + observed.len());
+    let (mut durable_index, mut observed_index) = (0, 0);
+    let mut last_seq = 0;
+
+    while durable_index < durable.len() || observed_index < observed.len() {
+        let record = match (durable.get(durable_index), observed.get(observed_index)) {
+            (Some(left), Some(right)) if left.seq == right.seq => {
+                return Err(ApiHttpError::internal(
+                    "merge_journal_records",
+                    "duplicate_seq",
+                ));
+            }
+            (Some(left), Some(right)) if left.seq < right.seq => *left,
+            (Some(_), Some(right)) => *right,
+            (Some(record), None) => *record,
+            (None, Some(record)) => *record,
+            (None, None) => unreachable!("at least one stream has a record"),
+        };
+        if record.seq <= last_seq {
+            return Err(ApiHttpError::internal(
+                "merge_journal_records",
+                "seq_not_increasing",
+            ));
+        }
+        last_seq = record.seq;
+        if record.source == 0 {
+            durable_index += 1;
+        } else {
+            observed_index += 1;
+        }
+        merged.push(record);
+    }
     Ok(merged)
 }
 
@@ -1710,8 +1737,8 @@ fn merged_journal_etag(
     weak_etag(&hex::encode(hasher.finalize()))
 }
 
-/// Bounded streaming body over the two owned source buffers and their sorted
-/// record indices. Emits fixed-size chunks without a full merged-body
+/// Bounded streaming body over the two owned source buffers and their merged
+/// record descriptors. Emits fixed-size chunks without a full merged-body
 /// buffer. Holds the shared response-budget [`Reservation`] while the body is
 /// unpolled; the reservation is released when the stream completes (taken
 /// eagerly) or when the stream — and therefore the body — is dropped.
@@ -1782,7 +1809,7 @@ fn merged_journal_response(
 ) -> Result<Response, ApiHttpError> {
     let durable = Bytes::from(durable);
     let observed = Bytes::from(observed);
-    let records = sorted_merged_records(&durable, &observed)?;
+    let records = merge_journal_records(&durable, &observed)?;
     let mut total = 0_u64;
     for record in &records {
         let line_len = (record.len as u64)
@@ -4383,14 +4410,14 @@ mod tests {
         let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
         drop(occupied);
 
-        let expected_audit = b" \t{\"seq\":0,\"t\":\"audit\"}\n";
+        let expected_audit = b" \t{\"seq\":2,\"t\":\"audit\"}\n";
         let mut audit = vec![b' '; 1024 * 1024];
         audit.push(b'\n');
         audit.extend_from_slice(&expected_audit[..expected_audit.len() - 1]);
         std::fs::write(run_dir.join("meta/audit.jsonl"), &audit).unwrap();
         // The blank 1 MiB line is ignored and the unterminated audit tail
-        // gains a newline; seq 0 sorts before the durable seq 1.
-        let expected: Vec<u8> = [expected_audit.as_slice(), journal.as_slice()].concat();
+        // gains a newline; seq 2 follows the durable seq 1.
+        let expected: Vec<u8> = [journal.as_slice(), expected_audit.as_slice()].concat();
         let merged_len = expected.len() as u64;
         assert_eq!(merged_len, (journal.len() + expected_audit.len()) as u64);
         set_budget(&mut state, merged_len);
@@ -4494,32 +4521,33 @@ mod tests {
                 .unwrap(),
         );
 
-        // Equal seq order: durable records precede observed records, while
-        // same-source duplicates retain file order.
-        set_budget(&mut state, merged_len);
-        let tie_audit =
-            b"{\"seq\":1,\"t\":\"audit-tie-first\"}\n{\"seq\":1,\"t\":\"audit-tie-second\"}\n";
-        std::fs::write(run_dir.join("meta/audit.jsonl"), tie_audit).unwrap();
-        let tie_expected: Vec<u8> = [journal.as_slice(), tie_audit.as_slice()].concat();
-        let tie_len = tie_expected.len() as u64;
-        set_budget(&mut state, tie_len);
-        let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
-            .await
-            .unwrap();
-        assert_eq!(response.headers()[header::ETAG], body_etag(&tie_expected));
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            &body[..],
-            tie_expected,
-            "durable seq 1 must precede observed seq 1"
-        );
-        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
+        // A duplicate across streams and an out-of-order source are both
+        // corrupt: sorting must not disguise either as a plausible history.
+        let error_budget = merged_len + 256;
+        set_budget(&mut state, error_budget);
+        for malformed in [
+            b"{\"seq\":1,\"t\":\"audit-duplicate\"}\n".as_slice(),
+            b"{\"seq\":3}\n{\"seq\":2}\n".as_slice(),
+        ] {
+            std::fs::write(run_dir.join("meta/audit.jsonl"), malformed).unwrap();
+            assert_eq!(
+                read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+                    .await
+                    .unwrap_err()
+                    .problem
+                    .status,
+                500
+            );
+            drop(
+                state
+                    .artifact_response_budget
+                    .reserve(error_budget)
+                    .unwrap(),
+            );
+        }
 
         // Corruption is never hidden: a line without `seq` (or invalid JSON)
         // fails the request and releases the reservation.
-        set_budget(&mut state, tie_len);
         std::fs::write(run_dir.join("meta/audit.jsonl"), b"{\"t\":\"no-seq\"}\n").unwrap();
         assert_eq!(
             read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
@@ -4529,7 +4557,12 @@ mod tests {
                 .status,
             500
         );
-        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(error_budget)
+                .unwrap(),
+        );
         std::fs::write(run_dir.join("meta/audit.jsonl"), b"not json\n").unwrap();
         assert_eq!(
             read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
@@ -4539,7 +4572,12 @@ mod tests {
                 .status,
             500
         );
-        drop(state.artifact_response_budget.reserve(tie_len).unwrap());
+        drop(
+            state
+                .artifact_response_budget
+                .reserve(error_budget)
+                .unwrap(),
+        );
         let _ = std::fs::remove_dir_all(&runs);
     }
 
