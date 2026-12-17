@@ -8,11 +8,11 @@ const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const apiDir = resolve(uiRoot, "src/api");
 const generated = mkdtempSync(resolve(tmpdir(), "generator-api."));
 
-function readCurrent(file) {
+function readCurrentTypes() {
   try {
-    return readFileSync(resolve(apiDir, file), "utf8");
+    return readFileSync(resolve(apiDir, "types.d.ts"), "utf8");
   } catch (error) {
-    throw new Error(`src/api/${file} is missing or unreadable; run npm run generate:api (${error.message})`);
+    throw new Error(`src/api/types.d.ts is missing or unreadable; run npm run generate:api (${error.message})`);
   }
 }
 
@@ -21,13 +21,10 @@ try {
     cwd: uiRoot,
     stdio: "inherit",
   });
-  for (const file of ["openapi.json", "types.d.ts"]) {
-    const actual = readCurrent(file);
-    if (actual !== readFileSync(resolve(generated, file), "utf8")) {
-      throw new Error(`src/api/${file} is stale; run npm run generate:api in frontend/generator`);
-    }
+  if (readCurrentTypes() !== readFileSync(resolve(generated, "types.d.ts"), "utf8")) {
+    throw new Error("src/api/types.d.ts is stale; run npm run generate:api in frontend/generator");
   }
 } finally {
   rmSync(generated, { recursive: true, force: true });
 }
-console.log("generated OpenAPI and frontend API artifacts match a fresh generation");
+console.log("checked-in frontend API declarations match a fresh generation");

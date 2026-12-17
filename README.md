@@ -118,7 +118,7 @@ generated SPA assets first:
 # execution is a supply-chain exfiltration vector; neither locked script is
 # needed — the esbuild binary ships via optionalDependencies).
 npm --prefix frontend/generator ci --ignore-scripts
-npm --prefix frontend/generator run generate:api
+npm --prefix frontend/generator run check:api
 npm --prefix frontend/generator run generate:wasm
 npm --prefix frontend/generator run build
 ```
@@ -138,7 +138,7 @@ For frontend development, run the source SPA through Vite's API proxy:
 
 ```bash
 npm --prefix frontend/generator ci --ignore-scripts
-npm --prefix frontend/generator run generate:api
+npm --prefix frontend/generator run check:api
 npm --prefix frontend/generator run generate:wasm
 API_TARGET=http://127.0.0.1:8080 \
   npm --prefix frontend/generator run dev -- --host 127.0.0.1 --port 5173

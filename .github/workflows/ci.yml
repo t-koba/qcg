@@ -149,8 +149,8 @@ jobs:
           VERSION="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')"
           cargo install wasm-bindgen-cli --version "$VERSION" --locked
 
-      - name: Generate API types
-        run: npm run generate:api
+      - name: Check generated API types
+        run: npm run check:api
         working-directory: frontend/generator
 
       - name: Generate expression WASM
@@ -158,7 +158,7 @@ jobs:
         working-directory: frontend/generator
 
       - name: Check demo
-        run: npm run test:api && npm run check:api && npm run check && npm test && npm run build
+        run: npm run test:api && npm run check && npm test && npm run build
         working-directory: frontend/generator
 
       - name: Audit frontend dependencies
@@ -198,8 +198,8 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/generator/package-lock.json
 
-      - name: Install demo dependencies and generate inputs
-        run: npm ci --ignore-scripts && npm run generate:api && npm run generate:wasm
+      - name: Install demo dependencies and generate WASM
+        run: npm ci --ignore-scripts && npm run generate:wasm
         working-directory: frontend/generator
 
       - name: Install Playwright

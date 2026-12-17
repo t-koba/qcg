@@ -15,9 +15,8 @@ if [[ "$#" -gt 1 ]]; then
   echo "unexpected extra arguments" >&2
   exit 2
 fi
-run_step npm --prefix frontend/generator run generate:api
-run_step npm --prefix frontend/generator run generate:wasm
 run_step npm --prefix frontend/generator run check:api
+run_step npm --prefix frontend/generator run generate:wasm
 run_step npm --prefix frontend/generator run check
 run_step npm --prefix frontend/generator test
 run_step npm --prefix frontend/generator run build

@@ -85,7 +85,7 @@ if [ "$frontend_built" != "true" ]; then
   if [ "$dependencies_installed" != "true" ]; then
     npm --prefix frontend/generator ci --ignore-scripts
   fi
-  npm --prefix frontend/generator run generate:api
+  npm --prefix frontend/generator run check:api
   npm --prefix frontend/generator run generate:wasm
   npm --prefix frontend/generator run build
 fi

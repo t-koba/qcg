@@ -82,9 +82,10 @@ or replaced with `unknown`; expanding this subset requires a compatibility revie
 live `docs/openapi.json` and verifies that the generator refuses them explicitly
 instead of silently approximating them. `npm run check:api` generates fresh
 server OpenAPI and frontend declarations in a temporary directory and compares
-them with the generated files in `frontend/generator/src/api/`; run
-`npm run generate:api` to refresh them. The generated declaration file is
-checked in as frontend API source; the duplicate OpenAPI JSON is ignored.
+the generated declaration with checked-in `frontend/generator/src/api/types.d.ts`.
+The local `src/api/openapi.json` copy is ignored and is not an input to builds.
+Normal builds check the tracked declaration before running other generators; use
+`npm run generate:api` only to intentionally refresh it after an API change.
 The full frontend checks/build remain CI gates; local offline generation is not
 security-advisory evidence.
 
