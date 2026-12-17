@@ -684,7 +684,10 @@ impl JournalWriter {
             Err(error) => return Err(error),
         }
         repair_truncated_tail_locked(path, limits)?;
-        repair_truncated_tail_locked(&audit_path, limits)?;
+        // Observation persistence is optional: its repair uses its own bounds
+        // and degrades independently of the durable journal.
+        let mut audit_seed_failed =
+            repair_truncated_tail_locked(&audit_path, audit_read_limits(audit_limits)).is_err();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -731,7 +734,6 @@ impl JournalWriter {
         {
             crate::engine::prune_pending_payloads(metadata);
         }
-        let mut audit_seed_failed = false;
         let audit_stats = match read_journal_values(&audit_path, audit_read_limits(audit_limits)) {
             Ok(scan) => Some(scan.stats),
             // A stream that already breaches the configured audit bounds
@@ -820,7 +822,14 @@ impl JournalWriter {
         } else {
             WriteGuard::Unindexed
         };
-        repair_truncated_tail_locked(&self.audit_path, self.bounds.journal)?;
+        if let Err(error) =
+            repair_truncated_tail_locked(&self.audit_path, audit_read_limits(self.audit_limits))
+        {
+            drop(metrics);
+            drop(journal_guard);
+            self.degrade_audit(kind, &error)?;
+            return Ok(());
+        }
         let mut outcome = Ok(());
         let event = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -904,40 +913,8 @@ impl JournalWriter {
         // blocks a second acquisition even in the same thread.
         drop(metrics);
         drop(journal_guard);
-        if outcome.is_ok() {
-            // No state.json persist per observation record: the audit seq is
-            // recoverable from the observation tail at writer open, so
-            // persisting here would add an atomic write to every delta
-            // without adding a durability guarantee. The next durable record
-            // persists the counter along with the folded state.
-        } else {
-            // Degrade once, explicitly: record the reason durably and stop
-            // persisting observation records. The run itself proceeds.
-            let first = {
-                let mut degraded = self
-                    .audit_degraded
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let first = !*degraded;
-                *degraded = true;
-                first
-            };
-            if first {
-                if let Err(JournalError::Io(error)) = &outcome
-                    && let Some(io) = JournalIo::context(error)
-                {
-                    warn_audit_write_failed(&self.run_id, error, io);
-                }
-                let reason = match &outcome {
-                    Err(JournalError::LimitExceeded { .. })
-                    | Err(JournalError::EventCountExceeded { .. }) => "limit",
-                    _ => "write_failure",
-                };
-                self.durable_event(
-                    "audit_degraded",
-                    json!({ "reason": reason, "record": kind }),
-                )?;
-            }
+        if let Err(error) = &outcome {
+            self.degrade_audit(kind, error)?;
         }
         if self.mirror_stdout {
             let line = serde_json::to_string(&event)?;
@@ -945,6 +922,36 @@ impl JournalWriter {
         }
         if let Some(sender) = &self.event_sender {
             let _ = sender.send(event);
+        }
+        Ok(())
+    }
+
+    fn degrade_audit(&self, kind: &str, error: &JournalError) -> Result<(), JournalError> {
+        let first = {
+            let mut degraded = self
+                .audit_degraded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let first = !*degraded;
+            *degraded = true;
+            first
+        };
+        if first {
+            if let JournalError::Io(error) = error
+                && let Some(io) = JournalIo::context(error)
+            {
+                warn_audit_write_failed(&self.run_id, error, io);
+            }
+            let reason = match error {
+                JournalError::LimitExceeded { .. } | JournalError::EventCountExceeded { .. } => {
+                    "limit"
+                }
+                _ => "write_failure",
+            };
+            self.durable_event(
+                "audit_degraded",
+                json!({ "reason": reason, "record": kind }),
+            )?;
         }
         Ok(())
     }
@@ -2375,6 +2382,86 @@ mod tests {
         assert!(audit.contains("first"));
         assert!(!audit.contains("second"));
         std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+    }
+
+    #[test]
+    fn observation_repair_uses_audit_bounds_and_never_blocks_continuation() {
+        let (dir, path) = marker_fail_dir("repair-boundary");
+        let durable_limits = JournalLimits {
+            scan_window_bytes: Some(4 * 1024),
+            ..JournalLimits::default()
+        };
+        let audit_limits = policy::AuditLimits::from_config(&policy::AuditConfig::default());
+        let audit_path = super::audit_path_for(&path);
+        let started = || {
+            json!({
+                "generator":"test", "generator_path":"test", "contract_sha256":"abc",
+                "package_sha256":null, "inputs":{}, "resource_hashes":[],
+                "step_budget_baseline":api::StepBudgetBaseline::INITIAL,
+                "schema_version":api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode":policy::ElapsedBudgetMode::WallClock
+            })
+        };
+        let resumed = || {
+            json!({
+                "run_id":"audit-repair", "step_budget_baseline":api::StepBudgetBaseline::INITIAL
+            })
+        };
+        let open = || {
+            JournalWriter::create_with_policies(
+                &path,
+                "audit-repair",
+                false,
+                None,
+                durable_limits,
+                policy::AuditPolicy::default(),
+                audit_limits,
+            )
+        };
+        let journal = open().expect("journal should open");
+        journal.event("run_started", started()).unwrap();
+        journal
+            .event(
+                "llm_delta",
+                json!({ "provider":"p", "model":"m", "index":0, "text":"x".repeat(70 * 1024) }),
+            )
+            .unwrap();
+        drop(journal);
+
+        // The 70 KiB tail exceeds the durable repair window but fits the
+        // audit stream's independent scan bound.
+        let length = std::fs::metadata(&audit_path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&audit_path)
+            .unwrap()
+            .set_len(length - 1)
+            .unwrap();
+        let journal = open().expect("audit tail repair must use the audit scan bound");
+        assert!(std::fs::read(&audit_path).unwrap().ends_with(b"\n"));
+        journal.event("run_resumed", resumed()).unwrap();
+
+        // A directory at the observation path makes both live repair and the
+        // next reopen fail, while the durable run must remain continuable.
+        std::fs::remove_file(&audit_path).unwrap();
+        std::fs::create_dir(&audit_path).unwrap();
+        journal
+            .event(
+                "llm_delta",
+                json!({ "provider":"p", "model":"m", "index":1, "text":"dropped" }),
+            )
+            .expect("audit repair failure must degrade without failing the run");
+        drop(journal);
+
+        let reopened =
+            open().expect("audit-only startup repair failure must not block durable recovery");
+        reopened.event("run_resumed", resumed()).unwrap();
+        let durable = std::fs::read_to_string(&path).unwrap();
+        assert!(durable.contains("audit_degraded"));
+        assert!(durable.contains("run_resumed"));
+        assert!(!durable.contains("dropped"));
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Unix-only: the fault needs a dangling audit symlink (privilege-free

@@ -24,8 +24,9 @@ traces go to the configured endpoint without following redirects.
 Run views and checkpoint forks refuse duplicate or reordered journal events.
 Run-data reads retain the bounds recorded at admission. Replay requires exact
 settled usage; unsupported older sidecars and ambiguous continuations are
-refused rather than risking duplicate billed work. Operator-facing warnings
-identify the operation, cause and affected object while redacting
+refused rather than risking duplicate billed work. Audit-stream repair uses its
+own bounds and degrades without blocking a healthy durable run. Operator-facing
+warnings identify the operation, cause and affected object while redacting
 credential-like values.
 
 ## Upgrade and API
