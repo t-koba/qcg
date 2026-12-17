@@ -3457,9 +3457,10 @@ mod settlement_log_tests {
         let journal = meta.join("journal.jsonl");
         let logs = ObservationDiagnostics::default();
         let _subscriber = tracing::subscriber::set_default(logs.clone());
+        // Audit repair degrades observations rather than returning a run error;
+        // its behavior is covered by the journal writer's focused tests.
         for (file, operation) in [
             (".journal.lock", "open_journal_lock"),
-            ("audit.jsonl", "repair_tail"),
             ("state.json", "read_state"),
         ] {
             let path = meta.join(file);
