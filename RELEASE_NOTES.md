@@ -1,5 +1,11 @@
 # Release notes
 
+## API clients
+
+The unused generated TypeScript and Python SDKs have been removed. The HTTP
+API remains described by `docs/openapi.json`; the frontend keeps its own HTTP
+client and generates its API declarations from that contract.
+
 ## Provider configuration
 
 Every `anthropic_messages` provider row must explicitly set `api_version` in

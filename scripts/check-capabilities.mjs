@@ -1,6 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname, posix, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 // Only the platforms in the CI matrix have known Rust cfg families here.
 function windowsTarget(platform) {
@@ -258,113 +257,6 @@ export function unixGatedInFile(source) {
   return platformGatedInFile(source, "win32");
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function readScript(rootDir, path) {
-  try {
-    return readFileSync(join(rootDir, path), "utf8");
-  } catch {
-    throw new Error(`capability script is missing: ${path}`);
-  }
-}
-
-const sdkBehaviorPrefix = "scripts/sdk-behavior/";
-
-function scriptReferences(matrix) {
-  const rows = matrix.split("\n").filter((row) => row.startsWith("|") && row.includes("See `scripts/"));
-  const references = new Set(
-    rows.flatMap((row) => [...row.matchAll(/`(scripts\/[^`]+)`/g)].map((match) => match[1])),
-  );
-  return [...references].map((reference) => {
-    const separator = reference.indexOf("::");
-    return separator < 0
-      ? { path: reference }
-      : { path: reference.slice(0, separator), marker: reference.slice(separator + 2) };
-  });
-}
-
-// One JSON record per passing assertion: {path: repo-relative script, name: check name}.
-// The first word of a check name is its matrix marker (the full function name in Python).
-export function verifyObservedMarkers(matrix, observations) {
-  const expected = scriptReferences(matrix).filter(({ marker }) => marker !== undefined);
-  if (!expected.length) throw new Error("capability matrix names no SDK assertion markers");
-  const unsupported = expected.find(({ path }) => !path.startsWith(sdkBehaviorPrefix));
-  if (unsupported)
-    throw new Error(`SDK assertion is outside the observed behavior runner: ${unsupported.path}::${unsupported.marker}`);
-
-  const observed = new Map(expected.map(({ path }) => [path, new Set()]));
-  const lines = observations ? observations.replace(/\n$/, "").split("\n") : [];
-  for (const [index, line] of lines.entries()) {
-    const malformed = `malformed SDK observation at line ${index + 1}`;
-    let record;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      throw new Error(malformed);
-    }
-    if (
-      !record || !observed.has(record.path) || typeof record.name !== "string" ||
-      !/^\S/.test(record.name) || Object.keys(record).length !== 2
-    )
-      throw new Error(malformed);
-    observed.get(record.path).add(record.name.split(/\s/, 1)[0]);
-  }
-
-  const missing = expected
-    .filter(({ path, marker }) => !observed.get(path).has(marker))
-    .map(({ path, marker }) => `${path}::${marker}`);
-  if (missing.length)
-    throw new Error(`SDK capability assertions not observed at runtime: ${missing.join(", ")}`);
-  return expected.length;
-}
-
-function verifyScriptReferences(matrix, rootDir) {
-  const references = scriptReferences(matrix);
-  if (!references.length) return 0;
-
-  const core = readScript(rootDir, "scripts/check-core.sh");
-  const workflow = readScript(rootDir, ".github/workflows/ci.yml");
-  if (!/^\s*run:\s*bash scripts\/check-core\.sh\s*$/m.test(workflow))
-    throw new Error("capability scripts are not run by the CI core verification");
-
-  let assertions = 0;
-  const checked = new Set();
-  for (const { path, marker } of references) {
-    if (marker !== undefined) {
-      if (!marker || !/\.(py|mjs)$/.test(path) || !path.startsWith(sdkBehaviorPrefix))
-        throw new Error(`unsupported script capability assertion: ${path}::${marker}`);
-      assertions++;
-    }
-    if (checked.has(path)) continue;
-    checked.add(path);
-    readScript(rootDir, path);
-
-    if (
-      path.startsWith("scripts/check-") &&
-      path.endsWith(".sh") &&
-      path !== "scripts/check-core.sh" &&
-      !new RegExp(`(?:^|\\n)\\s*bash\\s+${escapeRegExp(path)}\\s*(?:\\n|$)`, "m").test(core)
-    )
-      throw new Error(`capability gate is not invoked by scripts/check-core.sh: ${path}`);
-
-    if (path.startsWith(sdkBehaviorPrefix)) {
-      const behaviorCommands = readScript(rootDir, "scripts/check-sdk-behavior.sh")
-        .split(/\r?\n/)
-        .filter((line) => !line.trimStart().startsWith("#"))
-        .join("\n");
-      const invocation = new RegExp(
-        `^\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\\s]+))\\s+)*(?:python3|node)\\s+[^\\n]*${escapeRegExp(path)}(?:\\s|["']|$)`,
-        "m",
-      );
-      if (!invocation.test(behaviorCommands))
-        throw new Error(`script-backed assertion source is not run by scripts/check-sdk-behavior.sh: ${path}`);
-    }
-  }
-  return assertions;
-}
-
 // The wrapper runs Cargo and this transform from the same directory. Join
 // relative Running paths to absolute executables only within this capture.
 export function labelListing(listing, { packages }) {
@@ -454,15 +346,13 @@ export function verify(
   listing,
   platform = process.platform,
   unixGated = new Set(),
-  rootDir = join(dirname(fileURLToPath(import.meta.url)), ".."),
   windowsGated = new Set(),
 ) {
   const { registered, ambiguousBare } = parseTestListing(listing);
   if (!registered.size) throw new Error("test registry is empty");
-  const scriptCount = verifyScriptReferences(matrix, rootDir);
   const rows = matrix
     .split("\n")
-    .filter((row) => row.startsWith("|") && !row.includes("See `scripts/"));
+    .filter((row) => row.startsWith("|"));
   const names = [];
   for (const row of rows) {
     // Only the Test column (after the second `|`) carries references: every
@@ -478,6 +368,7 @@ export function verify(
     const testCell = cells.length >= 4 ? cells.slice(3, lastCell).join("|") : "";
     for (const match of testCell.matchAll(/`([^`]+?)`/g)) {
       const ref = match[1];
+      if (ref.startsWith("scripts/")) throw new Error(`expected a Cargo test, not a script: ${ref}`);
       if (!ref.includes("::")) {
         throw new Error(
           `capability row must use the qualified test identity, not the basename: ${ref}`,
@@ -486,7 +377,7 @@ export function verify(
       names.push(ref);
     }
   }
-  if (!names.length && !scriptCount) throw new Error("matrix names no tests");
+  if (!names.length) throw new Error("matrix names no tests");
   const windows = windowsTarget(platform);
   const gated =
     windows === true ? unixGated : windows === false ? windowsGated : undefined;
@@ -503,19 +394,14 @@ export function verify(
     if (!registered.has(name))
       throw new Error(`test is not registered in this build: ${name}`);
   }
-  return names.length + scriptCount;
+  return names.length;
 }
 if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
   if (process.argv[2] === "--label-listing") {
     const [, , , listing, metadata] = process.argv;
     process.stdout.write(labelListing(readFileSync(listing, "utf8"), JSON.parse(readFileSync(metadata, "utf8"))));
-  } else if (process.argv[2] === "--observations") {
-    const [, , , matrix, observations] = process.argv;
-    const count = verifyObservedMarkers(readFileSync(matrix, "utf8"), readFileSync(observations, "utf8"));
-    console.log(`SDK capability assertions observed (${count} matrix references)`);
   } else {
     const [, , matrix, listing, crates] = process.argv;
-    const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
     const cratesDir = crates ?? join(dirname(matrix ?? "docs/capability-matrix.md"), "..", "crates");
     const windows = windowsTarget(process.platform);
     const unavailable = platformGatedTests(cratesDir, process.platform);
@@ -524,7 +410,6 @@ if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
       readFileSync(listing, "utf8"),
       process.platform,
       windows === true ? unavailable : undefined,
-      repoRoot,
       windows === false ? unavailable : undefined,
     );
     console.log(`capability matrix mapping passed (${references} references)`);

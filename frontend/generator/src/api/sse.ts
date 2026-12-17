@@ -1,4 +1,4 @@
-/** Shared SSE decoder. The SDK generator embeds this source verbatim. */
+/** Frontend SSE decoder. */
 export type SseFrame = { data: string; id?: string; event?: string };
 
 export class SseParser {

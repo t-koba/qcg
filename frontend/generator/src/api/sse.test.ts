@@ -29,7 +29,7 @@ it("preserves whitespace, empty data, BOM and split CRLF at every boundary", () 
 });
 
 import fixtures from '../../../../scripts/fixtures/sse.json';
-it('shared SPA and SDK conformance fixtures preserve every byte split', () => {
+it('frontend SSE conformance fixtures preserve every byte split', () => {
   for (const fixture of fixtures) {
     const bytes = fixture.wire_hex ? Uint8Array.from(fixture.wire_hex.match(/../g)!, byte => parseInt(byte, 16)) : new TextEncoder().encode(fixture.wire);
     for (let split = 1; split < bytes.length; split++) {

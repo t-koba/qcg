@@ -8,7 +8,7 @@ are matched against Cargo's registered tests and executed in CI.
 |---|---|---|
 | API and service | `cargo test --workspace --locked` | State transitions, leases, cancel/completion races, approvals, cursor replay, concurrent readers, queue ordering, artifact integrity |
 | CLI | Workspace tests, `check-fixtures.sh`, `e2e-server-smoke.sh` | Contract validation, run output, installation, HTTP smoke |
-| TypeScript/Python SDK | `check-sdk.sh`, `check-sdk-behavior.sh` | Generated freshness, common SSE wire fixtures, every byte split, redirects, response readers, cleanup |
+| Frontend API | `npm run check:api`, `npm run test:api` | Generated OpenAPI/declaration freshness, unsupported schema rejection |
 | SPA | API/WASM generation, `npm run check`, `npm test` (local); `e2e-ui-playwright.mjs` (CI `Demo end-to-end` only) | Type safety, coalesced refresh, terminal snapshot recovery, reader release, interactive run flows, served assets and Vite proxy |
 | Browser CORS | UI Playwright cross-origin case (CI `Demo end-to-end` only) | Actual preflight through Last-Event-ID/If-None-Match, EOF at terminal cursor, visible ETag/Content-Disposition/Content-Range/Accept-Ranges, 304, Range/If-Range 206 and unsatisfiable Range 416 |
 | Release metadata | `node --test scripts/product.test.mjs` | Correct/incorrect tags, absent/ambiguous owning binary, product rename |
@@ -35,7 +35,8 @@ creates a temporary environment automatically. License declarations preserve
 metadata, converting Cargo's deprecated slash alternatives to `OR`; concluded
 licenses remain `NOASSERTION` because this inventory does not audit source licenses.
 
-SSE decoding follows the [WHATWG parsing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream): raw frames dispatch an empty `data:` or bare `data` line as `""` (one leading space after the colon is stripped, multiple data lines join with LF, and a dispatch with no data field dispatches nothing). The public SDK projections (`streamRunEvents` / `stream_run_events`) parse only non-empty data strings as JSON, so empty raw frames are dispatched at the parser level but never surface as JSON events.
+SSE decoding follows the [WHATWG parsing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream): raw frames dispatch an empty `data:` or bare `data` line as `""` (one leading space after the colon is stripped, multiple data lines join with LF, and a dispatch with no data field dispatches nothing). The UI parses each frame as JSON and reports an invalid run event for empty or malformed JSON.
+
 OTLP malformed nonempty success responses are protocol failures; partial
 success advances accepted records without resending the complete batch, as
 required by the [OTLP specification](https://opentelemetry.io/docs/specs/otlp/#partial-success).
@@ -56,13 +57,12 @@ downgraded to silence an advisory.
 
 ## OpenAPI declaration generation
 
-Both API generation entry points use `frontend/generator/scripts/openapi-types.mjs`:
+The frontend uses `frontend/generator/scripts/openapi-types.mjs`:
 unmodified `@hey-api/openapi-ts` 0.97.3 translates schemas, then qcg adapts its
-TypeScript AST into the legacy `paths`, `webhooks`, `components`, `$defs` and
-`operations` exports. TypeScript is pinned to 5.9.3; the 7.x peer is incompatible
-with this generator's `NewLineKind.LineFeed` usage. Generated declarations carry
-no runtime dependency. SDK method names and runtime readers remain separately
-pinned by `scripts/generate-sdk.mjs`.
+TypeScript AST into the `paths`, `webhooks`, `components`, `$defs` and
+`operations` declarations used by the UI. TypeScript is pinned to 5.9.3; the 7.x
+peer is incompatible with this generator's `NewLineKind.LineFeed` usage.
+Generated declarations carry no runtime dependency.
 
 The adapter accepts qcg's OpenAPI 3.1 subset: local component schema/response
 references, the configured HTTP bearer security scheme, inline query/header/path/cookie
@@ -70,7 +70,7 @@ parameters, request bodies, response headers/media, operation IDs, primitive/obj
 unions, enums/constants and `oneOf`/`anyOf`. Defaulted properties remain required;
 boolean-true schemas and unconstrained media remain `unknown`; binary strings
 remain `string`. Validation-only bounds, patterns, formats and negated `required`
-constraints are not runtime validators (nor were they in the legacy types).
+constraints are not runtime validators.
 Security/server/description metadata does not contribute declaration fields.
 Unknown keywords, external/unresolved references, boolean-false schemas,
 `allOf`/conditionals/discriminators, path-level parameters, nonempty webhooks,
@@ -80,26 +80,27 @@ or replaced with `unknown`; expanding this subset requires a compatibility revie
 
 `npm run test:api` applies representative unsupported OpenAPI constructs to the
 live `docs/openapi.json` and verifies that the generator refuses them explicitly
-instead of silently approximating them. `check-sdk.sh` checks SDK freshness and
-every SDK TypeScript file; `npm run check:api` independently regenerates the
-server OpenAPI and shared types and compares them with the checked-in artifacts.
+instead of silently approximating them. `npm run check:api` generates fresh
+server OpenAPI and frontend declarations in a temporary directory and compares
+them with the generated files in `frontend/generator/src/api/`; run
+`npm run generate:api` to refresh them. The generated declaration file is
+checked in as frontend API source; the duplicate OpenAPI JSON is ignored.
 The full frontend checks/build remain CI gates; local offline generation is not
 security-advisory evidence.
 
 ### Regenerating schema artifacts
 
-A change to a contract-owned API schema has three checked-in downstream
-artifacts that must move in the same commit: the component index in
-`crates/api/tests/all/schema_components.snapshot.json`, the OpenAPI document
-`docs/openapi.json`, and the generated clients in `clients/`. Run
-`node scripts/update-generated-docs.mjs` for the document and the generated
-blocks in `docs/contract-reference.md` and `docs/run-event-reference.md`, then
-`node scripts/generate-sdk.mjs` for the clients. The component index is the
-sorted list of `api::openapi_components()` schema names; when it changes, take
-the actual value from the failing `schema_component_index_matches_snapshot`
-assertion. Verify with `cargo test -p api`, `bash scripts/check-generated-docs.sh`
-and `bash scripts/check-sdk.sh`. CI reruns the latter two and fails on any diff,
-so a schema change with a stale document or SDK cannot land.
+For a contract schema change, run `node scripts/update-generated-docs.mjs` and
+commit `docs/openapi.json` plus the generated blocks in `docs/contract-reference.md`
+and `docs/run-event-reference.md`. In `frontend/generator`, run
+`npm run generate:api` for the ignored `src/api/openapi.json` and checked-in
+`src/api/types.d.ts`, then `npm run check:api`.
+
+The component index in `crates/api/tests/all/schema_components.snapshot.json`
+is the sorted list of `api::openapi_components()` schema names. When it changes,
+take the actual value from the failing `schema_component_index_matches_snapshot`
+assertion. Verify with `cargo test -p api`, `bash scripts/check-generated-docs.sh`,
+and the frontend's `npm run check:api`.
 
 ## Test maintenance policy
 

@@ -94,13 +94,8 @@ test exists under that path — not the substance of its assertions.
 | G06-01 | Patch preserves the executable bit and the script still runs | `gateway::fs::unix_staging_tests::g06_patch_preserves_executable_bit_and_runs` |
 | G06-02 | Data mode kept; special bits sanitized; new files owner-only | `gateway::fs::unix_staging_tests::g06_data_mode_and_special_bits_are_sanitized` |
 | G06-03 | Rejected patch leaves content and mode untouched | `gateway::fs::unix_staging_tests::g06_rejected_patch_leaves_content_and_mode_untouched` |
-| G04 | Python SSE dispatches a flushed event before EOF; Python and TypeScript parse every byte split consistently | See `scripts/sdk-behavior/test_sse_behavior.py::test_g04_01_immediate_delivery_over_real_http` and `scripts/sdk-behavior/test_sse_behavior.py::test_g04_02_split_positions_match_unsplit`; TypeScript split assertion `scripts/sdk-behavior/test_sse_redirect.mjs::G04-02`, run by `scripts/check-sdk-behavior.sh` |
-| G05 | TypeScript redirects terminate on loops/limits, resolve relative locations, strip authorization across origins/downgrades, release intermediate responses, and apply 303 method rules | See `scripts/sdk-behavior/test_sse_redirect.mjs::G05-01`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-02`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-03`, `scripts/sdk-behavior/test_sse_redirect.mjs::G05-04`, and `scripts/sdk-behavior/test_sse_redirect.mjs::G05-05`, run by `scripts/check-sdk-behavior.sh` |
-| G07 | Capability mapping, generated SDK freshness/strict typing, and SDK behavior are separate CI gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, and `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |
-| G08 | Configured SDK bearer tokens take precedence over per-operation Authorization headers case-insensitively, while custom auth remains usable without a configured token | See `scripts/sdk-behavior/test_sse_behavior.py::test_auth_header_precedence`, `scripts/sdk-behavior/test_sse_redirect.mjs::G08-01`, and `scripts/sdk-behavior/test_sse_redirect.mjs::G08-02`, run by `scripts/check-sdk-behavior.sh` |
 
 The gate reads `cargo test --workspace -- --list`, and CI separately runs the
 listed suites. Unix mode tests G06 are constrained to Unix and are excluded on
-Windows. Script guarantees are exercised by the named CI gates, rather than
-inferred from Rust function names. See [verification scope](verification-scope.md)
-for API, CLI, SDK, UI, distribution and feature/OS coverage.
+Windows. See [verification scope](verification-scope.md) for API, CLI, UI,
+distribution and feature/OS coverage.

@@ -5,18 +5,14 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const checkedIn = resolve(uiRoot, "src/api");
-const sharedTypes = resolve(uiRoot, "../../clients/ts/types.ts");
+const apiDir = resolve(uiRoot, "src/api");
 const generated = mkdtempSync(resolve(tmpdir(), "generator-api."));
-const frontendTypesReexport = 'export type * from "../../../../clients/ts/types";\n';
 
-function readOrFail(directory, file, description) {
+function readCurrent(file) {
   try {
-    return readFileSync(resolve(directory, file), "utf8");
+    return readFileSync(resolve(apiDir, file), "utf8");
   } catch (error) {
-    throw new Error(
-      `${description} is unreadable at ${resolve(directory, file)}; run npm run generate:api in frontend/generator: ${error.message}`,
-    );
+    throw new Error(`src/api/${file} is missing or unreadable; run npm run generate:api (${error.message})`);
   }
 }
 
@@ -25,29 +21,13 @@ try {
     cwd: uiRoot,
     stdio: "inherit",
   });
-  const generatedOpenapi = readOrFail(generated, "openapi.json", "generated openapi.json");
-  const checkedInOpenapi = readOrFail(checkedIn, "openapi.json", "checked-in openapi.json");
-  if (checkedInOpenapi !== generatedOpenapi) {
-    throw new Error(
-      `generated openapi.json is stale; run npm run generate:api in frontend/generator (fresh output: ${resolve(generated, "openapi.json")})`,
-    );
-  }
-
-  const generatedTypes = readOrFail(generated, "types.d.ts", "generated OpenAPI types");
-  const canonicalTypes = readOrFail(sharedTypes, "", "shared clients/ts/types.ts");
-  if (canonicalTypes !== generatedTypes) {
-    throw new Error(
-      `shared clients/ts/types.ts is stale; run node scripts/generate-sdk.mjs (fresh frontend output: ${resolve(generated, "types.d.ts")})`,
-    );
-  }
-
-  const frontendTypes = readOrFail(checkedIn, "types.d.ts", "frontend type re-export");
-  if (frontendTypes !== frontendTypesReexport) {
-    throw new Error(
-      "frontend src/api/types.d.ts must re-export the canonical clients/ts/types.ts; run npm run generate:api in frontend/generator",
-    );
+  for (const file of ["openapi.json", "types.d.ts"]) {
+    const actual = readCurrent(file);
+    if (actual !== readFileSync(resolve(generated, file), "utf8")) {
+      throw new Error(`src/api/${file} is stale; run npm run generate:api in frontend/generator`);
+    }
   }
 } finally {
   rmSync(generated, { recursive: true, force: true });
 }
-console.log("generated OpenAPI and shared API types match the checked-in copies");
+console.log("generated OpenAPI and frontend API artifacts match a fresh generation");

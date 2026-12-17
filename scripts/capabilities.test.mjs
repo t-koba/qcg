@@ -3,12 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Script } from "node:vm";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   verify,
-  verifyObservedMarkers,
   labelListing,
   parseTestListing,
   platformGatedInFile,
@@ -143,7 +141,6 @@ test("verify requires all claims not proved unavailable on the target", () => {
     listed.map((name) => `module::${name}: test`).join("\n"),
     platform,
     unixGated,
-    undefined,
     windowsGated,
   );
   for (const [platform, required] of [
@@ -319,135 +316,6 @@ test("live tree exposes platform-gated matrix claims to the gate", () => {
   assert.ok(platformGatedTests(root, "linux").has(windowsTest), `${windowsTest} must be Windows-only`);
 });
 
-const pythonPath = "scripts/sdk-behavior/test_sse_behavior.py";
-const redirectPath = "scripts/sdk-behavior/test_sse_redirect.mjs";
-const scriptMatrix = [
-  "| R | Rust | `module::live_test` |",
-  `| G04 | immediate SSE and consistent splits | See \`${pythonPath}::test_g04_01_immediate_delivery_over_real_http\` and \`${pythonPath}::test_g04_02_split_positions_match_unsplit\`, run by \`scripts/check-sdk-behavior.sh\` |`,
-  `| G05 | safe redirects | See \`${redirectPath}::G05-01\`, run by \`scripts/check-sdk-behavior.sh\` |`,
-  "| G07 | separate gates | See `scripts/check-capability-matrix.sh`, `scripts/check-sdk.sh`, `scripts/check-sdk-behavior.sh`, invoked by `scripts/check-core.sh` in CI |",
-].join("\n");
-
-test("script-backed capability rows check script existence and CI wiring, not source assertions", (t) => {
-  const root = mkdtempSync(join(tmpdir(), "qcg-capability-script-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const scripts = join(root, "scripts");
-  const workflows = join(root, ".github", "workflows");
-  mkdirSync(join(scripts, "sdk-behavior"), { recursive: true });
-  mkdirSync(workflows, { recursive: true });
-  for (const path of [pythonPath, redirectPath, "scripts/check-capability-matrix.sh", "scripts/check-sdk.sh"])
-    writeFileSync(join(root, path), "");
-  const behavior = join(scripts, "check-sdk-behavior.sh");
-  const behaviorCommands = [
-    `QCG_SDK_OBSERVATIONS="$observations" PYTHONOPTIMIZE=0 python3 "$repo_root/${pythonPath}"`,
-    `QCG_SDK_OBSERVATIONS="$observations" QCG_TS_CLIENT="$bundle" node "$repo_root/${redirectPath}"`,
-  ];
-  writeFileSync(behavior, behaviorCommands.join("\n"));
-  const core = join(scripts, "check-core.sh");
-  const coreCommands = [
-    "bash scripts/check-capability-matrix.sh",
-    "bash scripts/check-sdk.sh",
-    "bash scripts/check-sdk-behavior.sh",
-  ];
-  writeFileSync(core, coreCommands.join("\n"));
-  const workflow = join(workflows, "ci.yml");
-  writeFileSync(workflow, "jobs:\n  core:\n    steps:\n      - shell: bash\n        run: bash scripts/check-core.sh\n");
-  const verifyMapping = () => verify(scriptMatrix, "module::live_test: test", "linux", new Set(), root);
-  assert.equal(verifyMapping(), 4);
-  assert.throws(
-    () => verify(`${scriptMatrix}\n| X | unrelated | See \`scripts/other/check.py::some_test\` |`, "module::live_test: test", "linux", new Set(), root),
-    /unsupported script capability assertion/,
-  );
-
-  for (const path of [pythonPath, redirectPath]) {
-    rmSync(join(root, path));
-    assert.throws(verifyMapping, /capability script is missing/);
-    writeFileSync(join(root, path), "");
-    writeFileSync(behavior, behaviorCommands.map((command) => command.includes(path) ? `# ${command}` : command).join("\n"));
-    assert.throws(verifyMapping, /not run by scripts\/check-sdk-behavior\.sh/);
-    writeFileSync(behavior, behaviorCommands.join("\n"));
-  }
-  writeFileSync(core, coreCommands.filter((command) => !command.endsWith("check-sdk.sh")).join("\n"));
-  assert.throws(verifyMapping, /not invoked by scripts\/check-core\.sh: scripts\/check-sdk\.sh/);
-  writeFileSync(core, coreCommands.join("\n"));
-  writeFileSync(workflow, "jobs: {}\n");
-  assert.throws(verifyMapping, /not run by the CI core verification/);
-});
-
-const observation = (path, name) => `${JSON.stringify({ path, name })}\n`;
-const pythonImmediate = observation(
-  pythonPath,
-  "test_g04_01_immediate_delivery_over_real_http",
-);
-const pythonSplits = observation(
-  pythonPath,
-  "test_g04_02_split_positions_match_unsplit",
-);
-const redirectCheck = observation(redirectPath, "G05-01 self-loop finite");
-const complete = pythonImmediate + pythonSplits + redirectCheck;
-
-test("the SDK gate accepts complete passing observations and extra checks", () => {
-  assert.equal(verifyObservedMarkers(scriptMatrix, complete + observation(redirectPath, "G05-01b other")), 3);
-});
-
-test("the SDK gate observes formatted JavaScript assertions only when reached", () => {
-  const execute = (body) => {
-    const source = [
-      "const results = [];",
-      "function check(name, condition) {",
-      "  if (!condition) throw new Error(name);",
-      "  results.push(name);",
-      "}",
-      body,
-      `results
-  .map((name) => JSON.stringify({ path: ${JSON.stringify(redirectPath)}, name }))
-  .join("\\n") + (results.length ? "\\n" : "");`,
-    ].join("\n");
-    return new Script(source).runInNewContext();
-  };
-  const formatted = execute(
-    'check /* explain this redirect assertion */ ("G05-01 self-loop", true);',
-  );
-  assert.equal(verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + formatted), 3);
-
-  const unreachable = execute(
-    'if (false) check /* explain this redirect assertion */ ("G05-01 self-loop", true);',
-  );
-  assert.throws(
-    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + unreachable),
-    /not observed at runtime: scripts\/sdk-behavior\/test_sse_redirect\.mjs::G05-01$/,
-  );
-});
-
-test("the SDK gate requires each marker on its matrix path", () => {
-  assert.throws(
-    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + pythonSplits + observation(redirectPath, "G05-01b other")),
-    /not observed at runtime: scripts\/sdk-behavior\/test_sse_redirect\.mjs::G05-01$/,
-  );
-  assert.throws(
-    () => verifyObservedMarkers(scriptMatrix, pythonImmediate + redirectCheck + observation(redirectPath, "test_splits")),
-    /not observed at runtime: scripts\/sdk-behavior\/test_sse_behavior\.py::test_g04_02_split_positions_match_unsplit$/,
-  );
-});
-
-test("the SDK gate rejects missing script output", () => {
-  for (const [partial, missingPath] of [[redirectCheck, pythonPath], [pythonImmediate + pythonSplits, redirectPath]]) {
-    assert.throws(() => verifyObservedMarkers(scriptMatrix, partial), { message: new RegExp(`not observed at runtime: ${missingPath}::`) });
-  }
-  assert.throws(() => verifyObservedMarkers(scriptMatrix, ""), /not observed at runtime/);
-});
-
-test("the SDK gate refuses marker paths outside its behavior runner", () => {
-  const matrix = `${scriptMatrix}\n| X | unrelated | See \`scripts/other/check.py::some_test\` |`;
-  assert.throws(() => verifyObservedMarkers(matrix, complete), /outside the observed behavior runner/);
-});
-
-test("the SDK gate rejects malformed records even with complete observations", () => {
-  for (const bad of ["{\n", observation(pythonPath, null), observation("unknown-script", "test_immediate")]) {
-    assert.throws(() => verifyObservedMarkers(scriptMatrix, complete + bad), /malformed SDK observation at line 4/);
-  }
-});
-
 test("capability rows bind to qualified identity, not the basename", () => {
   // An unrelated module exporting the same basename must not satisfy a row
   // intending a different module: the old basename comparison passed this.
@@ -473,6 +341,7 @@ test("unqualified Test-column references fail even when unknown to the listing",
   // listing, so the old basename-member check discarded it as prose and the
   // matrix verified with one reference. Every Test-column entry is a claim.
   const listing = "module::existing: test";
+  assert.throws(() => verify("| A | guarantee | See `scripts/check.sh::existing` |", listing), /expected a Cargo test/);
   assert.throws(
     () =>
       verify(

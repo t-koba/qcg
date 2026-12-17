@@ -1,5 +1,5 @@
-// Hey API owns schema translation. This adapter preserves qcg's public indexed
-// OpenAPI types and defaulted-property requiredness; it is not an SDK runtime.
+// Hey API owns schema translation. This adapter preserves qcg's frontend indexed
+// OpenAPI types and defaulted-property requiredness.
 import { createClient } from '@hey-api/openapi-ts';
 import ts from 'typescript';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';

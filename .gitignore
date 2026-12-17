@@ -51,7 +51,6 @@ Desktop.ini
 *.qcg
 /frontend/generator/node_modules/
 /frontend/generator/src/api/openapi.json
-/frontend/generator/src/api/types.d.ts
 /frontend/generator/src/expr/pkg/
 /generators/generator/ui/
 

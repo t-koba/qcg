@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Canonical Rust/API/SDK verification, shared by local validation and OS CI.
+# Canonical Rust/API verification, shared by local validation and OS CI.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.."
 
@@ -166,8 +166,6 @@ if [ "${QCG_CHECK_GENERATED_DOCS:-true}" != false ]; then
   bash scripts/check-generated-docs.sh
 fi
 bash scripts/check-capability-matrix.sh
-bash scripts/check-sdk.sh
-bash scripts/check-sdk-behavior.sh
 python3 scripts/comparison/test_run_cleanup.py
 python3 scripts/test-ci-job-minutes.py
 bash scripts/check-third-party-notices.sh
