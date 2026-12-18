@@ -670,207 +670,162 @@ impl Engine {
         // Every ordinary return (including setup errors, HITL and cancellation)
         // closes here. Terminal/yield records close explicitly before publication.
         let result = async {
-        let elapsed_deadline = elapsed_deadline?;
-        if mode == policy::ElapsedBudgetMode::ActiveExecution {
-            startup_sweep(&workspace, &metadata_dir)?;
-        }
-        let context = RunContext {
-            run_id: run_id.clone(),
-            read_bounds: bounds,
-            elapsed_deadline,
-            // Intentional per-gateway clones (C-4): each gateway owns its
-            // config for its lifetime (`FsGateway` borrows only at
-            // construction, `CmdGateway`/`HttpGateway` own `Permissions`),
-            // so the clones are separate owners, not double counting. An
-            // `Arc<Permissions>` redesign was evaluated and rejected: it
-            // would touch every gateway constructor and call site for a
-            // small config struct with zero behavioral gain.
-            fs: FsGateway::new_with_operational_limits(
-                workspace.clone(),
-                &contract.manifest.permissions,
-                contract.operational_limits,
-            ),
-            cmd: CmdGateway::new(contract.manifest.permissions.clone(), workspace.clone())
-                .with_container_timeouts(self.container_timeouts)
-                .with_bounds(CommandBounds {
-                    timeout_seconds: contract.manifest.runtime.command_timeout_seconds,
-                    input_limit_bytes: contract.manifest.runtime.command_input_limit_bytes,
-                    output_limit_bytes: contract.manifest.runtime.command_output_limit(None),
-                })
-                // E13 snapshots live under the run metadata directory: allow
-                // static wildcards to match those run-private absolutes while
-                // all other absolutes still fail closed.
-                .with_extra_allowed_root(metadata_dir.clone())
-                .with_cancellation(options.cancellation.clone())
-                .with_host_cgroup(host_scope.clone())
-                .with_effects(Arc::new(crate::JournalEffects::new(
-                    &metadata_dir,
-                    &run_id,
-                    bounds.journal,
-                ))),
-            http: HttpGateway::new(
-                contract.manifest.permissions.clone(),
-                std::time::Duration::from_secs(contract.manifest.runtime.http_timeout_seconds),
-                contract.manifest.runtime.http_body_limit_bytes,
-                contract.manifest.runtime.http_redirect_limit,
-            )?
-            .with_cancellation(options.cancellation.clone()),
-            secrets: SecretStore::try_from_env(&contract.manifest.secrets)
-                .map_err(EngineError::Failed)?,
-            interactive: options.interactive,
-            operation_completion_record_failed: Arc::clone(
-                &options.operation_completion_record_failed,
-            ),
-            // A reply can commit after spawn captured the options but before
-            // this replay retired the prompt. Consume that same revision's
-            // decisions or we will charge another attempt to ask again.
-            answers: {
-                let mut answers = options.answers;
-                answers.append(&mut replay.state.answers);
-                answers
-            },
-            confirmations: {
-                let mut confirmations = options.confirmations;
-                confirmations.append(&mut replay.state.confirmations);
-                confirmations
-            },
-            llm_provider: options.llm_provider,
-            llm_seed_override: options.llm_seed_override,
-            templates: TemplateService,
-            cancellation: options.cancellation.clone(),
-            terminal_cancellation: None,
-            enclosing_can_retry: false,
-            parallel_compatibility: options.parallel_compatibility,
-            snapshot_source: self.snapshot_source.clone(),
-            run_refs: Arc::new(options.run_refs),
-            reuse: options.reuse,
-            replay_through: replay.state.last_seq,
-            replayed_steps: Arc::new(replay.steps.clone()),
-            checkpoint_accounting: Arc::new(Mutex::new(CheckpointAccounting::default())),
-            host_cgroup: host_scope.clone(),
-            contract,
-            workspace,
-            metadata: metadata_dir.clone(),
-        };
-        let (materialized_inputs, resume) = Self::prepare_reentry(
-            &context,
-            &journal,
-            &replay,
-            inputs,
-            &run_id,
-            mode,
-            &step_budget_baseline,
-        )
-        .await?;
-
-        let mut vars = if resume {
-            let mut vars = replay.state.vars.clone();
-            vars.set_inputs(materialized_inputs);
-            vars
-        } else {
-            ValueBag::with_inputs(materialized_inputs)
-        };
-        vars.read_recorder().set_byte_limit(
-            context.contract.manifest.runtime.journal_event_limit_bytes
-                .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES),
-        );
-        let journal = journal.with_read_recorder(vars.read_recorder())?;
-        let mut budget = BudgetTracker::new(
-            options
-                .max_total_steps
-                .min(context.contract.manifest.budget.max_steps),
-            inherited_steps,
-        );
-        let max_parallel_steps = options.max_parallel_steps.max(1);
-        let mut states: BTreeMap<String, NodeState> = context
-            .contract
-            .graph
-            .nodes
-            .keys()
-            .map(|id| (id.clone(), NodeState::Pending))
-            .collect();
-        for (path, outcome) in &replay.state.nodes {
-            if !context.contract.graph.nodes.contains_key(path.as_str()) {
-                continue;
+            let elapsed_deadline = elapsed_deadline?;
+            if mode == policy::ElapsedBudgetMode::ActiveExecution {
+                startup_sweep(&workspace, &metadata_dir)?;
             }
-            let state = match outcome {
-                NodeOutcome::Success { .. } => continue,
-                NodeOutcome::Skipped { reason } => NodeState::Skipped(reason.clone()),
-                NodeOutcome::Failed { reason } => NodeState::Failed(reason.clone()),
+            let context = RunContext {
+                run_id: run_id.clone(),
+                read_bounds: bounds,
+                elapsed_deadline,
+                // Intentional per-gateway clones (C-4): each gateway owns its
+                // config for its lifetime (`FsGateway` borrows only at
+                // construction, `CmdGateway`/`HttpGateway` own `Permissions`),
+                // so the clones are separate owners, not double counting. An
+                // `Arc<Permissions>` redesign was evaluated and rejected: it
+                // would touch every gateway constructor and call site for a
+                // small config struct with zero behavioral gain.
+                fs: FsGateway::new_with_operational_limits(
+                    workspace.clone(),
+                    &contract.manifest.permissions,
+                    contract.operational_limits,
+                ),
+                cmd: CmdGateway::new(contract.manifest.permissions.clone(), workspace.clone())
+                    .with_container_timeouts(self.container_timeouts)
+                    .with_bounds(CommandBounds {
+                        timeout_seconds: contract.manifest.runtime.command_timeout_seconds,
+                        input_limit_bytes: contract.manifest.runtime.command_input_limit_bytes,
+                        output_limit_bytes: contract.manifest.runtime.command_output_limit(None),
+                    })
+                    // E13 snapshots live under the run metadata directory: allow
+                    // static wildcards to match those run-private absolutes while
+                    // all other absolutes still fail closed.
+                    .with_extra_allowed_root(metadata_dir.clone())
+                    .with_cancellation(options.cancellation.clone())
+                    .with_host_cgroup(host_scope.clone())
+                    .with_effects(Arc::new(crate::JournalEffects::new(
+                        &metadata_dir,
+                        &run_id,
+                        bounds.journal,
+                    ))),
+                http: HttpGateway::new(
+                    contract.manifest.permissions.clone(),
+                    std::time::Duration::from_secs(contract.manifest.runtime.http_timeout_seconds),
+                    contract.manifest.runtime.http_body_limit_bytes,
+                    contract.manifest.runtime.http_redirect_limit,
+                )?
+                .with_cancellation(options.cancellation.clone()),
+                secrets: SecretStore::try_from_env(&contract.manifest.secrets)
+                    .map_err(EngineError::Failed)?,
+                interactive: options.interactive,
+                operation_completion_record_failed: Arc::clone(
+                    &options.operation_completion_record_failed,
+                ),
+                // A reply can commit after spawn captured the options but before
+                // this replay retired the prompt. Consume that same revision's
+                // decisions or we will charge another attempt to ask again.
+                answers: {
+                    let mut answers = options.answers;
+                    answers.append(&mut replay.state.answers);
+                    answers
+                },
+                confirmations: {
+                    let mut confirmations = options.confirmations;
+                    confirmations.append(&mut replay.state.confirmations);
+                    confirmations
+                },
+                llm_provider: options.llm_provider,
+                llm_seed_override: options.llm_seed_override,
+                templates: TemplateService,
+                cancellation: options.cancellation.clone(),
+                terminal_cancellation: None,
+                enclosing_can_retry: false,
+                parallel_compatibility: options.parallel_compatibility,
+                snapshot_source: self.snapshot_source.clone(),
+                run_refs: Arc::new(options.run_refs),
+                reuse: options.reuse,
+                replay_through: replay.state.last_seq,
+                replayed_steps: Arc::new(replay.steps.clone()),
+                checkpoint_accounting: Arc::new(Mutex::new(CheckpointAccounting::default())),
+                host_cgroup: host_scope.clone(),
+                contract,
+                workspace,
+                metadata: metadata_dir.clone(),
             };
-            states.insert(path.as_str().to_string(), state);
-        }
-        // Re-enter only an explicitly answered foreach owner, never retry its settled siblings.
-        for fact in replay.state.foreach_reports.values() {
-            let answered = fact["question_id"].as_str().is_some_and(|id| context.answers.contains_key(id))
-                || fact["confirm_id"].as_str().is_some_and(|id| context.confirmations.contains_key(id));
-            if answered && let Some(parent) = fact["node"].as_str() {
-                for (id, state) in &mut states {
-                    if parent == id || parent.starts_with(&format!("{id}[")) { *state = NodeState::Pending; }
-                }
-            }
-        }
-        // Only direct node owners are authorizable; foreach facts identify the parent, not its child.
-        let mut authorized = Vec::new();
-        for (owner, fact) in &replay.state.unresolved_tasks {
-            let node = fact["node"]
-                .as_str()
-                .filter(|id| *id == owner.as_str())
-                .and_then(|id| context.contract.graph.nodes.get(id));
-            let executor = node.and_then(|node| self.registry.get(&node.kind));
-            if !executor.as_ref().is_some_and(|executor| executor.replay_safe_after_interruption()) {
-                return Err(StepError::Refused {
-                    node: owner.clone(),
-                    message: format!("unreported task `{owner}` has unknown effects; guarded replay is not attributable to this owner"),
-                }.into());
-            }
-            authorized.push((owner, fact, executor.unwrap()));
-        }
-        for (owner, fact, executor) in authorized {
-            journal.event("parallel_replay_authorized", json!({
-                "node": fact["node"], "owner": owner, "scope": "interrupted_task",
-                "authorization": "StepExecutor.replay_safe_after_interruption",
-                "executor": executor.type_id(), "unresolved_seq": fact["seq"],
-            }))?;
-        }
-        self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_started")
+            let (materialized_inputs, resume) = Self::prepare_reentry(
+                &context,
+                &journal,
+                &replay,
+                inputs,
+                &run_id,
+                mode,
+                &step_budget_baseline,
+            )
             .await?;
 
-        let first_distinct_error = self
-            .schedule_nodes(
+            let mut vars = if resume {
+                let mut vars = replay.state.vars.clone();
+                vars.set_inputs(materialized_inputs);
+                vars
+            } else {
+                ValueBag::with_inputs(materialized_inputs)
+            };
+            vars.read_recorder().set_byte_limit(
+                context
+                    .contract
+                    .manifest
+                    .runtime
+                    .journal_event_limit_bytes
+                    .unwrap_or(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES),
+            );
+            let journal = journal.with_read_recorder(vars.read_recorder())?;
+            let mut budget = BudgetTracker::new(
+                options
+                    .max_total_steps
+                    .min(context.contract.manifest.budget.max_steps),
+                inherited_steps,
+            );
+            let max_parallel_steps = options.max_parallel_steps.max(1);
+            let mut states = self.restore_replayed_state(&context, &journal, &replay)?;
+            self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_started")
+                .await?;
+
+            let first_distinct_error = self
+                .schedule_nodes(
+                    &context,
+                    &journal,
+                    &mut vars,
+                    &mut budget,
+                    &mut states,
+                    &mut replay,
+                    &options.scheduler_yield,
+                    max_parallel_steps,
+                    &mut episode,
+                )
+                .await?;
+
+            self.settle_failed_run(
                 &context,
                 &journal,
                 &mut vars,
                 &mut budget,
-                &mut states,
-                &mut replay,
-                &options.scheduler_yield,
-                max_parallel_steps,
+                &states,
                 &mut episode,
+                first_distinct_error,
             )
             .await?;
 
-        self.settle_failed_run(
-            &context,
-            &journal,
-            &mut vars,
-            &mut budget,
-            &states,
-            &mut episode,
-            first_distinct_error,
-        )
-        .await?;
-
-        self.finish_successful_run(
-            &context,
-            &journal,
-            &mut vars,
-            &mut budget,
-            &metadata_dir,
-            &mut episode,
-        )
-        .await
-        }.await;
+            self.finish_successful_run(
+                &context,
+                &journal,
+                &mut vars,
+                &mut budget,
+                &metadata_dir,
+                &mut episode,
+            )
+            .await
+        }
+        .await;
         // Bounded normal retirement: clean only this run's tree. Failures
         // preserve the binding for the next reconciliation and are returned
         // visibly rather than treating a generated artifact as cleanup proof.
@@ -1127,5 +1082,6 @@ mod elapsed_tests {
 
 mod completion;
 mod reentry;
+mod replay_state;
 mod scheduler;
 mod settlement;
