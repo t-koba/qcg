@@ -682,6 +682,17 @@ mod tests {
 
     #[test]
     fn store_failures_identify_operation_and_path_without_payloads() {
+        // The warn callsite's cached interest is process-wide: under the
+        // single-dispatch fast path, a parallel test's first use of the
+        // callsite on a thread without a scoped subscriber caches
+        // Interest::never, which can land between this capture's rebuild
+        // and its warn. Run alone, as the otlp capture tests do; see
+        // tests::isolate_environment_test.
+        if crate::tests::isolate_environment_test(
+            "server::idempotency::durable::expiry::tests::store_failures_identify_operation_and_path_without_payloads",
+        ) {
+            return;
+        }
         use super::super::tests::capture_logs;
         let runs = runs();
         let dir = idempotency_dir(&runs);
