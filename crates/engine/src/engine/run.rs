@@ -861,41 +861,15 @@ impl Engine {
         )
         .await?;
 
-        // Final deadline gate: a long last step that overran the elapsed
-        // budget without hitting a checkpoint must not settle success.
-        // Elapsed is hard (Instant-based); token/cost are checkpoint-only
-        // by design and enforced at attempt entry (E11). The original
-        // error propagates (not folded into a generic failure) so the
-        // run keeps its ElapsedExceeded/Canceled code for settlement and
-        // observability (E11).
-        context.run_checkpoint()?;
-        self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_succeeded")
-            .await?;
-        sync_live_outcomes(&mut vars, &journal);
-        let collection_limits = context.read_bounds.output.with_scan_limit(
-            &context.contract.manifest.runtime,
-            &context.contract.operational_limits,
-        )?;
-        let outputs = collect_outputs_with_limits(
-            &context.workspace,
-            &context.contract.manifest,
-            &vars,
-            &context.templates,
-            collection_limits,
-        )?;
-        write_output_manifest_with_bounds(
+        self.finish_successful_run(
+            &context,
+            &journal,
+            &mut vars,
+            &mut budget,
             &metadata_dir,
-            &outputs,
-            context.read_bounds.output,
-        )?;
-        for artifact in &outputs.artifacts {
-            journal.event("artifact", artifact)?;
-        }
-        super::elapsed::close(&mut episode, &journal)?;
-        #[cfg(feature = "test-support")]
-        crate::test_support::pause_before_success_commit(&metadata_dir).await;
-        journal.event("run_finished", json!({ "status": "success" }))?;
-        Ok(outputs)
+            &mut episode,
+        )
+        .await
         }.await;
         // Bounded normal retirement: clean only this run's tree. Failures
         // preserve the binding for the next reconciliation and are returned
@@ -1151,6 +1125,7 @@ mod elapsed_tests {
     }
 }
 
+mod completion;
 mod reentry;
 mod scheduler;
 mod settlement;
