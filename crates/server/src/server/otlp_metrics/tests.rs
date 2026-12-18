@@ -58,11 +58,9 @@ fn capture_logs() -> (
         .with_ansi(false)
         .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
         .finish();
-    (
-        output,
-        tracing::subscriber::set_default(subscriber),
-        capture_guard,
-    )
+    let subscriber_guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    (output, subscriber_guard, capture_guard)
 }
 
 fn counts(metrics: &Metrics) -> (u64, i64) {

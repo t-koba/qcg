@@ -1428,6 +1428,11 @@ pub(super) mod tests {
         }
     }
 
+    // Holding the log-capture lock across awaits is the serialization
+    // mechanism itself; see error::log_capture_lock. with_subscriber
+    // registers its Dispatch process-wide, so registration must not race
+    // another test's capture.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn read_failures_stay_out_of_export_diagnostics() {
         if crate::tests::isolate_environment_test(
@@ -1469,6 +1474,7 @@ pub(super) mod tests {
             interval: Duration::from_millis(100),
         };
         let failures_before = EXPORT_FAILURES.load(Ordering::Relaxed);
+        let _capture_guard = crate::server::error::log_capture_lock();
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = std::sync::Arc::clone(&output);
         let subscriber = tracing_subscriber::fmt()
