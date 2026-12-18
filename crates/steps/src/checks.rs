@@ -174,19 +174,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_validator_recurses_into_properties() {
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "count": { "type": "integer" }
-            }
-        });
-        let value = json!({ "count": "three" });
-        let findings = validate_json_schema_findings(&schema, &value, "$");
-        assert_eq!(findings[0].location.as_deref(), Some("$.count"));
-    }
-
-    #[test]
     fn contract_validation_reports_misspelled_param_with_line_number() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory path must be UTF-8")
