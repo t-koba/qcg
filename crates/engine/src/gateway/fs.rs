@@ -22,8 +22,6 @@ use super::staging::AsyncStreamGuard;
 use write::reject_symlinked_dest_parents;
 #[cfg(not(unix))]
 use write::replace_file_blocking;
-#[cfg(all(test, not(unix)))]
-use write::write_file_atomic_stream_path;
 
 /// Opens a regular manifest artifact and pins the object used for metadata,
 /// hashing and delivery. Unix walks from the canonical workspace root with
