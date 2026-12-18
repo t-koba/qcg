@@ -502,7 +502,7 @@ pub(super) async fn execute_agent_fs_patch_call(
             return Ok(AgentToolOutcome::Result(result));
         }
     };
-    return execute_agent_fs_patch(
+    execute_agent_fs_patch(
         ctx,
         node,
         path,
@@ -511,5 +511,5 @@ pub(super) async fn execute_agent_fs_patch_call(
         &operation_id,
         writes,
     )
-    .await;
+    .await
 }
