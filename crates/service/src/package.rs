@@ -10,6 +10,8 @@ pub use inventory::verify_installed_package;
 use inventory::{ensure_within, verify_package_inventory};
 
 mod unpack;
+#[cfg(not(unix))]
+use unpack::apply_package_mode;
 use unpack::sanitize_restored_mode;
 pub use unpack::{copy_dir_all, unpack_package};
 

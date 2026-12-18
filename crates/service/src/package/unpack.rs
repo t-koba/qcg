@@ -446,7 +446,7 @@ fn apply_restored_mode(path: &Utf8Path, mode: u32) -> Result<(), ServiceError> {
 }
 
 #[cfg(not(unix))]
-fn apply_package_mode(
+pub(super) fn apply_package_mode(
     path: &Utf8Path,
     mode: u32,
     code: &'static str,
