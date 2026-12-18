@@ -494,7 +494,7 @@ impl Engine {
         &self,
         contract: Contract,
         inputs: BTreeMap<String, serde_json::Value>,
-        options: RunOptions,
+        mut options: RunOptions,
         requested_run_id: String,
         metadata_dir: Utf8PathBuf,
         bounds: crate::RunReadBounds,
@@ -532,7 +532,7 @@ impl Engine {
             &metadata_dir.join("journal.jsonl"),
             &requested_run_id,
             options.json_events,
-            options.event_sender,
+            options.event_sender.take(),
             bounds,
             audit_policy,
             audit_limits,
@@ -581,84 +581,22 @@ impl Engine {
             if mode == policy::ElapsedBudgetMode::ActiveExecution {
                 startup_sweep(&workspace, &metadata_dir)?;
             }
-            let context = RunContext {
-                run_id: run_id.clone(),
-                read_bounds: bounds,
-                elapsed_deadline,
-                // Intentional per-gateway clones (C-4): each gateway owns its
-                // config for its lifetime (`FsGateway` borrows only at
-                // construction, `CmdGateway`/`HttpGateway` own `Permissions`),
-                // so the clones are separate owners, not double counting. An
-                // `Arc<Permissions>` redesign was evaluated and rejected: it
-                // would touch every gateway constructor and call site for a
-                // small config struct with zero behavioral gain.
-                fs: FsGateway::new_with_operational_limits(
-                    workspace.clone(),
-                    &contract.manifest.permissions,
-                    contract.operational_limits,
-                ),
-                cmd: CmdGateway::new(contract.manifest.permissions.clone(), workspace.clone())
-                    .with_container_timeouts(self.container_timeouts)
-                    .with_bounds(CommandBounds {
-                        timeout_seconds: contract.manifest.runtime.command_timeout_seconds,
-                        input_limit_bytes: contract.manifest.runtime.command_input_limit_bytes,
-                        output_limit_bytes: contract.manifest.runtime.command_output_limit(None),
-                    })
-                    // E13 snapshots live under the run metadata directory: allow
-                    // static wildcards to match those run-private absolutes while
-                    // all other absolutes still fail closed.
-                    .with_extra_allowed_root(metadata_dir.clone())
-                    .with_cancellation(options.cancellation.clone())
-                    .with_host_cgroup(host_scope.clone())
-                    .with_effects(Arc::new(crate::JournalEffects::new(
-                        &metadata_dir,
-                        &run_id,
-                        bounds.journal,
-                    ))),
-                http: HttpGateway::new(
-                    contract.manifest.permissions.clone(),
-                    std::time::Duration::from_secs(contract.manifest.runtime.http_timeout_seconds),
-                    contract.manifest.runtime.http_body_limit_bytes,
-                    contract.manifest.runtime.http_redirect_limit,
-                )?
-                .with_cancellation(options.cancellation.clone()),
-                secrets: SecretStore::try_from_env(&contract.manifest.secrets)
-                    .map_err(EngineError::Failed)?,
-                interactive: options.interactive,
-                operation_completion_record_failed: Arc::clone(
-                    &options.operation_completion_record_failed,
-                ),
-                // A reply can commit after spawn captured the options but before
-                // this replay retired the prompt. Consume that same revision's
-                // decisions or we will charge another attempt to ask again.
-                answers: {
-                    let mut answers = options.answers;
-                    answers.append(&mut replay.state.answers);
-                    answers
-                },
-                confirmations: {
-                    let mut confirmations = options.confirmations;
-                    confirmations.append(&mut replay.state.confirmations);
-                    confirmations
-                },
-                llm_provider: options.llm_provider,
-                llm_seed_override: options.llm_seed_override,
-                templates: TemplateService,
-                cancellation: options.cancellation.clone(),
-                terminal_cancellation: None,
-                enclosing_can_retry: false,
-                parallel_compatibility: options.parallel_compatibility,
-                snapshot_source: self.snapshot_source.clone(),
-                run_refs: Arc::new(options.run_refs),
-                reuse: options.reuse,
-                replay_through: replay.state.last_seq,
-                replayed_steps: Arc::new(replay.steps.clone()),
-                checkpoint_accounting: Arc::new(Mutex::new(CheckpointAccounting::default())),
-                host_cgroup: host_scope.clone(),
+            // The context owns the caller's options and contract, so the
+            // option values still read below are captured before the hand-off.
+            let max_total_steps = options.max_total_steps;
+            let max_parallel_steps = options.max_parallel_steps.max(1);
+            let scheduler_yield = options.scheduler_yield.clone();
+            let context = self.build_run_context(
                 contract,
+                options,
+                &mut replay,
+                &run_id,
+                &metadata_dir,
                 workspace,
-                metadata: metadata_dir.clone(),
-            };
+                bounds,
+                elapsed_deadline,
+                &host_scope,
+            )?;
             let (materialized_inputs, resume) = Self::prepare_reentry(
                 &context,
                 &journal,
@@ -687,12 +625,9 @@ impl Engine {
             );
             let journal = journal.with_read_recorder(vars.read_recorder())?;
             let mut budget = BudgetTracker::new(
-                options
-                    .max_total_steps
-                    .min(context.contract.manifest.budget.max_steps),
+                max_total_steps.min(context.contract.manifest.budget.max_steps),
                 inherited_steps,
             );
-            let max_parallel_steps = options.max_parallel_steps.max(1);
             let mut states = self.restore_replayed_state(&context, &journal, &replay)?;
             self.run_hooks(&context, &journal, &mut vars, &mut budget, "run_started")
                 .await?;
@@ -705,7 +640,7 @@ impl Engine {
                     &mut budget,
                     &mut states,
                     &mut replay,
-                    &options.scheduler_yield,
+                    &scheduler_yield,
                     max_parallel_steps,
                     &mut episode,
                 )
@@ -989,6 +924,7 @@ mod elapsed_tests {
 
 mod admission;
 mod completion;
+mod context;
 mod elapsed_budget;
 mod reentry;
 mod replay_state;
