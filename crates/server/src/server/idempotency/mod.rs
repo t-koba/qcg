@@ -1864,10 +1864,15 @@ mod tests {
         );
     }
 
+    // Holding the log-capture lock across awaits is the serialization
+    // mechanism itself; see error::log_capture_lock.
+    #[allow(clippy::await_holding_lock)]
     async fn capture_warns_async<T>(
         operation: impl std::future::Future<Output = T>,
     ) -> (T, String) {
         use std::sync::{Arc, Mutex};
+
+        let _capture_guard = crate::server::error::log_capture_lock();
 
         struct Capture(Arc<Mutex<String>>);
 

@@ -1387,11 +1387,13 @@ async fn interaction_process_crash_with_lease(
         let journal = run_dir.join("meta/journal.jsonl");
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if engine::RunState::fold_journal(&journal)
-                    .unwrap()
-                    .terminal
-                    .is_some()
-                {
+                // The writer may be mid-append: a torn last line folds as
+                // an error until the append lands, so retry instead of
+                // panicking; the timeout still bounds a corrupt journal.
+                if matches!(
+                    engine::RunState::fold_journal(&journal),
+                    Ok(state) if state.terminal.is_some()
+                ) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

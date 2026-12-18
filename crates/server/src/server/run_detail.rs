@@ -1957,6 +1957,9 @@ mod tests {
     }
 
     #[tokio::test]
+    // Holding the log-capture lock across awaits is the serialization
+    // mechanism itself; see error::log_capture_lock.
+    #[allow(clippy::await_holding_lock)]
     async fn read_failures_identify_only_the_affected_run_and_artifact() {
         use std::fs;
         use std::sync::Mutex;
@@ -1992,6 +1995,7 @@ mod tests {
             .without_time()
             .with_writer(move || Capture(writer.clone()))
             .finish();
+        let _capture_guard = crate::server::error::log_capture_lock();
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let take_log = || String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
@@ -2630,6 +2634,9 @@ mod tests {
     }
 
     #[tokio::test]
+    // Holding the log-capture lock across awaits is the serialization
+    // mechanism itself; see error::log_capture_lock.
+    #[allow(clippy::await_holding_lock)]
     async fn merged_journal_failures_name_the_failing_source() {
         use std::sync::Mutex;
         struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -2655,6 +2662,7 @@ mod tests {
             .without_time()
             .with_writer(move || Capture(writer.clone()))
             .finish();
+        let _capture_guard = crate::server::error::log_capture_lock();
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let take_log = || String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();

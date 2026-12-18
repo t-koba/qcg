@@ -1872,6 +1872,9 @@ mod tests {
     }
 
     #[tokio::test]
+    // Holding the log-capture lock across awaits is the serialization
+    // mechanism itself; see error::log_capture_lock.
+    #[allow(clippy::await_holding_lock)]
     async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
         // Outer shutdown boundary: a path-bearing retention-GC failure must
         // not leak through protected logs or returned shutdown diagnostics,
@@ -1918,6 +1921,7 @@ mod tests {
             .without_time()
             .with_writer(ShutdownCapturedLogs(std::sync::Arc::clone(&buffer)))
             .finish();
+        let _capture_guard = crate::server::error::log_capture_lock();
         let _subscriber_guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let outcome = settle_shutdown_with_deadline(
@@ -1929,6 +1933,7 @@ mod tests {
         .await;
         drop(_subscriber_guard);
         tracing::callsite::rebuild_interest_cache();
+        drop(_capture_guard);
         let logs = String::from_utf8(
             buffer
                 .lock()

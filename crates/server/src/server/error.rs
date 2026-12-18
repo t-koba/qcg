@@ -435,8 +435,22 @@ impl axum::response::IntoResponse for ApiHttpError {
     }
 }
 
+/// Global tracing subscribers are process-wide: tests that install one
+/// (`set_default`/`with_default` plus an interest-cache rebuild) must not
+/// run concurrently, or one test's rebuild can suppress another's events
+/// and a swapped default can divert them. Every log-capturing test takes
+/// this lock for its capture's duration.
+#[cfg(test)]
+pub(crate) fn log_capture_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOG_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOG_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 pub(super) fn capture_logs<T>(operation: impl FnOnce() -> T) -> (T, String) {
+    let _capture_guard = log_capture_lock();
     #[derive(Clone)]
     struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

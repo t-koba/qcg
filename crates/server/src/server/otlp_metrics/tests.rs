@@ -49,14 +49,20 @@ impl std::io::Write for CapturedWriter {
 fn capture_logs() -> (
     std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     tracing::subscriber::DefaultGuard,
+    std::sync::MutexGuard<'static, ()>,
 ) {
+    let capture_guard = crate::server::error::log_capture_lock();
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = std::sync::Arc::clone(&output);
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || CapturedWriter(std::sync::Arc::clone(&writer)))
         .finish();
-    (output, tracing::subscriber::set_default(subscriber))
+    (
+        output,
+        tracing::subscriber::set_default(subscriber),
+        capture_guard,
+    )
 }
 
 fn counts(metrics: &Metrics) -> (u64, i64) {
@@ -932,6 +938,9 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
 }
 
 #[tokio::test]
+// Holding the log-capture lock across awaits is the serialization
+// mechanism itself; see error::log_capture_lock.
+#[allow(clippy::await_holding_lock)]
 async fn metrics_run_read_logs_do_not_expose_store_paths() {
     if crate::tests::isolate_environment_test(
         "server::otlp_metrics::tests::metrics_run_read_logs_do_not_expose_store_paths",
@@ -970,7 +979,7 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
         .unwrap();
     let lock = fs::File::open(shard.path()).unwrap();
     lock.lock().unwrap();
-    let (output, _subscriber) = capture_logs();
+    let (output, _subscriber, _capture_guard) = capture_logs();
     assert!(metrics.read_store(&service, &lease).await.is_err());
     lock.unlock().unwrap();
     assert!(metrics.read_store(&service, &lease).await.is_err());
@@ -998,6 +1007,9 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
 }
 
 #[tokio::test]
+// Holding the log-capture lock across awaits is the serialization
+// mechanism itself; see error::log_capture_lock.
+#[allow(clippy::await_holding_lock)]
 async fn broken_index_and_journal_fail_closed_and_retry() {
     if crate::tests::isolate_environment_test(
         "server::otlp_metrics::tests::broken_index_and_journal_fail_closed_and_retry",
@@ -1010,7 +1022,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     let mut metrics = Metrics::new(0, 32);
     let id = "broken";
     let journal = store.journal(id, &[]);
-    let (output, _subscriber) = capture_logs();
+    let (output, _subscriber, _capture_guard) = capture_logs();
     for name in ["unexpected", "token=hidden-value"] {
         let bad_name = store.index().join(name);
         fs::write(&bad_name, "private contents").unwrap();
