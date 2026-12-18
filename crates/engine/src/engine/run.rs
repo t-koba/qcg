@@ -632,45 +632,11 @@ impl Engine {
             }))?;
         }
         let mut episode = None;
-        let elapsed_deadline = if mode == policy::ElapsedBudgetMode::ActiveExecution {
-            let total = super::elapsed::recover(&journal, chrono::Utc::now())?;
-            let remaining = contract
-                .manifest
-                .budget
-                .max_elapsed_seconds
-                .map(|limit| super::elapsed::remaining(limit, total))
-                .transpose()?;
-            let opened = super::elapsed::Episode::open(&journal, total)?;
-            let deadline = remaining
-                .map(|remaining| opened.deadline(remaining))
-                .transpose();
-            episode = Some(opened);
-            deadline
-        } else {
-            contract
-                .manifest
-                .budget
-                .max_elapsed_seconds
-                .map(|limit_secs| {
-                    let (remaining, used) = wall_elapsed(
-                        limit_secs,
-                        replay.state.budget.started_at.as_deref(),
-                        replay.state.execution_started,
-                        chrono::Utc::now(),
-                    )?;
-                    let measured_at = tokio::time::Instant::now();
-                    Ok::<_, EngineError>(super::ElapsedClock {
-                        deadline: measured_at + remaining,
-                        measured_at,
-                        used,
-                    })
-                })
-                .transpose()
-        };
+        let elapsed_deadline =
+            Self::open_elapsed_budget(&contract, &journal, &replay, mode, &mut episode)?;
         // Every ordinary return (including setup errors, HITL and cancellation)
         // closes here. Terminal/yield records close explicitly before publication.
         let result = async {
-            let elapsed_deadline = elapsed_deadline?;
             if mode == policy::ElapsedBudgetMode::ActiveExecution {
                 startup_sweep(&workspace, &metadata_dir)?;
             }
@@ -1081,6 +1047,7 @@ mod elapsed_tests {
 }
 
 mod completion;
+mod elapsed_budget;
 mod reentry;
 mod replay_state;
 mod scheduler;
