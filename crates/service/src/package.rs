@@ -7,10 +7,12 @@
 //! identity collection and comparison live in `identity.rs`.
 mod identity;
 use identity::collect_identity_entries;
+#[cfg(all(test, unix))]
+use identity::identity_metadata_matches;
 pub(crate) use identity::identity_with_context;
-pub use identity::package_identity_sha256;
 #[cfg(test)]
-use identity::{identity_metadata_matches, open_identity_file};
+use identity::open_identity_file;
+pub use identity::package_identity_sha256;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use files::read_bounded;
