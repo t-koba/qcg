@@ -1,6 +1,7 @@
 mod complete;
 mod cost;
 mod merge;
+mod reservations;
 mod retry;
 mod reuse;
 mod scan;
@@ -10,7 +11,7 @@ pub use complete::{CompletionFailure, CompletionOutcome};
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
-pub(crate) use complete::LlmReservations;
+pub(crate) use reservations::LlmReservations;
 
 #[cfg(test)]
 mod tests {
