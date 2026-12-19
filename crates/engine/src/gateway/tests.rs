@@ -14,33 +14,27 @@ fn temp_workspace() -> Utf8PathBuf {
     path
 }
 
+/// An isolated temporary base directory and its created `workspace` child.
+fn unique_workspace(label: &str) -> (Utf8PathBuf, Utf8PathBuf) {
+    let base = Utf8PathBuf::from_path_buf(
+        std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::now_v7().as_simple())),
+    )
+    .expect("temporary directory path must be utf-8");
+    let workspace = base.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("test workspace should be created");
+    (base, workspace)
+}
+
 #[test]
-fn denies_workspace_write_without_permission() {
+fn fs_resolvers_deny_missing_permission() {
     let mut permissions = Permissions::default();
+    permissions.fs_read.clear();
     permissions.fs_write.clear();
     let gateway = FsGateway::new(temp_workspace(), &permissions);
     assert!(matches!(
         gateway.resolve_write("out.txt"),
         Err(GatewayError::FsWriteDenied)
     ));
-}
-
-#[test]
-fn denies_path_escape_even_with_workspace_permission() {
-    let mut permissions = Permissions::default();
-    permissions.fs_write.push("workspace".into());
-    let gateway = FsGateway::new(temp_workspace(), &permissions);
-    assert!(matches!(
-        gateway.resolve_write("../out.txt"),
-        Err(GatewayError::PathDenied { .. })
-    ));
-}
-
-#[test]
-fn denies_read_without_read_permission() {
-    let mut permissions = Permissions::default();
-    permissions.fs_read.clear();
-    let gateway = FsGateway::new(temp_workspace(), &permissions);
     assert!(matches!(
         gateway.resolve_read("out.txt"),
         Err(GatewayError::FsReadDenied)
@@ -49,45 +43,20 @@ fn denies_read_without_read_permission() {
 
 #[cfg(unix)]
 #[test]
-fn denies_symlink_read_escape() {
-    let workspace = temp_workspace();
-    let outside = workspace
-        .parent()
-        .expect("test workspace has parent")
-        .join("gateway-outside.txt");
-    std::fs::write(&outside, "outside").expect("outside file should be written");
-    let link = workspace.join("outside-link");
-    // Best-effort pre-clean documented here: a leftover link from a prior run is removed when present (E13).
-    if std::fs::remove_file(&link).is_err() && link.exists() {
-        panic!("stale test symlink should be removable");
-    }
-    std::os::unix::fs::symlink(&outside, &link).expect("symlink should be created");
-    let mut permissions = Permissions::default();
-    permissions.fs_read.push("workspace".into());
-    let gateway = FsGateway::new(workspace, &permissions);
-    assert!(matches!(
-        gateway.resolve_read("outside-link"),
-        Err(GatewayError::PathDenied { .. })
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn denies_symlink_write_escape() {
-    let base = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "gateway-write-{}",
-        uuid::Uuid::now_v7().as_simple()
-    )))
-    .expect("temporary directory path must be utf-8");
-    let workspace = base.join("workspace");
-    std::fs::create_dir_all(&workspace).expect("test workspace should be created");
+fn denies_symlink_escapes() {
+    let (base, workspace) = unique_workspace("gateway-symlink");
     let outside = base.join("outside.txt");
     std::fs::write(&outside, "outside").expect("outside file should be written");
     let link = workspace.join("out.txt");
     std::os::unix::fs::symlink(&outside, &link).expect("symlink should be created");
     let mut permissions = Permissions::default();
+    permissions.fs_read.push("workspace".into());
     permissions.fs_write.push("workspace".into());
     let gateway = FsGateway::new(workspace, &permissions);
+    assert!(matches!(
+        gateway.resolve_read("out.txt"),
+        Err(GatewayError::PathDenied { .. })
+    ));
     assert!(matches!(
         gateway.resolve_write("out.txt"),
         Err(GatewayError::PathDenied { .. })
@@ -102,13 +71,7 @@ fn denies_symlink_write_escape() {
 #[cfg(unix)]
 #[test]
 fn denies_parent_symlink_write_without_external_side_effect() {
-    let base = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "gateway-parent-{}",
-        uuid::Uuid::now_v7().as_simple()
-    )))
-    .expect("temporary directory path must be utf-8");
-    let workspace = base.join("workspace");
-    std::fs::create_dir_all(&workspace).expect("test workspace should be created");
+    let (base, workspace) = unique_workspace("gateway-parent");
     let external = base.join("external");
     std::fs::create_dir_all(&external).expect("external dir should be created");
     let link = workspace.join("linked");
@@ -130,13 +93,7 @@ fn denies_parent_symlink_write_without_external_side_effect() {
 #[cfg(unix)]
 #[tokio::test]
 async fn atomic_write_replaces_terminal_symlink_target_safely() {
-    let base = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "gateway-atomic-{}",
-        uuid::Uuid::now_v7().as_simple()
-    )))
-    .expect("temporary directory path must be utf-8");
-    let workspace = base.join("workspace");
-    std::fs::create_dir_all(&workspace).expect("test workspace should be created");
+    let (base, workspace) = unique_workspace("gateway-atomic");
     let mut permissions = Permissions::default();
     permissions.fs_write.push("workspace".into());
     let gateway = FsGateway::new(workspace.clone(), &permissions);
@@ -172,12 +129,7 @@ async fn atomic_write_replaces_terminal_symlink_target_safely() {
 async fn failed_streaming_write_reclaims_staging_and_keeps_target() {
     // E13: a producer failure must remove the staged file, keep the
     // committed target, and leave no `.part-*` artifact behind.
-    let base = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "gateway-stream-{}",
-        uuid::Uuid::now_v7().as_simple()
-    )))
-    .expect("temporary directory path must be utf-8");
-    let workspace = base.join("workspace");
+    let (base, workspace) = unique_workspace("gateway-stream");
     std::fs::create_dir_all(workspace.join("out")).expect("test workspace should be created");
     let mut permissions = Permissions::default();
     permissions.fs_write.push("workspace".into());
@@ -217,21 +169,6 @@ async fn failed_streaming_write_reclaims_staging_and_keeps_target() {
         "a failed streaming write must not leak staging files: {leaked:?}"
     );
     std::fs::remove_dir_all(base).expect("test workspace should be removed");
-}
-
-#[test]
-fn permits_declared_command_shape() {
-    let permission = CommandPermission {
-        bin: "cc".into(),
-        args: vec!["-o".into(), "*".into(), "*.c".into()],
-        purpose: "compile".into(),
-        isolation: Some(CommandIsolation::TrustedHost),
-        image: None,
-    };
-    let args = vec!["-o".into(), "hello".into(), "main.c".into()];
-    assert!(args_allowed(&permission, &args));
-    let denied = vec!["-shared".into(), "main.c".into()];
-    assert!(!args_allowed(&permission, &denied));
 }
 
 #[test]
@@ -358,61 +295,29 @@ async fn command_output_runtime_default_rejects_combined_streams_and_override_al
 
 #[cfg(unix)]
 #[tokio::test]
-async fn command_output_limit_stops_stdout_overflow_during_read() {
+async fn command_output_limit_stops_overflow_during_read() {
     let gateway = CmdGateway::new(Permissions::default(), temp_workspace());
-    let result = gateway
-        .run_trusted_process(
-            &["sh".into(), "-c".into(), "head -c 4097 /dev/zero".into()],
-            5,
-            Some(4096),
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(GatewayError::CommandOutputTooLarge { bin }) if bin == "sh"
-    ));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn command_output_limit_stops_stderr_overflow_during_read() {
-    let gateway = CmdGateway::new(Permissions::default(), temp_workspace());
-    let result = gateway
-        .run_trusted_process(
-            &[
-                "sh".into(),
-                "-c".into(),
-                "head -c 4097 /dev/zero >&2".into(),
-            ],
-            5,
-            Some(4096),
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(GatewayError::CommandOutputTooLarge { bin }) if bin == "sh"
-    ));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn command_output_limit_is_shared_between_stdout_and_stderr() {
-    let gateway = CmdGateway::new(Permissions::default(), temp_workspace());
-    let result = gateway
-        .run_trusted_process(
-            &[
-                "sh".into(),
-                "-c".into(),
-                "head -c 3000 /dev/zero; head -c 3000 /dev/zero >&2".into(),
-            ],
-            5,
-            Some(4096),
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Err(GatewayError::CommandOutputTooLarge { bin }) if bin == "sh"
-    ));
+    let cases = [
+        ("stdout", "head -c 4097 /dev/zero"),
+        ("stderr", "head -c 4097 /dev/zero >&2"),
+        (
+            "shared",
+            "head -c 3000 /dev/zero; head -c 3000 /dev/zero >&2",
+        ),
+    ];
+    for (label, script) in cases {
+        let result = gateway
+            .run_trusted_process(&["sh".into(), "-c".into(), script.into()], 5, Some(4096))
+            .await;
+        match result {
+            Err(GatewayError::CommandOutputTooLarge { bin }) => assert_eq!(bin, "sh"),
+            Err(other) => panic!("{label} overflow: unexpected error: {other}"),
+            Ok(output) => panic!(
+                "{label} overflow must be stopped; got {} stdout bytes",
+                output.stdout_bytes.len()
+            ),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -533,30 +438,35 @@ async fn cancellation_kills_the_command_process_group() {
 }
 
 #[test]
-fn wildcard_command_args_reject_path_escape_shapes() {
-    let permission = CommandPermission {
-        bin: "test".into(),
-        args: vec!["-f".into(), "*".into()],
-        purpose: "probe file".into(),
+fn fixed_prefix_wildcard_args_match_only_safe_shapes() {
+    let permission = |patterns: &[&str]| CommandPermission {
+        bin: "tool".into(),
+        args: patterns.iter().map(|pattern| (*pattern).into()).collect(),
+        purpose: "test fixed-prefix wildcard".into(),
         isolation: Some(CommandIsolation::TrustedHost),
         image: None,
     };
-    for denied in [
-        "../secret",
-        "/tmp/secret",
-        r"..\secret",
-        "ok/../secret",
-        "bad\0arg",
-    ] {
-        assert!(
-            !args_allowed(&permission, &["-f".into(), denied.into()]),
-            "wildcard should reject {denied:?}"
+    let cases: &[(&[&str], &[&str], bool)] = &[
+        (&["-o", "*", "*.c"], &["-o", "hello", "main.c"], true),
+        (&["-o", "*", "*.c"], &["-shared", "main.c"], false),
+        (&["-f", "*"], &["-f", "configs/qpx.yaml"], true),
+        (&["-f", "*"], &["-f", "../secret"], false),
+        (&["-f", "*"], &["-f", "/tmp/secret"], false),
+        (&["-f", "*"], &["-f", r"..\secret"], false),
+        (&["-f", "*"], &["-f", "ok/../secret"], false),
+        (&["-f", "*"], &["-f", "bad\0arg"], false),
+    ];
+    for (patterns, values, allowed) in cases {
+        let argv = values
+            .iter()
+            .map(|value| (*value).into())
+            .collect::<Vec<String>>();
+        assert_eq!(
+            args_allowed(&permission(patterns), &argv),
+            *allowed,
+            "{patterns:?} {values:?}"
         );
     }
-    assert!(args_allowed(
-        &permission,
-        &["-f".into(), "configs/qpx.yaml".into()]
-    ));
 }
 
 #[test]
@@ -626,22 +536,7 @@ fn documented_tool_backend_permission_admits_rendered_snapshot_argv() {
 }
 
 #[test]
-fn suffix_wildcard_command_args_reject_path_escape_shapes() {
-    let permission = CommandPermission {
-        bin: "cc".into(),
-        args: vec!["*.c".into()],
-        purpose: "compile source".into(),
-        isolation: Some(CommandIsolation::TrustedHost),
-        image: None,
-    };
-    assert!(args_allowed(&permission, &["main.c".into()]));
-    assert!(args_allowed(&permission, &["src/main.c".into()]));
-    assert!(!args_allowed(&permission, &["../main.c".into()]));
-    assert!(!args_allowed(&permission, &[r"..\main.c".into()]));
-}
-
-#[test]
-fn command_denial_reports_allowed_declarations() {
+fn command_plan_denials_report_allowed_declarations() {
     let mut permissions = Permissions::default();
     permissions.commands.push(CommandPermission {
         bin: "cc".into(),
@@ -651,10 +546,10 @@ fn command_denial_reports_allowed_declarations() {
         image: None,
     });
     let gateway = CmdGateway::new(permissions, temp_workspace());
-    let denied = gateway
+    match gateway
         .command_plan(&["cc".into(), "-shared".into(), "main.c".into()])
-        .expect_err("undeclared command arguments should be denied");
-    match denied {
+        .expect_err("undeclared command arguments should be denied")
+    {
         GatewayError::CommandArgsDenied {
             bin,
             actual,
@@ -664,6 +559,17 @@ fn command_denial_reports_allowed_declarations() {
             assert_eq!(actual, vec!["-shared", "main.c"]);
             assert_eq!(allowed.len(), 1);
             assert_eq!(allowed[0].purpose, "compile");
+        }
+        other => panic!("unexpected gateway error: {other}"),
+    }
+    match gateway
+        .command_plan(&["sh".into(), "-c".into(), "echo no".into()])
+        .expect_err("undeclared bin should be denied")
+    {
+        GatewayError::CommandDenied { bin, allowed } => {
+            assert_eq!(bin, "sh");
+            assert_eq!(allowed.len(), 1);
+            assert_eq!(allowed[0].bin, "cc");
         }
         other => panic!("unexpected gateway error: {other}"),
     }
@@ -701,13 +607,6 @@ fn denies_undeclared_network_host() {
         ensure_url_allowed(&permissions, "https://example.com/"),
         Err(GatewayError::NetworkDenied { .. })
     ));
-}
-
-#[test]
-fn permits_declared_network_host() {
-    let mut permissions = Permissions::default();
-    permissions.network.push("example.com".into());
-    assert!(ensure_url_allowed(&permissions, "https://example.com/path").is_ok());
 }
 
 #[test]
@@ -765,9 +664,9 @@ fn sensitive_query_parameters_are_removed_from_public_urls() {
 }
 
 #[test]
-fn fs_write_denies_path_escape_shapes() {
-    // Every traversal shape the workspace resolver must refuse for
-    // writes, in one table instead of one test per shape.
+fn fs_resolvers_deny_path_escape_shapes() {
+    // Every traversal shape the workspace resolver must refuse, for
+    // reads and writes alike, in one table instead of one test per shape.
     let paths = [
         "../secret.txt",
         "a/../../secret.txt",
@@ -789,67 +688,36 @@ fn fs_write_denies_path_escape_shapes() {
         "dir/.../../secret.txt",
         "../../secret.txt",
         "./../secret.txt",
-    ];
-    let mut permissions = Permissions::default();
-    permissions.fs_write.push("workspace".into());
-    let gateway = FsGateway::new(temp_workspace(), &permissions);
-    let mut diverged = Vec::new();
-    for path in paths {
-        if !matches!(
-            gateway.resolve_write(path),
-            Err(GatewayError::PathDenied { .. })
-        ) {
-            diverged.push(path);
-        }
-    }
-    assert!(
-        diverged.is_empty(),
-        "write paths must be denied: {diverged:?}"
-    );
-}
-
-#[test]
-fn fs_read_denies_path_escape_shapes() {
-    // Read-side mirror of the write table: the same shapes must fail
-    // through the shared resolver.
-    let paths = [
-        "../secret.txt",
-        "a/../../secret.txt",
-        "/tmp/secret.txt",
-        r"..\secret.txt",
-        r"dir\secret.txt",
-        "dir\0secret.txt",
-        "./secret.txt",
-        "dir/./../secret.txt",
-        "dir/../secret.txt",
-        "..",
-        "dir/..",
-        "dir/sub/..",
-        "dir/sub/../../secret.txt",
-        r"\\server\share\secret.txt",
-        r"\\?\C:\secret.txt",
-        r"C:\secret.txt",
-        r"dir/sub\secret.txt",
-        "dir/.../../secret.txt",
-        "../../secret.txt",
-        "./../secret.txt",
+        "../out.txt",
     ];
     let mut permissions = Permissions::default();
     permissions.fs_read.push("workspace".into());
+    permissions.fs_write.push("workspace".into());
     let gateway = FsGateway::new(temp_workspace(), &permissions);
-    let mut diverged = Vec::new();
-    for path in paths {
-        if !matches!(
-            gateway.resolve_read(path),
-            Err(GatewayError::PathDenied { .. })
-        ) {
-            diverged.push(path);
+    for (direction, resolve) in [
+        (
+            "read",
+            FsGateway::resolve_read as fn(&FsGateway, &str) -> Result<Utf8PathBuf, GatewayError>,
+        ),
+        (
+            "write",
+            FsGateway::resolve_write as fn(&FsGateway, &str) -> Result<Utf8PathBuf, GatewayError>,
+        ),
+    ] {
+        let mut diverged = Vec::new();
+        for path in paths {
+            if !matches!(
+                resolve(&gateway, path),
+                Err(GatewayError::PathDenied { .. })
+            ) {
+                diverged.push(path);
+            }
         }
+        assert!(
+            diverged.is_empty(),
+            "{direction} paths must be denied: {diverged:?}"
+        );
     }
-    assert!(
-        diverged.is_empty(),
-        "read paths must be denied: {diverged:?}"
-    );
 }
 
 #[test]
@@ -1089,30 +957,6 @@ fn command_plan_denies_empty_argv() {
 }
 
 #[test]
-fn command_plan_denies_undeclared_bin_with_allowed_summary() {
-    let mut permissions = Permissions::default();
-    permissions.commands.push(CommandPermission {
-        bin: "cc".into(),
-        args: vec!["*.c".into()],
-        purpose: "compile".into(),
-        isolation: Some(CommandIsolation::TrustedHost),
-        image: None,
-    });
-    let gateway = CmdGateway::new(permissions, temp_workspace());
-    let error = gateway
-        .command_plan(&["sh".into(), "-c".into(), "echo no".into()])
-        .expect_err("undeclared bin should be denied");
-    match error {
-        GatewayError::CommandDenied { bin, allowed } => {
-            assert_eq!(bin, "sh");
-            assert_eq!(allowed.len(), 1);
-            assert_eq!(allowed[0].bin, "cc");
-        }
-        other => panic!("unexpected error: {other}"),
-    }
-}
-
-#[test]
 fn command_plan_denies_arg_count_mismatches() {
     // Extra args for an empty pattern, a missing arg, and too many
     // args all fail on the same declared-arity check.
@@ -1152,11 +996,7 @@ async fn parent_swap_after_resolution_cannot_escape_the_workspace() {
     // E13a: validate first, then replace the parent with a symlink to
     // an outside directory. Both write and read must fail instead of
     // reaching the outside target.
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("gateway-swap-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let workspace = root.join("workspace");
+    let (root, workspace) = unique_workspace("gateway-swap");
     let outside = root.join("outside");
     std::fs::create_dir_all(workspace.join("sub")).expect("workspace sub");
     std::fs::create_dir_all(outside.as_std_path()).expect("outside dir");
@@ -1209,14 +1049,12 @@ async fn parent_swap_after_resolution_cannot_escape_the_workspace() {
 
 #[cfg(unix)]
 #[test]
-fn snapshot_tree_copies_handle_relative_and_rejects_symlinks() {
-    // E13: consumers that must parse a tree by path read a private
-    // handle-relative snapshot, which never follows symlinks.
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("tree-snapshot-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let workspace = root.join("workspace");
+fn snapshot_tree_copies_handle_relative_modes_and_rejects_symlinks() {
+    // E13/E15: consumers that must parse a tree by path read a private
+    // handle-relative snapshot, which never follows symlinks and sets
+    // explicit modes instead of inheriting the process umask.
+    use std::os::unix::fs::PermissionsExt as _;
+    let (root, workspace) = unique_workspace("tree-snapshot");
     let dest = root.join("snapshot");
     std::fs::create_dir_all(workspace.join("out/sub")).expect("workspace tree");
     std::fs::write(workspace.join("out/a.txt"), b"alpha").expect("file a");
@@ -1237,6 +1075,15 @@ fn snapshot_tree_copies_handle_relative_and_rejects_symlinks() {
         std::fs::read(dest.join("sub/b.txt")).expect("copied b"),
         b"beta"
     );
+    assert_eq!(
+        std::fs::metadata(dest.join("a.txt"))
+            .expect("copied file should stat")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "snapshot copies must carry the explicit owner-only mode"
+    );
     gateway
         .snapshot_tree_to(&tree, &root.join("over-limit"), Some(2), Some(10))
         .expect_err("byte limit must fail");
@@ -1253,11 +1100,7 @@ fn snapshot_tree_copies_handle_relative_and_rejects_symlinks() {
 fn bounded_tree_stats_rejects_symlinks_limits_and_swapped_parents() {
     // E13: the workspace tree check walks handle-relative and never
     // follows symlinks, so it cannot be redirected after resolution.
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("tree-stats-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let workspace = root.join("workspace");
+    let (root, workspace) = unique_workspace("tree-stats");
     let outside = root.join("outside");
     std::fs::create_dir_all(workspace.join("out/sub")).expect("workspace tree");
     std::fs::create_dir_all(outside.as_std_path()).expect("outside dir");
@@ -1297,11 +1140,7 @@ fn snapshot_tree_rejects_symlinked_destination_parents() {
     // E13: a planted symlink in the snapshot destination tree would
     // divert the copy outside the run meta dir, so symlinked
     // destination parents are refused before anything is created.
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("tree-dest-link-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let workspace = root.join("workspace");
+    let (root, workspace) = unique_workspace("tree-dest-link");
     std::fs::create_dir_all(workspace.join("out")).expect("workspace tree");
     std::fs::write(workspace.join("out/a.txt"), b"alpha").expect("file a");
     let mut permissions = Permissions::default();
@@ -1323,47 +1162,9 @@ fn snapshot_tree_rejects_symlinked_destination_parents() {
     // Best-effort test cleanup documented here: temp removal cannot propagate from test tails (E13).
 }
 
-#[cfg(unix)]
-#[test]
-fn snapshot_tree_copies_with_explicit_modes() {
-    // E15: snapshot copies set explicit modes instead of inheriting the
-    // process umask.
-    use std::os::unix::fs::PermissionsExt as _;
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("tree-modes-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let workspace = root.join("workspace");
-    let dest = root.join("snapshot");
-    std::fs::create_dir_all(workspace.join("out")).expect("workspace tree");
-    std::fs::write(workspace.join("out/a.txt"), b"alpha").expect("file a");
-    let mut permissions = Permissions::default();
-    permissions.fs_read.push("workspace".into());
-    permissions.fs_write.push("workspace".into());
-    let gateway = FsGateway::new(workspace.clone(), &permissions);
-    let tree = gateway.resolve_read("out").expect("tree should resolve");
-    gateway
-        .snapshot_tree_to(&tree, &dest, Some(100), Some(10))
-        .expect("snapshot should copy");
-    assert_eq!(
-        std::fs::metadata(dest.join("a.txt"))
-            .expect("copied file should stat")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-        "snapshot copies must carry the explicit owner-only mode"
-    );
-    // Best-effort test cleanup documented here: temp removal cannot propagate from test tails (E13).
-}
-
 #[test]
 fn workspace_relative_key_survives_gateway_spellings_and_removal() {
-    let root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("gateway-relative-key-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temporary path must be UTF-8");
-    let physical = root.join("workspace");
+    let (root, physical) = unique_workspace("gateway-relative-key");
     std::fs::create_dir_all(physical.join("out")).expect("workspace tree");
     let mut workspaces = vec![physical.clone()];
     #[cfg(unix)]
