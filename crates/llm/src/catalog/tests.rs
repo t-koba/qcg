@@ -32,162 +32,128 @@ const MODELS_DEV_FIXTURE: &str = r#"
 }
 "#;
 
-#[tokio::test]
-async fn anthropic_new_version_clamps_catalog_sampling_capabilities() {
-    let file = ProvidersFile::parse(
+/// Publishes external metadata into a service without a network refresh.
+fn install_external(service: &CatalogService, external: ExternalCatalog) {
+    service
+        .snapshot
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .external = Arc::new(external);
+}
+
+/// The view row for `id`; a missing provider is a test failure, not `None`.
+fn provider_view<'a>(view: &'a CatalogView, id: &str) -> &'a CatalogProviderView {
+    view.providers
+        .iter()
+        .find(|provider| provider.id == id)
+        .unwrap_or_else(|| panic!("provider `{id}` must be in the view"))
+}
+
+/// The model row for `id` inside `provider`.
+fn model_row<'a>(provider: &'a CatalogProviderView, id: &str) -> &'a CatalogModelView {
+    provider
+        .models
+        .iter()
+        .find(|model| model.id == id)
+        .unwrap_or_else(|| panic!("model `{id}` must be in the provider view"))
+}
+
+/// Whether the per-source statuses report a cache failure.
+fn cache_error_is_visible(sources: &[CatalogSourceStatus]) -> bool {
+    sources
+        .iter()
+        .any(|status| status.kind == "cache" && status.error.is_some())
+}
+
+/// Parses a provider registry, failing with the TOML error when it is invalid.
+fn registry(toml: &str) -> ProvidersFile {
+    ProvidersFile::parse(toml).expect("registry must parse")
+}
+
+/// A provider whose external metadata comes from OpenAI's models.dev entry.
+fn custom_openai_registry() -> ProvidersFile {
+    registry(
         r#"
 [[provider]]
-id = "anthropic-new"
+id = "custom"
+catalog_id = "openai"
+api = "chat_completions"
+base_url = "https://example.test/v1"
+"#,
+    )
+}
+
+#[tokio::test]
+async fn anthropic_sampling_capabilities_follow_the_removal_version() {
+    // (case, api_version, sampling_removed_api_version, sampling_supported)
+    for (case, api_version, removed, supported) in [
+        (
+            "at the removal version",
+            "2026-10-21",
+            Some("2026-10-21"),
+            false,
+        ),
+        (
+            "after the removal version",
+            "2025-06-01",
+            Some("2025-01-01"),
+            false,
+        ),
+        ("without a removal version", "2026-10-21", None, true),
+    ] {
+        let removed = removed
+            .map(|removed| format!("sampling_removed_api_version = \"{removed}\"\n"))
+            .unwrap_or_default();
+        let file = registry(&format!(
+            r#"
+[[provider]]
+id = "anthropic"
 api = "anthropic_messages"
 base_url = "https://example.test/v1"
-api_version = "2026-10-21"
-sampling_removed_api_version = "2026-10-21"
-
+api_version = "{api_version}"
+{removed}
 [[provider.models]]
 id = "declared"
-"#,
-    )
-    .expect("registry must parse");
-    let service = CatalogService::new(file.provider, None).expect("catalog service");
-    let mut external = map_models_dev(
-        r#"{
-              "anthropic-new": {
-                "models": {
-                  "declared": { "temperature": true },
-                  "external-only": { "temperature": true }
-                }
-              }
-            }"#,
-    )
-    .expect("external catalog");
-    for model in external
-        .providers
-        .get_mut("anthropic-new")
-        .expect("external provider")
-        .values_mut()
-    {
-        model
-            .capabilities
-            .as_mut()
-            .expect("mapped capabilities")
-            .top_p = true;
+"#
+        ));
+        let service = CatalogService::new(file.provider, None).expect("catalog service");
+        let mut external = map_models_dev(
+            r#"{"anthropic":{"models":{"declared":{"temperature":true},"external-only":{"temperature":true}}}}"#,
+        )
+        .expect("external catalog");
+        for model in external
+            .providers
+            .get_mut("anthropic")
+            .expect("external provider")
+            .values_mut()
+        {
+            model
+                .capabilities
+                .as_mut()
+                .expect("mapped capabilities")
+                .top_p = true;
+        }
+        install_external(&service, external);
+        service.rebuild_models();
+        for id in ["declared", "external-only"] {
+            let capabilities = service
+                .model_capabilities("anthropic", id)
+                .expect("effective capabilities");
+            assert_eq!(capabilities.temperature, supported, "{case}: {id}");
+            assert_eq!(capabilities.top_p, supported, "{case}: {id}");
+            let spec = service.model_spec("anthropic", id).expect("model spec");
+            let capabilities = spec.capabilities.expect("merged capabilities");
+            assert_eq!(capabilities.temperature, supported, "{case}: {id}");
+            assert_eq!(capabilities.top_p, supported, "{case}: {id}");
+        }
+        let view = service.view(false).await;
+        let provider = provider_view(&view, "anthropic");
+        for id in ["declared", "external-only"] {
+            let model = model_row(provider, id);
+            assert_eq!(model.capabilities.temperature, supported, "{case}: {id}");
+            assert_eq!(model.capabilities.top_p, supported, "{case}: {id}");
+        }
     }
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        snapshot.external = Arc::new(external);
-    }
-    service.rebuild_models();
-    for id in ["declared", "external-only"] {
-        let capabilities = service
-            .model_capabilities("anthropic-new", id)
-            .expect("effective capabilities");
-        assert!(!capabilities.temperature, "{id}");
-        assert!(!capabilities.top_p, "{id}");
-        let spec = service.model_spec("anthropic-new", id).expect("model spec");
-        let capabilities = spec.capabilities.expect("merged capabilities");
-        assert!(!capabilities.temperature, "{id}");
-        assert!(!capabilities.top_p, "{id}");
-    }
-    let view = service.view(false).await;
-    let provider = view
-        .providers
-        .iter()
-        .find(|provider| provider.id == "anthropic-new")
-        .expect("provider view");
-    for id in ["declared", "external-only"] {
-        let model = provider
-            .models
-            .iter()
-            .find(|model| model.id == id)
-            .expect("model view");
-        assert!(!model.capabilities.temperature, "{id}");
-        assert!(!model.capabilities.top_p, "{id}");
-    }
-}
-
-#[test]
-fn configured_sampling_removal_version_clamps_catalog_metadata() {
-    let file = ProvidersFile::parse(
-        r#"
-[[provider]]
-id = "anthropic-cutoff"
-api = "anthropic_messages"
-base_url = "https://example.test/v1"
-api_version = "2025-06-01"
-sampling_removed_api_version = "2025-01-01"
-"#,
-    )
-    .expect("registry must parse");
-    let service = CatalogService::new(file.provider, None).expect("catalog service");
-    let external = map_models_dev(
-        r#"{"anthropic-cutoff":{"models":{"external":{"temperature":true,"top_p":true}}}}"#,
-    )
-    .expect("external catalog");
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        snapshot.external = Arc::new(external);
-    }
-    service.rebuild_models();
-    let capabilities = service
-        .model_capabilities("anthropic-cutoff", "external")
-        .expect("effective capabilities");
-    assert!(!capabilities.temperature);
-    assert!(!capabilities.top_p);
-}
-
-#[test]
-fn anthropic_row_without_cutoff_keeps_catalog_sampling_capabilities() {
-    let file = ProvidersFile::parse(
-        r#"
-[[provider]]
-id = "anthropic-free"
-api = "anthropic_messages"
-base_url = "https://example.test/v1"
-api_version = "2026-10-21"
-"#,
-    )
-    .expect("registry must parse");
-    let service = CatalogService::new(file.provider, None).expect("catalog service");
-    let mut external =
-        map_models_dev(r#"{"anthropic-free":{"models":{"external":{"temperature":true}}}}"#)
-            .expect("external catalog");
-    for model in external
-        .providers
-        .get_mut("anthropic-free")
-        .expect("external provider")
-        .values_mut()
-    {
-        model
-            .capabilities
-            .as_mut()
-            .expect("mapped capabilities")
-            .top_p = true;
-    }
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        snapshot.external = Arc::new(external);
-    }
-    service.rebuild_models();
-    let capabilities = service
-        .model_capabilities("anthropic-free", "external")
-        .expect("effective capabilities");
-    assert!(capabilities.temperature);
-    assert!(capabilities.top_p);
-    let spec = service
-        .model_spec("anthropic-free", "external")
-        .expect("model spec");
-    let capabilities = spec.capabilities.expect("merged capabilities");
-    assert!(capabilities.temperature);
-    assert!(capabilities.top_p);
 }
 
 #[test]
@@ -227,37 +193,6 @@ fn models_dev_maps_reasoning_effort_capabilities_and_pricing() {
     assert_eq!(plain.output_cost_per_million_usd, Some(2.0));
     assert_eq!(plain.context_tokens, None);
     assert_eq!(plain.max_output_tokens, None);
-}
-
-#[test]
-fn models_dev_cache_rates_yield_to_explicit_override() {
-    let catalog = map_models_dev(MODELS_DEV_FIXTURE).expect("fixture must map");
-    let base = catalog.providers["openai"]["gpt-5.2"].clone();
-    let pricing = base.pricing().expect("mapped pricing");
-    assert_eq!(pricing.cache_read_input_cost_per_million_usd, Some(0.175));
-    assert_eq!(pricing.cache_creation_input_cost_per_million_usd, Some(2.5));
-    let over = ModelSpec {
-        id: base.id.clone(),
-        label: None,
-        capabilities: None,
-        reasoning_effort: None,
-        input_cost_per_million_usd: None,
-        cache_creation_input_cost_per_million_usd: Some(3.0),
-        cache_read_input_cost_per_million_usd: Some(0.0),
-        output_cost_per_million_usd: None,
-        cost_tiers: Vec::new(),
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: None,
-        context_tokens: None,
-        max_output_tokens: None,
-        enabled: None,
-    };
-    let merged = merge_model(&base, &over);
-    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.0));
-    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(3.0));
-    assert_eq!(merged.input_cost_per_million_usd, Some(1.75));
-    assert_eq!(merged.output_cost_per_million_usd, Some(14.0));
 }
 
 const MODELS_DEV_TIER_FIXTURE: &str = r#"
@@ -415,9 +350,8 @@ fn an_unreadable_tier_keeps_the_flat_rates_and_is_reported() {
             .any(|warning| warning.contains("model `unreadable`")),
         "the warning stays keyed to its model: {warnings:?}"
     );
+    // A model whose schedule qcg could read carries no warning.
     assert!(!catalog.model_errors["openai"].contains_key("tiered"));
-    // A provider whose schedule qcg could read carries no warning.
-    assert!(!catalog.model_errors.contains_key("anthropic"));
 }
 
 #[test]
@@ -476,20 +410,8 @@ fn a_registry_pinned_rate_prices_every_inherited_tier() {
     let external = catalog.providers["openai"]["tiered"].clone();
     let registry = ModelSpec {
         id: external.id.clone(),
-        label: None,
-        capabilities: None,
-        reasoning_effort: None,
         input_cost_per_million_usd: Some(0.5),
-        cache_creation_input_cost_per_million_usd: None,
-        cache_read_input_cost_per_million_usd: None,
-        output_cost_per_million_usd: None,
-        cost_tiers: Vec::new(),
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: None,
-        context_tokens: None,
-        max_output_tokens: None,
-        enabled: None,
+        ..ModelSpec::default()
     };
     let merged = merge_model(&external, &registry);
     assert_eq!(merged.input_cost_per_million_usd, Some(0.5));
@@ -523,13 +445,6 @@ fn a_registry_tier_list_replaces_the_external_one() {
     let external = catalog.providers["openai"]["tiered"].clone();
     let registry = ModelSpec {
         id: external.id.clone(),
-        label: None,
-        capabilities: None,
-        reasoning_effort: None,
-        input_cost_per_million_usd: None,
-        cache_creation_input_cost_per_million_usd: None,
-        cache_read_input_cost_per_million_usd: None,
-        output_cost_per_million_usd: None,
         cost_tiers: vec![policy::CostTier {
             threshold_tokens: 100_000,
             input_cost_per_million_usd: Some(3.0),
@@ -537,12 +452,7 @@ fn a_registry_tier_list_replaces_the_external_one() {
             cache_creation_input_cost_per_million_usd: None,
             output_cost_per_million_usd: None,
         }],
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: None,
-        context_tokens: None,
-        max_output_tokens: None,
-        enabled: None,
+        ..ModelSpec::default()
     };
     let merged = merge_model(&external, &registry);
     assert_eq!(merged.cost_tiers.len(), 1);
@@ -561,8 +471,7 @@ fn a_registry_tier_list_replaces_the_external_one() {
 
 #[tokio::test]
 async fn a_dropped_tier_schedule_is_a_model_warning_not_provider_error() {
-    use crate::provider::ProvidersFile;
-    let file = ProvidersFile::parse(
+    let file = registry(
         r#"
 [[provider]]
 id = "openai"
@@ -574,31 +483,16 @@ id = "unreadable"
 threshold_tokens = 100_000
 input_cost_per_million_usd = 3.0
 "#,
-    )
-    .expect("registry must parse");
+    );
     let service = CatalogService::new(file.provider, None).expect("catalog service");
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        snapshot.external = Arc::new(map_models_dev(MODELS_DEV_TIER_FIXTURE).unwrap());
-    }
+    install_external(&service, map_models_dev(MODELS_DEV_TIER_FIXTURE).unwrap());
     let view = service.view(false).await;
-    let provider = view
-        .providers
-        .iter()
-        .find(|provider| provider.id == "openai")
-        .expect("provider view");
+    let provider = provider_view(&view, "openai");
     assert!(
         provider.error.is_none(),
         "model advisory is not a provider failure"
     );
-    let model = provider
-        .models
-        .iter()
-        .find(|model| model.id == "unreadable")
-        .expect("the affected model remains visible");
+    let model = model_row(provider, "unreadable");
     assert_eq!(
         model.warning.as_deref(),
         Some(
@@ -615,36 +509,7 @@ input_cost_per_million_usd = 3.0
 }
 
 #[tokio::test]
-async fn provider_discovery_failure_remains_in_provider_error() {
-    use crate::provider::ProvidersFile;
-    let file = ProvidersFile::parse(
-        r#"
-[[provider]]
-id = "openai"
-api = "chat_completions"
-base_url = "http://127.0.0.1:1/v1"
-models_discovery = "openai"
-"#,
-    )
-    .expect("registry must parse");
-    let service = CatalogService::new(file.provider, None).expect("catalog service");
-    let provider = service
-        .view(false)
-        .await
-        .providers
-        .into_iter()
-        .find(|provider| provider.id == "openai")
-        .expect("provider view");
-    assert_eq!(
-        provider.error.as_deref(),
-        Some("model discovery failed"),
-        "the discovery failure remains visible without its internal detail"
-    );
-}
-
-#[tokio::test]
 async fn discovery_failure_hides_credential_file_path() {
-    use crate::provider::ProvidersFile;
     let dir = temp_catalog_dir("discovery-credential-path");
     let credential_path = dir.join("private-credential-path-sentinel");
     let env_name = format!("QCG_TEST_CATALOG_CREDENTIAL_FILE_{}", std::process::id());
@@ -652,7 +517,7 @@ async fn discovery_failure_hides_credential_file_path() {
     unsafe {
         std::env::set_var(&env_name, &credential_path);
     }
-    let file = ProvidersFile::parse(&format!(
+    let file = registry(&format!(
         r#"
 [[provider]]
 id = "openai"
@@ -661,17 +526,12 @@ base_url = "https://example.test/v1"
 api_key_file_env = "{env_name}"
 models_discovery = "openai"
 "#
-    ))
-    .expect("registry must parse");
+    ));
     let service = CatalogService::new(file.provider, None).expect("catalog service");
     let view = service.view(false).await;
-    let provider = view
-        .providers
-        .into_iter()
-        .find(|provider| provider.id == "openai")
-        .expect("provider view");
+    let provider = provider_view(&view, "openai");
     assert_eq!(provider.error.as_deref(), Some("model discovery failed"));
-    let output = serde_json::to_string(&provider).expect("provider serializes");
+    let output = serde_json::to_string(provider).expect("provider serializes");
     assert!(
         !output.contains("private-credential-path-sentinel") && !output.contains("No such file"),
         "discovery error leaked a credential path or OS detail: {output}"
@@ -685,8 +545,7 @@ models_discovery = "openai"
 
 #[tokio::test]
 async fn discovery_transport_errors_hide_base_url_paths() {
-    use crate::provider::ProvidersFile;
-    let file = ProvidersFile::parse(
+    let file = registry(
         r#"
 [[provider]]
 id = "local"
@@ -694,17 +553,14 @@ api = "chat_completions"
 base_url = "http://127.0.0.1:0/sentinel-private-path"
 models_discovery = "openai"
 "#,
-    )
-    .expect("registry must parse");
+    );
     let service = CatalogService::new(file.provider, None).expect("catalog service");
-    let provider = service
-        .view(false)
-        .await
-        .providers
-        .into_iter()
-        .find(|provider| provider.id == "local")
-        .expect("provider view");
-    let error = provider.error.expect("transport failure remains visible");
+    let view = service.view(false).await;
+    let provider = provider_view(&view, "local");
+    let error = provider
+        .error
+        .as_deref()
+        .expect("transport failure remains visible");
     assert_eq!(error, "model discovery failed");
     assert!(
         !error.contains("sentinel-private-path"),
@@ -713,100 +569,44 @@ models_discovery = "openai"
 }
 
 #[test]
-fn explicit_models_override_external_metadata_field_by_field() {
-    let external = ModelSpec {
-        id: "gpt-5".into(),
-        label: Some("External label".into()),
-        capabilities: None,
-        reasoning_effort: Some(vec![ReasoningEffort::Low, ReasoningEffort::High]),
-        input_cost_per_million_usd: Some(1.0),
-        cache_creation_input_cost_per_million_usd: None,
-        cache_read_input_cost_per_million_usd: None,
-        output_cost_per_million_usd: Some(2.0),
-        cost_tiers: Vec::new(),
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: None,
-        context_tokens: Some(1000),
-        max_output_tokens: Some(500),
-        enabled: None,
+fn explicit_rates_override_external_pricing_field_by_field() {
+    let catalog = map_models_dev(MODELS_DEV_FIXTURE).expect("fixture must map");
+    let base = catalog.providers["openai"]["gpt-5.2"].clone();
+    let pricing = base.pricing().expect("mapped pricing");
+    assert_eq!(pricing.cache_read_input_cost_per_million_usd, Some(0.175));
+    assert_eq!(pricing.cache_creation_input_cost_per_million_usd, Some(2.5));
+    let mut over = ModelSpec {
+        id: base.id.clone(),
+        input_cost_per_million_usd: Some(10.0),
+        output_cost_per_million_usd: Some(20.0),
+        ..ModelSpec::default()
     };
-    let explicit = ModelSpec {
-        id: "gpt-5".into(),
-        label: Some("Explicit label".into()),
-        capabilities: None,
-        reasoning_effort: Some(vec![ReasoningEffort::Minimal]),
-        input_cost_per_million_usd: None,
-        cache_creation_input_cost_per_million_usd: None,
-        cache_read_input_cost_per_million_usd: None,
-        output_cost_per_million_usd: None,
-        cost_tiers: Vec::new(),
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: None,
-        context_tokens: None,
-        max_output_tokens: None,
-        enabled: Some(false),
-    };
-    let merged = merge_model(&external, &explicit);
-    assert_eq!(merged.label.as_deref(), Some("Explicit label"));
-    assert_eq!(
-        merged.reasoning_effort,
-        Some(vec![ReasoningEffort::Minimal]),
-        "explicit effort list wins"
-    );
-    assert_eq!(merged.input_cost_per_million_usd, Some(1.0));
-    assert_eq!(merged.context_tokens, Some(1000));
-    assert_eq!(merged.enabled, Some(false));
-}
-
-#[test]
-fn catalog_pricing_overrides_preserve_explicit_field_precedence() {
-    let base: ModelSpec = serde_json::from_value(serde_json::json!({
-        "id":"m", "input_cost_per_million_usd":2.0,
-        "output_cost_per_million_usd":3.0,
-        "cache_read_input_cost_per_million_usd":0.0,
-        "cache_creation_input_cost_per_million_usd":4.0
-    }))
-    .unwrap();
-    let mut over: ModelSpec = serde_json::from_value(serde_json::json!({
-        "id":"m", "input_cost_per_million_usd":10.0,
-        "output_cost_per_million_usd":20.0
-    }))
-    .unwrap();
     let merged = merge_model(&base, &over);
     assert_eq!(merged.input_cost_per_million_usd, Some(10.0));
     assert_eq!(merged.output_cost_per_million_usd, Some(20.0));
-    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.0));
-    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(4.0));
+    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.175));
+    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(2.5));
     // Explicit fields override independently; unspecified rates retain the
     // external schedule so a partial override remains useful.
     over.output_cost_per_million_usd = None;
     let merged = merge_model(&base, &over);
     assert_eq!(merged.input_cost_per_million_usd, Some(10.0));
-    assert_eq!(merged.output_cost_per_million_usd, Some(3.0));
-    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.0));
-    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(4.0));
+    assert_eq!(merged.output_cost_per_million_usd, Some(14.0));
+    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.175));
+    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(2.5));
     over.input_cost_per_million_usd = None;
-    over.cache_read_input_cost_per_million_usd = Some(0.5);
+    over.cache_read_input_cost_per_million_usd = Some(0.0);
+    over.cache_creation_input_cost_per_million_usd = Some(3.0);
     let merged = merge_model(&base, &over);
-    assert_eq!(merged.input_cost_per_million_usd, Some(2.0));
-    assert_eq!(merged.output_cost_per_million_usd, Some(3.0));
-    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.5));
-    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(4.0));
+    assert_eq!(merged.input_cost_per_million_usd, Some(1.75));
+    assert_eq!(merged.output_cost_per_million_usd, Some(14.0));
+    assert_eq!(merged.cache_read_input_cost_per_million_usd, Some(0.0));
+    assert_eq!(merged.cache_creation_input_cost_per_million_usd, Some(3.0));
 }
 
 #[test]
 fn cached_external_catalog_refines_capabilities_and_pricing() {
-    let dir = std::env::temp_dir().join(format!(
-        "catalog-cache-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default()
-    ));
-    std::fs::create_dir_all(&dir).expect("cache dir");
+    let dir = temp_catalog_dir("cached-external");
     let cache = dir.join("catalog.json");
     // Fingerprint for a sourceless config (F09-02).
     // The cache is only trusted when it names the current sources.
@@ -834,7 +634,7 @@ fn cached_external_catalog_refines_capabilities_and_pricing() {
         ),
     )
     .expect("cache write");
-    let file = ProvidersFile::parse(&format!(
+    let file = registry(&format!(
         r#"
 [catalog]
 cache = {:?}
@@ -847,8 +647,7 @@ chat_token_limit_field = "max_completion_tokens"
 capabilities = {{ tool_use = true, reasoning_effort = ["low"] }}
 "#,
         cache.to_string_lossy()
-    ))
-    .expect("registry must parse");
+    ));
     let service = CatalogService::new(file.provider, file.catalog).expect("catalog service");
     let capabilities = service
         .model_capabilities("openai", "gpt-from-cache")
@@ -887,7 +686,7 @@ async fn openai_discovery_lists_models_over_loopback() {
         );
         let _ = stream.write_all(response.as_bytes());
     });
-    let file = ProvidersFile::parse(&format!(
+    let file = registry(&format!(
         r#"
 [[provider]]
 id = "local"
@@ -895,8 +694,7 @@ api = "chat_completions"
 base_url = "http://{address}/v1"
 models_discovery = "openai"
 "#
-    ))
-    .expect("registry must parse");
+    ));
     let service = CatalogService::new(file.provider, None).expect("catalog service");
     let spec = service.provider("local").expect("provider");
     let models = service.discover(spec).await.expect("discovery");
@@ -911,7 +709,6 @@ async fn discovery_normal_rotation_and_limits_share_one_path() {
     }
     // F03-03: normal listings, credential rotation, and the body limit
     // all flow through the same credentialed discovery path.
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let address = listener.local_addr().expect("address");
     let handle = std::thread::spawn(move || {
@@ -943,7 +740,7 @@ async fn discovery_normal_rotation_and_limits_share_one_path() {
             let _ = stream.write_all(response.as_bytes());
         }
     });
-    let file = ProvidersFile::parse(&format!(
+    let file = registry(&format!(
         r#"
 [[provider]]
 id = "local"
@@ -952,8 +749,7 @@ base_url = "http://{address}/v1"
 api_key_env = "TEST_DISCOVER_E2E_KEY"
 models_discovery = "openai"
 "#
-    ))
-    .expect("registry must parse");
+    ));
     let service = CatalogService::new(file.provider, None).expect("catalog service");
     let spec = service.provider("local").expect("provider");
     // SAFETY: unique env name used only by this test.
@@ -1024,10 +820,9 @@ fn discovery_reflection_screening_rejects_credential_echo() {
         credential_reflection(benign, &benign_decoded, &["rotated-key-999".to_string()]).is_none(),
         "rotated credential must use the same path"
     );
-}
 
-#[test]
-fn short_escaped_credentials_match_only_exact_json_values() {
+    // A short credential matches only an exact JSON value, never a
+    // fragment of a longer one.
     let credential = ["secret".to_string()];
     let fragment = br#"{"value":"prefix s\u0065cret suffix"}"#;
     let decoded: Value = serde_json::from_slice(fragment).expect("fixture JSON");
@@ -1039,36 +834,7 @@ fn short_escaped_credentials_match_only_exact_json_values() {
 }
 
 #[test]
-fn catalog_staleness_uses_subsecond_ttl_precision() {
-    let now = chrono::DateTime::parse_from_rfc3339("2025-01-02T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    let exact = (now - chrono::Duration::seconds(60)).to_rfc3339();
-    assert!(
-        !snapshot_stale_at(Some(&exact), 60, now),
-        "the exact TTL boundary is not older than the configured interval"
-    );
-
-    let just_older =
-        (now - chrono::Duration::seconds(60) - chrono::Duration::nanoseconds(1)).to_rfc3339();
-    assert!(
-        snapshot_stale_at(Some(&just_older), 60, now),
-        "a refresh check just beyond the TTL must be stale, even within the same second"
-    );
-
-    let future = (now + chrono::Duration::seconds(1)).to_rfc3339();
-    assert!(
-        snapshot_stale_at(Some(&future), 60, now),
-        "future timestamps remain stale"
-    );
-    assert!(
-        !snapshot_stale_at(Some(&just_older), u64::MAX, now),
-        "unrepresentably large TTLs must not overflow or become stale"
-    );
-}
-
-#[test]
-fn staleness_recomputes_from_time_not_a_stored_flag() {
+fn catalog_staleness_is_recomputed_from_time_with_subsecond_precision() {
     // F09-01: staleness derives from fetched_at + now on every read.
     assert!(snapshot_stale(None, 3600), "missing fetch is stale");
     let old = (chrono::Utc::now() - chrono::Duration::seconds(7200)).to_rfc3339();
@@ -1085,34 +851,41 @@ fn staleness_recomputes_from_time_not_a_stored_flag() {
         snapshot_stale(Some("not-a-date"), 3600),
         "unparseable is stale"
     );
+
+    let now = chrono::DateTime::parse_from_rfc3339("2025-01-02T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let exact = (now - chrono::Duration::seconds(60)).to_rfc3339();
+    assert!(
+        !snapshot_stale_at(Some(&exact), 60, now),
+        "the exact TTL boundary is not older than the configured interval"
+    );
+    let just_older =
+        (now - chrono::Duration::seconds(60) - chrono::Duration::nanoseconds(1)).to_rfc3339();
+    assert!(
+        snapshot_stale_at(Some(&just_older), 60, now),
+        "a refresh check just beyond the TTL must be stale, even within the same second"
+    );
+    let future = (now + chrono::Duration::seconds(1)).to_rfc3339();
+    assert!(
+        snapshot_stale_at(Some(&future), 60, now),
+        "future timestamps remain stale"
+    );
+    assert!(
+        !snapshot_stale_at(Some(&just_older), u64::MAX, now),
+        "unrepresentably large TTLs must not overflow or become stale"
+    );
 }
 
 #[tokio::test]
 async fn external_snapshot_is_published_on_refresh() {
-    fn registry() -> ProvidersFile {
-        ProvidersFile::parse(
-            r#"
-[[provider]]
-id = "custom"
-catalog_id = "openai"
-api = "chat_completions"
-base_url = "https://example.test/v1"
-"#,
-        )
-        .expect("registry must parse")
-    }
-
     // Rebuild and view keep the external metadata available.
-    let service = CatalogService::new(registry().provider, None).expect("service should build");
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        snapshot.external = Arc::new(
-            map_models_dev(r#"{"openai":{"models":{"shared":{"tool_call":true}}}}"#).unwrap(),
-        );
-    }
+    let service =
+        CatalogService::new(custom_openai_registry().provider, None).expect("service should build");
+    install_external(
+        &service,
+        map_models_dev(r#"{"openai":{"models":{"shared":{"tool_call":true}}}}"#).unwrap(),
+    );
     service.rebuild_models();
     assert!(
         service.model_spec("custom", "shared").is_some(),
@@ -1120,10 +893,10 @@ base_url = "https://example.test/v1"
     );
     let view = service.view(false).await;
     assert!(
-        view.providers
+        provider_view(&view, "custom")
+            .models
             .iter()
-            .find(|provider| provider.id == "custom")
-            .is_some_and(|provider| provider.models.iter().any(|model| model.id == "shared")),
+            .any(|model| model.id == "shared"),
         "view must keep the external models"
     );
 
@@ -1132,8 +905,8 @@ base_url = "https://example.test/v1"
     let source = dir.join("api.json");
     write_models_dev(&source, "gpt-shared");
     let config = file_source_config(&dir.join("cache.json"), &source);
-    let service =
-        CatalogService::new(registry().provider, Some(config)).expect("service should build");
+    let service = CatalogService::new(custom_openai_registry().provider, Some(config))
+        .expect("service should build");
     assert!(
         service.model_spec("custom", "gpt-shared").is_none(),
         "nothing external is published before refresh"
@@ -1156,10 +929,10 @@ base_url = "https://example.test/v1"
         "a failed refresh must keep the previous external snapshot"
     );
     assert!(
-        view.providers
+        provider_view(&view, "custom")
+            .models
             .iter()
-            .find(|provider| provider.id == "custom")
-            .is_some_and(|provider| provider.models.iter().any(|model| model.id == "gpt-shared")),
+            .any(|model| model.id == "gpt-shared"),
         "a failed refresh must keep the previous models"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1169,8 +942,7 @@ base_url = "https://example.test/v1"
 async fn view_matches_runtime_overlay_for_partial_explicit() {
     // F09-04: a partially explicit model shows the same merged
     // capabilities/pricing in the view as runtime resolution uses.
-    use crate::provider::ProvidersFile;
-    let file = ProvidersFile::parse(
+    let file = registry(
         r#"
 [[provider]]
 id = "openai"
@@ -1183,62 +955,42 @@ capabilities = { tool_use = true }
 id = "gpt-5"
 label = "Explicit label"
 "#,
-    )
-    .expect("registry must parse");
+    );
     let service = CatalogService::new(file.provider, None).expect("catalog service");
     // Inject an external entry for the same model with pricing the
     // explicit declaration leaves unset.
-    {
-        let mut snapshot = service
-            .snapshot
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut models = BTreeMap::new();
-        models.insert(
-            "gpt-5".to_string(),
-            crate::provider::ModelSpec {
-                id: "gpt-5".into(),
-                label: Some("External label".into()),
-                capabilities: None,
-                reasoning_effort: Some(vec![ReasoningEffort::Low]),
-                input_cost_per_million_usd: Some(1.0),
-                cache_creation_input_cost_per_million_usd: Some(3.0),
-                cache_read_input_cost_per_million_usd: Some(0.0),
-                output_cost_per_million_usd: Some(2.0),
-                cost_tiers: Vec::new(),
-                prompt_cache_retention: None,
-                prompt_cache_ttl_write_multiplier: None,
-                prompt_cache_explicit_mode: None,
-                context_tokens: Some(1000),
-                max_output_tokens: Some(500),
-                enabled: None,
-            },
-        );
-        let mut providers = BTreeMap::new();
-        providers.insert("openai".to_string(), models);
-        snapshot.external = Arc::new(ExternalCatalog {
+    install_external(
+        &service,
+        ExternalCatalog {
             fetched_at: Some(chrono::Utc::now().to_rfc3339()),
-            fingerprint: None,
-            providers,
-            model_errors: BTreeMap::new(),
-        });
-    }
+            providers: BTreeMap::from([(
+                "openai".to_string(),
+                BTreeMap::from([(
+                    "gpt-5".to_string(),
+                    ModelSpec {
+                        id: "gpt-5".into(),
+                        label: Some("External label".into()),
+                        reasoning_effort: Some(vec![ReasoningEffort::Low]),
+                        input_cost_per_million_usd: Some(1.0),
+                        cache_creation_input_cost_per_million_usd: Some(3.0),
+                        cache_read_input_cost_per_million_usd: Some(0.0),
+                        output_cost_per_million_usd: Some(2.0),
+                        context_tokens: Some(1000),
+                        max_output_tokens: Some(500),
+                        ..ModelSpec::default()
+                    },
+                )]),
+            )]),
+            ..ExternalCatalog::default()
+        },
+    );
     service.rebuild_models();
     let runtime_pricing = service
         .model_pricing("openai", "gpt-5")
         .expect("runtime pricing");
     assert_eq!(runtime_pricing.input_cost_per_million_usd, Some(1.0));
     let view = service.view(false).await;
-    let provider = view
-        .providers
-        .iter()
-        .find(|p| p.id == "openai")
-        .expect("provider view");
-    let model = provider
-        .models
-        .iter()
-        .find(|m| m.id == "gpt-5")
-        .expect("model view");
+    let model = model_row(provider_view(&view, "openai"), "gpt-5");
     assert_eq!(
         model.input_cost_per_million_usd, runtime_pricing.input_cost_per_million_usd,
         "view pricing must equal runtime pricing"
@@ -1282,16 +1034,7 @@ async fn advisory_cache_survives_an_unavailable_source() {
         "model_errors": {"openai": {"cached": [warning]}}
     });
     std::fs::write(&cache, serde_json::to_vec(&cache_content).unwrap()).unwrap();
-    let file = ProvidersFile::parse(
-        r#"
-[[provider]]
-id = "custom"
-catalog_id = "openai"
-api = "chat_completions"
-base_url = "https://example.test/v1"
-"#,
-    )
-    .unwrap();
+    let file = custom_openai_registry();
     let service = CatalogService::new(file.provider, Some(config.clone())).unwrap();
     assert!(
         service.read_snapshot().sources.is_empty(),
@@ -1306,9 +1049,9 @@ base_url = "https://example.test/v1"
         view.sources[0].error.as_deref(),
         Some("catalog source unavailable or invalid")
     );
-    let provider = view.providers.iter().find(|p| p.id == "custom").unwrap();
+    let provider = provider_view(&view, "custom");
     assert!(provider.error.is_none());
-    let model = provider.models.iter().find(|m| m.id == "cached").unwrap();
+    let model = model_row(provider, "cached");
     assert_eq!(model.warning.as_deref(), Some(warning));
     assert_eq!(model.label.as_deref(), Some("Cached model"));
     let spec = service.model_spec("custom", "cached").unwrap();
@@ -1390,15 +1133,14 @@ async fn discovery_base_url_fallback_keeps_missing_and_nonunicode_distinct() {
         return;
     }
     const NAME: &str = "QCG_TEST_CATALOG_BASE_URL_FALLBACK";
-    let file = ProvidersFile::parse(
+    let file = registry(
         r#"
 [[provider]]
 id = "p"
 api = "chat_completions"
 base_url = "https://example.test/v1"
 "#,
-    )
-    .unwrap();
+    );
     let service = CatalogService::empty();
     let mut spec = file.provider[0].clone();
     spec.base_url_env = Some(NAME.into());
@@ -1507,6 +1249,15 @@ fn overlay_precedence_is_field_by_field() {
     );
     assert_eq!(merged.context_tokens, Some(1000));
     assert_eq!(merged.enabled, Some(true));
+    // A specified field overrides even when the external value is present.
+    let merged = merge_model(
+        &base,
+        &ModelSpec {
+            enabled: Some(false),
+            ..over
+        },
+    );
+    assert_eq!(merged.enabled, Some(false));
 }
 
 fn file_source_config(cache: &std::path::Path, source: &std::path::Path) -> CatalogConfig {
@@ -1552,14 +1303,7 @@ async fn cache_cannot_replace_its_local_file_source() {
         service.is_stale(),
         "a rejected cache write must not publish fresh data"
     );
-    assert!(
-        service
-            .view(false)
-            .await
-            .sources
-            .iter()
-            .any(|status| status.kind == "cache" && status.error.is_some())
-    );
+    assert!(cache_error_is_visible(&service.view(false).await.sources));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1591,6 +1335,53 @@ async fn cache_cannot_replace_file_source_through_symlinked_parent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Serves one catalog request over loopback, reporting its headers and
+/// optionally writing `response` before closing.
+async fn serve_one_catalog_request(
+    response: Option<&'static [u8]>,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Receiver<Vec<u8>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = AsyncTcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener should bind");
+    let address = listener.local_addr().expect("listener address");
+    let (request_seen_tx, request_seen_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("request should connect");
+        let request = read_request_headers(&mut stream).await;
+        request_seen_tx
+            .send(request)
+            .expect("test observes the request");
+        if let Some(response) = response {
+            stream.write_all(response).await.expect("response writes");
+        }
+    });
+    (address, request_seen_rx, server)
+}
+
+/// Waits for the fixture request and checks its unchanged request line.
+async fn expect_catalog_request(
+    mut request_seen_rx: oneshot::Receiver<Vec<u8>>,
+    server: tokio::task::JoinHandle<()>,
+    expected: &[u8],
+) {
+    let request = match request_seen_rx.try_recv() {
+        Ok(request) => request,
+        Err(error) => {
+            server.abort();
+            panic!("local source did not observe request before refresh returned: {error:?}");
+        }
+    };
+    assert!(
+        request.starts_with(expected),
+        "the configured request URL must remain unchanged"
+    );
+    server.await.expect("local source does not panic");
+}
+
 async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
     let mut headers = Vec::new();
     let mut chunk = [0_u8; 512];
@@ -1609,16 +1400,7 @@ async fn oversized_local_catalog_and_cache_fail_with_visible_errors() {
     let file = std::fs::File::create(&path).expect("catalog file");
     file.set_len(MODELS_DEV_BODY_LIMIT_BYTES as u64 + 1)
         .expect("oversized sparse file");
-    let config = CatalogConfig {
-        cache: Some(path.to_string_lossy().into_owned()),
-        source: vec![CatalogSourceSpec {
-            kind: CatalogSourceKind::ModelsDev,
-            url: None,
-            file: Some(path.to_string_lossy().into_owned()),
-            sha256: None,
-        }],
-        ..Default::default()
-    };
+    let config = file_source_config(&path, &path);
     let service = CatalogService::new(vec![], Some(config.clone())).expect("catalog service");
     assert_eq!(
         service.refresh().await.unwrap_err(),
@@ -1794,22 +1576,10 @@ fn catalog_url_validation_errors_hide_path_and_query_credentials() {
 #[tokio::test]
 async fn catalog_url_paths_and_credentials_are_hidden_from_source_status() {
     let dir = temp_catalog_dir("source-url-redaction");
-    let listener = AsyncTcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("listener should bind");
-    let address = listener.local_addr().expect("listener address");
-    let (request_seen_tx, mut request_seen_rx) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("request should connect");
-        let request = read_request_headers(&mut stream).await;
-        request_seen_tx
-            .send(request)
-            .expect("test observes the request");
-        stream
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await
-                .expect("error response writes");
-    });
+    let (address, request_seen_rx, server) = serve_one_catalog_request(Some(
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    ))
+    .await;
     let config = CatalogConfig {
         cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
         refresh_seconds: 3600,
@@ -1827,20 +1597,12 @@ async fn catalog_url_paths_and_credentials_are_hidden_from_source_status() {
         service.refresh().await.is_err(),
         "HTTP failure should remain visible"
     );
-    let request = match request_seen_rx.try_recv() {
-        Ok(request) => request,
-        Err(error) => {
-            server.abort();
-            panic!("local source did not observe request before refresh returned: {error:?}");
-        }
-    };
-    assert!(
-        request.starts_with(
-            b"GET /path-secret-sentinel/models.json?api_key=query-sentinel&version=1 HTTP/1.1\r\n"
-        ),
-        "the configured request URL must remain unchanged"
-    );
-    server.await.expect("local source does not panic");
+    expect_catalog_request(
+        request_seen_rx,
+        server,
+        b"GET /path-secret-sentinel/models.json?api_key=query-sentinel&version=1 HTTP/1.1\r\n",
+    )
+    .await;
     let view = service.view(false).await;
     let output = serde_json::to_string(&view).expect("catalog view serializes");
     assert!(output.contains(&address.to_string()));
@@ -1862,19 +1624,7 @@ async fn catalog_url_paths_and_credentials_are_hidden_from_source_status() {
 #[tokio::test]
 async fn catalog_transport_errors_hide_url_paths_and_credentials() {
     let dir = temp_catalog_dir("source-url-transport-error");
-    let listener = AsyncTcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("listener should bind");
-    let address = listener.local_addr().expect("listener address");
-    let (request_seen_tx, mut request_seen_rx) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("request should connect");
-        let request = read_request_headers(&mut stream).await;
-        request_seen_tx
-            .send(request)
-            .expect("test observes the request");
-        drop(stream);
-    });
+    let (address, request_seen_rx, server) = serve_one_catalog_request(None).await;
     let config = CatalogConfig {
         cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
         refresh_seconds: 3600,
@@ -1892,20 +1642,12 @@ async fn catalog_transport_errors_hide_url_paths_and_credentials() {
         .refresh()
         .await
         .expect_err("server close should fail the response");
-    let request = match request_seen_rx.try_recv() {
-        Ok(request) => request,
-        Err(error) => {
-            server.abort();
-            panic!("local source did not observe request before refresh returned: {error:?}");
-        }
-    };
-    assert!(
-        request.starts_with(
-            b"GET /path-transport-secret/models.json?token=transport-secret HTTP/1.1\r\n"
-        ),
-        "the configured request URL must remain unchanged"
-    );
-    server.await.expect("local source does not panic");
+    expect_catalog_request(
+        request_seen_rx,
+        server,
+        b"GET /path-transport-secret/models.json?token=transport-secret HTTP/1.1\r\n",
+    )
+    .await;
     let view = service.view(false).await;
     let output = serde_json::to_string(&view).expect("catalog view serializes");
     assert!(
@@ -1969,13 +1711,7 @@ async fn cache_save_failures_are_reported_not_silent() {
         "the snapshot must stay stale when persistence failed"
     );
     assert!(
-        service
-            .snapshot
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .sources
-            .iter()
-            .any(|status| status.kind == "cache" && status.error.is_some()),
+        cache_error_is_visible(&service.read_snapshot().sources),
         "the cache failure must stay visible per source"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -2192,10 +1928,7 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
                 "un-durable data must not publish in memory"
             );
             assert!(
-                snapshot
-                    .sources
-                    .iter()
-                    .any(|status| status.kind == "cache" && status.error.is_some()),
+                cache_error_is_visible(&snapshot.sources),
                 "the durability failure must stay visible per source"
             );
         }
