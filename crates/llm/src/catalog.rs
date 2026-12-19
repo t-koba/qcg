@@ -246,17 +246,10 @@ pub struct ExternalCatalog {
     /// External provider key -> model id -> spec.
     providers: BTreeMap<String, BTreeMap<String, ModelSpec>>,
     /// Provider -> model id -> unusable external schedule advisories.
-    #[serde(deserialize_with = "deserialize_model_errors")]
     model_errors: ModelErrors,
 }
 
 type ModelErrors = BTreeMap<String, BTreeMap<String, Vec<String>>>;
-
-fn deserialize_model_errors<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ModelErrors, D::Error> {
-    ModelErrors::deserialize(deserializer)
-}
 
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
