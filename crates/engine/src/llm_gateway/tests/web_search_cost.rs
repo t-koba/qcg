@@ -177,41 +177,168 @@ fn search_pricing(price: Option<f64>) -> ModelRef {
 
 /// The journaled `llm_call` event of the run.
 fn llm_call_event(dir: &Utf8PathBuf) -> serde_json::Value {
-    persisted_text(dir)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
-        .find(|event: &serde_json::Value| event["t"] == "llm_call")
+    journal_events(dir)
+        .into_iter()
+        .find(|event| event["t"] == "llm_call")
         .expect("the run should journal an llm_call event")
 }
 
-#[tokio::test]
-async fn a_priced_hosted_search_is_charged_per_call() {
-    let dir = test_dir("search-priced");
-    let journal = test_journal(&dir, &format!("search-priced-{}", uuid::Uuid::now_v7()));
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(SearchProvider {
-            calls: Some(2),
-            ..Default::default()
-        }),
-        &secrets,
-        &journal,
+fn journal_events(dir: &Utf8PathBuf) -> Vec<Value> {
+    persisted_text(dir)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
+        .collect()
+}
+
+/// A fresh journal for `label` in its own temporary directory.
+fn search_journal(label: &str) -> (Utf8PathBuf, JournalWriter) {
+    let dir = test_dir(label);
+    let journal = test_journal(&dir, &format!("{label}-{}", uuid::Uuid::now_v7()));
+    (dir, journal)
+}
+
+fn cost_budget(max_cost_microusd: Option<u64>, require_pricing: bool) -> LlmCostBudget {
+    LlmCostBudget {
+        max_tokens: None,
+        max_cost_microusd,
+        require_pricing,
+    }
+}
+
+fn search_gateway<'a>(
+    provider: Arc<dyn LlmProvider>,
+    secrets: &'a SecretStore,
+    journal: &'a JournalWriter,
+    budget: LlmCostBudget,
+) -> LlmGateway<'a> {
+    LlmGateway::new(
+        provider,
+        secrets,
+        journal,
         CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: true,
-        },
+        budget,
         vec![],
+    )
+}
+
+/// Both the live journal state and the state a replay of it reaches.
+fn journal_and_replay(journal: &JournalWriter, dir: &Utf8PathBuf) -> [crate::RunState; 2] {
+    [
+        journal.state(),
+        crate::RunState::fold_journal(&dir.join("journal.jsonl")).unwrap(),
+    ]
+}
+
+fn assert_unresolved_search(journal: &JournalWriter, dir: &Utf8PathBuf, expected: bool) {
+    for state in journal_and_replay(journal, dir) {
+        assert_eq!(state.budget.unresolved_search_cost, expected);
+    }
+}
+
+fn assert_terminal_error(terminal: StreamTerminal, error: StepError) {
+    if matches!(terminal, StreamTerminal::Cancel) {
+        assert!(
+            matches!(error, StepError::Cancelled),
+            "{terminal:?}: cancellation status lost"
+        );
+    } else {
+        assert!(
+            error.to_string().contains("secret `token`"),
+            "{terminal:?}: {error}"
+        );
+    }
+}
+
+/// Reopening the journal cannot settle an unresolved hosted-search charge,
+/// even when search is disabled and its price is supplied.
+async fn assert_unresolved_search_blocks_replay(
+    dir: &Utf8PathBuf,
+    run_id: &str,
+    provider: &Arc<SearchProvider>,
+    secrets: &SecretStore,
+    max_cost_microusd: Option<u64>,
+    expected_llm_calls: u64,
+) {
+    let resumed = test_journal(dir, run_id);
+    let gateway = search_gateway(
+        provider.clone(),
+        secrets,
+        &resumed,
+        cost_budget(max_cost_microusd, true),
     );
-    let request = search_request();
-    gateway
+    let mut request = search_request();
+    request.provider_web_search = None;
+    let error = gateway
         .complete(&test_node(), request, &[search_pricing(Some(0.5))], |_| {
             json!({})
         })
         .await
-        .expect("a priced hosted search must settle");
+        .unwrap_err();
+    assert!(error.to_string().contains("unresolved hosted search cost"));
+    assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(resumed.state().budget.llm_calls, expected_llm_calls);
+    assert!(resumed.state().budget.unresolved_search_cost);
+}
+
+fn anthropic_gateway<'a>(
+    provider: Arc<dyn LlmProvider>,
+    secrets: &'a SecretStore,
+    journal: &'a JournalWriter,
+    dir: &Utf8Path,
+    reuse: Option<Arc<ReuseSource>>,
+) -> LlmGateway<'a> {
+    search_gateway(provider, secrets, journal, cost_budget(None, true)).with_reuse(true, reuse, dir)
+}
+
+const TERMINALS: [StreamTerminal; 4] = [
+    StreamTerminal::End,
+    StreamTerminal::Retryable,
+    StreamTerminal::ChannelEnd,
+    StreamTerminal::Cancel,
+];
+
+/// Run one hosted-search completion and return its directory, journal and
+/// the journaled call event.
+async fn settled_search(
+    label: &str,
+    calls: Option<u64>,
+    price: Option<f64>,
+    budget: LlmCostBudget,
+    request: ChatRequest,
+    message: &str,
+) -> (Utf8PathBuf, JournalWriter, Value) {
+    let (dir, journal) = search_journal(label);
+    let secrets = SecretStore::default();
+    let gateway = search_gateway(
+        Arc::new(SearchProvider {
+            calls,
+            ..Default::default()
+        }),
+        &secrets,
+        &journal,
+        budget,
+    );
+    gateway
+        .complete(&test_node(), request, &[search_pricing(price)], |_| {
+            json!({})
+        })
+        .await
+        .expect(message);
     let event = llm_call_event(&dir);
+    (dir, journal, event)
+}
+
+#[tokio::test]
+async fn a_priced_hosted_search_is_charged_per_call() {
+    let (dir, journal, event) = settled_search(
+        "search-priced",
+        Some(2),
+        Some(0.5),
+        cost_budget(None, true),
+        search_request(),
+        "a priced hosted search must settle",
+    )
+    .await;
     assert_eq!(event["web_search"]["calls"], json!(2));
     assert_eq!(event["web_search"]["cost_microusd"], json!(1_000_000));
     assert_eq!(event["web_search"]["events"][0]["action"], json!("search"));
@@ -222,57 +349,25 @@ async fn a_priced_hosted_search_is_charged_per_call() {
     // The two hosted calls at half a US cent each are part of the call's
     // cost, not a separate figure the run can ignore.
     assert_eq!(event["cost_microusd"], json!(1_000_000 + 110));
-    assert!(!journal.state().budget.unresolved_search_cost);
-    assert!(
-        !crate::RunState::fold_journal(&dir.join("journal.jsonl"))
-            .unwrap()
-            .budget
-            .unresolved_search_cost
-    );
+    assert_unresolved_search(&journal, &dir, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn a_known_zero_hosted_search_has_zero_cost_without_a_rate() {
-    let dir = test_dir("search-zero");
-    let journal = test_journal(&dir, &format!("search-zero-{}", uuid::Uuid::now_v7()));
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(SearchProvider {
-            calls: Some(0),
-            ..Default::default()
-        }),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: true,
-        },
-        vec![],
-    );
-    let request = search_request();
-    gateway
-        .complete(
-            &test_node(),
-            request,
-            &[search_pricing(None)],
-            |_| json!({}),
-        )
-        .await
-        .expect("a zero billable-unit count needs no search price");
-    let event = llm_call_event(&dir);
+    let (dir, journal, event) = settled_search(
+        "search-zero",
+        Some(0),
+        None,
+        cost_budget(None, true),
+        search_request(),
+        "a zero billable-unit count needs no search price",
+    )
+    .await;
     assert_eq!(event["web_search"]["calls"], json!(0));
     assert_eq!(event["web_search"]["cost_microusd"], json!(0));
     assert_eq!(event["cost_microusd"], json!(110));
-    assert!(!journal.state().budget.unresolved_search_cost);
-    assert!(
-        !crate::RunState::fold_journal(&dir.join("journal.jsonl"))
-            .unwrap()
-            .budget
-            .unresolved_search_cost
-    );
+    assert_unresolved_search(&journal, &dir, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -294,18 +389,11 @@ async fn unresolved_search_is_journaled_before_failure_and_blocks_required_prici
                     omit_usage,
                     ..Default::default()
                 });
-                let budget = LlmCostBudget {
-                    max_tokens: None,
-                    max_cost_microusd,
-                    require_pricing,
-                };
-                let gateway = LlmGateway::new(
+                let gateway = search_gateway(
                     provider.clone(),
                     &secrets,
                     &journal,
-                    CancellationToken::new(),
-                    budget,
-                    vec![],
+                    cost_budget(max_cost_microusd, require_pricing),
                 );
                 let result = gateway
                     .complete(
@@ -362,31 +450,15 @@ async fn unresolved_search_is_journaled_before_failure_and_blocks_required_prici
                 assert!(journal.state().budget.unresolved_search_cost);
                 drop(gateway);
                 drop(journal);
-                let resumed = test_journal(&dir, &run_id);
-                let gateway = LlmGateway::new(
-                    provider.clone(),
+                assert_unresolved_search_blocks_replay(
+                    &dir,
+                    &run_id,
+                    &provider,
                     &secrets,
-                    &resumed,
-                    CancellationToken::new(),
-                    LlmCostBudget {
-                        max_tokens: None,
-                        max_cost_microusd,
-                        require_pricing: true,
-                    },
-                    vec![],
-                );
-                // Even disabling search and supplying its price cannot settle the old charge.
-                let mut request = search_request();
-                request.provider_web_search = None;
-                let error = gateway
-                    .complete(&test_node(), request, &[search_pricing(Some(0.5))], |_| {
-                        json!({})
-                    })
-                    .await
-                    .unwrap_err();
-                assert!(error.to_string().contains("unresolved hosted search cost"));
-                assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
-                assert_eq!(resumed.state().budget.llm_calls, 1);
+                    max_cost_microusd,
+                    1,
+                )
+                .await;
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }
@@ -395,82 +467,34 @@ async fn unresolved_search_is_journaled_before_failure_and_blocks_required_prici
 
 #[tokio::test]
 async fn required_pricing_does_not_require_hosted_search_when_none_was_requested() {
-    let dir = test_dir("search-not-requested");
-    let journal = test_journal(
-        &dir,
-        &format!("search-not-requested-{}", uuid::Uuid::now_v7()),
-    );
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(SearchProvider {
-            calls: None,
-            ..Default::default()
-        }),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: Some(1_000_000),
-            require_pricing: true,
-        },
-        vec![],
-    );
     let mut request = test_request();
     request.provider = "search-metered".into();
-    gateway
-        .complete(
-            &test_node(),
-            request,
-            &[search_pricing(None)],
-            |_| json!({}),
-        )
-        .await
-        .expect("an absent search request has no hosted usage to price");
-    let event = llm_call_event(&dir);
+    let (dir, journal, event) = settled_search(
+        "search-not-requested",
+        None,
+        None,
+        cost_budget(Some(1_000_000), true),
+        request,
+        "an absent search request has no hosted usage to price",
+    )
+    .await;
     assert!(event.get("web_search").is_none());
     assert_eq!(event["cost_microusd"], json!(110));
-    assert!(!journal.state().budget.unresolved_search_cost);
-    assert!(
-        !crate::RunState::fold_journal(&dir.join("journal.jsonl"))
-            .unwrap()
-            .budget
-            .unresolved_search_cost
-    );
+    assert_unresolved_search(&journal, &dir, false);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn an_unpriced_hosted_search_is_unmetered_not_free() {
-    let dir = test_dir("search-unpriced");
-    let journal = test_journal(&dir, &format!("search-unpriced-{}", uuid::Uuid::now_v7()));
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(SearchProvider {
-            calls: Some(2),
-            ..Default::default()
-        }),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
-    let request = search_request();
-    gateway
-        .complete(
-            &test_node(),
-            request,
-            &[search_pricing(None)],
-            |_| json!({}),
-        )
-        .await
-        .expect("an unpriced hosted search still runs when the run does not demand pricing");
-    let event = llm_call_event(&dir);
+    let (dir, _journal, event) = settled_search(
+        "search-unpriced",
+        Some(2),
+        None,
+        cost_budget(None, false),
+        search_request(),
+        "an unpriced hosted search still runs when the run does not demand pricing",
+    )
+    .await;
     assert_eq!(
         event["web_search"]["calls"],
         json!(2),
@@ -507,8 +531,12 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
                     unsafe_search_field,
                     ..Default::default()
                 });
-                let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
-                gateway.budget.require_pricing = true;
+                let gateway = search_gateway(
+                    provider.clone(),
+                    &secrets,
+                    &journal,
+                    cost_budget(None, true),
+                );
                 let mut request = search_request();
                 request.stream = stream;
                 let error = gateway
@@ -520,10 +548,7 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
                 assert!(error.to_string().contains("secret `token`"), "{error}");
                 let text = persisted_text(&dir);
                 assert!(!text.contains("secret-value"));
-                let events: Vec<serde_json::Value> = text
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let events = journal_events(&dir);
                 assert_eq!(
                     events
                         .iter()
@@ -564,8 +589,7 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
                 } else {
                     assert!(deltas.is_empty());
                 }
-                let replay = crate::RunState::fold_journal(&dir.join("journal.jsonl")).unwrap();
-                for state in [journal.state(), replay] {
+                for state in journal_and_replay(&journal, &dir) {
                     assert_eq!(state.budget.unresolved_search_cost, search_cost.is_none());
                     assert_eq!(
                         (
@@ -580,21 +604,13 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
                 drop(gateway);
                 drop(journal);
                 if search_cost.is_none() {
-                    let resumed = test_journal(&dir, &run_id);
-                    let mut gateway = test_gateway(provider.clone(), &secrets, &resumed);
-                    gateway.budget.require_pricing = true;
-                    let mut request = search_request();
-                    request.provider_web_search = None;
-                    let error = gateway
-                        .complete(&test_node(), request, &[search_pricing(Some(0.5))], |_| {
-                            json!({})
-                        })
-                        .await
-                        .unwrap_err();
-                    assert!(error.to_string().contains("unresolved hosted search cost"));
-                    assert_eq!(resumed.state().budget.llm_calls, 1);
+                    assert_unresolved_search_blocks_replay(
+                        &dir, &run_id, &provider, &secrets, None, 1,
+                    )
+                    .await;
+                } else {
+                    assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
                 }
-                assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }
@@ -603,15 +619,9 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
 
 #[tokio::test]
 async fn rejected_delta_drains_completion_and_accounts_once_without_publication() {
-    for terminal in [
-        StreamTerminal::End,
-        StreamTerminal::Retryable,
-        StreamTerminal::ChannelEnd,
-        StreamTerminal::Cancel,
-    ] {
+    for terminal in TERMINALS {
         for unsafe_completion in [false, true] {
-            let dir = test_dir("delta-rejected-completed");
-            let journal = test_journal(&dir, "delta-rejected-completed");
+            let (dir, journal) = search_journal("delta-rejected-completed");
             let secrets = test_secret_store();
             let provider = Arc::new(SearchProvider {
                 calls: Some(2),
@@ -620,9 +630,13 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
                 stream_terminal: terminal,
                 ..Default::default()
             });
-            let mut gateway = test_gateway(provider.clone(), &secrets, &journal);
+            let mut gateway = search_gateway(
+                provider.clone(),
+                &secrets,
+                &journal,
+                cost_budget(None, true),
+            );
             gateway.cancellation = provider.cancellation.clone();
-            gateway.budget.require_pricing = true;
             let mut request = search_request();
             request.stream = true;
             let error = tokio::time::timeout(
@@ -637,24 +651,11 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
             .await
             .expect("terminal stream must settle")
             .unwrap_err();
-            if matches!(terminal, StreamTerminal::Cancel) {
-                assert!(
-                    matches!(error, StepError::Cancelled),
-                    "{terminal:?}: cancellation status lost"
-                );
-            } else {
-                assert!(
-                    error.to_string().contains("secret `token`"),
-                    "{terminal:?}: {error}"
-                );
-            }
+            assert_terminal_error(terminal, error);
             assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
             let text = persisted_text(&dir);
             assert!(!text.contains("secret-value"));
-            let events: Vec<serde_json::Value> = text
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let events = journal_events(&dir);
             assert!(
                 !events
                     .iter()
@@ -670,10 +671,7 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
             assert_eq!(call["web_search"]["cost_microusd"], 1_000_000);
             assert_eq!(call["web_search"]["events"][0]["action"], "search");
             assert!(call.get("content").is_none() && call.get("provider_state").is_none());
-            for state in [
-                journal.state(),
-                crate::RunState::fold_journal(&dir.join("journal.jsonl")).unwrap(),
-            ] {
+            for state in journal_and_replay(&journal, &dir) {
                 assert!(!state.budget.unresolved_search_cost);
                 assert_eq!(state.budget.llm_calls, 1);
                 assert_eq!(state.budget.cost_microusd, 1_000_110);
@@ -685,12 +683,7 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
 
 #[tokio::test]
 async fn rejected_delta_without_completion_records_search_liability_and_blocks_replay() {
-    for terminal in [
-        StreamTerminal::End,
-        StreamTerminal::Retryable,
-        StreamTerminal::ChannelEnd,
-        StreamTerminal::Cancel,
-    ] {
+    for terminal in TERMINALS {
         for search_enabled in [false, true] {
             let dir = test_dir("delta-rejected-unsettled");
             let run_id = format!("delta-rejected-{}", uuid::Uuid::now_v7());
@@ -725,9 +718,8 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             } else {
                 provider.clone()
             };
-            let mut gateway = test_gateway(routed, &secrets, &journal);
+            let mut gateway = search_gateway(routed, &secrets, &journal, cost_budget(None, true));
             gateway.cancellation = provider.cancellation.clone();
-            gateway.budget.require_pricing = true;
             let mut request = search_request();
             request.stream = true;
             if !search_enabled {
@@ -745,17 +737,7 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             .await
             .expect("terminal stream must settle")
             .unwrap_err();
-            if matches!(terminal, StreamTerminal::Cancel) {
-                assert!(
-                    matches!(error, StepError::Cancelled),
-                    "{terminal:?}: cancellation status lost"
-                );
-            } else {
-                assert!(
-                    error.to_string().contains("secret `token`"),
-                    "{terminal:?}: {error}"
-                );
-            }
+            assert_terminal_error(terminal, error);
             assert_eq!(
                 provider.requests.load(Ordering::SeqCst),
                 1,
@@ -763,10 +745,7 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             );
             let text = persisted_text(&dir);
             assert!(!text.contains("secret-value"));
-            let events: Vec<serde_json::Value> = text
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
+            let events = journal_events(&dir);
             assert!(
                 !events
                     .iter()
@@ -796,10 +775,7 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             } else {
                 assert!(failure.get("web_search").is_none());
             }
-            for state in [
-                journal.state(),
-                crate::RunState::fold_journal(&dir.join("journal.jsonl")).unwrap(),
-            ] {
+            for state in journal_and_replay(&journal, &dir) {
                 assert_eq!(
                     state.budget.unresolved_search_cost, search_enabled,
                     "{terminal:?}: seq={} text={text}",
@@ -829,20 +805,8 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
             drop(gateway);
             drop(journal);
             if search_enabled {
-                let resumed = test_journal(&dir, &run_id);
-                let mut gateway = test_gateway(provider.clone(), &secrets, &resumed);
-                gateway.budget.require_pricing = true;
-                let mut request = search_request();
-                request.provider_web_search = None;
-                let error = gateway
-                    .complete(&test_node(), request, &[search_pricing(Some(0.5))], |_| {
-                        json!({})
-                    })
-                    .await
-                    .unwrap_err();
-                assert!(error.to_string().contains("unresolved hosted search cost"));
-                assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
-                assert!(resumed.state().budget.unresolved_search_cost);
+                assert_unresolved_search_blocks_replay(&dir, &run_id, &provider, &secrets, None, 0)
+                    .await;
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -940,24 +904,11 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
     let source_dir = test_dir("anthropic-tool-source");
     let journal = test_journal(&source_dir, "anthropic-tool-source");
     let secrets = SecretStore::default();
-    let budget = LlmCostBudget {
-        max_tokens: None,
-        max_cost_microusd: None,
-        require_pricing: true,
-    };
     let routes = [search_pricing(Some(0.01))];
     let node = test_node();
     let mut request = search_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 1;
-    let gateway = LlmGateway::new(
-        provider,
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        budget,
-        vec![],
-    )
-    .with_reuse(true, None, &source_dir);
+    let gateway = anthropic_gateway(provider, &secrets, &journal, &source_dir, None);
 
     let first_response = gateway
         .complete(&node, request.clone(), &routes, |_| Value::Null)
@@ -989,10 +940,7 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
     assert_eq!(payloads[1]["messages"][1]["content"], search_and_tool);
     assert!(payloads[1]["messages"][2]["content"][0]["type"] == "tool_result");
 
-    let events: Vec<Value> = persisted_text(&source_dir)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = journal_events(&source_dir);
     let memos: Vec<_> = events
         .iter()
         .filter(|event| event["t"] == "llm_memo")
@@ -1014,15 +962,13 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
         &[memos[1].clone().clone()],
     ));
     let (provider, server) = anthropic_http_fixture(vec![]);
-    let replay = LlmGateway::new(
+    let replay = anthropic_gateway(
         provider,
         &secrets,
         &replay_journal,
-        CancellationToken::new(),
-        budget,
-        vec![],
+        &replay_dir,
+        Some(source),
     )
-    .with_reuse(true, Some(source), &replay_dir)
     .complete(&node, request, &routes, |_| Value::Null)
     .await
     .unwrap();
@@ -1057,24 +1003,11 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
     let source_dir = test_dir("anthropic-paused-source");
     let journal = test_journal(&source_dir, "anthropic-paused-source");
     let secrets = SecretStore::default();
-    let budget = LlmCostBudget {
-        max_tokens: None,
-        max_cost_microusd: None,
-        require_pricing: true,
-    };
     let routes = [search_pricing(Some(0.01))];
     let mut request = search_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 2;
     let node = test_node();
-    let gateway = LlmGateway::new(
-        provider,
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        budget,
-        vec![],
-    )
-    .with_reuse(true, None, &source_dir);
+    let gateway = anthropic_gateway(provider, &secrets, &journal, &source_dir, None);
     let completed = gateway
         .complete(&node, request.clone(), &routes, |_| Value::Null)
         .await
@@ -1105,10 +1038,7 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
 
     // A matching continuation whose source stopped after the first durable
     // memo must send only the second and final requests, without rebilling the memo.
-    let mut events: Vec<Value> = persisted_text(&source_dir)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let mut events = journal_events(&source_dir);
     events.truncate(
         events
             .iter()
@@ -1125,15 +1055,13 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
         &events,
     ));
     let (provider, server) = anthropic_http_fixture(vec![middle, end]);
-    let gateway = LlmGateway::new(
+    let gateway = anthropic_gateway(
         provider,
         &secrets,
         &replay_journal,
-        CancellationToken::new(),
-        budget,
-        vec![],
-    )
-    .with_reuse(true, Some(source), &replay_dir);
+        &replay_dir,
+        Some(source),
+    );
     let resumed = gateway
         .complete(&node, request, &routes, |_| Value::Null)
         .await
