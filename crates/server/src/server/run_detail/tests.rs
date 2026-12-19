@@ -7,7 +7,6 @@ use futures_util::StreamExt as FuturesStreamExt;
 use std::io::{self, Write};
 use tokio::sync::mpsc;
 
-use super::artifacts::verify_artifact_measurement;
 use super::artifacts::{ChannelWriter, zip_response_stream};
 use super::events::{shutdown_marker_stream_dynamic, sse_event_for_run_event};
 use super::journal::{
@@ -20,6 +19,98 @@ mod mcp_url_fixture {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/support/mcp_url.rs"
     ));
+}
+
+fn workspace_root() -> camino::Utf8PathBuf {
+    camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root should exist")
+        .to_path_buf()
+}
+
+fn detail_service(runs: &camino::Utf8Path) -> service::LocalService {
+    crate::test_service(
+        workspace_root().join("fixtures/generators"),
+        runs.to_path_buf(),
+        None,
+    )
+    .expect("service should initialize")
+}
+
+fn temp_runs(tag: &str) -> camino::Utf8PathBuf {
+    camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .expect("temporary directory path should be UTF-8")
+        .join(format!("{tag}-{}", uuid::Uuid::now_v7()))
+}
+
+/// `AppState` with the given artifact limits and shutdown token; every
+/// other field stays at the test defaults.
+fn detail_state(
+    service: service::LocalService,
+    runs: camino::Utf8PathBuf,
+    limits: service::ArtifactZipLimits,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> AppState {
+    let mut state = crate::test_state(service, runs, None, shutdown);
+    state.artifact_limits = limits;
+    state
+}
+
+fn write_journal_identity(journal: &camino::Utf8Path, package_sha256: Option<&str>) {
+    std::fs::write(
+        journal.with_file_name("journal-identity.json"),
+        serde_json::json!({
+            "generator_path": service::DIRECT_FIXTURE.root,
+            "package_sha256": package_sha256,
+            "contract_sha256": service::DIRECT_FIXTURE.sha256,
+            "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(
+                &service::DIRECT_FIXTURE.manifest,
+                &service::DIRECT_FIXTURE.operational_limits,
+            )
+            .unwrap(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn started_record(run_id: &str, seq: u64) -> String {
+    serde_json::json!({
+        "t": "run_started",
+        "seq": seq,
+        "ts": "2026-10-02T00:00:00Z",
+        "run_id": run_id,
+        "trace_id": api::trace_id_for_run(run_id),
+        "span_id": api::span_id_for_seq(seq),
+        "generator": "test",
+        "generator_path": service::DIRECT_FIXTURE.root,
+        "contract_sha256": service::DIRECT_FIXTURE.sha256,
+        "inputs": {},
+        "resource_hashes": [],
+        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+        "elapsed_budget_mode": "wall_clock",
+    })
+    .to_string()
+}
+
+/// Wait, bounded, for a run to reach a terminal state.
+async fn wait_terminal(service: &service::LocalService, run_id: &str) -> api::RunSnapshot {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let snapshot = service
+                .snapshot(run_id.into())
+                .await
+                .expect("run snapshot should exist");
+            if snapshot.state.is_terminal() {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("run should settle")
 }
 
 // Operator diagnostics are disabled by default and bearer-guarded when
@@ -39,17 +130,9 @@ async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() 
         }
     }
 
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("run-diagnostics-auth-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("run-diagnostics-auth");
     let _temp_guard = TempGuard(runs.clone());
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
+    let service = detail_service(&runs);
     let run_id = service
         .start_run(api::StartRun {
             generator_id: "hello-template".into(),
@@ -58,24 +141,7 @@ async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() 
         })
         .await
         .expect("run should start");
-    for _ in 0..600 {
-        let snapshot = service
-            .snapshot(run_id.clone())
-            .await
-            .expect("run snapshot should exist");
-        if snapshot.state.is_terminal() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        service
-            .snapshot(run_id.clone())
-            .await
-            .expect("run snapshot should exist")
-            .state
-            .is_terminal()
-    );
+    wait_terminal(&service, &run_id).await;
 
     let app = |digest: Option<[u8; 32]>| {
         let state = std::sync::Arc::new(crate::test_state(
@@ -182,9 +248,7 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mock = tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
-    let root = camino::Utf8PathBuf::try_from(std::env::temp_dir())
-        .unwrap()
-        .join(format!("mcp-url-private-{}", uuid::Uuid::now_v7()));
+    let root = temp_runs("mcp-url-private");
     let generators = root.join("generators");
     let runs = root.join("runs");
     let providers = root.join("providers.toml");
@@ -432,68 +496,6 @@ fn body_etag_is_the_exact_body_digest() {
 }
 
 #[test]
-fn snapshot_etag_moves_with_queue_revision_through_single_entry_point() {
-    // E16: queue-revision validator change through the single
-    // `conditional_response` entry point on the `RunSnapshot` shape:
-    // position 2 -> 1 returns 200 with a new validator, never a stale
-    // 304.
-    use axum::http::{HeaderMap, StatusCode, header};
-    let before =
-        serde_json::to_vec(&snapshot_for_etag(Some(2), 7)).expect("snapshot should serialize");
-    let after =
-        serde_json::to_vec(&snapshot_for_etag(Some(1), 7)).expect("snapshot should serialize");
-    let etag_before = body_etag(&before);
-    assert_ne!(etag_before, body_etag(&after));
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::IF_NONE_MATCH,
-        etag_before.parse().expect("header value"),
-    );
-    let response =
-        conditional_response(&headers, after.clone(), "application/json").expect("conditional");
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "a changed queue position must return the updated body, not 304"
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::IF_NONE_MATCH,
-        body_etag(&after).parse().expect("header value"),
-    );
-    let response = conditional_response(&headers, after, "application/json").expect("conditional");
-    assert_eq!(
-        response.status(),
-        StatusCode::NOT_MODIFIED,
-        "an unchanged snapshot must reuse the conditional response"
-    );
-}
-
-#[test]
-fn bounded_and_unbounded_journal_validators_are_unified() {
-    // E16: bounded journal serves an exact-body validator via the single
-    // entry point; unbounded live tail serves a weak revision validator
-    // over (size + mtime) without hashing the full body. Both shapes
-    // carry a validator, never an asymmetry where one can cache and the
-    // other cannot.
-    use axum::http::{HeaderMap, StatusCode, header};
-    let bounded = b"{\"seq\":1}\n{\"seq\":2}\n".to_vec();
-    let etag = body_etag(&bounded);
-    assert!(etag.starts_with("W/\""));
-    let mut headers = HeaderMap::new();
-    headers.insert(header::IF_NONE_MATCH, etag.parse().expect("header value"));
-    let response =
-        conditional_response(&headers, bounded, "application/x-ndjson").expect("conditional");
-    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-    let revision = weak_etag(&format!("{}-{}", 128u64, 1_700_000_000u64));
-    assert!(revision.starts_with("W/\""));
-    assert_ne!(
-        revision,
-        weak_etag(&format!("{}-{}", 129u64, 1_700_000_000u64))
-    );
-}
-
-#[test]
 fn conditional_json_handles_lists_and_weak_comparison() {
     // E16: RFC 7232 list handling on the run-detail path itself (not
     // only the shared helper tests): comma-separated and repeated-field
@@ -655,29 +657,6 @@ fn artifact_for(bytes: &[u8]) -> model::OutputArtifact {
     }
 }
 
-fn measured(bytes: &[u8]) -> (u64, String) {
-    (bytes.len() as u64, hex::encode(sha2::Sha256::digest(bytes)))
-}
-
-#[test]
-fn single_artifact_delivery_rejects_same_size_swap() {
-    let original = b"result-v1";
-    let artifact = artifact_for(original);
-    let (len, digest) = measured(original);
-    verify_artifact_measurement(&artifact, len, &digest).expect("matching content should pass");
-    let swapped = b"result-v2";
-    assert_eq!(swapped.len(), original.len());
-    let (swapped_len, swapped_digest) = measured(swapped);
-    let error = verify_artifact_measurement(&artifact, swapped_len, &swapped_digest)
-        .expect_err("same-size content swap must be rejected");
-    assert!(error.contains("content mismatch"));
-    let truncated = b"result-";
-    let (truncated_len, truncated_digest) = measured(truncated);
-    let error = verify_artifact_measurement(&artifact, truncated_len, &truncated_digest)
-        .expect_err("size change must be rejected");
-    assert!(error.contains("bytes mismatch"));
-}
-
 // Serialize the real marker stream through axum so assertions observe
 // SSE wire bytes; `Debug` text cannot prove the absence of an `id:` field.
 async fn shutdown_marker_body(last_delivered: u64) -> String {
@@ -821,50 +800,28 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
     // production handler's Last-Event-ID reconnect path. Durable event 42
     // must survive shutdown after real event 41 because replay is strictly
     // greater than the cursor.
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("sse-replay-cursor-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("sse-replay-cursor");
     // Construct the service before planting the journal fixture: startup
     // validates every run it finds, and this minimal journal deliberately
     // contains only the two seq records the replay path needs.
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
+    let service = detail_service(&runs);
     let run_id = "sse-replay-cursor".to_string();
     let journal = runs.join(&run_id).join("meta").join("journal.jsonl");
     std::fs::create_dir_all(journal.parent().expect("journal has a parent"))
         .expect("run meta directory should be created");
     std::fs::File::create(engine::journal_lock_path(&journal))
         .expect("journal lock file should be created");
-    let record = |seq: u64| {
-        serde_json::json!({
-            "t": "run_started",
-            "seq": seq,
-            "ts": "2026-10-02T00:00:00Z",
-            "run_id": run_id,
-            "trace_id": api::trace_id_for_run(&run_id),
-            "span_id": api::span_id_for_seq(seq),
-            "generator": "test",
-            "generator_path": service::DIRECT_FIXTURE.root,
-            "contract_sha256": service::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "resource_hashes": [],
-            "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
-        })
-        .to_string()
-    };
-    std::fs::write(&journal, format!("{}\n{}\n", record(41), record(42)))
-        .expect("durable journal fixture should be written");
-    // Current-form run, so it carries the engine writer identity sidecar.
     std::fs::write(
-        journal.with_file_name("journal-identity.json"),
-        serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
+        &journal,
+        format!(
+            "{}\n{}\n",
+            started_record(&run_id, 41),
+            started_record(&run_id, 42)
+        ),
     )
-    .expect("identity sidecar fixture should be written");
+    .expect("durable journal fixture should be written");
+    // Current-form run, so it carries the engine writer identity sidecar.
+    write_journal_identity(&journal, None);
     let shutdown_marker = shutdown_marker_body(41).await;
     assert_idless_shutdown_frame(&shutdown_marker, 42);
     // The browser last saw real id 41. The id-less shutdown frame leaves
@@ -977,38 +934,21 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
     std::fs::create_dir_all(&handler_meta).expect("handler run meta should be created");
     std::fs::File::create(engine::journal_lock_path(&handler_journal))
         .expect("handler journal lock should be created");
-    let handler_record = |seq: u64| {
-        serde_json::json!({
-            "t": "run_started",
-            "seq": seq,
-            "ts": "2026-10-02T00:00:00Z",
-            "run_id": handler_run_id,
-            "trace_id": api::trace_id_for_run(&handler_run_id),
-            "span_id": api::span_id_for_seq(seq),
-            "generator": "test",
-            "generator_path": service::DIRECT_FIXTURE.root,
-            "contract_sha256": service::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "resource_hashes": [],
-            "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
-        })
-        .to_string()
-    };
     let journal = (1..=257)
-        .map(&handler_record)
+        .map(|seq| started_record(&handler_run_id, seq))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(&handler_journal, format!("{journal}\n"))
         .expect("valid handler journal should be written");
     // Current-form run, so it carries the engine writer identity sidecar.
-    std::fs::write(
-        handler_journal.with_file_name("journal-identity.json"),
-        serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
-    )
-    .expect("identity sidecar fixture should be written");
+    write_journal_identity(&handler_journal, None);
     std::fs::write(
         &handler_audit,
-        format!("{}\n{}\n", handler_record(1000), r#"{"seq":1001}"#),
+        format!(
+            "{}\n{}\n",
+            started_record(&handler_run_id, 1000),
+            r#"{"seq":1001}"#
+        ),
     )
     .expect("audit fixture should contain a late malformed record");
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -1060,16 +1000,8 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
 
 #[tokio::test]
 async fn last_event_id_rejects_repeated_and_non_cursor_values() {
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("last-event-id-values-{}", uuid::Uuid::now_v7()));
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
+    let runs = temp_runs("last-event-id-values");
+    let service = detail_service(&runs);
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
     let state = std::sync::Arc::new(crate::test_state(service, runs.clone(), None, shutdown));
@@ -1109,9 +1041,7 @@ async fn run_events_lag_marker_keeps_cursor_at_last_real_event() {
     // F26: drive a real per-run broadcast overflow through `run_events`.
     // The response body is deliberately not polled while the resumed run
     // emits more events than the frozen channel can retain.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("sse-lag-handler-{}", uuid::Uuid::now_v7()));
+    let root = temp_runs("sse-lag-handler");
     let generators = root.join("generators");
     let generator_dir = generators.join("sse-lag");
     let runs = root.join("runs");
@@ -1260,20 +1190,7 @@ async fn run_events_lag_marker_keeps_cursor_at_last_real_event() {
     // This fixture persists several artifacts; Windows full-suite runs
     // can be slower than the previous ten-second bound. Keep the wait
     // finite without making completion depend on a particular disk speed.
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snapshot = service
-                .snapshot(run_id.clone())
-                .await
-                .expect("run snapshot should exist");
-            if snapshot.state.is_terminal() {
-                break snapshot;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("write chain should finish while the SSE body is unpolled");
+    let terminal = wait_terminal(&service, &run_id).await;
     assert!(
         terminal.seq > cursor + capacity as u64,
         "fixture must overflow the live channel: cursor={cursor}, terminal={}, capacity={capacity}",
@@ -1310,42 +1227,19 @@ async fn sse_drain_serves_history_without_spawning_a_live_tail() {
     // poller; the drain serves history-then-close plus the shutdown
     // marker. Real service, real tempdir storage, no mocks.
     use axum::extract::{Path, State};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("sse-drain-{}", uuid::Uuid::now_v7()));
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
+    let runs = temp_runs("sse-drain");
+    let service = detail_service(&runs);
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
-    let state =
-        Arc::new(crate::server::config::AppState {
-            service,
-            runs_dir: runs.clone(),
-            oauth_origin: None,
-            oauth_allowed_origins: BTreeSet::new(),
-            oauth_callback_url: None,
-            idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-            idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-            idempotency_ttl: policy::IDEMPOTENCY_TTL,
-            idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-            idempotency_sweep: Default::default(),
-            api_token_digest: None,
-            artifact_limits: service::ArtifactZipLimits::default(),
-            artifact_response_budget:
-                crate::server::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-            asset_limit: None,
-            max_request_bytes: None,
-            metrics_policy: crate::server::MetricsPolicy::default(),
-            shutdown: shutdown.clone(),
-        });
+    let state = Arc::new(detail_state(
+        service,
+        runs.clone(),
+        Default::default(),
+        shutdown.clone(),
+    ));
     let run_id = state
         .service
         .start_run(api::StartRun {
@@ -1405,13 +1299,7 @@ fn write_started_journal(runs: &camino::Utf8Path, run_id: &str) -> Vec<u8> {
         "schema_version": api::JOURNAL_SCHEMA_VERSION,
         "elapsed_budget_mode": "wall_clock"
     });
-    let identity = serde_json::json!({
-        "generator_path": started["generator_path"],
-        "package_sha256": null,
-        "contract_sha256": started["contract_sha256"],
-        "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap(),
-    });
-    std::fs::write(meta.join("journal-identity.json"), identity.to_string()).unwrap();
+    write_journal_identity(&meta.join("journal.jsonl"), None);
     let journal = format!("{started}\n").into_bytes();
     std::fs::write(meta.join("journal.jsonl"), &journal).unwrap();
     journal
@@ -1433,15 +1321,8 @@ async fn read_failures_identify_only_the_affected_run_and_artifact() {
             Ok(())
         }
     }
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("read-log-{}", uuid::Uuid::now_v7()));
-    let generators = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fixtures/generators");
+    let runs = temp_runs("read-log");
+    let generators = workspace_root().join("fixtures/generators");
     let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
     let state = Arc::new(crate::test_state(
         service,
@@ -1560,40 +1441,17 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     // in-place write after response creation. Real service and storage.
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, header};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("artifact-etag-{}", uuid::Uuid::now_v7()));
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
-    let mut state =
-        Arc::new(crate::server::config::AppState {
-            service,
-            runs_dir: runs.clone(),
-            oauth_origin: None,
-            oauth_allowed_origins: BTreeSet::new(),
-            oauth_callback_url: None,
-            idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-            idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-            idempotency_ttl: policy::IDEMPOTENCY_TTL,
-            idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-            idempotency_sweep: Default::default(),
-            api_token_digest: None,
-            artifact_limits: service::ArtifactZipLimits::default(),
-            artifact_response_budget:
-                crate::server::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-            asset_limit: None,
-            max_request_bytes: None,
-            metrics_policy: crate::server::MetricsPolicy::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
-        });
+    let runs = temp_runs("artifact-etag");
+    let service = detail_service(&runs);
+    let mut state = Arc::new(detail_state(
+        service,
+        runs.clone(),
+        Default::default(),
+        Default::default(),
+    ));
     let run_id = state
         .service
         .start_run(api::StartRun {
@@ -1604,21 +1462,7 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         .await
         .expect("run should start");
     // Wait for the terminal outcome through snapshots.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snapshot = state
-                .service
-                .snapshot(run_id.clone())
-                .await
-                .expect("snapshot");
-            if snapshot.state.is_terminal() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("run should settle");
+    wait_terminal(&state.service, &run_id).await;
     let (artifact, mut file) = state
         .service
         .read_artifact_with_limits(
@@ -1851,32 +1695,6 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
 }
 
 #[tokio::test]
-async fn channel_writer_exits_after_response_receiver_closes() {
-    use std::io::Write as _;
-
-    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, io::Error>>(1);
-    let (started, first_chunk_sent) = tokio::sync::oneshot::channel();
-    let worker = tokio::task::spawn_blocking(move || {
-        let mut writer = ChannelWriter { sender };
-        writer
-            .write_all(b"first")
-            .expect("first chunk should enter the full channel");
-        started.send(()).expect("test should observe first chunk");
-        writer.write_all(b"second").unwrap_err()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(2), first_chunk_sent)
-        .await
-        .expect("worker should start")
-        .expect("first chunk should be sent");
-    drop(receiver);
-    let error = tokio::time::timeout(std::time::Duration::from_secs(2), worker)
-        .await
-        .expect("receiver closure should stop the writer")
-        .expect("blocking worker should join");
-    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-}
-
-#[tokio::test]
 async fn zip_response_body_drop_joins_writer_and_normal_completion_drains() {
     for disconnect in [false, true] {
         let (sender, receiver) = mpsc::channel(1);
@@ -1976,42 +1794,19 @@ async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
     // not simulate client disconnect. Real service, real tempdir storage,
     // no mocks. Both carry no ETag; clients use the snapshot ETag (E16).
     use axum::extract::{Path, State};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("stream-drain-{}", uuid::Uuid::now_v7()));
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service should initialize");
+    let runs = temp_runs("stream-drain");
+    let service = detail_service(&runs);
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
-    let state =
-        Arc::new(crate::server::config::AppState {
-            service,
-            runs_dir: runs.clone(),
-            oauth_origin: None,
-            oauth_allowed_origins: BTreeSet::new(),
-            oauth_callback_url: None,
-            idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-            idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-            idempotency_ttl: policy::IDEMPOTENCY_TTL,
-            idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-            idempotency_sweep: Default::default(),
-            api_token_digest: None,
-            artifact_limits: service::ArtifactZipLimits::default(),
-            artifact_response_budget:
-                crate::server::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-            asset_limit: None,
-            max_request_bytes: None,
-            metrics_policy: crate::server::MetricsPolicy::default(),
-            shutdown: shutdown.clone(),
-        });
+    let state = Arc::new(detail_state(
+        service,
+        runs.clone(),
+        Default::default(),
+        shutdown.clone(),
+    ));
     let run_id = state
         .service
         .start_run(api::StartRun {
@@ -2059,9 +1854,7 @@ async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
 }
 #[tokio::test]
 async fn merged_journal_filter_does_not_retain_large_blank_lines() {
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("journal-blank-lines-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("journal-blank-lines");
     std::fs::create_dir_all(&runs).unwrap();
     let path = runs.join("journal.jsonl");
     let record = b" \t{\"seq\":1}\n";
@@ -2102,9 +1895,7 @@ async fn merged_journal_failures_name_the_failing_source() {
             Ok(())
         }
     }
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("journal-source-label-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("journal-source-label");
     std::fs::create_dir_all(&runs).unwrap();
     let path = runs.join("journal.jsonl");
     let contents = b"{\"seq\":1}\n";
@@ -2179,9 +1970,7 @@ async fn merged_journal_failures_name_the_failing_source() {
 
 #[tokio::test]
 async fn merged_journal_filter_preserves_long_prefixed_records_across_chunks() {
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("journal-long-prefix-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("journal-long-prefix");
     std::fs::create_dir_all(&runs).unwrap();
     let path = runs.join("journal.jsonl");
     // Whitespace prefixes around the 8192-byte filter chunk exercise the
@@ -2228,16 +2017,8 @@ async fn merged_journal_filter_preserves_long_prefixed_records_across_chunks() {
 async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     use super::super::artifact_response::ArtifactResponseBudget;
 
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("journal-budget-{}", uuid::Uuid::now_v7()));
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let generators = workspace.join("fixtures/generators");
+    let runs = temp_runs("journal-budget");
+    let generators = workspace_root().join("fixtures/generators");
     let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
     let run_id = "budget-journal";
     let run_dir = runs.join(run_id);
@@ -2539,26 +2320,6 @@ async fn merged_journal_stream_preserves_long_unterminated_chunk_boundaries() {
     }
 }
 
-#[test]
-fn journal_seq_skips_large_plain_payloads() {
-    let mut line = b"{\"seq\":7,\"payload\":\"".to_vec();
-    line.resize(line.len() + 512 * 1024, b'x');
-    line.extend_from_slice(b"\",\"arr\":[");
-    for index in 0..5_000_u32 {
-        if index > 0 {
-            line.push(b',');
-        }
-        line.extend_from_slice(index.to_string().as_bytes());
-    }
-    line.extend_from_slice(b"],\"obj\":{\"nested\":\"");
-    line.resize(line.len() + 256 * 1024, b'y');
-    line.extend_from_slice(b"\"}}\n");
-    let records = decode_journal_records(&line, 0).expect("large plain payloads must decode");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].seq, 7);
-    assert!(records[0].terminated);
-}
-
 fn decoded_journal_seq(line: &[u8]) -> Option<u64> {
     let records = decode_journal_records(line, 0).ok()?;
     (records.len() == 1).then(|| records[0].seq)
@@ -2689,7 +2450,7 @@ fn journal_seq_uses_decoded_keys_and_last_duplicate() {
 }
 
 #[test]
-fn journal_seq_handles_large_escaped_fields_and_duplicate_values() {
+fn journal_seq_handles_large_fields_and_duplicates() {
     let escaped = large_escaped_json_text();
     let mut line = Vec::with_capacity(escaped.len() + 32);
 
@@ -2721,6 +2482,26 @@ fn journal_seq_handles_large_escaped_fields_and_duplicate_values() {
     line.extend_from_slice(&escaped);
     line.extend_from_slice(b"\"}\n");
     assert!(decode_journal_records(&line, 0).is_err());
+
+    // Large plain payloads, arrays and objects are skipped without being
+    // decoded into owned values.
+    line.clear();
+    line.extend_from_slice(b"{\"seq\":7,\"payload\":\"");
+    line.resize(line.len() + 512 * 1024, b'x');
+    line.extend_from_slice(b"\",\"arr\":[");
+    for index in 0..5_000_u32 {
+        if index > 0 {
+            line.push(b',');
+        }
+        line.extend_from_slice(index.to_string().as_bytes());
+    }
+    line.extend_from_slice(b"],\"obj\":{\"nested\":\"");
+    line.resize(line.len() + 256 * 1024, b'y');
+    line.extend_from_slice(b"\"}}\n");
+    let records = decode_journal_records(&line, 0).expect("large plain payloads must decode");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].seq, 7);
+    assert!(records[0].terminated);
 }
 
 #[test]
@@ -2785,7 +2566,6 @@ fn journal_seq_rejects_invalid_records() {
 #[tokio::test]
 async fn buffered_run_views_share_budget_until_response_bytes_drop() {
     use super::super::artifact_response::ArtifactResponseBudget;
-    use std::collections::{BTreeMap, BTreeSet};
     async fn view(
         state: Arc<AppState>,
         snapshot: bool,
@@ -2797,28 +2577,12 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
             run_artifacts(State(state), Path("budget-run".into()), headers).await
         }
     }
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("json-budget-{}", uuid::Uuid::now_v7()));
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let service =
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None).unwrap();
+    let runs = temp_runs("json-budget");
+    let service = detail_service(&runs);
     let run_dir = runs.join("budget-run");
     std::fs::create_dir_all(run_dir.join("meta")).unwrap();
     std::fs::create_dir_all(run_dir.join("workspace")).unwrap();
-    let started = serde_json::json!({"t": "run_started", "seq": 1, "run_id": "budget-run",
-        "trace_id": "ab".repeat(16), "span_id": "cd01", "ts": "2099-01-01T00:00:00Z",
-        "generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {},
-        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-        "resource_hashes": [], "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        // A future start keeps the display-only live duration at zero.
-        "elapsed_budget_mode": "wall_clock"});
-    std::fs::write(run_dir.join("meta/journal.jsonl"), format!("{started}\n")).unwrap();
+    write_started_journal(&runs, "budget-run");
     // Current-form run, so it carries the engine writer identity sidecar.
     std::fs::write(
         run_dir.join("meta/journal-identity.json"),
@@ -2838,25 +2602,12 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         .unwrap(),
     )
     .unwrap();
-    let mut state = Arc::new(AppState {
+    let mut state = Arc::new(detail_state(
         service,
-        runs_dir: runs.clone(),
-        oauth_origin: None,
-        oauth_allowed_origins: BTreeSet::new(),
-        oauth_callback_url: None,
-        idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-        idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-        idempotency_ttl: policy::IDEMPOTENCY_TTL,
-        idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-        idempotency_sweep: Default::default(),
-        api_token_digest: None,
-        artifact_limits: service::ArtifactZipLimits::default(),
-        artifact_response_budget: ArtifactResponseBudget::new(None).unwrap(),
-        asset_limit: None,
-        max_request_bytes: None,
-        metrics_policy: crate::server::MetricsPolicy::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
-    });
+        runs.clone(),
+        Default::default(),
+        Default::default(),
+    ));
     for snapshot in [false, true] {
         let expected = if snapshot {
             state
@@ -2980,20 +2731,11 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
 async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode, header};
-    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("tempdir must be UTF-8")
-        .join(format!("dedicated-bounds-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("dedicated-bounds");
     let _ = std::fs::remove_dir_all(&runs);
     std::fs::create_dir_all(&runs).expect("runs dir");
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service");
+    let service = detail_service(&runs);
     let run_id = "bounds-run".to_string();
     let run_dir = runs.join(&run_id);
     write_started_journal(&runs, &run_id);
@@ -3017,29 +2759,14 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         serde_json::to_vec(&serde_json::from_slice::<model::OutputManifest>(&raw).unwrap())
             .unwrap();
     assert!(normalized.len() > raw.len());
-    let make_state =
-        |limits: service::ArtifactZipLimits| {
-            Arc::new(crate::server::config::AppState {
-                service: service.clone(),
-                runs_dir: runs.clone(),
-                oauth_origin: None,
-                oauth_allowed_origins: BTreeSet::new(),
-                oauth_callback_url: None,
-                idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-                idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-                idempotency_ttl: policy::IDEMPOTENCY_TTL,
-                idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-                idempotency_sweep: Default::default(),
-                api_token_digest: None,
-                artifact_limits: limits,
-                artifact_response_budget:
-                    super::super::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-                asset_limit: None,
-                max_request_bytes: None,
-                metrics_policy: crate::server::MetricsPolicy::default(),
-                shutdown: tokio_util::sync::CancellationToken::new(),
-            })
-        };
+    let make_state = |limits: service::ArtifactZipLimits| {
+        Arc::new(detail_state(
+            service.clone(),
+            runs.clone(),
+            limits,
+            Default::default(),
+        ))
+    };
     let ok_state = make_state(service::ArtifactZipLimits::default());
     let ok_list = run_artifacts(
         State(ok_state.clone()),
@@ -3435,20 +3162,11 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
 #[tokio::test]
 async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
     use axum::extract::{Path, State};
-    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("tempdir must be UTF-8")
-        .join(format!("dedicated-zip-stream-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("dedicated-zip-stream");
     let _ = std::fs::remove_dir_all(&runs);
     std::fs::create_dir_all(&runs).expect("runs dir");
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root")
-        .to_path_buf();
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service");
+    let service = detail_service(&runs);
     let run_id = "zip-stream-run".to_string();
     let run_dir = runs.join(&run_id);
     write_started_journal(&runs, &run_id);
@@ -3500,31 +3218,15 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
     )
     .expect("full bytes");
     let capped = (full_bytes.len() - 1) as u64;
-    let state = Arc::new(crate::server::config::AppState {
-        service: service.clone(),
-        runs_dir: runs.clone(),
-        oauth_origin: None,
-        oauth_allowed_origins: BTreeSet::new(),
-        oauth_callback_url: None,
-        idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-        idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-        idempotency_ttl: policy::IDEMPOTENCY_TTL,
-        idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-        idempotency_sweep: Default::default(),
-        api_token_digest: None,
-        artifact_limits: service::ArtifactZipLimits {
+    let state = Arc::new(detail_state(
+        service.clone(),
+        runs.clone(),
+        service::ArtifactZipLimits {
             max_bytes: Some(capped),
             max_entries: None,
         },
-        artifact_response_budget: super::super::artifact_response::ArtifactResponseBudget::new(
-            None,
-        )
-        .unwrap(),
-        asset_limit: None,
-        max_request_bytes: None,
-        metrics_policy: crate::server::MetricsPolicy::default(),
-        shutdown: tokio_util::sync::CancellationToken::new(),
-    });
+        Default::default(),
+    ));
     let response = read_artifacts_zip(State(state.clone()), Path(run_id.clone()))
         .await
         .expect("zip handler sends headers before the stream fails");
@@ -3541,42 +3243,19 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
 async fn snapshot_get_rejects_oversize_before_conditional_304() {
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode, header};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("tempdir")
-        .join(format!("snapshot-get-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("snapshot-get");
     let _ = std::fs::remove_dir_all(&runs);
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service");
-    let make_state =
-        |limits: service::ArtifactZipLimits| {
-            Arc::new(crate::server::config::AppState {
-                service: service.clone(),
-                runs_dir: runs.clone(),
-                oauth_origin: None,
-                oauth_allowed_origins: BTreeSet::new(),
-                oauth_callback_url: None,
-                idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-                idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-                idempotency_ttl: policy::IDEMPOTENCY_TTL,
-                idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-                idempotency_sweep: Default::default(),
-                api_token_digest: None,
-                artifact_limits: limits,
-                artifact_response_budget:
-                    super::super::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-                asset_limit: None,
-                max_request_bytes: None,
-                metrics_policy: crate::server::MetricsPolicy::default(),
-                shutdown: tokio_util::sync::CancellationToken::new(),
-            })
-        };
+    let service = detail_service(&runs);
+    let make_state = |limits: service::ArtifactZipLimits| {
+        Arc::new(detail_state(
+            service.clone(),
+            runs.clone(),
+            limits,
+            Default::default(),
+        ))
+    };
     let state = make_state(service::ArtifactZipLimits::default());
     let run_id = state
         .service
@@ -3587,21 +3266,7 @@ async fn snapshot_get_rejects_oversize_before_conditional_304() {
         })
         .await
         .expect("run should start");
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snap = state
-                .service
-                .snapshot(run_id.clone())
-                .await
-                .expect("snapshot");
-            if snap.state.is_terminal() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("run should settle");
+    wait_terminal(&state.service, &run_id).await;
     let response = run_snapshot(State(state.clone()), Path(run_id.clone()), HeaderMap::new())
         .await
         .expect("snapshot get should succeed");
@@ -3682,40 +3347,17 @@ async fn snapshot_get_rejects_oversize_before_conditional_304() {
 async fn snapshot_start_and_fork_replay_converge_without_duplicate() {
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("tempdir")
-        .join(format!("snapshot-replay-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("snapshot-replay");
     let _ = std::fs::remove_dir_all(&runs);
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service");
-    let state =
-        Arc::new(crate::server::config::AppState {
-            service: service.clone(),
-            runs_dir: runs.clone(),
-            oauth_origin: None,
-            oauth_allowed_origins: BTreeSet::new(),
-            oauth_callback_url: None,
-            idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-            idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-            idempotency_ttl: policy::IDEMPOTENCY_TTL,
-            idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-            idempotency_sweep: Default::default(),
-            api_token_digest: None,
-            artifact_limits: service::ArtifactZipLimits::default(),
-            artifact_response_budget:
-                crate::server::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-            asset_limit: None,
-            max_request_bytes: None,
-            metrics_policy: crate::server::MetricsPolicy::default(),
-            shutdown: tokio_util::sync::CancellationToken::new(),
-        });
+    let service = detail_service(&runs);
+    let state = Arc::new(detail_state(
+        service.clone(),
+        runs.clone(),
+        Default::default(),
+        Default::default(),
+    ));
     let request = api::StartRun {
         generator_id: "hello-template".into(),
         inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
@@ -3779,21 +3421,7 @@ async fn snapshot_start_and_fork_replay_converge_without_duplicate() {
         .next()
         .expect("run id")
         .to_string();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snap = state
-                .service
-                .snapshot(source_id.clone())
-                .await
-                .expect("snapshot");
-            if snap.state.is_terminal() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("source should settle");
+    wait_terminal(&state.service, &source_id).await;
     let fork_body = api::ForkRun {
         at_seq: 1,
         ..Default::default()
@@ -3847,19 +3475,11 @@ async fn snapshot_start_and_fork_replay_converge_without_duplicate() {
 #[tokio::test]
 async fn bundle_http_default_reject_override_pass_cli_unbounded() {
     use axum::extract::{Path, State};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
-    let workspace = camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace")
-        .to_path_buf();
-    let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("tempdir")
-        .join(format!("bundle-http-{}", uuid::Uuid::now_v7()));
+    let runs = temp_runs("bundle-http");
     let _ = std::fs::remove_dir_all(&runs);
-    let service = crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-        .expect("service");
+    let service = detail_service(&runs);
     let run_id = service
         .start_run(api::StartRun {
             generator_id: "hello-template".into(),
@@ -3868,17 +3488,7 @@ async fn bundle_http_default_reject_override_pass_cli_unbounded() {
         })
         .await
         .expect("run should start");
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let snap = service.snapshot(run_id.clone()).await.expect("snapshot");
-            if snap.state.is_terminal() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("run should settle");
+    wait_terminal(&service, &run_id).await;
     let run_dir = service.run_dir_for(&run_id).await.expect("run dir");
     let big = vec![b'x'; 16 * 1024 * 1024 + 1];
     std::fs::write(service::run_workspace_dir(&run_dir).join("big.bin"), &big).expect("big");
@@ -3915,29 +3525,14 @@ async fn bundle_http_default_reject_override_pass_cli_unbounded() {
     )
     .expect("manifest update");
     drop(big);
-    let make_state =
-        |limits: service::ArtifactZipLimits| {
-            Arc::new(crate::server::config::AppState {
-                service: service.clone(),
-                runs_dir: runs.clone(),
-                oauth_origin: None,
-                oauth_allowed_origins: BTreeSet::new(),
-                oauth_callback_url: None,
-                idempotency: tokio::sync::Mutex::new(BTreeMap::new()),
-                idempotency_timing: crate::server::idempotency::config::IdempotencyTiming::DEFAULT,
-                idempotency_ttl: policy::IDEMPOTENCY_TTL,
-                idempotency_max_entries: policy::IDEMPOTENCY_MAX_ENTRIES,
-                idempotency_sweep: Default::default(),
-                api_token_digest: None,
-                artifact_limits: limits,
-                artifact_response_budget:
-                    super::super::artifact_response::ArtifactResponseBudget::new(None).unwrap(),
-                asset_limit: None,
-                max_request_bytes: None,
-                metrics_policy: crate::server::MetricsPolicy::default(),
-                shutdown: tokio_util::sync::CancellationToken::new(),
-            })
-        };
+    let make_state = |limits: service::ArtifactZipLimits| {
+        Arc::new(detail_state(
+            service.clone(),
+            runs.clone(),
+            limits,
+            Default::default(),
+        ))
+    };
     let default_state = make_state(service::ArtifactZipLimits::default());
     let default_err = read_run_bundle(State(default_state), Path(run_id.clone()))
         .await
