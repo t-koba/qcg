@@ -13,6 +13,8 @@ mod rate_limit;
 mod run_detail;
 mod runs;
 mod serve;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub use config::*;
 #[cfg(test)]
 pub(crate) use idempotency::*;

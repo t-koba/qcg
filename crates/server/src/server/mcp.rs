@@ -157,19 +157,7 @@ mod mcp_response_tests {
     use api::McpAuthorizationStart;
     use axum::extract::State;
 
-    fn test_workspace_root() -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|path| path.parent())
-            .expect("workspace root should exist")
-            .to_path_buf()
-    }
-
-    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
-    }
+    use crate::server::test_support::{temp_runs_dir, test_workspace_root};
 
     #[tokio::test]
     async fn mcp_authorization_start_response_is_json_and_reserves_shared_budget() {

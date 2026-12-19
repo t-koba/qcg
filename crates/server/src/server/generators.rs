@@ -194,19 +194,7 @@ mod catalog_response_tests {
     use super::*;
     use axum::extract::{Query, State};
 
-    fn test_workspace_root() -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|path| path.parent())
-            .expect("workspace root should exist")
-            .to_path_buf()
-    }
-
-    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
-    }
+    use crate::server::test_support::{temp_runs_dir, test_workspace_root};
 
     #[tokio::test]
     async fn catalog_within_budget_serves_json_body() {
@@ -306,19 +294,7 @@ mod generators_list_response_tests {
     use super::*;
     use axum::extract::State;
 
-    fn test_workspace_root() -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|path| path.parent())
-            .expect("workspace root should exist")
-            .to_path_buf()
-    }
-
-    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
-    }
+    use crate::server::test_support::{temp_runs_dir, test_workspace_root};
 
     fn os_cause(error: std::io::Error) -> String {
         format!(
@@ -660,19 +636,7 @@ mod generator_detail_response_tests {
     use super::*;
     use axum::extract::State;
 
-    fn test_workspace_root() -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|path| path.parent())
-            .expect("workspace root should exist")
-            .to_path_buf()
-    }
-
-    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
-    }
+    use crate::server::test_support::{temp_runs_dir, test_workspace_root};
 
     #[tokio::test]
     async fn generator_detail_within_budget_serves_json_body_with_etag() {
@@ -1001,22 +965,7 @@ mod generator_asset_response_tests {
     use super::*;
     use axum::extract::State;
 
-    fn test_workspace_root() -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(|path| path.parent())
-                .expect("workspace root should exist")
-                .to_path_buf(),
-        )
-        .expect("workspace root should be UTF-8")
-    }
-
-    fn temp_runs_dir(prefix: &str) -> camino::Utf8PathBuf {
-        camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
-    }
+    use crate::server::test_support::{temp_runs_dir, test_workspace_root};
 
     fn asset_fixture_len(asset: &str) -> u64 {
         let root = test_workspace_root().join("fixtures/generators/assets-demo");
