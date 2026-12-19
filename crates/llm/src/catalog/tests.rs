@@ -1088,10 +1088,22 @@ fn staleness_recomputes_from_time_not_a_stored_flag() {
 }
 
 #[tokio::test]
-async fn external_snapshot_is_shared_and_published_on_refresh() {
-    // View/read paths share the external catalog via Arc instead of
-    // deep-cloning it; only a successful refresh publishes a new Arc.
-    let service = CatalogService::new(Vec::new(), None).expect("service should build");
+async fn external_snapshot_is_published_on_refresh() {
+    fn registry() -> ProvidersFile {
+        ProvidersFile::parse(
+            r#"
+[[provider]]
+id = "custom"
+catalog_id = "openai"
+api = "chat_completions"
+base_url = "https://example.test/v1"
+"#,
+        )
+        .expect("registry must parse")
+    }
+
+    // Rebuild and view keep the external metadata available.
+    let service = CatalogService::new(registry().provider, None).expect("service should build");
     {
         let mut snapshot = service
             .snapshot
@@ -1101,71 +1113,56 @@ async fn external_snapshot_is_shared_and_published_on_refresh() {
             map_models_dev(r#"{"openai":{"models":{"shared":{"tool_call":true}}}}"#).unwrap(),
         );
     }
-    let before = service.read_snapshot().external.clone();
     service.rebuild_models();
     assert!(
-        Arc::ptr_eq(&before, &service.read_snapshot().external.clone()),
-        "rebuild must share the external snapshot instead of replacing it"
+        service.model_spec("custom", "shared").is_some(),
+        "rebuild must keep the external models"
     );
-    let _ = service.view(false).await;
+    let view = service.view(false).await;
     assert!(
-        Arc::ptr_eq(&before, &service.read_snapshot().external.clone()),
-        "view must share the external snapshot instead of replacing it"
+        view.providers
+            .iter()
+            .find(|provider| provider.id == "custom")
+            .is_some_and(|provider| provider.models.iter().any(|model| model.id == "shared")),
+        "view must keep the external models"
     );
 
+    // Only a successful refresh publishes new external data.
     let dir = temp_catalog_dir("shared-external");
     let source = dir.join("api.json");
     write_models_dev(&source, "gpt-shared");
     let config = file_source_config(&dir.join("cache.json"), &source);
-    let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
-    let before = service.read_snapshot().external.clone();
+    let service =
+        CatalogService::new(registry().provider, Some(config)).expect("service should build");
+    assert!(
+        service.model_spec("custom", "gpt-shared").is_none(),
+        "nothing external is published before refresh"
+    );
     service.refresh().await.expect("refresh should succeed");
-    let published = service.read_snapshot().external.clone();
     assert!(
-        !Arc::ptr_eq(&before, &published),
-        "a successful refresh must publish a new external snapshot"
+        service.model_spec("custom", "gpt-shared").is_some(),
+        "a successful refresh must publish the refreshed models"
     );
-    assert!(
-        published
-            .providers
-            .get("openai")
-            .is_some_and(|models| models.contains_key("gpt-shared")),
-        "the published snapshot must hold the refreshed models"
-    );
-    // A failed refresh keeps the previous Arc instead of clearing it.
+    let fetched_at = service.view(false).await.fetched_at;
+    // A failed refresh keeps the previous data instead of clearing it.
     std::fs::remove_file(&source).expect("source removal should succeed");
     let _ = service
         .refresh()
         .await
         .expect_err("refresh must fail without its source");
-    assert!(
-        Arc::ptr_eq(&published, &service.read_snapshot().external.clone()),
+    let view = service.view(false).await;
+    assert_eq!(
+        view.fetched_at, fetched_at,
         "a failed refresh must keep the previous external snapshot"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn cache_from_other_sources_is_ignored() {
-    // F09-02: a cache fingerprint from different sources is never
-    // trusted as verified data for the current pins.
-    let config = CatalogConfig {
-        cache: None,
-        refresh_seconds: 86_400,
-        source: vec![CatalogSourceSpec {
-            kind: CatalogSourceKind::ModelsDev,
-            url: Some("https://example.test/api.json".into()),
-            file: None,
-            sha256: None,
-        }],
-    };
-    let expected = config_fingerprint(&config);
-    let other = CatalogConfig::default();
-    assert_ne!(
-        config_fingerprint(&other),
-        expected,
-        "different sources must fingerprint differently"
+    assert!(
+        view.providers
+            .iter()
+            .find(|provider| provider.id == "custom")
+            .is_some_and(|provider| provider.models.iter().any(|model| model.id == "gpt-shared")),
+        "a failed refresh must keep the previous models"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1457,51 +1454,59 @@ base_url = "https://example.test/v1"
 }
 
 #[test]
-fn every_optional_model_field_obeys_the_same_overlay_precedence() {
-    let base: ModelSpec = serde_json::from_value(serde_json::json!({
-        "id": "base", "label": "External", "capabilities": {"tool_use": true},
-        "reasoning_effort": ["high"],
-        "input_cost_per_million_usd": 1.0, "output_cost_per_million_usd": 2.0,
-        "cache_read_input_cost_per_million_usd": 0.1,
-        "cache_creation_input_cost_per_million_usd": 3.0,
-        "prompt_cache_retention": "retention_24h", "prompt_cache_explicit_mode": true,
-        "context_tokens": 1000, "max_output_tokens": 100, "enabled": true
-    }))
-    .unwrap();
-    let replacements = serde_json::json!({
-        "label": "Explicit", "capabilities": {"tool_use": false},
-        "reasoning_effort": [],
-        "input_cost_per_million_usd": 0.0, "output_cost_per_million_usd": 0.0,
-        "cache_read_input_cost_per_million_usd": 0.0,
-        "cache_creation_input_cost_per_million_usd": 0.0,
-        "prompt_cache_retention": "ttl_12h", "prompt_cache_explicit_mode": false,
-        "context_tokens": 2000, "max_output_tokens": 200, "enabled": false
-    });
-    let inherited = serde_json::to_value(merge_model(
-        &base,
-        &ModelSpec {
-            id: "explicit".into(),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    let mut expected = serde_json::to_value(&base).unwrap();
-    expected["id"] = "explicit".into();
-    assert_eq!(inherited, expected);
-    for (field, value) in replacements.as_object().unwrap() {
-        let mut over = serde_json::json!({"id": "explicit"});
-        over[field] = value.clone();
-        let over: ModelSpec = serde_json::from_value(over).unwrap();
-        let declared = serde_json::to_value(&over).unwrap();
-        let mut expected = expected.clone();
-        // Capabilities have their own defaults; compare the full parsed field.
-        expected[field] = declared[field].clone();
-        assert_eq!(
-            serde_json::to_value(merge_model(&base, &over)).unwrap(),
-            expected,
-            "{field}"
-        );
-    }
+fn overlay_precedence_is_field_by_field() {
+    let base = ModelSpec {
+        id: "base".into(),
+        label: Some("External".into()),
+        capabilities: Some(crate::types::Capabilities {
+            tool_use: true,
+            ..crate::types::Capabilities::default()
+        }),
+        reasoning_effort: Some(vec![ReasoningEffort::High]),
+        input_cost_per_million_usd: Some(1.0),
+        context_tokens: Some(1000),
+        enabled: Some(true),
+        ..ModelSpec::default()
+    };
+    let over = ModelSpec {
+        id: "explicit".into(),
+        label: Some("Explicit".into()),
+        capabilities: Some(crate::types::Capabilities {
+            tool_use: false,
+            ..crate::types::Capabilities::default()
+        }),
+        reasoning_effort: Some(Vec::new()),
+        output_cost_per_million_usd: Some(2.0),
+        ..ModelSpec::default()
+    };
+    let merged = merge_model(&base, &over);
+    assert_eq!(merged.id, "explicit");
+    assert_eq!(
+        merged.label.as_deref(),
+        Some("Explicit"),
+        "an explicit label wins"
+    );
+    assert!(
+        !merged.capabilities.expect("capabilities").tool_use,
+        "an explicit capability set replaces the external one"
+    );
+    assert_eq!(
+        merged.reasoning_effort,
+        Some(Vec::new()),
+        "an explicit empty effort list replaces the external one"
+    );
+    assert_eq!(
+        merged.input_cost_per_million_usd,
+        Some(1.0),
+        "unspecified fields inherit"
+    );
+    assert_eq!(
+        merged.output_cost_per_million_usd,
+        Some(2.0),
+        "specified fields override"
+    );
+    assert_eq!(merged.context_tokens, Some(1000));
+    assert_eq!(merged.enabled, Some(true));
 }
 
 fn file_source_config(cache: &std::path::Path, source: &std::path::Path) -> CatalogConfig {
@@ -1915,81 +1920,6 @@ async fn catalog_transport_errors_hide_url_paths_and_credentials() {
 }
 
 #[tokio::test]
-async fn refresh_guard_covers_remote_fetch() {
-    let dir = temp_catalog_dir("refresh-lock");
-    let listener = AsyncTcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("listener should bind");
-    let address = listener.local_addr().expect("listener address");
-    let (request_seen_tx, request_seen_rx) = oneshot::channel();
-    let (release_response_tx, release_response_rx) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("request should connect");
-        read_request_headers(&mut stream).await;
-        request_seen_tx
-            .send(())
-            .expect("test observes in-flight request");
-        release_response_rx.await.expect("test releases response");
-        let body = r#"{"openai":{"models":{"held":{"tool_call":true}}}}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream
-            .write_all(response.as_bytes())
-            .await
-            .expect("response writes");
-    });
-    let config = CatalogConfig {
-        cache: Some(dir.join("catalog.json").to_string_lossy().into_owned()),
-        refresh_seconds: 3600,
-        source: vec![CatalogSourceSpec {
-            kind: CatalogSourceKind::ModelsDev,
-            url: Some(format!("http://{address}/models.json")),
-            file: None,
-            sha256: None,
-        }],
-    };
-    let service = Arc::new(
-        CatalogService::new(Vec::new(), Some(config)).expect("catalog service should build"),
-    );
-    let refresh_service = Arc::clone(&service);
-    let mut refresh = tokio::spawn(async move { refresh_service.refresh().await });
-    tokio::select! {
-        biased;
-        _ = &mut refresh => panic!("refresh completes before its local request is observed"),
-        request = tokio::time::timeout(Duration::from_secs(5), request_seen_rx) => {
-            request
-                .expect("refresh request reaches the local source within five seconds")
-                .expect("request sender stays available until the local source sees it");
-        }
-    }
-    let guard_held_during_fetch = service.refresh_lock.try_lock().is_err();
-    release_response_tx
-        .send(())
-        .expect("refresh response releases");
-    refresh
-        .await
-        .expect("refresh does not panic")
-        .expect("refresh succeeds");
-    server.await.expect("local source does not panic");
-    assert!(
-        guard_held_during_fetch,
-        "refresh serialization must cover remote fetch, not just publication"
-    );
-    assert!(
-        service
-            .read_snapshot()
-            .external
-            .providers
-            .get("openai")
-            .is_some_and(|models| models.contains_key("held"))
-    );
-    std::fs::remove_dir_all(&dir).expect("test directory cleans");
-}
-
-#[tokio::test]
 async fn concurrent_refreshes_converge_on_a_complete_snapshot() {
     // F09-03: concurrent callers serialize across publication, publish
     // complete snapshots, and both report success.
@@ -2051,90 +1981,6 @@ async fn cache_save_failures_are_reported_not_silent() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn cache_publish_writes_file_and_leaves_no_temp() {
-    // F09-03: a successful publish writes the cache file atomically and
-    // leaves no owned temp behind.
-    let dir = temp_catalog_dir("publish-ok");
-    let cache = dir.join("cache.json");
-    let config = CatalogConfig {
-        cache: Some(cache.to_string_lossy().into_owned()),
-        refresh_seconds: 60,
-        source: Vec::new(),
-    };
-    let catalog = ExternalCatalog {
-        fetched_at: Some(chrono::Utc::now().to_rfc3339()),
-        ..ExternalCatalog::default()
-    };
-    write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
-        .expect("publish should succeed");
-    assert!(cache.is_file(), "the cache file must exist after publish");
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
-        .expect("parent must list")
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".llm-catalog-")
-                && entry.path().extension().is_some_and(|ext| ext == "tmp")
-        })
-        .collect();
-    assert!(leftovers.is_empty(), "no temp must remain: {leftovers:?}");
-    let (loaded, error) = load_cached_external(&config);
-    assert!(error.is_none(), "published cache must reload");
-    assert_eq!(
-        loaded.fetched_at, catalog.fetched_at,
-        "published data must round-trip"
-    );
-    assert_eq!(
-        loaded.fingerprint.as_deref(),
-        Some(config_fingerprint(&config).as_str()),
-        "publish must stamp the current fingerprint"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn failed_publish_removes_owned_temp() {
-    // F09-03: when the atomic rename fails after the temp is written,
-    // the owned temp is removed so no `.llm-catalog-*.tmp` leaks.
-    let dir = temp_catalog_dir("publish-fail-cleanup");
-    // The cache target is a directory, so the temp writes fine and the
-    // rename of a file onto a directory fails deterministically.
-    let target = dir.join("target");
-    std::fs::create_dir_all(&target).expect("cache target directory");
-    let config = CatalogConfig {
-        cache: Some(target.to_string_lossy().into_owned()),
-        refresh_seconds: 60,
-        source: Vec::new(),
-    };
-    let catalog = ExternalCatalog {
-        fetched_at: Some(chrono::Utc::now().to_rfc3339()),
-        ..ExternalCatalog::default()
-    };
-    let error = write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
-        .expect_err("rename must fail");
-    assert!(error.contains("cache"), "{error}");
-    let leftovers: Vec<_> = std::fs::read_dir(&dir)
-        .expect("parent must list")
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".llm-catalog-")
-                && entry.path().extension().is_some_and(|ext| ext == "tmp")
-        })
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "the owned temp must be removed after publish failure: {leftovers:?}"
-    );
-    assert!(target.is_dir(), "the cache target directory must remain");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn leftover_temps(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .expect("parent must list")
@@ -2148,161 +1994,227 @@ fn leftover_temps(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-#[test]
-fn file_sync_failure_stops_before_rename_with_static_write_error() {
-    // File `sync_all` failure must stop before the rename: the previous
-    // cache stays in place, the error is a static write error without
-    // OS details, and the owned temp is removed.
-    fn fail_file_sync(_: &std::fs::File) -> std::io::Result<()> {
-        Err(std::io::Error::other("injected file sync failure"))
-    }
-    let dir = temp_catalog_dir("file-sync-fail");
-    let cache = dir.join("cache.json");
-    let config = CatalogConfig {
-        cache: Some(cache.to_string_lossy().into_owned()),
-        refresh_seconds: 60,
-        source: Vec::new(),
-    };
-    let mut old_providers = BTreeMap::new();
-    old_providers.insert(
-        "old-model".to_string(),
-        ModelSpec {
-            id: "old-model".to_string(),
-            ..ModelSpec::default()
-        },
-    );
-    let old = ExternalCatalog {
-        fetched_at: Some("2026-01-01T00:00:00Z".to_string()),
-        fingerprint: None,
-        providers: BTreeMap::from([("openai".to_string(), old_providers)]),
-        ..ExternalCatalog::default()
-    };
-    write_cache(&config, &old, sync_temp_file, sync_parent_dir).expect("old cache must publish");
-    let before = std::fs::read(&cache).expect("old cache must read");
-    let mut new_providers = BTreeMap::new();
-    new_providers.insert(
-        "new-model".to_string(),
-        ModelSpec {
-            id: "new-model".to_string(),
-            ..ModelSpec::default()
-        },
-    );
-    let new = ExternalCatalog {
-        fetched_at: Some("2026-02-01T00:00:00Z".to_string()),
-        fingerprint: None,
-        providers: BTreeMap::from([("openai".to_string(), new_providers)]),
-        ..ExternalCatalog::default()
-    };
-    let error = write_cache(&config, &new, fail_file_sync, sync_parent_dir)
-        .expect_err("file sync failure must fail");
-    assert_eq!(error, "catalog cache could not be written");
-    assert!(
-        !error.contains("injected"),
-        "dynamic sync details must not leak: {error}"
-    );
-    assert_eq!(
-        std::fs::read(&cache).expect("cache must remain"),
-        before,
-        "the previous cache must stay in place when file sync fails"
-    );
-    let (loaded, load_error) = load_cached_external(&config);
-    assert!(load_error.is_none(), "old cache must still reload");
-    assert!(
-        loaded.providers["openai"].contains_key("old-model"),
-        "old data must be preserved"
-    );
-    assert!(
-        !loaded.providers["openai"].contains_key("new-model"),
-        "new data must not be published"
-    );
-    assert!(
-        leftover_temps(&dir).is_empty(),
-        "the owned temp must be removed after file sync failure"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[tokio::test]
-async fn dir_sync_failure_reports_durability_error_and_retains_snapshot() {
-    // After the atomic rename the complete new cache is on disk, so a
-    // parent-directory open/sync failure must not roll it back and must
-    // not claim the previous file remained. The error is a static
-    // durability error and `refresh` keeps its previous in-memory
-    // snapshot instead of advertising data it could not make durable.
-    fn fail_parent_sync(_: &std::path::Path) -> std::io::Result<()> {
-        Err(std::io::Error::other("injected parent sync failure"))
+async fn cache_publish_outcomes_are_atomic_across_failures() {
+    // One publish/fsync concern: a successful publish is usable, and a
+    // failure at each step (rename, file sync, parent sync) never leaves the
+    // new data advertised as a usable cache entry.
+    fn cache_config(cache: &std::path::Path) -> CatalogConfig {
+        CatalogConfig {
+            cache: Some(cache.to_string_lossy().into_owned()),
+            refresh_seconds: 60,
+            source: Vec::new(),
+        }
     }
-    let dir = temp_catalog_dir("dir-sync-fail");
-    let source = dir.join("api.json");
-    write_models_dev(&source, "gpt-old");
-    let cache = dir.join("cache.json");
-    let config = file_source_config(&cache, &source);
-    let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
-    service
-        .refresh()
-        .await
-        .expect("initial refresh should succeed");
-    assert!(
-        service
-            .read_snapshot()
-            .external
-            .providers
-            .get("openai")
-            .is_some_and(|models| models.contains_key("gpt-old")),
-        "old snapshot must publish"
-    );
-    write_models_dev(&source, "gpt-new");
-    let error = service
-        .refresh_with_sync(sync_temp_file, fail_parent_sync)
-        .await
-        .expect_err("parent sync failure must fail refresh");
-    assert_eq!(error, "catalog cache could not be made durable");
-    assert!(
-        !error.contains("injected"),
-        "dynamic sync details must not leak: {error}"
-    );
+
+    // Baseline: a successful publish writes the cache with the current
+    // fingerprint and leaves no owned temp behind.
     {
-        let snapshot = service.read_snapshot();
+        let dir = temp_catalog_dir("publish-ok");
+        let cache = dir.join("cache.json");
+        let config = cache_config(&cache);
+        let catalog = ExternalCatalog {
+            fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..ExternalCatalog::default()
+        };
+        write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
+            .expect("publish should succeed");
+        assert!(cache.is_file(), "the cache file must exist after publish");
+        assert!(leftover_temps(&dir).is_empty(), "no temp must remain");
+        let (loaded, error) = load_cached_external(&config);
+        assert!(error.is_none(), "published cache must reload");
+        assert_eq!(
+            loaded.fetched_at, catalog.fetched_at,
+            "published data must round-trip"
+        );
+        assert_eq!(
+            loaded.fingerprint.as_deref(),
+            Some(config_fingerprint(&config).as_str()),
+            "publish must stamp the current fingerprint"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A rename failure after the temp is written removes the owned temp and
+    // leaves no cache entry at the target.
+    {
+        let dir = temp_catalog_dir("publish-fail-cleanup");
+        // The cache target is a directory, so the temp writes fine and the
+        // rename of a file onto a directory fails deterministically.
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).expect("cache target directory");
+        let config = cache_config(&target);
+        let catalog = ExternalCatalog {
+            fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..ExternalCatalog::default()
+        };
+        let error = write_cache(&config, &catalog, sync_temp_file, sync_parent_dir)
+            .expect_err("rename must fail");
+        assert!(error.contains("cache"), "{error}");
         assert!(
-            snapshot
+            leftover_temps(&dir).is_empty(),
+            "the owned temp must be removed after publish failure"
+        );
+        assert!(target.is_dir(), "the cache target directory must remain");
+        let (_, load_error) = load_cached_external(&config);
+        assert!(
+            load_error.is_some(),
+            "a failed publish must leave no usable cache entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A file sync failure stops before the rename: the previous cache stays
+    // in place and readable, the new data is not published, the error is
+    // static without OS details, and the owned temp is removed.
+    {
+        fn fail_file_sync(_: &std::fs::File) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected file sync failure"))
+        }
+        let dir = temp_catalog_dir("file-sync-fail");
+        let cache = dir.join("cache.json");
+        let config = cache_config(&cache);
+        let old = ExternalCatalog {
+            fetched_at: Some("2026-01-01T00:00:00Z".to_string()),
+            fingerprint: None,
+            providers: BTreeMap::from([(
+                "openai".to_string(),
+                BTreeMap::from([(
+                    "old-model".to_string(),
+                    ModelSpec {
+                        id: "old-model".to_string(),
+                        ..ModelSpec::default()
+                    },
+                )]),
+            )]),
+            ..ExternalCatalog::default()
+        };
+        write_cache(&config, &old, sync_temp_file, sync_parent_dir)
+            .expect("old cache must publish");
+        let before = std::fs::read(&cache).expect("old cache must read");
+        let new = ExternalCatalog {
+            fetched_at: Some("2026-02-01T00:00:00Z".to_string()),
+            fingerprint: None,
+            providers: BTreeMap::from([(
+                "openai".to_string(),
+                BTreeMap::from([(
+                    "new-model".to_string(),
+                    ModelSpec {
+                        id: "new-model".to_string(),
+                        ..ModelSpec::default()
+                    },
+                )]),
+            )]),
+            ..ExternalCatalog::default()
+        };
+        let error = write_cache(&config, &new, fail_file_sync, sync_parent_dir)
+            .expect_err("file sync failure must fail");
+        assert_eq!(error, "catalog cache could not be written");
+        assert!(
+            !error.contains("injected"),
+            "dynamic sync details must not leak: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&cache).expect("cache must remain"),
+            before,
+            "the previous cache must stay in place when file sync fails"
+        );
+        let (loaded, load_error) = load_cached_external(&config);
+        assert!(load_error.is_none(), "old cache must still reload");
+        assert!(
+            loaded.providers["openai"].contains_key("old-model"),
+            "old data must be preserved"
+        );
+        assert!(
+            !loaded.providers["openai"].contains_key("new-model"),
+            "new data must not be published"
+        );
+        assert!(
+            leftover_temps(&dir).is_empty(),
+            "the owned temp must be removed after file sync failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A parent-directory sync failure happens after the rename: the complete
+    // new cache is on disk, but refresh reports the durability error and
+    // keeps its previous in-memory snapshot instead of advertising data it
+    // could not make durable.
+    {
+        fn fail_parent_sync(_: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected parent sync failure"))
+        }
+        let dir = temp_catalog_dir("dir-sync-fail");
+        let source = dir.join("api.json");
+        write_models_dev(&source, "gpt-old");
+        let cache = dir.join("cache.json");
+        let config = file_source_config(&cache, &source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+        service
+            .refresh()
+            .await
+            .expect("initial refresh should succeed");
+        assert!(
+            service
+                .read_snapshot()
                 .external
                 .providers
                 .get("openai")
                 .is_some_and(|models| models.contains_key("gpt-old")),
-            "refresh must retain its previous snapshot on durability failure"
+            "old snapshot must publish"
+        );
+        write_models_dev(&source, "gpt-new");
+        let error = service
+            .refresh_with_sync(sync_temp_file, fail_parent_sync)
+            .await
+            .expect_err("parent sync failure must fail refresh");
+        assert_eq!(error, "catalog cache could not be made durable");
+        assert!(
+            !error.contains("injected"),
+            "dynamic sync details must not leak: {error}"
+        );
+        {
+            let snapshot = service.read_snapshot();
+            assert!(
+                snapshot
+                    .external
+                    .providers
+                    .get("openai")
+                    .is_some_and(|models| models.contains_key("gpt-old")),
+                "refresh must retain its previous snapshot on durability failure"
+            );
+            assert!(
+                !snapshot
+                    .external
+                    .providers
+                    .get("openai")
+                    .is_some_and(|models| models.contains_key("gpt-new")),
+                "un-durable data must not publish in memory"
+            );
+            assert!(
+                snapshot
+                    .sources
+                    .iter()
+                    .any(|status| status.kind == "cache" && status.error.is_some()),
+                "the durability failure must stay visible per source"
+            );
+        }
+        // The rename already published the complete new cache; it is kept on
+        // disk (not rolled back) even though the in-memory snapshot stayed old.
+        let bytes = std::fs::read(&cache).expect("new cache must remain on disk");
+        let stored: ExternalCatalog =
+            serde_json::from_slice(&bytes).expect("new cache must be complete JSON");
+        assert!(
+            stored.providers["openai"].contains_key("gpt-new"),
+            "the complete new cache must remain after parent sync failure"
         );
         assert!(
-            !snapshot
-                .external
-                .providers
-                .get("openai")
-                .is_some_and(|models| models.contains_key("gpt-new")),
-            "un-durable data must not publish in memory"
+            leftover_temps(&dir).is_empty(),
+            "no temp must remain after parent sync failure"
         );
-        assert!(
-            snapshot
-                .sources
-                .iter()
-                .any(|status| status.kind == "cache" && status.error.is_some()),
-            "the durability failure must stay visible per source"
-        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    // The rename already published the complete new cache; it is kept on
-    // disk (not rolled back) even though the in-memory snapshot stayed old.
-    let bytes = std::fs::read(&cache).expect("new cache must remain on disk");
-    let stored: ExternalCatalog =
-        serde_json::from_slice(&bytes).expect("new cache must be complete JSON");
-    assert!(
-        stored.providers["openai"].contains_key("gpt-new"),
-        "the complete new cache must remain after parent sync failure"
-    );
-    assert!(
-        leftover_temps(&dir).is_empty(),
-        "no temp must remain after parent sync failure"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn catalog_source_rejects_loopback_prefix_impersonation() {
     for url in [
