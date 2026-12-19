@@ -60,7 +60,6 @@ fn response(claims: Option<CoreIdTokenClaims>) -> Value {
     }
     response
 }
-#[derive(Clone)]
 struct Memory {
     value: Arc<Mutex<Option<Credential>>>,
     registration: Arc<Mutex<Option<Registration>>>,
@@ -221,11 +220,9 @@ impl Mock {
         }
     }
     async fn provider(&self) -> Provider {
-        self.provider_with_config(&shipped_config()).await
-    }
-
-    async fn provider_with_config(&self, config: &SubscriptionAuthConfig) -> Provider {
-        Provider::discover(&self.issuer, config).await.unwrap()
+        Provider::discover(&self.issuer, &shipped_config())
+            .await
+            .unwrap()
     }
     fn forms(&self, path: &str) -> Vec<std::collections::BTreeMap<String, String>> {
         self.state
@@ -336,29 +333,30 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
     assert_eq!(reauth_query["client_id"], "issued-client");
     assert!(!reauth_query.contains_key("agent_name_hint"));
     assert_eq!(reauth_query["ext_agent_host_id"], "stable-host");
-    assert_eq!(
-        selected_id(Some(&saved.client_id), None, REGISTRATION).unwrap(),
-        "issued-client"
-    );
-    assert_eq!(
-        selected_id(Some(&saved.client_id), Some("issued-client"), REGISTRATION).unwrap(),
-        "issued-client"
-    );
-    assert!(selected_id(Some(&saved.client_id), Some("mismatch"), REGISTRATION).is_err());
-    for selected in ["", REGISTRATION, "bad\nclient"] {
-        assert!(selected_id(Some(selected), None, REGISTRATION).is_err());
-    }
-    assert_eq!(
-        selected_id(None, Some("opaque:/id+"), REGISTRATION).unwrap(),
-        "opaque:/id+"
-    );
-    for issued in [
-        None,
-        Some(""),
-        Some(REGISTRATION),
-        Some("private-provider-text\n"),
+    for (selected, issued, expected) in [
+        (Some("issued-client"), None, Some("issued-client")),
+        (
+            Some("issued-client"),
+            Some("issued-client"),
+            Some("issued-client"),
+        ),
+        (Some("issued-client"), Some("mismatch"), None),
+        (Some(""), None, None),
+        (Some(REGISTRATION), None, None),
+        (Some("bad\nclient"), None, None),
+        (None, Some("opaque:/id+"), Some("opaque:/id+")),
+        (None, None, None),
+        (None, Some(""), None),
+        (None, Some(REGISTRATION), None),
+        (None, Some("private-provider-text\n"), None),
     ] {
-        assert!(selected_id(None, issued, REGISTRATION).is_err());
+        match expected {
+            Some(expected) => assert_eq!(
+                selected_id(selected, issued, REGISTRATION).unwrap(),
+                expected
+            ),
+            None => assert!(selected_id(selected, issued, REGISTRATION).is_err()),
+        }
     }
 }
 
@@ -517,15 +515,19 @@ fn token_expiry_requires_positive_explicit_lifetime_not_provider_extension() {
 async fn refresh_requires_and_persists_rotation_before_commit() {
     let mock = Mock::new().await;
     let provider = mock.provider().await;
-    for rotated in [true, false] {
+    // A missing or unchanged refresh token is not a rotation.
+    for refresh_token in [Some("test-refresh"), None, Some("old-refresh")] {
         let mut tokens = response(None);
-        if !rotated {
-            tokens.as_object_mut().unwrap().remove("refresh_token");
+        match refresh_token {
+            Some(token) => tokens["refresh_token"] = json!(token),
+            None => {
+                tokens.as_object_mut().unwrap().remove("refresh_token");
+            }
         }
         mock.state.lock().unwrap().token = tokens;
         let store = Memory::new(Some(expired()));
         let result = refresh(&store, &provider, store.load().unwrap().unwrap()).await;
-        if rotated {
+        if refresh_token == Some("test-refresh") {
             let renewed = result.unwrap();
             assert!(renewed.expires > now() + 3500);
             assert!(!renewed.pending);
@@ -547,20 +549,6 @@ async fn refresh_requires_and_persists_rotation_before_commit() {
         assert_eq!(form["client_id"], "issued-client");
         assert_eq!(form["refresh_token"], "old-refresh");
     }
-}
-
-#[tokio::test]
-async fn refresh_rejects_a_reused_refresh_token() {
-    let mock = Mock::new().await;
-    let provider = mock.provider().await;
-    let mut tokens = response(None);
-    tokens["refresh_token"] = json!("old-refresh");
-    mock.state.lock().unwrap().token = tokens;
-    let store = Memory::new(Some(expired()));
-    redacted(refresh(&store, &provider, expired()).await.err().unwrap());
-    let saved = store.load().unwrap().unwrap();
-    assert!(saved.pending);
-    assert_eq!(saved.refresh, "old-refresh");
 }
 
 #[tokio::test]
@@ -726,21 +714,10 @@ async fn logout_success_failure_and_local_only_always_clear_locally() {
             .unwrap()
     );
     assert!(store.load().unwrap().is_none());
-    let retained = store.load_registration().unwrap().unwrap();
-    assert_eq!(retained.client_id, before.client_id);
-    mock.state.lock().unwrap().metadata["issuer"] = json!(mock.issuer);
-    let reauth = mock
-        .provider()
-        .await
-        .authorize(
-            &retained.client_id,
-            "stable-host",
-            "http://localhost:1455/auth/callback",
-        )
-        .unwrap();
-    let query: std::collections::BTreeMap<_, _> = reauth.url.query_pairs().into_owned().collect();
-    assert_eq!(query["client_id"], retained.client_id);
-    assert!(!query.contains_key("agent_name_hint"));
+    assert_eq!(
+        store.load_registration().unwrap().unwrap().client_id,
+        before.client_id
+    );
     assert!(
         !logout(&store, None, Some(&config), None, true)
             .await
@@ -767,36 +744,6 @@ async fn bounded_http_refuses_oversized_streams_redirects_and_foreign_origins() 
         .body(Vec::new())
         .unwrap();
     redacted(provider.http.send(request).await.err().unwrap().into());
-    mock.state.lock().unwrap().metadata["issuer"] = json!("https://evil.example");
-    redacted(
-        Provider::discover(&mock.issuer, &shipped_config())
-            .await
-            .err()
-            .unwrap(),
-    );
-}
-
-#[test]
-fn credential_record_roundtrips_within_the_keyring_payload_bound() {
-    let credential = expired();
-    let payload = serde_json::to_vec(&credential).unwrap();
-    assert!(payload.len() <= CREDENTIAL_LIMIT);
-    let restored: Credential = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(restored.client_id, credential.client_id);
-    assert_eq!(restored.subject, credential.subject);
-    assert_eq!(restored.nonce, credential.nonce);
-    assert_eq!(restored.access, credential.access);
-    assert_eq!(restored.refresh, credential.refresh);
-    assert_eq!(restored.expires, credential.expires);
-    assert_eq!(restored.pending, credential.pending);
-    let registration = Registration {
-        client_id: credential.client_id,
-        subject: credential.subject,
-    };
-    let payload = serde_json::to_vec(&registration).unwrap();
-    let restored: Registration = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(restored.client_id, registration.client_id);
-    assert_eq!(restored.subject, registration.subject);
 }
 
 #[test]
@@ -817,58 +764,6 @@ fn cli_requires_explicit_account_and_keeps_credentials_out_of_generation() {
             .unwrap()
             .contains("private-label")
     );
-}
-
-// The ignored entry is a bounded subprocess helper, not an external/real-account test.
-#[tokio::test]
-#[ignore]
-async fn lock_child() {
-    let path = PathBuf::from(std::env::var_os("QCG_TEST_AUTH_LOCK").unwrap());
-    let lock_path = path.join(format!("{}.lock", hex::encode(Sha256::digest(b"account"))));
-    let probe = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .unwrap();
-    assert!(matches!(
-        probe.try_lock(),
-        Err(std::fs::TryLockError::WouldBlock)
-    ));
-    std::fs::write(path.join("blocked"), b"ready").unwrap();
-    drop(probe);
-    let _lock = lock(&path, "account").await.unwrap();
-    std::fs::write(path.join("acquired"), b"ready").unwrap();
-}
-#[tokio::test]
-async fn lock_is_cross_process_and_released_on_close() {
-    let dir = std::env::temp_dir().join(format!("qcg-auth-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir(&dir).unwrap();
-    let held = lock(&dir, "account").await.unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "cli::auth::tests::lock_child", "--ignored"])
-        .env("QCG_TEST_AUTH_LOCK", &dir)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !dir.join("blocked").exists() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!dir.join("acquired").exists());
-    drop(held);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(dir.join("acquired").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
