@@ -7,14 +7,15 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
     CreateTaskResult, DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams,
     GetTaskResult, InputRequest, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, Tool, UpdateTaskParams,
+    ServerCapabilities, ServerConfig, SubscriptionFilter, Task, TaskPayload, TaskStatus, Tool,
+    UpdateTaskParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext, SubscriptionSink};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use rmcp::{ErrorData, ServerHandler};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -308,16 +309,9 @@ impl ServerHandler for CountingTool {
         } else if complete {
             TaskPayload::Completed { result: json!({"content": [], "structuredContent": {"echo": self.expected_echo, "done": true}}).as_object().unwrap().clone() }
         } else {
-            TaskPayload::InputRequired { input_requests: BTreeMap::from([
-                ("external".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
-                    meta: None, message: "Continue on the external site".into(), url: NO_STATE_URL.into(), elicitation_id: String::new(),
-                }))),
-                ("profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
-                    meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
-                        "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                    })).unwrap(),
-                }))),
-            ]) }
+            TaskPayload::InputRequired {
+                input_requests: task_input_requests(),
+            }
         };
         Ok(GetTaskResult::new(DetailedTask::new(
             task(payload.status()),
@@ -331,16 +325,7 @@ impl ServerHandler for CountingTool {
         _: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         assert_eq!(request.task_id, PRIVATE_TASK_ID);
-        assert_eq!(
-            request.input_responses,
-            BTreeMap::from([
-                ("external".into(), json!({"action":"accept"})),
-                (
-                    "profile".into(),
-                    json!({"action":"accept","content":{"name":"Ada"}})
-                ),
-            ])
-        );
+        assert_eq!(request.input_responses, task_input_responses());
         self.task_events.lock().unwrap().push("update");
         Ok(())
     }
@@ -418,21 +403,10 @@ impl MockMcp {
             task_sidecars,
             result_override,
         };
-        let service: StreamableHttpService<CountingTool, LocalSessionManager> =
-            StreamableHttpService::new(
-                move || Ok(tool.clone()),
-                Arc::new(LocalSessionManager::default()),
-                StreamableHttpServerConfig::default()
-                    .with_legacy_session_mode(false)
-                    .with_json_response(true),
-            );
-        let app = axum::Router::new().nest_service("/mcp", service);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (url, task) = serve_mcp(tool).await;
         let spec = serde_json::from_value(json!({
             "id": "mock", "transport": "streamable_http", "lifecycle": "discover",
-            "url": format!("http://{address}/mcp"), "auth": "none",
+            "url": url, "auth": "none",
             "allowed_hosts": ["127.0.0.1"], "timeout_seconds": 3,
             "allowed_destinations": destinations, "destination_decider": decider
         }))
@@ -457,6 +431,273 @@ impl MockMcp {
     }
 }
 
+/// Serves one in-process MCP handler on a loopback port and returns its
+/// streamable-HTTP URL plus the server task.
+async fn serve_mcp<H>(handler: H) -> (String, tokio::task::JoinHandle<()>)
+where
+    H: ServerHandler + Clone + Send + 'static,
+{
+    let service: StreamableHttpService<H, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    (format!("http://{address}/mcp"), server)
+}
+
+fn discover_runtime(url: &str) -> llm::LlmRuntime {
+    let mut runtime = test_runtime();
+    runtime.mcp = mcp::McpRuntime::from_specs(vec![
+        serde_json::from_value(json!({
+            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
+            "url": url, "auth":"none",
+            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
+        }))
+        .unwrap(),
+    ])
+    .unwrap();
+    runtime
+}
+
+fn mcp_declarations(names: &[&str]) -> Vec<ToolDecl> {
+    names
+        .iter()
+        .map(|name| {
+            serde_json::from_value(json!({"kind":"mcp", "name": name, "tool": name,
+                "server":"mock", "side_effects":false, "description":"trusted description"}))
+            .unwrap()
+        })
+        .collect()
+}
+
+fn task_input_requests() -> BTreeMap<String, InputRequest> {
+    BTreeMap::from([
+        (
+            "external".into(),
+            InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
+                meta: None,
+                message: "Continue on the external site".into(),
+                url: NO_STATE_URL.into(),
+                elicitation_id: String::new(),
+            })),
+        ),
+        (
+            "profile".into(),
+            InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message: "Provide a name".into(),
+                requested_schema: serde_json::from_value(json!({
+                    "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                }))
+                .unwrap(),
+            })),
+        ),
+    ])
+}
+
+fn task_input_responses() -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("external".into(), json!({"action":"accept"})),
+        (
+            "profile".into(),
+            json!({"action":"accept","content":{"name":"Ada"}}),
+        ),
+    ])
+}
+
+/// A tool-list server whose catalog changes after a subscription notification.
+/// With `tasks` it also serves MCP task methods, so a durable task started
+/// under the old schema can be resumed after its tool disappears.
+#[derive(Clone, Default)]
+struct ChangingCatalog {
+    lists: Arc<AtomicUsize>,
+    fail_next_list: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<String>>>,
+    task_events: Arc<Mutex<Vec<&'static str>>>,
+    subscription: Arc<Mutex<Option<SubscriptionSink>>>,
+    stopped: Arc<Notify>,
+    tasks: bool,
+}
+
+impl ServerHandler for ChangingCatalog {
+    fn get_info(&self) -> ServerConfig {
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed();
+        if self.tasks {
+            capabilities = capabilities.enable_tasks();
+        }
+        ServerConfig::new(capabilities.build())
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        assert_eq!(
+            *requested,
+            SubscriptionFilter::builder().tools_list_changed().build()
+        );
+        Some(requested.clone())
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        *self.subscription.lock().unwrap() = Some(context.sink().clone());
+        context.cancelled().await;
+        self.stopped.notify_one();
+        Ok(())
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let list_number = self.lists.fetch_add(1, Ordering::Relaxed);
+        if self.fail_next_list.swap(false, Ordering::Relaxed) {
+            return Err(ErrorData::internal_error("temporary list failure", None));
+        }
+        let first = list_number == 0;
+        let input = |kind| {
+            json!({"type":"object", "required":["query"],
+            "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
+        };
+        let tool = |name, kind| {
+            Tool::new(
+                name,
+                "untrusted description",
+                input(kind).as_object().unwrap().clone(),
+            )
+        };
+        let output = |kind| {
+            Arc::new(
+                json!({"type":"object", "required":["value"],
+            "properties":{"value":{"type":kind}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+        };
+        let tools = match (self.tasks, first) {
+            (true, true) => {
+                vec![tool("changing", "string").with_raw_output_schema(output("string"))]
+            }
+            (true, false) => vec![tool("added", "string")],
+            (false, true) => vec![
+                tool("changing", "string").with_raw_output_schema(output("string")),
+                tool("removed", "string"),
+            ],
+            (false, false) => vec![
+                tool("changing", "integer").with_raw_output_schema(output("integer")),
+                tool("added", "string"),
+                tool("not_declared", "string"),
+            ],
+        };
+        Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.calls.lock().unwrap().push(request.name.to_string());
+        if !self.tasks {
+            return Ok(CallToolResult::structured(json!({"value":42})).into());
+        }
+        let args = Value::Object(request.arguments.clone().unwrap_or_default());
+        if args["start_task"] == true {
+            assert!(request.input_responses.is_none());
+            self.task_events.lock().unwrap().push("call");
+            return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
+        }
+        Ok(CallToolResult::structured(json!({"value":"preserved"})).into())
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        let mut events = self.task_events.lock().unwrap();
+        let complete = events.contains(&"update");
+        events.push("get");
+        let payload = if complete {
+            TaskPayload::Completed {
+                result: json!({"content": [], "structuredContent": {"value": "preserved"}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            }
+        } else {
+            TaskPayload::InputRequired {
+                input_requests: task_input_requests(),
+            }
+        };
+        Ok(GetTaskResult::new(DetailedTask::new(
+            task(payload.status()),
+            payload,
+        )))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        assert_eq!(request.input_responses, task_input_responses());
+        self.task_events.lock().unwrap().push("update");
+        Ok(())
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        assert_eq!(request.task_id, PRIVATE_TASK_ID);
+        self.task_events.lock().unwrap().push("cancel");
+        Ok(())
+    }
+}
+
+async fn subscribe_until_ready(subscription: &Mutex<Option<SubscriptionSink>>) -> SubscriptionSink {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(sink) = subscription.lock().unwrap().clone() {
+                break sink;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn wait_for_offer_change(mcp: &McpAgentTools, name: &str, previous: Option<&McpToolOffer>) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while mcp.tool_offer(name) == previous.cloned() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn authorization_runtime() -> llm::LlmRuntime {
     let mut runtime = test_runtime();
     let spec = serde_json::from_value(json!({
@@ -473,6 +714,23 @@ fn authorization_runtime() -> llm::LlmRuntime {
     runtime
 }
 
+fn tool_provider_capabilities() -> llm::Capabilities {
+    llm::Capabilities {
+        tool_use: true,
+        ..Default::default()
+    }
+}
+
+fn chat_response(content: llm::ChatContent, stop: llm::StopReason) -> llm::ChatResponse {
+    llm::ChatResponse {
+        content: vec![content],
+        usage: llm::TokenUsage::default(),
+        stop,
+        provider_state: None,
+        web_search: None,
+    }
+}
+
 #[derive(Clone)]
 struct CapturedFinalProvider(Arc<Mutex<Vec<Vec<String>>>>);
 
@@ -483,10 +741,7 @@ impl llm::LlmProvider for CapturedFinalProvider {
     }
 
     fn capabilities(&self) -> llm::Capabilities {
-        llm::Capabilities {
-            tool_use: true,
-            ..Default::default()
-        }
+        tool_provider_capabilities()
     }
 
     async fn complete(
@@ -497,23 +752,24 @@ impl llm::LlmProvider for CapturedFinalProvider {
             .lock()
             .unwrap()
             .push(request.tools.iter().map(|tool| tool.name.clone()).collect());
-        Ok(llm::ChatResponse {
-            content: vec![llm::ChatContent::Text("{\"ok\":true}".into())],
-            usage: llm::TokenUsage::default(),
-            stop: llm::StopReason::EndTurn,
-            provider_state: None,
-            web_search: None,
-        })
+        Ok(chat_response(
+            llm::ChatContent::Text("{\"ok\":true}".into()),
+            llm::StopReason::EndTurn,
+        ))
     }
 }
 
-fn authorization_events(harness: &ApprovalHarness) -> Vec<Value> {
+fn journal_events(harness: &ApprovalHarness, kind: &str) -> Vec<Value> {
     harness
         .journal_text()
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|event| event["t"] == "mcp_authorization_required")
+        .filter(|event| event["t"] == kind)
         .collect()
+}
+
+fn authorization_events(harness: &ApprovalHarness) -> Vec<Value> {
+    journal_events(harness, "mcp_authorization_required")
 }
 
 fn tools() -> Vec<ToolDecl> {
@@ -569,6 +825,15 @@ fn context<'a>(
     }
 }
 
+fn first_sidecar(dir: &camino::Utf8Path) -> std::path::PathBuf {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
 fn payload_bytes(harness: &ApprovalHarness) -> Vec<Vec<u8>> {
     std::fs::read_dir(harness.root.join("meta/pending-payloads"))
         .unwrap()
@@ -598,9 +863,7 @@ async fn offered_checkpoint(
     runtime: &llm::LlmRuntime,
     call: llm::ChatToolCall,
 ) -> AgentCheckpoint {
-    let mut mcp = McpAgentTools::prepare(ctx, node, runtime, &tools())
-        .await
-        .unwrap();
+    let mut mcp = prepare_mcp(ctx, node, runtime, &tools()).await;
     let offer = mcp
         .tool_offer(&call.name)
         .expect("mock must offer the alias");
@@ -611,12 +874,74 @@ async fn offered_checkpoint(
     }
 }
 
+fn agent_step(runtime: &Arc<llm::LlmRuntime>) -> LlmAgentStep {
+    LlmAgentStep {
+        runtime: runtime.clone(),
+    }
+}
+
+async fn prepare_mcp(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    runtime: &llm::LlmRuntime,
+    declarations: &[ToolDecl],
+) -> McpAgentTools {
+    McpAgentTools::prepare(ctx, node, runtime, declarations)
+        .await
+        .unwrap()
+}
+
+async fn record_offered_checkpoint(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    runtime: &llm::LlmRuntime,
+    call: llm::ChatToolCall,
+    tools: &[ToolDecl],
+) {
+    record_agent_checkpoint(
+        ctx,
+        node,
+        0,
+        "before_side_effect",
+        &offered_checkpoint(ctx, node, runtime, call).await,
+        tools,
+    )
+    .unwrap();
+}
+
 fn original(ask: bool) -> llm::ChatToolCall {
     llm::ChatToolCall {
         id: "call-1".into(),
         name: "remote".into(),
         args: json!({"token": "original-test-value", "ask": ask}),
     }
+}
+
+fn audit_events(harness: &ApprovalHarness) -> Vec<Value> {
+    std::fs::read_to_string(harness.root.join("meta/audit.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn journal_waiting(journal: &JournalWriter, node: &NodeDef, question: &FormSpec) {
+    journal
+        .event(
+            "run_waiting",
+            json!({"node": node.id, "question_id": question.id,
+                "question": engine::journal_question(question)}),
+        )
+        .unwrap();
+}
+
+fn journal_answered(journal: &JournalWriter, question: &FormSpec, values: &Value) {
+    journal
+        .event(
+            "user_answered",
+            json!({"question_id": question.id, "values": values}),
+        )
+        .unwrap();
 }
 
 fn journal(harness: &ApprovalHarness) -> JournalWriter {
@@ -646,11 +971,7 @@ async fn agent_oauth_discovery_fails_by_default_with_structured_provenance() {
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
-    let result = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&runtime).execute(&mut ctx, &node).await;
 
     assert!(matches!(
         result,
@@ -677,12 +998,7 @@ async fn agent_wait_reenters_discovery_after_an_empty_answer_without_tool_dispat
     let initial_journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&initial_run, &initial_journal, &mut vars, &runtime);
-    let result = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await
-    .unwrap();
+    let result = agent_step(&runtime).execute(&mut ctx, &node).await.unwrap();
     let StepOutcome::NeedsUser { question, .. } = result else {
         panic!("expected an authorization prerequisite form")
     };
@@ -692,12 +1008,10 @@ async fn agent_wait_reenters_discovery_after_an_empty_answer_without_tool_dispat
     let resumed_journal = journal(&harness);
     let mut resumed_vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut resumed_ctx = context(&resumed_run, &resumed_journal, &mut resumed_vars, &runtime);
-    let resumed = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut resumed_ctx, &node)
-    .await
-    .unwrap();
+    let resumed = agent_step(&runtime)
+        .execute(&mut resumed_ctx, &node)
+        .await
+        .unwrap();
     let StepOutcome::NeedsUser {
         question: resumed_question,
         ..
@@ -738,11 +1052,7 @@ async fn agent_degrade_omits_unavailable_server_tools_from_the_model_request() {
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &runtime);
-    let result = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&runtime).execute(&mut ctx, &node).await;
 
     assert!(matches!(
         result,
@@ -758,146 +1068,18 @@ async fn agent_degrade_omits_unavailable_server_tools_from_the_model_request() {
 #[tokio::test]
 async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
     use crate::request::AgentToolSpecs;
-    use rmcp::{
-        model::SubscriptionFilter,
-        service::{SubscriptionContext, SubscriptionSink},
-    };
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    #[derive(Clone, Default)]
-    struct ChangingCatalog {
-        lists: Arc<AtomicUsize>,
-        fail_next_list: Arc<AtomicBool>,
-        calls: Arc<Mutex<Vec<String>>>,
-        subscription: Arc<Mutex<Option<SubscriptionSink>>>,
-        stopped: Arc<Notify>,
-    }
-    impl ServerHandler for ChangingCatalog {
-        fn get_info(&self) -> ServerConfig {
-            ServerConfig::new(
-                ServerCapabilities::builder()
-                    .enable_tools()
-                    .enable_tool_list_changed()
-                    .build(),
-            )
-        }
-        fn accepted_subscription_filter(
-            &self,
-            requested: &SubscriptionFilter,
-        ) -> Option<SubscriptionFilter> {
-            assert_eq!(
-                *requested,
-                SubscriptionFilter::builder().tools_list_changed().build()
-            );
-            Some(requested.clone())
-        }
-        async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
-            *self.subscription.lock().unwrap() = Some(context.sink().clone());
-            context.cancelled().await;
-            self.stopped.notify_one();
-            Ok(())
-        }
-        async fn list_tools(
-            &self,
-            _: Option<PaginatedRequestParams>,
-            _: RequestContext<RoleServer>,
-        ) -> Result<ListToolsResult, ErrorData> {
-            let list_number = self.lists.fetch_add(1, Ordering::Relaxed);
-            if self.fail_next_list.swap(false, Ordering::Relaxed) {
-                return Err(ErrorData::internal_error("temporary list failure", None));
-            }
-            let first = list_number == 0;
-            let input = |kind| {
-                json!({"type":"object", "required":["query"],
-                "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
-            };
-            let tool = |name, kind| {
-                Tool::new(
-                    name,
-                    "untrusted description",
-                    input(kind).as_object().unwrap().clone(),
-                )
-            };
-            let output = |kind| {
-                Arc::new(
-                    json!({"type":"object", "required":["value"],
-                "properties":{"value":{"type":kind}}})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                )
-            };
-            let tools = if first {
-                vec![
-                    tool("changing", "string").with_raw_output_schema(output("string")),
-                    tool("removed", "string"),
-                ]
-            } else {
-                vec![
-                    tool("changing", "integer").with_raw_output_schema(output("integer")),
-                    tool("added", "string"),
-                    tool("not_declared", "string"),
-                ]
-            };
-            Ok(ListToolsResult {
-                tools,
-                ..Default::default()
-            })
-        }
-        async fn call_tool(
-            &self,
-            request: CallToolRequestParams,
-            _: RequestContext<RoleServer>,
-        ) -> Result<CallToolResponse, ErrorData> {
-            self.calls.lock().unwrap().push(request.name.to_string());
-            Ok(CallToolResult::structured(json!({"value":42})).into())
-        }
-    }
 
     let catalog = ChangingCatalog::default();
-    let handler = catalog.clone();
-    let service: StreamableHttpService<ChangingCatalog, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(handler.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(true),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .unwrap();
-    });
+    let (url, server) = serve_mcp(catalog.clone()).await;
     let harness = ApprovalHarness::setup("mcp-list-refresh");
     let node = node();
     let run = run(&harness, BTreeMap::new());
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut runtime = test_runtime();
-    runtime.mcp = mcp::McpRuntime::from_specs(vec![
-        serde_json::from_value(json!({
-            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
-            "url": format!("http://{address}/mcp"), "auth":"none",
-            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
-        }))
-        .unwrap(),
-    ])
-    .unwrap();
+    let runtime = discover_runtime(&url);
     let ctx = context(&run, &journal, &mut vars, &runtime);
-    let declarations: Vec<ToolDecl> = ["changing", "removed", "added"]
-        .into_iter()
-        .map(|name| {
-            serde_json::from_value(json!({"kind":"mcp", "name": name, "tool": name,
-            "server":"mock", "side_effects":false, "description":"trusted description"}))
-            .unwrap()
-        })
-        .collect();
-    let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &declarations)
-        .await
-        .unwrap();
+    let declarations = mcp_declarations(&["changing", "removed", "added"]);
+    let mut mcp = prepare_mcp(&ctx, &node, &runtime, &declarations).await;
     let specs = AgentToolSpecs::new(&ctx, &declarations).unwrap();
     mcp.refresh(&node).await.unwrap();
     let (offered, offered_revisions) = specs.snapshot(&mcp);
@@ -911,26 +1093,11 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
 
     // Deliver a change after capture and wait for the client's coalesced revision,
     // not a delay that assumes either peer has processed the notifications.
-    let subscription = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(sink) = catalog.subscription.lock().unwrap().clone() {
-                break sink;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let subscription = subscribe_until_ready(&catalog.subscription).await;
     // The setup deadline is not a lifetime limit on the HTTP SSE body.
     tokio::time::sleep(Duration::from_secs(3)).await;
     subscription.notify_tool_list_changed().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while mcp.tool_offer("removed") == offered_revisions.get("removed").cloned() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_offer_change(&mcp, "removed", offered_revisions.get("removed")).await;
     let stale = execute_mcp_tool(
         &ctx,
         &node,
@@ -1010,206 +1177,15 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
 
 #[tokio::test]
 async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
-    use rmcp::{
-        model::SubscriptionFilter,
-        service::{SubscriptionContext, SubscriptionSink},
+    let catalog = ChangingCatalog {
+        tasks: true,
+        ..Default::default()
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Clone, Default)]
-    struct TaskChangingCatalog {
-        lists: Arc<AtomicUsize>,
-        calls: Arc<Mutex<Vec<String>>>,
-        task_events: Arc<Mutex<Vec<&'static str>>>,
-        subscription: Arc<Mutex<Option<SubscriptionSink>>>,
-        stopped: Arc<Notify>,
-    }
-
-    impl ServerHandler for TaskChangingCatalog {
-        fn get_info(&self) -> ServerConfig {
-            ServerConfig::new(
-                ServerCapabilities::builder()
-                    .enable_tools()
-                    .enable_tasks()
-                    .enable_tool_list_changed()
-                    .build(),
-            )
-        }
-
-        fn accepted_subscription_filter(
-            &self,
-            requested: &SubscriptionFilter,
-        ) -> Option<SubscriptionFilter> {
-            assert_eq!(
-                *requested,
-                SubscriptionFilter::builder().tools_list_changed().build()
-            );
-            Some(requested.clone())
-        }
-
-        async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
-            *self.subscription.lock().unwrap() = Some(context.sink().clone());
-            context.cancelled().await;
-            self.stopped.notify_one();
-            Ok(())
-        }
-
-        async fn list_tools(
-            &self,
-            _: Option<PaginatedRequestParams>,
-            _: RequestContext<RoleServer>,
-        ) -> Result<ListToolsResult, ErrorData> {
-            let first = self.lists.fetch_add(1, Ordering::Relaxed) == 0;
-            let input = |kind| {
-                json!({"type":"object", "required":["query"],
-                "properties":{"query":{"type":kind,"description":"untrusted tool metadata"}}})
-            };
-            let tool = |name, kind| {
-                Tool::new(
-                    name,
-                    "untrusted description",
-                    input(kind).as_object().unwrap().clone(),
-                )
-            };
-            let output = |kind| {
-                Arc::new(
-                    json!({"type":"object", "required":["value"],
-                "properties":{"value":{"type":kind}}})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                )
-            };
-            // The task tool is present with the old string schema only before
-            // the announced change; afterwards it is removed entirely.
-            let tools = if first {
-                vec![tool("changing", "string").with_raw_output_schema(output("string"))]
-            } else {
-                vec![tool("added", "string")]
-            };
-            Ok(ListToolsResult {
-                tools,
-                ..Default::default()
-            })
-        }
-
-        async fn call_tool(
-            &self,
-            request: CallToolRequestParams,
-            _: RequestContext<RoleServer>,
-        ) -> Result<CallToolResponse, ErrorData> {
-            self.calls.lock().unwrap().push(request.name.to_string());
-            let args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if args["start_task"] == true {
-                assert!(request.input_responses.is_none());
-                self.task_events.lock().unwrap().push("call");
-                return Ok(CreateTaskResult::new(task(TaskStatus::Working)).into());
-            }
-            Ok(CallToolResult::structured(json!({"value":"preserved"})).into())
-        }
-
-        async fn get_task(
-            &self,
-            request: GetTaskParams,
-            _: RequestContext<RoleServer>,
-        ) -> Result<GetTaskResult, ErrorData> {
-            assert_eq!(request.task_id, PRIVATE_TASK_ID);
-            let mut events = self.task_events.lock().unwrap();
-            let complete = events.contains(&"update");
-            events.push("get");
-            let payload = if complete {
-                TaskPayload::Completed {
-                    result: json!({"content": [], "structuredContent": {"value": "preserved"}})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                }
-            } else {
-                TaskPayload::InputRequired { input_requests: BTreeMap::from([
-                    ("external".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
-                        meta: None, message: "Continue on the external site".into(), url: NO_STATE_URL.into(), elicitation_id: String::new(),
-                    }))),
-                    ("profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
-                        meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
-                            "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                        })).unwrap(),
-                    }))),
-                ]) }
-            };
-            Ok(GetTaskResult::new(DetailedTask::new(
-                task(payload.status()),
-                payload,
-            )))
-        }
-
-        async fn update_task(
-            &self,
-            request: UpdateTaskParams,
-            _: RequestContext<RoleServer>,
-        ) -> Result<(), ErrorData> {
-            assert_eq!(request.task_id, PRIVATE_TASK_ID);
-            assert_eq!(
-                request.input_responses,
-                BTreeMap::from([
-                    ("external".into(), json!({"action":"accept"})),
-                    (
-                        "profile".into(),
-                        json!({"action":"accept","content":{"name":"Ada"}})
-                    ),
-                ])
-            );
-            self.task_events.lock().unwrap().push("update");
-            Ok(())
-        }
-
-        async fn cancel_task(
-            &self,
-            request: CancelTaskParams,
-            _: RequestContext<RoleServer>,
-        ) -> Result<(), ErrorData> {
-            assert_eq!(request.task_id, PRIVATE_TASK_ID);
-            self.task_events.lock().unwrap().push("cancel");
-            Ok(())
-        }
-    }
-
-    let catalog = TaskChangingCatalog::default();
-    let handler = catalog.clone();
-    let service: StreamableHttpService<TaskChangingCatalog, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(handler.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(true),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .unwrap();
-    });
+    let (url, server) = serve_mcp(catalog.clone()).await;
     let harness = ApprovalHarness::setup("mcp-task-list-removal");
     let node = node();
-    let declarations: Vec<ToolDecl> = ["changing"]
-        .into_iter()
-        .map(|name| {
-            serde_json::from_value(json!({"kind":"mcp", "name": name, "tool": name,
-            "server":"mock", "side_effects":false, "description":"trusted description"}))
-            .unwrap()
-        })
-        .collect();
-    let mut runtime = test_runtime();
-    runtime.mcp = mcp::McpRuntime::from_specs(vec![
-        serde_json::from_value(json!({
-            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
-            "url": format!("http://{address}/mcp"), "auth":"none",
-            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
-        }))
-        .unwrap(),
-    ])
-    .unwrap();
+    let declarations = mcp_declarations(&["changing"]);
+    let runtime = discover_runtime(&url);
 
     // First invocation starts the durable task under the old string schema and
     // suspends for elicited input.
@@ -1217,9 +1193,7 @@ async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = context(&initial_run, &journal, &mut vars, &runtime);
-    let mut mcp = McpAgentTools::prepare(&ctx, &node, &runtime, &declarations)
-        .await
-        .unwrap();
+    let mut mcp = prepare_mcp(&ctx, &node, &runtime, &declarations).await;
     let specs = crate::request::AgentToolSpecs::new(&ctx, &declarations).unwrap();
     let (_, offered_revisions) = specs.snapshot(&mcp);
     assert_eq!(catalog.lists.load(Ordering::Relaxed), 1);
@@ -1243,36 +1217,16 @@ async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
     assert_eq!(*catalog.task_events.lock().unwrap(), ["call", "get"]);
     // The durable handle and its old output schema survive the suspension.
     let operation_id = engine::operation_id_for(&initial_run.run_id, &node.id, "task-1");
-    let sidecar = std::fs::read_dir(harness.root.join("meta/pending-payloads"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let sidecar = first_sidecar(&harness.root.join("meta/pending-payloads"));
     let sidecar_text = std::fs::read_to_string(&sidecar).unwrap();
     assert!(sidecar_text.contains(PRIVATE_TASK_ID));
     assert!(sidecar_text.contains("output_schema"));
 
     // Announce the removal while the task is suspended, then refresh the same
     // session. The removed alias must disappear from the offered catalog.
-    let subscription = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(sink) = catalog.subscription.lock().unwrap().clone() {
-                break sink;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let subscription = subscribe_until_ready(&catalog.subscription).await;
     subscription.notify_tool_list_changed().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while mcp.tool_offer("changing") == offered_revisions.get("changing").cloned() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_offer_change(&mcp, "changing", offered_revisions.get("changing")).await;
     mcp.refresh(&node).await.unwrap();
     assert!(mcp.tool_offer("changing").is_none());
     let (offered, _) = specs.snapshot(&mcp);
@@ -1313,18 +1267,12 @@ async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
     // Resume the suspended task with the elicited answers. The continuation
     // polls tasks/get and completes via tasks/update without a second
     // tools/call, validating the preserved old string schema.
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-        )
-        .unwrap();
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":{"response_0":"accept","response_1":{"name":"Ada"}}}),
-        )
-        .unwrap();
+    journal_waiting(&journal, &node, &question);
+    journal_answered(
+        &journal,
+        &question,
+        &json!({"response_0":"accept","response_1":{"name":"Ada"}}),
+    );
     let answers = journal.state().answers.clone();
     let run_resumed = run(&harness, answers);
     let mut vars_resumed = contract::ValueBag::with_inputs(BTreeMap::new());
@@ -1412,11 +1360,7 @@ async fn agent_degrade_refuses_to_drop_a_checkpointed_mcp_call() {
     )
     .unwrap();
 
-    let result = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&runtime).execute(&mut ctx, &node).await;
     assert!(matches!(
         result,
         Err(StepError::Refused { message, .. })
@@ -1442,24 +1386,11 @@ async fn missing_or_corrupt_mcp_payload_refuses_fresh_agent_recovery_without_rem
             let journal = journal(&harness);
             let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
             let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-            record_agent_checkpoint(
-                &ctx,
-                &node,
-                0,
-                "before_side_effect",
-                &offered_checkpoint(&ctx, &node, &mock.runtime, original(false)).await,
-                &tools,
-            )
-            .unwrap();
+            record_offered_checkpoint(&ctx, &node, &mock.runtime, original(false), &tools).await;
             if damage == "missing" {
                 run.clear_pending_tool_payload(&operation_id);
             } else if damage == "corrupt" {
-                let path = std::fs::read_dir(harness.root.join("meta/pending-payloads"))
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap()
-                    .path();
+                let path = first_sidecar(&harness.root.join("meta/pending-payloads"));
                 std::fs::write(path, b"{not json").unwrap();
                 assert!(run.load_pending_tool_payload(&node, &operation_id).is_err());
             } else {
@@ -1479,11 +1410,7 @@ async fn missing_or_corrupt_mcp_payload_refuses_fresh_agent_recovery_without_rem
         let before = payload_bytes(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        let result = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        }
-        .execute(&mut ctx, &node)
-        .await;
+        let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
         assert!(
             mock.hits().is_empty(),
             "unresolved payload reached MCP: {:?}",
@@ -1526,9 +1453,7 @@ async fn pending_mcp_approval_is_bound_to_the_model_offer() {
             ..Default::default()
         };
         Arc::get_mut(&mut mock.runtime).unwrap().provider = Arc::new(provider.clone());
-        let agent = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        };
+        let agent = agent_step(&mock.runtime);
         let node = node();
         let operation_id = engine::operation_id_for(&harness.run_id, &node.id, "task-1");
         let confirm_id = {
@@ -1645,15 +1570,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
         let journal = journal(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        record_agent_checkpoint(
-            &ctx,
-            &node,
-            0,
-            "before_side_effect",
-            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-            &tools,
-        )
-        .unwrap();
+        record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools).await;
     }
     {
         let run = run(&harness, BTreeMap::new());
@@ -1661,11 +1578,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         // One turn, deliberately no next model turn. The tool must complete first.
-        let result = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        }
-        .execute(&mut ctx, &node)
-        .await;
+        let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
         assert!(
             matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
             "unexpected error: {:?}",
@@ -1692,11 +1605,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let result = LlmAgentStep {
-        runtime: mock.runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
     assert!(
         matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
         "unexpected error: {:?}",
@@ -1730,9 +1639,7 @@ async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_by
             let journal = journal(&harness);
             let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
             let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-            let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-                .await
-                .unwrap();
+            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
             let outcome = execute_mcp_tool(
                 &ctx,
                 &node,
@@ -1770,11 +1677,7 @@ async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_by
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         if redacted {
             // Full agent checkpoint recovery, including saved-question binding checks.
-            let result = LlmAgentStep {
-                runtime: mock.runtime.clone(),
-            }
-            .execute(&mut ctx, &node)
-            .await;
+            let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
             assert!(
                 matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
                 "unexpected error: {:?}",
@@ -1782,9 +1685,7 @@ async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_by
             );
             assert_eq!(mock.hits(), vec![call.args]);
         } else {
-            let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-                .await
-                .unwrap();
+            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
             let outcome = execute_mcp_tool(
                 &ctx,
                 &node,
@@ -1838,15 +1739,7 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
             engine::OperationOutcome::CleanError,
         )
         .unwrap();
-        record_agent_checkpoint(
-            &ctx,
-            &node,
-            0,
-            "before_side_effect",
-            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-            &tools,
-        )
-        .unwrap();
+        record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools).await;
         run.clear_pending_tool_payload(&operation_id);
     }
     {
@@ -1856,11 +1749,7 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         let before =
             serde_json::to_value(&journal.state().operation_records[&operation_id]).unwrap();
-        let result = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        }
-        .execute(&mut ctx, &node)
-        .await;
+        let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
         assert!(
             matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
             "unexpected error: {:?}",
@@ -1878,25 +1767,13 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
                 .is_none()
         );
         // Supply the real original bytes, not the journal copy, for a legitimate retry.
-        record_agent_checkpoint(
-            &ctx,
-            &node,
-            0,
-            "before_side_effect",
-            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-            &tools,
-        )
-        .unwrap();
+        record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools).await;
     }
     let run = run(&harness, BTreeMap::new());
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let result = LlmAgentStep {
-        runtime: mock.runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
     assert!(
         matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
         "unexpected error: {:?}",
@@ -1907,46 +1784,6 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
     assert_eq!(
         journal.state().operation_records[&operation_id].status,
         engine::OperationStatus::Succeeded
-    );
-}
-
-/// The agent's own tools removed a file it wrote: the file is not an
-/// output of the step, so the step reports no file and the pin step has
-/// nothing to fail on. The removal is detected where the removal
-/// happens, by the command tool, and it is a recorded fact rather than an
-/// inference from the disk.
-#[tokio::test]
-async fn a_file_the_agents_command_removed_is_not_reported() {
-    let harness = ApprovalHarness::setup("command-removal");
-    let run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let ctx = context(&run, &journal, &mut vars, &llm::LlmRuntime::builtins());
-    let node = ApprovalHarness::node();
-    let mut writes = AgentWrites::default();
-    // The agent wrote the file, and its command removed it again.
-    let target = run.fs.resolve_write("out/note.txt").unwrap();
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    std::fs::write(&target, b"written by the agent").unwrap();
-    writes.record_write("out/note.txt", target.clone());
-    assert_eq!(
-        writes.reported(),
-        vec![target.clone()],
-        "the file is an output of the step until the agent removes it"
-    );
-    let present_before = writes.present(&ctx);
-    assert!(
-        present_before.contains("out/note.txt"),
-        "the file is present before the command call"
-    );
-    // The command removes it, and the removal is recorded.
-    std::fs::remove_file(&target).unwrap();
-    writes
-        .record_removals(&ctx, &node, &present_before)
-        .unwrap();
-    assert!(
-        writes.reported().is_empty(),
-        "a file the agent's own command removed is not an output of the step"
     );
 }
 
@@ -2061,12 +1898,10 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
         let runtime = Arc::new(test_runtime());
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &runtime);
-        let error = LlmAgentStep {
-            runtime: runtime.clone(),
-        }
-        .execute(&mut ctx, &node)
-        .await
-        .expect_err("invalid final response");
+        let error = agent_step(&runtime)
+            .execute(&mut ctx, &node)
+            .await
+            .expect_err("invalid final response");
         let StepError::AgentIterationsExhausted {
             resource,
             used,
@@ -2096,11 +1931,7 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
                 .unwrap();
         assert_eq!(checkpoint.next_turn as u64, max_turns);
         assert!(checkpoint.tokens_total > 0, "spent tokens must survive");
-        let audit = std::fs::read_to_string(harness.root.join("meta/audit.jsonl")).unwrap();
-        let events: Vec<Value> = audit
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events = audit_events(&harness);
         let exhausted: Vec<_> = events
             .iter()
             .filter(|event| event["t"] == "agent_failed")
@@ -2120,10 +1951,10 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
                 .unwrap()
                 .contains_key("tool_call_id")
         );
-        let failures = audit
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        let failures = events
+            .iter()
             .filter(|event| event["t"] == "llm_validation_failed")
+            .cloned()
             .collect::<Vec<_>>();
         assert_eq!(failures.len() as u64, max_turns);
         assert_eq!(failures.last().unwrap()["message"], *validation);
@@ -2165,12 +1996,10 @@ async fn specialist_iteration_exhaustion_keeps_validation_and_typed_facts() {
     let runtime = Arc::new(test_runtime());
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &runtime);
-    let error = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await
-    .unwrap_err();
+    let error = agent_step(&runtime)
+        .execute(&mut ctx, &node)
+        .await
+        .unwrap_err();
     let StepError::AgentIterationsExhausted {
         resource: "iterations",
         used: 1,
@@ -2191,11 +2020,7 @@ async fn specialist_iteration_exhaustion_keeps_validation_and_typed_facts() {
             "step `agent` failed: specialist `researcher` failed final response validation after 1 iterations: {validation}"
         )
     );
-    let audit = std::fs::read_to_string(harness.root.join("meta/audit.jsonl")).unwrap();
-    let events: Vec<Value> = audit
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = audit_events(&harness);
     let failures: Vec<_> = events
         .iter()
         .filter(|event| event["t"] == "agent_failed")
@@ -2239,12 +2064,10 @@ async fn specialist_token_exhaustion_keeps_typed_facts_through_failure_policy() 
     let runtime = Arc::new(test_runtime());
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &runtime);
-    let error = LlmAgentStep {
-        runtime: runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await
-    .expect_err("configured Fail policy propagates specialist exhaustion");
+    let error = agent_step(&runtime)
+        .execute(&mut ctx, &node)
+        .await
+        .expect_err("configured Fail policy propagates specialist exhaustion");
     assert!(
         matches!(
             &error,
@@ -2257,11 +2080,7 @@ async fn specialist_token_exhaustion_keeps_typed_facts_through_failure_policy() 
         ),
         "{error:?}"
     );
-    let audit = std::fs::read_to_string(harness.root.join("meta/audit.jsonl")).unwrap();
-    let events: Vec<Value> = audit
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = audit_events(&harness);
     let failures: Vec<_> = events
         .iter()
         .filter(|event| event["t"] == "agent_failed")
@@ -2323,11 +2142,7 @@ async fn an_already_exhausted_checkpoint_reports_spent_iterations_without_reexec
             .unwrap();
     assert_eq!(saved.next_turn, 4);
     assert_eq!(saved.tokens_total, 42);
-    let audit = std::fs::read_to_string(harness.root.join("meta/audit.jsonl")).unwrap();
-    let events: Vec<Value> = audit
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = audit_events(&harness);
     assert_eq!(events.len(), 1, "no new model or tool call: {events:?}");
     let event = &events[0];
     assert_eq!(event["t"], "agent_failed");
@@ -2372,9 +2187,7 @@ async fn mcp_execution_checks_schemeless_policy_and_never_delegates_ambiguity() 
             };
             *destinations = Some(serde_json::from_value(narrow).unwrap());
         }
-        let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &declarations)
-            .await
-            .unwrap();
+        let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &declarations).await;
         for args in [
             json!({"urls":["example.test"]}),
             json!({"url":"//example.test/x"}),
@@ -2502,15 +2315,6 @@ for line in sys.stdin:
         .unwrap()
     }
 
-    fn events(harness: &ApprovalHarness, kind: &str) -> Vec<Value> {
-        harness
-            .journal_text()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["t"] == kind)
-            .collect()
-    }
-
     #[derive(Clone)]
     struct AskProvider;
 
@@ -2521,105 +2325,91 @@ for line in sys.stdin:
         }
 
         fn capabilities(&self) -> llm::Capabilities {
-            llm::Capabilities {
-                tool_use: true,
-                ..Default::default()
-            }
+            tool_provider_capabilities()
         }
 
         async fn complete(
             &self,
             _request: llm::ChatRequest,
         ) -> Result<llm::ChatResponse, llm::LlmError> {
-            Ok(llm::ChatResponse {
-                content: vec![llm::ChatContent::ToolCall {
+            Ok(chat_response(
+                llm::ChatContent::ToolCall {
                     id: "ask-1".into(),
                     name: "ask".into(),
                     args: json!({"question": "proceed?"}),
-                }],
-                usage: llm::TokenUsage::default(),
-                stop: llm::StopReason::ToolUse,
-                provider_state: None,
-                web_search: None,
-            })
+                },
+                llm::StopReason::ToolUse,
+            ))
         }
     }
 
     #[tokio::test]
-    async fn discovery_without_a_tool_call_settles_once_on_success() {
-        let harness = ApprovalHarness::setup("mcp-discovery-launch-success");
-        let path = harness.root.join("server.py");
-        std::fs::write(&path, HEALTHY_SERVER).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        let command = vec![path.to_string()];
-        let mut runtime = stdio_runtime(command);
-        runtime.provider = Arc::new(CapturedFinalProvider(Arc::new(Mutex::new(Vec::new()))));
-        let runtime = Arc::new(runtime);
-        let run = run_with_command(&harness, path.as_str());
-        let journal = journal(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = context(&run, &journal, &mut vars, &runtime);
-        let result = LlmAgentStep {
-            runtime: runtime.clone(),
+    async fn discovery_without_a_tool_call_settles_once() {
+        enum Expected {
+            Success,
+            Pause,
         }
-        .execute(&mut ctx, &agent_node(false))
-        .await;
-        assert!(
-            matches!(result, Ok(StepOutcome::Success { .. })),
-            "unexpected result: {result:?}"
-        );
-        let launches = events(&harness, "operation_started")
-            .into_iter()
-            .filter(|event| event["kind"] == "mcp.stdio_launch")
-            .collect::<Vec<_>>();
-        assert_eq!(launches.len(), 1);
-        let finishes = events(&harness, "operation_finished");
-        assert_eq!(finishes.len(), 1, "cleanup runs exactly once");
-        assert_eq!(finishes[0]["operation_id"], launches[0]["operation_id"]);
-        assert_eq!(
-            journal.state().operation_records[finishes[0]["operation_id"].as_str().unwrap()].status,
-            OperationStatus::FailedClean
-        );
-        assert!(journal.state().ensure_no_inflight_operations().is_ok());
-    }
-
-    #[tokio::test]
-    async fn discovery_without_a_tool_call_settles_once_on_interaction_pause() {
-        let harness = ApprovalHarness::setup("mcp-discovery-launch-pause");
-        let path = harness.root.join("server.py");
-        std::fs::write(&path, HEALTHY_SERVER).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        let mut runtime = stdio_runtime(vec![path.to_string()]);
-        runtime.provider = Arc::new(AskProvider);
-        let runtime = Arc::new(runtime);
-        let run = run_with_command(&harness, path.as_str());
-        let journal = journal(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = context(&run, &journal, &mut vars, &runtime);
-        let result = LlmAgentStep {
-            runtime: runtime.clone(),
+        let provider = |expected: &Expected| match expected {
+            Expected::Success => Arc::new(CapturedFinalProvider(Arc::new(Mutex::new(Vec::new()))))
+                as Arc<dyn llm::LlmProvider>,
+            Expected::Pause => Arc::new(AskProvider) as Arc<dyn llm::LlmProvider>,
+        };
+        for expected in [Expected::Success, Expected::Pause] {
+            let succeeds = matches!(expected, Expected::Success);
+            let harness = ApprovalHarness::setup(if succeeds {
+                "mcp-discovery-launch-success"
+            } else {
+                "mcp-discovery-launch-pause"
+            });
+            let path = harness.root.join("server.py");
+            std::fs::write(&path, HEALTHY_SERVER).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+            let mut runtime = stdio_runtime(vec![path.to_string()]);
+            runtime.provider = provider(&expected);
+            let runtime = Arc::new(runtime);
+            let run = run_with_command(&harness, path.as_str());
+            let journal = journal(&harness);
+            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let mut ctx = context(&run, &journal, &mut vars, &runtime);
+            let result = agent_step(&runtime)
+                .execute(&mut ctx, &agent_node(!succeeds))
+                .await;
+            if succeeds {
+                assert!(
+                    matches!(result, Ok(StepOutcome::Success { .. })),
+                    "unexpected result: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Ok(StepOutcome::NeedsUser { .. })),
+                    "unexpected result: {result:?}"
+                );
+            }
+            let launches = journal_events(&harness, "operation_started")
+                .into_iter()
+                .filter(|event| event["kind"] == "mcp.stdio_launch")
+                .collect::<Vec<_>>();
+            assert_eq!(launches.len(), 1);
+            let finishes = journal_events(&harness, "operation_finished");
+            assert_eq!(
+                finishes.len(),
+                1,
+                "cleanup runs exactly once, also on a pause"
+            );
+            assert_eq!(finishes[0]["operation_id"], launches[0]["operation_id"]);
+            if succeeds {
+                assert_eq!(
+                    journal.state().operation_records
+                        [finishes[0]["operation_id"].as_str().unwrap()]
+                    .status,
+                    OperationStatus::FailedClean
+                );
+            }
+            assert!(journal.state().ensure_no_inflight_operations().is_ok());
         }
-        .execute(&mut ctx, &agent_node(true))
-        .await;
-        assert!(
-            matches!(result, Ok(StepOutcome::NeedsUser { .. })),
-            "unexpected result: {result:?}"
-        );
-        let launches = events(&harness, "operation_started")
-            .into_iter()
-            .filter(|event| event["kind"] == "mcp.stdio_launch")
-            .collect::<Vec<_>>();
-        assert_eq!(launches.len(), 1);
-        let finishes = events(&harness, "operation_finished");
-        assert_eq!(finishes.len(), 1, "a pause still closes and settles once");
-        assert_eq!(finishes[0]["operation_id"], launches[0]["operation_id"]);
-        assert!(journal.state().ensure_no_inflight_operations().is_ok());
     }
 }
 
@@ -2639,9 +2429,7 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
         let journal = journal(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-            .await
-            .unwrap();
+        let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
         let outcome = execute_mcp_tool(
             &ctx,
             &node,
@@ -2664,12 +2452,7 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
             crate::tool_events::question_event_result(&question).unwrap(),
             json!({"question_id":question.id})
         );
-        journal
-            .event(
-                "run_waiting",
-                json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-            )
-            .unwrap();
+        journal_waiting(&journal, &node, &question);
         let journal_text = harness.journal_text();
         for token in [
             "synthetic-agent-url",
@@ -2688,9 +2471,7 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-        .await
-        .unwrap();
+    let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
     let error = execute_mcp_tool(
         &ctx,
         &node,
@@ -2705,12 +2486,7 @@ async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
     .unwrap();
     assert!(error.to_string().contains("requires an explicit answer"));
     assert_eq!(mock.hits().len(), 1);
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":vals}),
-        )
-        .unwrap();
+    journal_answered(&journal, &question, &vals);
     assert!(matches!(
         execute_mcp_tool(
             &ctx,
@@ -2743,9 +2519,7 @@ async fn actual_agent_sanitizes_tool_error_after_mcp_url_consent() {
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-        .await
-        .unwrap();
+    let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
     let AgentToolOutcome::NeedsUser(question) = execute_mcp_tool(
         &ctx,
         &node,
@@ -2759,18 +2533,8 @@ async fn actual_agent_sanitizes_tool_error_after_mcp_url_consent() {
     .unwrap() else {
         panic!("must ask before external authorization")
     };
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-        )
-        .unwrap();
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":{"response_0":"accept"}}),
-        )
-        .unwrap();
+    journal_waiting(&journal, &node, &question);
+    journal_answered(&journal, &question, &json!({"response_0":"accept"}));
     let error = match execute_mcp_tool(
         &ctx,
         &node,
@@ -2825,9 +2589,7 @@ async fn actual_agent_rejects_unsafe_mcp_url_without_leaking_or_leaving_inflight
     let journal = journal(&harness);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools)
-        .await
-        .unwrap();
+    let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
     let error = match execute_mcp_tool(
         &ctx,
         &node,
@@ -2882,9 +2644,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
             ..original(false)
         };
         let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
-        let agent = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        };
+        let agent = agent_step(&mock.runtime);
         let mut answers = BTreeMap::new();
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
 
@@ -2897,15 +2657,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
             let journal = journal(&harness);
             let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
             if answers.is_empty() {
-                record_agent_checkpoint(
-                    &ctx,
-                    &node,
-                    0,
-                    "before_side_effect",
-                    &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-                    &tools(),
-                )
-                .unwrap();
+                record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools()).await;
             }
             let StepOutcome::NeedsUser { question, .. } =
                 agent.execute(&mut ctx, &node).await.unwrap()
@@ -2931,13 +2683,8 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
                 assert!(pending.get("request_state").is_none());
                 assert!(pending.get("input_requests").is_none());
             }
-            journal.event("run_waiting",json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)})).unwrap();
-            journal
-                .event(
-                    "user_answered",
-                    json!({"question_id":question.id,"values":answer}),
-                )
-                .unwrap();
+            journal_waiting(&journal, &node, &question);
+            journal_answered(&journal, &question, &answer);
             journal
                 .state()
                 .ensure_resumable_operations(&run.metadata)
@@ -3028,23 +2775,13 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
             ..original(false)
         };
         let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
-        let agent = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        };
+        let agent = agent_step(&mock.runtime);
         let answers = {
             let run = run(&harness, BTreeMap::new());
             let journal = journal(&harness);
             let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
             let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-            record_agent_checkpoint(
-                &ctx,
-                &node,
-                0,
-                "before_side_effect",
-                &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-                &tools(),
-            )
-            .unwrap();
+            record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools()).await;
             let StepOutcome::NeedsUser { question, .. } =
                 agent.execute(&mut ctx, &node).await.unwrap()
             else {
@@ -3068,12 +2805,7 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                 run.load_pending_tool_payload(&node, &operation_id).unwrap(),
                 Some(payload)
             );
-            let path = std::fs::read_dir(&sidecars)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
+            let path = first_sidecar(&sidecars);
             let bytes = std::fs::read_to_string(&path).unwrap();
             assert!(bytes.contains(PRIVATE_TASK_ID));
             match mode {
@@ -3084,13 +2816,17 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                 "expired" => mock.task_events.lock().unwrap().push("expire"),
                 _ => {}
             }
-            journal.event("run_waiting", json!({"node":node.id,"question_id":question.id,"question":engine::journal_question(&question)})).unwrap();
+            journal_waiting(&journal, &node, &question);
             assert_eq!(
                 journal.state().paused_mcp_task(&run.metadata).is_some(),
                 !matches!(mode, "corrupt" | "missing"),
                 "paused cancellation uses the same verified agent checkpoint and sidecar: {mode}"
             );
-            journal.event("user_answered", json!({"question_id":question.id,"values":{"response_0":"accept","response_1":{"name":"Ada"}}})).unwrap();
+            journal_answered(
+                &journal,
+                &question,
+                &json!({"response_0":"accept","response_1":{"name":"Ada"}}),
+            );
             if mode == "ambiguous_update" {
                 let key = journal.state().mcp_pending.keys().next().unwrap().clone();
                 journal
@@ -3146,9 +2882,7 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                     *mock.task_events.lock().unwrap(),
                     ["call", "get", "expire", "get"]
                 );
-                let mcp = McpAgentTools::prepare(&ctx, &node, &mock.runtime, &tools())
-                    .await
-                    .unwrap();
+                let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools()).await;
                 assert!(
                     execute_mcp_tool(
                         &ctx,
@@ -3198,9 +2932,7 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
             args: json!({"start_task": true, "blocked": true, "query": "original"}),
             ..original(false)
         };
-        let agent = LlmAgentStep {
-            runtime: mock.runtime.clone(),
-        };
+        let agent = agent_step(&mock.runtime);
         let run = run(&harness, BTreeMap::new());
         let journal = journal(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
@@ -3293,23 +3025,13 @@ async fn actual_agent_mcp_task_restart_before_input_required_keeps_the_same_hand
         ..original(false)
     };
     let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
-    let agent = LlmAgentStep {
-        runtime: mock.runtime.clone(),
-    };
+    let agent = agent_step(&mock.runtime);
     {
         let run = run(&harness, BTreeMap::new());
         let journal = journal(&harness);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        record_agent_checkpoint(
-            &ctx,
-            &node,
-            0,
-            "before_side_effect",
-            &offered_checkpoint(&ctx, &node, &mock.runtime, call.clone()).await,
-            &tools(),
-        )
-        .unwrap();
+        record_offered_checkpoint(&ctx, &node, &mock.runtime, call.clone(), &tools()).await;
         let mut execution = Box::pin(agent.execute(&mut ctx, &node));
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
@@ -3384,10 +3106,7 @@ impl llm::LlmProvider for PromptInjectionProvider {
     }
 
     fn capabilities(&self) -> llm::Capabilities {
-        llm::Capabilities {
-            tool_use: true,
-            ..Default::default()
-        }
+        tool_provider_capabilities()
     }
 
     async fn complete(
@@ -3430,13 +3149,7 @@ impl llm::LlmProvider for PromptInjectionProvider {
             },
             _ => return Err(llm::LlmError::new("unexpected fake model turn")),
         };
-        Ok(llm::ChatResponse {
-            content: vec![call],
-            usage: llm::TokenUsage::default(),
-            stop: llm::StopReason::ToolUse,
-            provider_state: None,
-            web_search: None,
-        })
+        Ok(chat_response(call, llm::StopReason::ToolUse))
     }
 }
 
@@ -3463,10 +3176,7 @@ impl llm::LlmProvider for TaskRequiredProvider {
     }
 
     fn capabilities(&self) -> llm::Capabilities {
-        llm::Capabilities {
-            tool_use: true,
-            ..Default::default()
-        }
+        tool_provider_capabilities()
     }
 
     async fn complete(
@@ -3501,13 +3211,7 @@ impl llm::LlmProvider for TaskRequiredProvider {
             }
             _ => return Err(llm::LlmError::new("unexpected extra fake model turn")),
         };
-        Ok(llm::ChatResponse {
-            content: vec![content],
-            usage: llm::TokenUsage::default(),
-            stop,
-            provider_state: None,
-            web_search: None,
-        })
+        Ok(chat_response(content, stop))
     }
 }
 
@@ -3570,12 +3274,10 @@ async fn mcp_agent_tools_are_contract_scoped_not_task_intent_scoped() {
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
 
-    let outcome = LlmAgentStep {
-        runtime: mock.runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await
-    .expect("declared calls should reach their ordinary policy gates");
+    let outcome = agent_step(&mock.runtime)
+        .execute(&mut ctx, &node)
+        .await
+        .expect("declared calls should reach their ordinary policy gates");
 
     assert!(matches!(outcome, StepOutcome::NeedsConfirm { .. }));
     assert!(
@@ -3634,11 +3336,7 @@ async fn agent_session_bound_task(empty_input: bool) {
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
 
-    let result = LlmAgentStep {
-        runtime: mock.runtime.clone(),
-    }
-    .execute(&mut ctx, &node)
-    .await;
+    let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
 
     if empty_input {
         let StepOutcome::Success {
@@ -3708,16 +3406,26 @@ fn assert_no_agent_oauth_disclosure(message: &str, debug: &str) {
 }
 
 #[tokio::test]
-async fn agent_oauth_expired_refresh_rejection_flows_through_discovery_policy() {
-    use std::sync::atomic::Ordering;
-    for (configured, expected, source) in [
-        (None, "fail", "agent_default"),
-        (Some("wait"), "wait", "node_parameter"),
-        (Some("degrade"), "degrade", "node_parameter"),
+async fn agent_oauth_refresh_rejections_flow_through_discovery_policy() {
+    // `reactive` starts with a valid token so discovery reaches the server and
+    // is answered with a 401; otherwise the token is already expired and the
+    // refresh rejection happens first. Both must follow the same policy.
+    for (reactive, configured, expected, source) in [
+        (false, None, "fail", "agent_default"),
+        (false, Some("wait"), "wait", "node_parameter"),
+        (false, Some("degrade"), "degrade", "node_parameter"),
+        (true, None, "fail", "agent_default"),
+        (true, Some("wait"), "wait", "node_parameter"),
+        (true, Some("degrade"), "degrade", "node_parameter"),
     ] {
-        let fixture = OAuthFixture::start("mock", 0, OAuthRefresh::InvalidGrant).await;
+        let fixture = OAuthFixture::start(
+            "mock",
+            if reactive { 3600 } else { 0 },
+            OAuthRefresh::InvalidGrant,
+        )
+        .await;
         fixture.login().await;
-        let harness = ApprovalHarness::setup("mcp-auth-oauth-expired");
+        let harness = ApprovalHarness::setup("mcp-auth-oauth");
         let captured = Arc::new(Mutex::new(Vec::new()));
         let provider: Option<Arc<dyn llm::LlmProvider>> = (expected == "degrade").then(|| {
             Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
@@ -3745,13 +3453,15 @@ async fn agent_oauth_expired_refresh_rejection_flows_through_discovery_policy() 
         let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            LlmAgentStep {
-                runtime: runtime.clone(),
-            }
-            .execute(&mut ctx, &agent_node),
+            agent_step(&runtime).execute(&mut ctx, &agent_node),
         )
         .await
-        .expect("expired OAuth discovery must finish before the watchdog");
+        .unwrap_or_else(|_| {
+            panic!(
+                "{} OAuth discovery must finish before the watchdog",
+                if reactive { "reactive" } else { "expired" }
+            )
+        });
         match expected {
             "fail" => assert!(
                 matches!(
@@ -3787,95 +3497,11 @@ async fn agent_oauth_expired_refresh_rejection_flows_through_discovery_policy() 
         assert_eq!(events[0]["action"], expected);
         assert_eq!(events[0]["source"], source);
         assert_eq!(harness.operation_started_count(&operation_id), 0);
-        assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
-        if let Err(error) = &result {
-            assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
+        if reactive {
+            assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+        } else {
+            assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
         }
-    }
-}
-
-#[tokio::test]
-async fn agent_oauth_reactive_401_invalid_grant_flows_through_discovery_policy() {
-    use std::sync::atomic::Ordering;
-    for (configured, expected, source) in [
-        (None, "fail", "agent_default"),
-        (Some("wait"), "wait", "node_parameter"),
-        (Some("degrade"), "degrade", "node_parameter"),
-    ] {
-        let fixture = OAuthFixture::start("mock", 3600, OAuthRefresh::InvalidGrant).await;
-        fixture.login().await;
-        let harness = ApprovalHarness::setup("mcp-auth-oauth-reactive");
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let provider: Option<Arc<dyn llm::LlmProvider>> = (expected == "degrade").then(|| {
-            Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
-        });
-        let runtime = real_oauth_agent_runtime(&fixture.mcp, provider);
-        let mut agent_node = node();
-        if let Some(action) = configured {
-            agent_node
-                .params
-                .insert("on_authorization_required".into(), action.into());
-        }
-        let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
-        let mut initial_run = run(&harness, BTreeMap::new());
-        if expected == "degrade" {
-            initial_run.contract.manifest.llm = Some(
-                serde_json::from_value(json!({
-                    "model": {"provider": "fake", "model": "test"},
-                    "max_tokens": 1000
-                }))
-                .unwrap(),
-            );
-        }
-        let journal = journal(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            LlmAgentStep {
-                runtime: runtime.clone(),
-            }
-            .execute(&mut ctx, &agent_node),
-        )
-        .await
-        .expect("reactive OAuth discovery must finish before the watchdog");
-        match expected {
-            "fail" => assert!(
-                matches!(
-                    result,
-                    Err(StepError::McpAuthorizationRequired { ref server, .. })
-                        if server == "mock"
-                ),
-                "{result:?}"
-            ),
-            "wait" => match &result {
-                Ok(StepOutcome::NeedsUser { question, .. }) => {
-                    assert!(question.fields.is_empty());
-                }
-                other => panic!("expected an authorization prerequisite form: {other:?}"),
-            },
-            "degrade" => {
-                assert!(
-                    matches!(
-                        result,
-                        Ok(StepOutcome::Success { output: Some(ref value), .. })
-                            if value == &json!({"ok": true})
-                    ),
-                    "{result:?}"
-                );
-                assert_eq!(*captured.lock().unwrap(), vec![Vec::<String>::new()]);
-            }
-            _ => unreachable!(),
-        }
-        let events = authorization_events(&harness);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0]["server"], "mock");
-        assert_eq!(events[0]["phase"], "discovery");
-        assert_eq!(events[0]["action"], expected);
-        assert_eq!(events[0]["source"], source);
-        assert_eq!(harness.operation_started_count(&operation_id), 0);
-        assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
         assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
         if let Err(error) = &result {
             let message = error.to_string();
@@ -3890,7 +3516,6 @@ async fn agent_oauth_reactive_401_invalid_grant_flows_through_discovery_policy()
 
 #[tokio::test]
 async fn agent_oauth_transient_refresh_failure_stays_generic_without_dispatch() {
-    use std::sync::atomic::Ordering;
     let fixture = OAuthFixture::start("mock", 0, OAuthRefresh::Transient).await;
     fixture.login().await;
     let harness = ApprovalHarness::setup("mcp-auth-oauth-transient");
@@ -3903,10 +3528,7 @@ async fn agent_oauth_transient_refresh_failure_stays_generic_without_dispatch() 
     let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
     let error = tokio::time::timeout(
         Duration::from_secs(15),
-        LlmAgentStep {
-            runtime: runtime.clone(),
-        }
-        .execute(&mut ctx, &agent_node),
+        agent_step(&runtime).execute(&mut ctx, &agent_node),
     )
     .await
     .expect("transient OAuth discovery must finish before the watchdog")
