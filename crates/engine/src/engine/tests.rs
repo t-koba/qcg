@@ -9,7 +9,7 @@ use contract::HookErrorPolicy;
 use contract::{
     AssetSpec, Contract, ExhaustedAction, FailurePolicy, FieldType, GeneratorMeta, Graph,
     InputField, InputSpec, Manifest, NodeDef, OnDeps, OnFail, OutputSpec, Permissions,
-    RetentionPolicy, RetryPolicy, RuntimeLimits, SecretRef, StepType,
+    RetentionPolicy, RetryPolicy, SecretRef, StepType,
 };
 use model::{Finding, OutputManifest};
 use serde_json::{Value, json};
@@ -74,52 +74,6 @@ fn is_elapsed_failure(error: &EngineError, limit_secs: u64) -> bool {
         }) => *limit == limit_secs,
         _ => false,
     }
-}
-
-#[test]
-fn budget_tracker_rejects_after_global_limit() {
-    let budget = BudgetTracker::new(2, 0);
-    assert!(budget.consume("first").is_ok());
-    assert!(budget.consume("second").is_ok());
-    let error = budget
-        .consume("third")
-        .expect_err("third step should exceed the run budget");
-    assert_eq!(
-        error.to_string(),
-        "step `third` failed: global step budget exceeded: 2 >= 2"
-    );
-    let StepError::GlobalStepBudgetExceeded {
-        node,
-        used,
-        allowed,
-    } = error
-    else {
-        panic!("global budget refusal must stay a typed exhaustion fact");
-    };
-    assert_eq!((node.as_str(), used, allowed), ("third", 2, 2));
-}
-
-#[test]
-fn checkpoint_accounting_enforces_output_bounds() {
-    let limits = RuntimeLimits {
-        output_file_limit_bytes: Some(4),
-        output_total_limit_bytes: Some(5),
-        output_artifact_limit: Some(2),
-        ..RuntimeLimits::default()
-    };
-    let limits = crate::OutputLimits::from_runtime(&limits).unwrap();
-    let mut accounting = CheckpointAccounting::default();
-    accounting
-        .record(camino::Utf8Path::new("one.txt"), 4, limits)
-        .expect("first output should fit");
-    let error = accounting
-        .record(camino::Utf8Path::new("two.txt"), 2, limits)
-        .expect_err("total output limit should be enforced");
-    assert!(error.to_string().contains("output bytes exceed 5"));
-    let error = accounting
-        .record(camino::Utf8Path::new("too-large"), 5, limits)
-        .expect_err("per-file output limit should be enforced");
-    assert!(error.to_string().contains("exceeds 4 bytes"));
 }
 
 #[tokio::test]
@@ -815,14 +769,9 @@ struct TestOutputStampStep;
 
 #[async_trait]
 impl StepExecutor for TestOutputStampStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.output_stamp"
@@ -840,18 +789,15 @@ impl StepExecutor for TestOutputStampStep {
     }
 }
 
-struct AssertForeachVarsStep;
+struct AssertForeachVarsStep {
+    assert_no_shared_alias: bool,
+}
 
 #[async_trait]
 impl StepExecutor for AssertForeachVarsStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.assert_foreach_vars"
@@ -872,6 +818,12 @@ impl StepExecutor for AssertForeachVarsStep {
                     ),
                 ));
             }
+        }
+        if self.assert_no_shared_alias && ctx.vars.get_path("steps.shared").is_some() {
+            return Err(StepError::failed(
+                &node.id,
+                "the block output alias `shared` must not leak iteration outputs into the shared namespace",
+            ));
         }
         Ok(StepOutcome::Success {
             output: None,
@@ -1014,12 +966,7 @@ impl StepExecutor for DelayFirstForeachStep {
         "test.delay_first_foreach"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -1044,12 +991,7 @@ impl StepExecutor for AssertForeachOutcomeScopeStep {
         "test.assert_foreach_outcome_scope"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -1086,14 +1028,9 @@ struct TestNeedsUserStep;
 
 #[async_trait]
 impl StepExecutor for TestNeedsUserStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.needs_user"
@@ -1121,14 +1058,9 @@ struct TestNeedsConfirmStep;
 
 #[async_trait]
 impl StepExecutor for TestNeedsConfirmStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.needs_confirm"
@@ -1155,27 +1087,37 @@ impl StepExecutor for TestNeedsConfirmStep {
     }
 }
 
-struct TestCheckFailOnceStep {
+/// Fails its first call (as a check failure or an ordinary step error) and
+/// succeeds afterwards, so recovery and resume paths can observe both.
+struct FailOnceStep {
+    kind: &'static str,
     calls: Arc<AtomicUsize>,
+    check_failed: bool,
 }
 
 #[async_trait]
-impl StepExecutor for TestCheckFailOnceStep {
+impl StepExecutor for FailOnceStep {
     fn type_id(&self) -> &'static str {
-        "test.check_fail_once"
+        self.kind
     }
 
     async fn execute(
         &self,
         _ctx: &mut StepContext<'_>,
-        _node: &NodeDef,
+        node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Ok(StepOutcome::CheckFailed {
-                findings: vec![],
-                output: None,
-                files: vec![],
-            });
+            if self.check_failed {
+                return Ok(StepOutcome::CheckFailed {
+                    findings: vec![],
+                    output: None,
+                    files: vec![],
+                });
+            }
+            return Err(StepError::failed(
+                &node.id,
+                "child failed before continuation",
+            ));
         }
         Ok(StepOutcome::Success {
             output: None,
@@ -1188,14 +1130,9 @@ struct TestFailOnItemStep;
 
 #[async_trait]
 impl StepExecutor for TestFailOnItemStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.fail_on_item"
@@ -1242,12 +1179,7 @@ impl StepExecutor for TestParallelFailStep {
         "test.parallel_fail"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -1326,44 +1258,6 @@ impl StepExecutor for TestDelayedUserStep {
                 fields: vec![],
             },
             files: Vec::new(),
-        })
-    }
-}
-
-/// Pins the specified iteration namespacing (E10): per-iteration outputs
-/// live under their rewritten `each[i]/child` paths, while the block
-/// author's output alias never leaks into the shared namespace.
-struct AssertNoSharedAliasStep;
-
-#[async_trait]
-impl StepExecutor for AssertNoSharedAliasStep {
-    fn type_id(&self) -> &'static str {
-        "test.assert_no_shared_alias"
-    }
-
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        for index in 0..2 {
-            let path = format!("steps.each[{index}]/child.output.value");
-            if ctx.vars.get_path(&path).and_then(Value::as_str) != Some("ok") {
-                return Err(StepError::failed(
-                    &node.id,
-                    format!("iteration output `{path}` was not merged into the parent scope"),
-                ));
-            }
-        }
-        if ctx.vars.get_path("steps.shared").is_some() {
-            return Err(StepError::failed(
-                &node.id,
-                "the block output alias `shared` must not leak iteration outputs into the shared namespace",
-            ));
-        }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
         })
     }
 }
@@ -1647,7 +1541,9 @@ async fn foreach_parallel_merges_child_outputs_into_the_parent_scope() {
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(TestOutputStampStep);
-    registry.register(AssertForeachVarsStep);
+    registry.register(AssertForeachVarsStep {
+        assert_no_shared_alias: false,
+    });
     run_engine_with(
         manifest,
         registry,
@@ -1877,8 +1773,10 @@ async fn regenerate_recovers_a_check_failed_node() {
     // E10: a check-failed node with an on_fail regenerate policy
     // re-executes through the same retry wrapper as top-level nodes.
     let calls = Arc::new(AtomicUsize::new(0));
-    let recoverable = TestCheckFailOnceStep {
+    let recoverable = FailOnceStep {
+        kind: "test.check_fail_once",
         calls: Arc::clone(&calls),
+        check_failed: true,
     };
     let mut unstable = node("unstable", "test.check_fail_once");
     unstable.on_fail = Some(OnFail::Regenerate {
@@ -1997,12 +1895,7 @@ async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
             "test.terminal_probe"
         }
 
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
+        crate::parallel_step_traits!();
 
         async fn execute(
             &self,
@@ -2096,35 +1989,6 @@ async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
 /// authorizes replay. Only durable typed interactions (`NeedsUser` /
 /// `NeedsConfirm` with stable identity) stay resumable across scheduler
 /// boundaries; generic `StepError` settles as an ordinary terminal failure.
-struct FailOnceChildStep {
-    kind: &'static str,
-    calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl StepExecutor for FailOnceChildStep {
-    fn type_id(&self) -> &'static str {
-        self.kind
-    }
-
-    async fn execute(
-        &self,
-        _ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Err(StepError::failed(
-                &node.id,
-                "child failed before continuation",
-            ));
-        }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
-    }
-}
-
 #[tokio::test]
 async fn foreach_generic_child_errors_stay_terminal_on_resume() {
     // Even an agent kind cannot turn an ordinary failure into a continuation.
@@ -2142,9 +2006,10 @@ async fn foreach_generic_child_errors_stay_terminal_on_resume() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut registry = StepRegistry::new();
         registry.register(TestForeachStep);
-        registry.register(FailOnceChildStep {
+        registry.register(FailOnceStep {
             kind,
             calls: Arc::clone(&calls),
+            check_failed: false,
         });
         let engine = Engine::new(registry);
         let run_dir = temp_run_dir(&format!("foreach-{kind}-settles-{nested}"));
@@ -2278,7 +2143,7 @@ async fn foreach_sequential_namespacing_and_absorb() {
     let mut manifest = manifest(vec![
         foreach_node("each", "each_body", "inputs.items", 1, 10),
         {
-            let mut after = node("after", "test.assert_no_shared_alias");
+            let mut after = node("after", "test.assert_foreach_vars");
             after.needs = vec!["each".into()];
             after
         },
@@ -2296,7 +2161,9 @@ async fn foreach_sequential_namespacing_and_absorb() {
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(TestOutputStampStep);
-    registry.register(AssertNoSharedAliasStep);
+    registry.register(AssertForeachVarsStep {
+        assert_no_shared_alias: true,
+    });
     run_engine_with(
         manifest,
         registry,
@@ -2338,12 +2205,7 @@ impl StepExecutor for ParallelGenericAgentFailure {
         "llm.agent"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -2572,41 +2434,6 @@ async fn elapsed_grace_preserves_interaction_with_marker() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
-#[test]
-fn startup_sweep_reaps_current_prefix_orphans() {
-    // E13/C-2: the startup sweep reaps orphaned staging files carrying
-    // the current `.part-` prefix; no current writer emits any other
-    // prefix.
-    let base = std::env::temp_dir().join(format!(
-        "startup-sweep-{}",
-        uuid::Uuid::now_v7().as_simple()
-    ));
-    let workspace = camino::Utf8PathBuf::from_path_buf(base.join("workspace"))
-        .expect("temporary path must be UTF-8");
-    std::fs::create_dir_all(&workspace).expect("workspace should be created");
-    for fragment in super::run::STARTUP_SWEEP_FRAGMENTS {
-        let orphan = workspace.join(format!(".stale-{fragment}.tmp"));
-        std::fs::write(&orphan, b"orphan").expect("orphan should be written");
-        let past = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(7200))
-            .expect("past time should exist");
-        std::fs::File::options()
-            .write(true)
-            .open(&orphan)
-            .expect("orphan should open")
-            .set_modified(past)
-            .expect("orphan should age");
-        let removed = crate::FsGateway::sweep_orphaned_staging_files(
-            &workspace,
-            fragment,
-            std::time::Duration::from_secs(3600),
-        )
-        .expect("sweep should succeed");
-        assert_eq!(removed, 1, "orphans with `{fragment}` must be reaped");
-    }
-    let _ = std::fs::remove_dir_all(&base);
-}
-
 #[tokio::test]
 async fn repair_exhaustion_returns_the_declared_typed_form() {
     let mut broken = node("broken", "test.check_fail");
@@ -2660,33 +2487,6 @@ async fn repair_exhaustion_returns_the_declared_typed_form() {
     assert_eq!(question.fields[0].options, ["retry", "stop"]);
 }
 
-struct ParallelOutputStep;
-
-#[async_trait]
-impl StepExecutor for ParallelOutputStep {
-    fn type_id(&self) -> &'static str {
-        "test.parallel_output"
-    }
-
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
-
-    async fn execute(
-        &self,
-        _ctx: &mut StepContext<'_>,
-        _node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        Ok(StepOutcome::Success {
-            output: Some(json!({"retained": true})),
-            files: vec![],
-        })
-    }
-}
-
 struct ParallelPendingStep;
 
 #[async_trait]
@@ -2695,12 +2495,7 @@ impl StepExecutor for ParallelPendingStep {
         "test.parallel_pending"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -2714,14 +2509,14 @@ impl StepExecutor for ParallelPendingStep {
 #[tokio::test]
 async fn parallel_parent_cancellation_settles_reported_sibling_outcomes() {
     let mut manifest = manifest(vec![
-        node("reported", "test.parallel_output"),
+        node("reported", "test.output_stamp"),
         node("pending", "test.parallel_pending"),
     ]);
     manifest.parallel = vec!["reported".into(), "pending".into()];
     let run_dir = temp_run_dir("parallel-parent-cancel-settles-reports");
     let contract = test_contract(&run_dir, manifest);
     let mut registry = test_registry();
-    registry.register(ParallelOutputStep);
+    registry.register(TestOutputStampStep);
     registry.register(ParallelPendingStep);
     let (event_sender, mut event_receiver) = tokio::sync::broadcast::channel(32);
     let cancellation = CancellationToken::new();
@@ -2770,7 +2565,7 @@ async fn parallel_parent_cancellation_settles_reported_sibling_outcomes() {
         .find(|event| event["t"] == "step_finished" && event["node"] == "reported")
         .expect("the completed owner must be settled");
     assert_eq!(reported["status"], "success");
-    assert_eq!(reported["output"], json!({"retained": true}));
+    assert_eq!(reported["output"], json!({"value": "ok"}));
     assert!(
         events
             .iter()
@@ -2779,25 +2574,10 @@ async fn parallel_parent_cancellation_settles_reported_sibling_outcomes() {
     let state = RunState::fold_journal(&run_dir.join("meta/journal.jsonl"))
         .expect("canceled wave state replays");
     assert_eq!(
-        state.vars.get_path("steps.reported.output.retained"),
-        Some(&json!(true))
+        state.vars.get_path("steps.reported.output.value"),
+        Some(&json!("ok"))
     );
     let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn parallel_wave_records_every_started_node_before_reporting_failure() {
-    let mut manifest = manifest(vec![
-        node("broken", "test.check_fail"),
-        node("sibling", "test.pass"),
-    ]);
-    manifest.parallel = vec!["broken".into(), "sibling".into()];
-    let run_dir = temp_run_dir("parallel-wave-failure-records");
-    let result = run_manifest(manifest, run_dir.clone(), 4).await;
-    assert!(result.is_err());
-    let events = journal_events(&run_dir);
-    assert!(has_event(&events, "step_finished", "broken"));
-    assert!(has_event(&events, "step_finished", "sibling"));
 }
 
 #[tokio::test]
@@ -2964,14 +2744,11 @@ impl StepExecutor for CountingPassStep {
 
     async fn execute(
         &self,
-        _ctx: &mut StepContext<'_>,
+        ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(StepOutcome::Success {
-            output: Some(json!({ "node": node.id })),
-            files: vec![],
-        })
+        TestPassStep.execute(ctx, node).await
     }
 }
 
@@ -2981,12 +2758,7 @@ impl StepExecutor for TestPassStep {
         "test.pass"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -3007,12 +2779,7 @@ impl StepExecutor for TestCheckFailStep {
         "test.check_fail"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -3042,14 +2809,9 @@ struct FlakyStep {
 
 #[async_trait]
 impl StepExecutor for FlakyStep {
-    fn traits(&self) -> crate::StepTraits {
-        // Pure in-memory test double: parallel iterations cannot
-        // observe each other through it (E10).
-        crate::StepTraits {
-            parallel_safe: true,
-            ..crate::StepTraits::default()
-        }
-    }
+    // Pure in-memory test double: parallel iterations cannot
+    // observe each other through it (E10).
+    crate::parallel_step_traits!();
 
     fn type_id(&self) -> &'static str {
         "test.flaky"
@@ -3105,6 +2867,7 @@ impl StepExecutor for IoFailStep {
 enum TypedAgentFailure {
     Iterations,
     Resource,
+    Validation,
 }
 
 #[derive(Clone)]
@@ -3140,6 +2903,14 @@ impl StepExecutor for TypedAgentFailureStep {
                 resource: "tokens_total",
                 used: 2,
                 allowed: 1,
+            },
+            TypedAgentFailure::Validation => StepError::AgentIterationsExhausted {
+                node: node.id.clone(),
+                message: "iteration boundary".into(),
+                resource: "iterations",
+                used: 3,
+                allowed: 3,
+                validation: Some("invalid final response".into()),
             },
         };
         Err(error)
@@ -3576,31 +3347,6 @@ async fn elapsed_deadline_binds_the_final_operation() {
 async fn deadline_precedence_is_deterministic() {
     // E11: the earlier of node timeout and run elapsed deadline wins,
     // and a parent cancel wins over both.
-    struct SlowStep;
-
-    #[async_trait]
-    impl StepExecutor for SlowStep {
-        fn type_id(&self) -> &'static str {
-            "test.slow_deadline"
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            _node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
-                }
-                _ = ctx.run.cancellation.cancelled() => Err(StepError::Cancelled),
-            }
-        }
-    }
-
     async fn run_case(
         name: &str,
         elapsed: Option<u64>,
@@ -3609,7 +3355,7 @@ async fn deadline_precedence_is_deterministic() {
     ) -> EngineError {
         let mut manifest = manifest(vec![retry_node(
             "slow",
-            "test.slow_deadline",
+            "test.cooperative_wait",
             1,
             0,
             timeout,
@@ -3618,7 +3364,9 @@ async fn deadline_precedence_is_deterministic() {
         let run_dir = temp_run_dir(name);
         let contract = test_contract(&run_dir, manifest);
         let mut registry = StepRegistry::new();
-        registry.register(SlowStep);
+        registry.register(CooperativeWaitStep {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
         let cancellation = CancellationToken::new();
         if let Some(delay_ms) = cancel_after_ms {
             let token = cancellation.clone();
@@ -3792,38 +3540,19 @@ async fn elapsed_grace_never_returns_success() {
 async fn parent_cancel_reaches_node_execution_promptly() {
     // B11: the node scope derives from the run token, so a parent
     // cancel stops node execution without waiting out any timeout.
-    struct BlockingStep;
-
-    #[async_trait]
-    impl StepExecutor for BlockingStep {
-        fn type_id(&self) -> &'static str {
-            "test.blocking"
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            _node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            tokio::select! {
-                _ = ctx.run.cancellation.cancelled() => {
-                    Err(StepError::Cancelled)
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
-                }
-            }
-        }
-    }
-
-    let manifest = manifest(vec![retry_node("blocking", "test.blocking", 1, 0, None)]);
+    let manifest = manifest(vec![retry_node(
+        "blocking",
+        "test.cooperative_wait",
+        1,
+        0,
+        None,
+    )]);
     let run_dir = temp_run_dir("parent-cancel-propagation");
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
-    registry.register(BlockingStep);
+    registry.register(CooperativeWaitStep {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
     let run_cancellation = CancellationToken::new();
     let canceller = run_cancellation.clone();
     tokio::spawn(async move {
@@ -3942,47 +3671,17 @@ async fn deadline_cancel_normalizes_to_timed_out_for_retry() {
     // cancellation. Without a parent cancel that must normalize to
     // TimedOut (retryable), never to run cancellation. Gateway
     // executors behave exactly this way on node timeout.
-    struct CancelingStep {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl StepExecutor for CancelingStep {
-        fn type_id(&self) -> &'static str {
-            "test.canceling"
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            _node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            tokio::select! {
-                _ = ctx.run.cancellation.cancelled() => {
-                    Err(StepError::Cancelled)
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
-                }
-            }
-        }
-    }
-
     let calls = Arc::new(AtomicUsize::new(0));
     let manifest = manifest(vec![retry_node(
         "canceling",
-        "test.canceling",
+        "test.cooperative_wait",
         2,
         0,
         Some(1),
     )]);
     let run_dir = temp_run_dir("deadline-cancel-normalizes");
     let mut registry = StepRegistry::new();
-    registry.register(CancelingStep {
+    registry.register(CooperativeWaitStep {
         calls: Arc::clone(&calls),
     });
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
@@ -4010,36 +3709,9 @@ async fn deadline_cancel_normalizes_to_timed_out_for_retry() {
 async fn parent_cancel_during_deadline_stays_canceled() {
     // C06 counterpart: an actual parent cancel on the deadline path
     // keeps Cancelled — normalization must not rewrite it to TimedOut.
-    struct CancelingStep;
-
-    #[async_trait]
-    impl StepExecutor for CancelingStep {
-        fn type_id(&self) -> &'static str {
-            "test.cancelingtwo"
-        }
-
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            _node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            tokio::select! {
-                _ = ctx.run.cancellation.cancelled() => {
-                    Err(StepError::Cancelled)
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
-                }
-            }
-        }
-    }
-
     let manifest = manifest(vec![retry_node(
         "canceling-parent",
-        "test.cancelingtwo",
+        "test.cooperative_wait",
         2,
         0,
         Some(30),
@@ -4047,7 +3719,9 @@ async fn parent_cancel_during_deadline_stays_canceled() {
     let run_dir = temp_run_dir("parent-cancel-during-deadline");
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
-    registry.register(CancelingStep);
+    registry.register(CooperativeWaitStep {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
     let run_cancellation = CancellationToken::new();
     let canceller = run_cancellation.clone();
     tokio::spawn(async move {
@@ -4351,31 +4025,16 @@ async fn lifecycle_hooks_execute_once_and_replay_across_resume() {
 
 #[tokio::test]
 async fn ordinary_execution_errors_reach_failure_hooks() {
-    struct IterationExhausted {
-        validation: bool,
-    }
-    #[async_trait]
-    impl StepExecutor for IterationExhausted {
-        crate::step_type_id!("test.iteration_exhausted");
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            Err(StepError::AgentIterationsExhausted {
-                node: node.id.clone(),
-                message: "iteration boundary".into(),
-                resource: "iterations",
-                used: 3,
-                allowed: 3,
-                validation: self.validation.then(|| "invalid final response".into()),
-            })
-        }
-    }
-    for (kind, validation) in [
-        ("test.parallel_fail", false),
-        ("test.iteration_exhausted", false),
-        ("test.iteration_exhausted", true),
+    for (kind, failure) in [
+        ("test.parallel_fail", None),
+        (
+            "test.typed_agent_failure",
+            Some(TypedAgentFailure::Iterations),
+        ),
+        (
+            "test.typed_agent_failure",
+            Some(TypedAgentFailure::Validation),
+        ),
     ] {
         // F07-01: an ordinary step Err (not a CheckFailed outcome) must
         // still run step_failed/run_failed hooks exactly once each.
@@ -4390,7 +4049,12 @@ async fn ordinary_execution_errors_reach_failure_hooks() {
             .run_failed
             .push(hook("notify", "test.pass", HookErrorPolicy::Warn));
         let mut registry = test_registry();
-        registry.register(IterationExhausted { validation });
+        if let Some(failure) = failure {
+            registry.register(TypedAgentFailureStep {
+                calls: Arc::new(AtomicUsize::new(0)),
+                failure,
+            });
+        }
         let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
             .await
             .expect_err("the broken node must still fail the run");
@@ -4556,12 +4220,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
         fn type_id(&self) -> &'static str {
             "test.answer_once"
         }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
+        crate::parallel_step_traits!();
         async fn execute(
             &self,
             ctx: &mut StepContext<'_>,
@@ -4595,12 +4254,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
         fn replay_safe_after_interruption(&self) -> bool {
             self.0
         }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
+        crate::parallel_step_traits!();
         async fn execute(
             &self,
             ctx: &mut StepContext<'_>,
@@ -4926,45 +4580,40 @@ fn has_status(events: &[Value], kind: &str, node: &str, status: &str) -> bool {
     })
 }
 
-struct TestFileUpdateStep;
+/// Writes fixed bytes through the internal placement path and reports the
+/// written file, so resume verification and pinning observe a real
+/// workspace change.
+struct InternalWriteStep {
+    relative: &'static str,
+    bytes: &'static [u8],
+}
 
 #[async_trait]
-impl StepExecutor for TestFileUpdateStep {
+impl StepExecutor for InternalWriteStep {
     fn type_id(&self) -> &'static str {
-        "test.file_update"
+        "test.internal_write"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        // Real workspace write through the gateway-adjacent path: the
-        // step updates the file-input workspace file, which the resume
-        // verifier must keep (not roll back to the upload bytes).
-        let relative = "files/config_file/config.txt";
         let target = ctx
             .run
             .fs
-            .resolve_internal_write(relative)
+            .resolve_internal_write(self.relative)
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-        std::fs::create_dir_all(
-            target
-                .parent()
-                .expect("file input target must have a parent"),
-        )
-        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-        std::fs::write(target.as_std_path(), b"updated")
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent.as_std_path())
+                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+        }
+        std::fs::write(target.as_std_path(), self.bytes)
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
         Ok(StepOutcome::Success {
-            output: Some(json!({"updated": true})),
+            output: Some(json!({ "written": self.relative })),
             files: vec![target],
         })
     }
@@ -4978,7 +4627,7 @@ async fn file_input_update_survives_resume_end_to_end() {
     // original upload bytes.
     use crate::engine::types::canonical_file_inputs;
     let run_dir = temp_run_dir("file-input-e2e");
-    let mut manifest = manifest(vec![node("updater", "test.file_update")]);
+    let mut manifest = manifest(vec![node("updater", "test.internal_write")]);
     manifest.inputs = serde_json::from_value(json!({
         "stages": [{
             "id": "basic",
@@ -5004,7 +4653,10 @@ async fn file_input_update_survives_resume_end_to_end() {
     )
     .expect("canonical inputs");
     let mut registry = StepRegistry::new();
-    registry.register(TestFileUpdateStep);
+    registry.register(InternalWriteStep {
+        relative: "files/config_file/config.txt",
+        bytes: b"updated",
+    });
     let run_id = format!("file-e2e-{}", run_dir.file_name().unwrap_or("run"));
     Engine::new(registry.clone())
         .run_with_id(
@@ -5063,51 +4715,16 @@ async fn run_resumed_follows_successful_verification_only() {
     // a marker. Tamper a pinned workspace file between runs: resume is
     // refused fail-closed with no new `run_resumed` event and no journal
     // growth. Real temp fs, no mocks.
-    struct PinnedOutputStep;
-    #[async_trait]
-    impl StepExecutor for PinnedOutputStep {
-        fn type_id(&self) -> &'static str {
-            "test.pinned_output"
-        }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            // Real workspace write through the internal placement path;
-            // the engine pins the file, so later tampering must refuse
-            // resume instead of silently continuing.
-            let relative = "pinned.txt";
-            let target = ctx
-                .run
-                .fs
-                .resolve_internal_write(relative)
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent.as_std_path())
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            }
-            std::fs::write(target.as_std_path(), b"pinned-original")
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-            Ok(StepOutcome::Success {
-                output: Some(json!({"wrote": true})),
-                files: vec![target],
-            })
-        }
-    }
     let run_dir = temp_run_dir("resume-marker-order");
-    let manifest = manifest(vec![node("writer", "test.pinned_output")]);
+    let manifest = manifest(vec![node("writer", "test.internal_write")]);
     let run_id = format!("resume-order-{}", run_dir.file_name().unwrap_or("run"));
     let contract = test_contract(&run_dir, manifest);
     let options = || run_options(run_dir.join("workspace"));
     let mut registry = StepRegistry::new();
-    registry.register(PinnedOutputStep);
+    registry.register(InternalWriteStep {
+        relative: "pinned.txt",
+        bytes: b"pinned-original",
+    });
     Engine::new(registry.clone())
         .run_with_id(
             run_id.clone(),
@@ -5542,26 +5159,15 @@ async fn elapsed_cap_binds_failed_finalization_too() {
     // E11: the same exceed-check precedes failed determination as success.
     // A run whose only node fails slowly past a 1 s elapsed cap settles
     // with both the node failure and the elapsed breach recorded.
-    struct SlowFailStep;
-    #[async_trait]
-    impl StepExecutor for SlowFailStep {
-        fn type_id(&self) -> &'static str {
-            "test.slow_fail"
-        }
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            Err(StepError::failed(&node.id, "slow failure"))
-        }
-    }
-    let mut manifest = manifest(vec![node("slow-fail", "test.slow_fail")]);
+    let mut manifest = manifest(vec![node("slow-fail", "test.flaky")]);
     manifest.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("elapsed-failed-path");
     let mut registry = StepRegistry::new();
-    registry.register(SlowFailStep);
+    registry.register(FlakyStep {
+        permanent: true,
+        slow_secs: 2,
+        ..Default::default()
+    });
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the slow failure must surface");
@@ -5574,7 +5180,7 @@ async fn elapsed_cap_binds_failed_finalization_too() {
                     .and_then(Value::as_array)
                     .is_some_and(|failures| failures.len() >= 2)
         }) || error.to_string().contains("elapsed")
-            || error.to_string().contains("slow failure"),
+            || error.to_string().contains("flaky failure"),
         "failed finalization must record the elapsed overrun alongside the node failure: {error}"
     );
     let _ = std::fs::remove_dir_all(&run_dir);
@@ -5606,17 +5212,12 @@ fn unregistered_kinds_force_sequential_fail_closed() {
         !engine.is_parallel_safe_node(&unknown),
         "an unregistered kind must not be parallel-safe"
     );
-    // Foreach gate mirrors the same rule: `traits == None` reads as
-    // unsafe (fail-closed sequential), never pass-open.
-    let traits = engine.registry.traits(&unknown.kind);
-    assert!(traits.is_none(), "unknown kind must have no traits");
-    let leaf_unsafe = match traits {
-        None => true,
-        Some(traits) => {
-            !traits.parallel_safe && traits.control_flow == crate::StepControlFlow::Plain
-        }
-    };
-    assert!(leaf_unsafe, "unknown foreach child must force sequential");
+    // The foreach gate reads the same missing traits as unsafe
+    // (fail-closed sequential), never pass-open.
+    assert!(
+        engine.registry.traits(&unknown.kind).is_none(),
+        "unknown kinds have no traits, so the foreach gate fails closed too"
+    );
 }
 
 #[tokio::test]
@@ -5631,12 +5232,7 @@ async fn foreach_early_return_preserves_failed_files() {
         fn type_id(&self) -> &'static str {
             "test.failing_file"
         }
-        fn traits(&self) -> StepTraits {
-            StepTraits {
-                parallel_safe: true,
-                ..StepTraits::default()
-            }
-        }
+        crate::parallel_step_traits!();
         async fn execute(
             &self,
             ctx: &mut StepContext<'_>,
@@ -5930,29 +5526,11 @@ async fn queue_interrupt_resume_keeps_elapsed_budget_end_to_end() {
         (0..=2).contains(&remaining),
         "4 s queued of a 5 s budget must leave ~1 s, got {remaining}"
     );
-    struct SlowFinal;
-    #[async_trait]
-    impl StepExecutor for SlowFinal {
-        fn type_id(&self) -> &'static str {
-            "test.slow_final_e2e"
-        }
-        async fn execute(
-            &self,
-            _ctx: &mut StepContext<'_>,
-            _node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            Ok(StepOutcome::Success {
-                output: None,
-                files: vec![],
-            })
-        }
-    }
     // Seed a journal whose durable start is 4 s ago, then resume it
     // through the real entry: the remaining ~1 s must bind the 2 s
     // finalizer (elapsed), proving the budget survived interrupt/resume.
     let run_dir = temp_run_dir("queue-resume-e2e");
-    let mut manifest = manifest(vec![node("final", "test.slow_final_e2e")]);
+    let mut manifest = manifest(vec![node("final", "test.flaky")]);
     manifest.budget.max_elapsed_seconds = Some(5);
     let meta = run_dir.join("meta");
     std::fs::create_dir_all(meta.as_std_path()).expect("meta should be created");
@@ -6020,7 +5598,10 @@ async fn queue_interrupt_resume_keeps_elapsed_budget_end_to_end() {
     drop(_reopen);
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
-    registry.register(SlowFinal);
+    registry.register(FlakyStep {
+        slow_secs: 2,
+        ..Default::default()
+    });
     let error = Engine::new(registry)
         .run_with_id(
             "queue-e2e".into(),

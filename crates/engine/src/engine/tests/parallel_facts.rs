@@ -317,6 +317,7 @@ struct QueuedWaveStep {
     entered: Arc<Semaphore>,
     failure_signal: Arc<Semaphore>,
     stops: Arc<Mutex<Vec<bool>>>,
+    question_id: &'static str,
 }
 
 #[async_trait]
@@ -337,7 +338,12 @@ impl StepExecutor for QueuedWaveStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        match node.id.as_str() {
+        match ctx
+            .vars
+            .item()
+            .and_then(Value::as_str)
+            .unwrap_or(node.id.as_str())
+        {
             "failure" => {
                 self.entered.acquire().await.unwrap().forget();
                 self.failure_signal.add_permits(1);
@@ -348,7 +354,7 @@ impl StepExecutor for QueuedWaveStep {
                 self.failure_signal.acquire().await.unwrap().forget();
                 Ok(StepOutcome::NeedsUser {
                     question: api::FormSpec {
-                        id: "wave-question".into(),
+                        id: self.question_id.into(),
                         title: "private prompt".into(),
                         mcp_urls: None,
                         title_i18n: Default::default(),
@@ -375,6 +381,7 @@ async fn parallel_queued_interaction_preserves_pending_task() {
         entered: Arc::clone(&entered),
         failure_signal: Arc::clone(&failure_signal),
         stops: Arc::clone(&stops),
+        question_id: "wave-question",
     };
     let mut registry = StepRegistry::new();
     registry.register(probe);
@@ -440,6 +447,7 @@ async fn parallel_wave_start_failure_stops_siblings_despite_queued_interaction()
         entered,
         failure_signal,
         stops: Arc::clone(&stops),
+        question_id: "wave-question",
     };
     let mut registry = StepRegistry::new();
     registry.register(probe);
@@ -534,25 +542,25 @@ async fn parallel_wave_start_failure_stops_siblings_despite_queued_interaction()
 }
 
 #[tokio::test]
-async fn foreach_queued_interaction_preserves_pending_task_when_it_wins() {
-    foreach_queued_terminal_case(
-        ["interaction", "failure", "pending"],
-        true,
-        false,
-        "interaction-wins",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn foreach_queued_higher_index_interaction_does_not_preserve_task_when_failure_wins() {
-    foreach_queued_terminal_case(
-        ["failure", "interaction", "pending"],
-        false,
-        true,
-        "failure-wins",
-    )
-    .await;
+async fn foreach_queued_terminal_selection_decides_pending_task_preservation() {
+    // A ready continuation preserves the pending task only when index
+    // order actually returns that continuation.
+    for (items, expect_interaction, expect_terminal_stop, case) in [
+        (
+            ["interaction", "failure", "pending"],
+            true,
+            false,
+            "interaction-wins",
+        ),
+        (
+            ["failure", "interaction", "pending"],
+            false,
+            true,
+            "failure-wins",
+        ),
+    ] {
+        foreach_queued_terminal_case(items, expect_interaction, expect_terminal_stop, case).await;
+    }
 }
 
 async fn foreach_queued_terminal_case(
@@ -566,70 +574,18 @@ async fn foreach_queued_terminal_case(
     let entered = Arc::new(Semaphore::new(0));
     let failure_signal = Arc::new(Semaphore::new(0));
     let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
-    #[derive(Clone)]
-    struct QueuedForeachChild {
-        entered: Arc<Semaphore>,
-        failure_signal: Arc<Semaphore>,
-        stops: Arc<Mutex<Vec<bool>>>,
-    }
-    struct ObserveForeachStop<'a>(&'a RunContext, &'a Mutex<Vec<bool>>);
-    impl Drop for ObserveForeachStop<'_> {
-        fn drop(&mut self) {
-            self.1.lock().unwrap().push(self.0.is_terminal_stop());
-        }
-    }
-    #[async_trait]
-    impl StepExecutor for QueuedForeachChild {
-        fn type_id(&self) -> &'static str {
-            "test.queued_foreach_child"
-        }
-        crate::parallel_step_traits!();
-        async fn execute(
-            &self,
-            ctx: &mut StepContext<'_>,
-            node: &NodeDef,
-        ) -> Result<StepOutcome, StepError> {
-            match ctx.vars.item().and_then(Value::as_str).unwrap_or("") {
-                "pending" => {
-                    let _guard = ObserveForeachStop(ctx.run, &self.stops);
-                    self.entered.add_permits(2);
-                    std::future::pending().await
-                }
-                "failure" => {
-                    self.entered.acquire().await.unwrap().forget();
-                    self.failure_signal.add_permits(1);
-                    Err(StepError::failed(&node.id, "fail-fast trigger"))
-                }
-                _ => {
-                    self.entered.acquire().await.unwrap().forget();
-                    self.failure_signal.acquire().await.unwrap().forget();
-                    Ok(StepOutcome::NeedsUser {
-                        question: api::FormSpec {
-                            id: "foreach-question".into(),
-                            title: "private prompt".into(),
-                            mcp_urls: None,
-                            title_i18n: Default::default(),
-                            fields: vec![],
-                        },
-                        files: vec![],
-                    })
-                }
-            }
-        }
-    }
-
-    let child = QueuedForeachChild {
+    let child = QueuedWaveStep {
         entered: Arc::clone(&entered),
         failure_signal: Arc::clone(&failure_signal),
         stops: Arc::clone(&stops),
+        question_id: "foreach-question",
     };
     let each = foreach_node("each", "body", "inputs.items", 3, 10);
     let mut manifest = manifest(vec![each]);
     manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "body".into(),
-        vec![node("child", "test.queued_foreach_child")],
-    );
+    manifest
+        .blocks
+        .insert("body".into(), vec![node("child", "test.queued_wave")]);
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(child);

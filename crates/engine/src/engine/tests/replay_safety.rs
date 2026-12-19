@@ -2,35 +2,29 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
+/// The shared foreach control-flow double, declaring replay safety.
 struct ReplaySafeForeachController;
 
 #[async_trait]
 impl StepExecutor for ReplaySafeForeachController {
     fn type_id(&self) -> &'static str {
-        "test.foreach"
+        TestForeachStep.type_id()
     }
     fn traits(&self) -> crate::StepTraits {
-        crate::StepTraits {
-            parallel_safe: false,
-            control_flow: crate::StepControlFlow::Foreach,
-            reuse: Default::default(),
-        }
+        TestForeachStep.traits()
     }
     fn replay_safe_after_interruption(&self) -> bool {
         true
     }
-    fn validate(&self, _node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
-        Ok(())
+    fn validate(&self, node: &NodeDef, contract: &Contract) -> Result<(), StepError> {
+        TestForeachStep.validate(node, contract)
     }
     async fn execute(
         &self,
-        _ctx: &mut StepContext<'_>,
+        ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        Err(StepError::failed(
-            &node.id,
-            "foreach control flow must not execute its body",
-        ))
+        TestForeachStep.execute(ctx, node).await
     }
 }
 
