@@ -64,16 +64,162 @@ impl Drop for TempGuard {
     }
 }
 
-#[tokio::test]
-async fn shutdown_gate_precedes_authentication() {
-    // E05: draining must return 503 for unauthenticated mutating
-    // requests, never 401, so shutdown timing does not leak credential
-    // validity.
-    use tower::ServiceExt as _;
+/// A unique temp root together with its drop guard, so a failed
+/// assertion cannot leak test directories (E04).
+fn temp_root(tag: &str) -> (TempGuard, camino::Utf8PathBuf) {
     let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .expect("temporary directory path should be UTF-8")
-        .join(format!("e05-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+        .join(format!("{tag}-{}", uuid::Uuid::now_v7()));
+    (TempGuard(root.clone()), root)
+}
+
+// Async-aware mutex: tests mutate process-global environment, so the
+// guard is held across awaits by design and must not block the executor.
+static BOOT_ENV_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sets a process environment variable. Callers are isolated by
+/// `crate::tests::isolate_environment_test` and hold `BOOT_ENV_GUARD`
+/// whenever another test could share the process.
+fn set_env(name: &str, value: impl AsRef<std::ffi::OsStr>) {
+    // SAFETY: the caller isolates the process; see the doc comment.
+    unsafe { std::env::set_var(name, value) }
+}
+
+/// Removes a process environment variable under the same isolation
+/// contract as [`set_env`].
+fn unset_env(name: &str) {
+    // SAFETY: the caller isolates the process; see `set_env`.
+    unsafe { std::env::remove_var(name) }
+}
+
+/// A config for tests that only resolve policy from the environment:
+/// resolution never touches the filesystem, so the paths need not exist.
+fn env_config() -> ServerConfig {
+    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .expect("temporary directory path should be UTF-8")
+        .join("qcg-env-test");
+    boot_config(&root.join("generators"), &root.join("runs"))
+}
+
+fn boot_config(generators: &camino::Utf8Path, runs: &camino::Utf8Path) -> ServerConfig {
+    ServerConfig {
+        generators_dir: generators.to_owned(),
+        providers_path: None,
+        extra_generators_dirs: Vec::new(),
+        runs_dir: runs.to_owned(),
+        max_active_runs: 1,
+        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
+        run_store_mode: service::RunStoreMode::Exclusive,
+        cors_origins: Vec::new(),
+        api_token: None,
+        max_request_bytes: None,
+        max_artifact_bytes: None,
+        max_artifact_response_bytes: None,
+        max_artifact_entries: None,
+        max_asset_bytes: None,
+        max_total_steps: None,
+    }
+}
+
+/// A `ResidentTasks` owner holding the test's handles and no OTLP side, so
+/// shutdown tests declare only the fields they exercise.
+fn resident_tasks(
+    handles: Vec<tokio::task::JoinHandle<Result<(), service::ServiceError>>>,
+    abort_handles: Vec<tokio::task::AbortHandle>,
+    service: Option<LocalService>,
+) -> ResidentTasks {
+    ResidentTasks {
+        handles,
+        abort_handles,
+        waiters: tokio::task::JoinSet::new(),
+        service,
+        otlp_handle: None,
+        otlp_abort: None,
+    }
+}
+
+/// Writes the slow generator used by abort and deadline shutdown tests.
+fn write_slow_generator(generators: &camino::Utf8Path) {
+    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
+    std::fs::write(
+        generators.join("slow/qcg.toml"),
+        r#"
+[generator]
+id = "slow"
+name = "Slow"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+side_effects_scope = "invocation"
+side_effects = "allowed"
+commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "shutdown test", isolation = "trusted_host" }]
+
+
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "sleep"
+type = "command"
+[flow.params]
+command = ["sh", "-c", "sleep 30"]"#,
+    )
+    .expect("slow manifest");
+}
+
+/// Starts the slow generator and waits until its engine task is live, not
+/// merely registered.
+async fn start_live_slow_run(service: &LocalService) {
+    let run_id = service
+        .start_run(api::StartRun {
+            generator_id: "slow".into(),
+            inputs: Default::default(),
+            ..Default::default()
+        })
+        .await
+        .expect("slow run should start");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let live = service
+                .snapshot(run_id.clone())
+                .await
+                .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Running);
+            if live {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the engine task should go live");
+}
+
+/// Writes `contents` to a registry file under a unique sentinel directory,
+/// so a leaked path is detectable. Returns the sentinel and the file path.
+fn write_sentinel_registry(
+    root: &camino::Utf8Path,
+    contents: impl AsRef<[u8]>,
+) -> (String, camino::Utf8PathBuf) {
+    let path_sentinel = format!("qcg-leak-path-{}", uuid::Uuid::now_v7());
+    let registry_dir = root.join(&path_sentinel);
+    std::fs::create_dir_all(&registry_dir).expect("sentinel dir should create");
+    let registry = registry_dir.join("providers.toml");
+    std::fs::write(&registry, contents).expect("sentinel registry should write");
+    (path_sentinel, registry)
+}
+
+#[tokio::test]
+async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route() {
+    // E05/Q3: draining must answer 503 before authentication (never 401,
+    // so shutdown timing does not leak credential validity) for every
+    // mutating route (start, fork, answer, confirm, cancel, delete),
+    // including idempotent replays that would otherwise report Ok without
+    // new work. Reads stay admissible. The gate runs before auth and
+    // handlers, so dummy ids still 503 without touching runs.
+    use tower::ServiceExt as _;
+    let (_temp_guard, root) = temp_root("e05-gate");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -86,111 +232,43 @@ async fn shutdown_gate_precedes_authentication() {
         Some(sha256_bytes("secret")),
         shutdown.clone(),
     ));
-    let config = ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
-        max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: service::RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: Some("secret".into()),
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
+    let mut config = boot_config(&generators, &runs);
+    config.api_token = Some("secret".into());
+    let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
+    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    let request = |method: Method, uri: &str, body: Option<&str>, authorization: Option<&str>| {
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization);
+        }
+        builder
+            .body(axum::body::Body::from(body.unwrap_or_default().to_owned()))
+            .expect("request should build")
     };
-    let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
-    let request = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri("/api/runs")
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from("{}"))
-        .expect("request should build");
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("shutdown request should respond");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "unauthenticated mutating request during drain must be 503, not 401"
-    );
-    let request = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri("/api/runs")
-        .header("content-type", "application/json")
-        .header("authorization", "Bearer wrong")
-        .body(axum::body::Body::from("{}"))
-        .expect("request should build");
-    let response = app
-        .oneshot(request)
-        .await
-        .expect("shutdown request should respond");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "wrong credential during drain must still be 503, not 401"
-    );
-}
-
-#[tokio::test]
-async fn shutdown_gate_covers_the_full_mutating_set() {
-    // E05/Q3: every mutating route (start, fork, answer, confirm,
-    // cancel, delete) must 503 during drain, including idempotent
-    // replays that would otherwise report Ok without new work. Reads
-    // stay admissible (never 503 for GET). The gate runs before auth
-    // and handlers, so dummy ids still 503 without touching runs.
-    use tower::ServiceExt as _;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e05-gate-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let shutdown = CancellationToken::new();
-    shutdown.cancel();
-    let service = single_run_service(&generators, &runs);
-    let state = Arc::new(test_state(service, runs.clone(), None, shutdown.clone()));
-    let config = boot_config(&generators, &runs);
-    let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
     // (method, uri, body) for every mutating route.
-    let mutating = vec![
-        (Method::POST, "/api/runs".to_string(), Some("{}")),
-        (Method::POST, "/api/runs/x/fork".to_string(), Some("{}")),
+    let mutating = [
+        (Method::POST, "/api/runs", Some("{}")),
+        (Method::POST, "/api/runs/x/fork", Some("{}")),
         (
             Method::PUT,
-            "/api/runs/x/questions/q".to_string(),
+            "/api/runs/x/questions/q",
             Some(r#"{"values":{}}"#),
         ),
         (
             Method::PUT,
-            "/api/runs/x/confirmations/c".to_string(),
+            "/api/runs/x/confirmations/c",
             Some(r#"{"decision":"approve"}"#),
         ),
-        (Method::POST, "/api/runs/x:cancel".to_string(), None),
-        (Method::DELETE, "/api/runs/x".to_string(), None),
+        (Method::POST, "/api/runs/x:cancel", None),
+        (Method::DELETE, "/api/runs/x", None),
     ];
     for (method, uri, body) in mutating {
-        let mut builder = axum::http::Request::builder()
-            .method(method.clone())
-            .uri(&uri);
-        if body.is_some() {
-            builder = builder.header("content-type", "application/json");
-        }
-        let request = builder
-            .body(axum::body::Body::from(body.unwrap_or_default()))
-            .expect("request should build");
         let response = app
             .clone()
-            .oneshot(request)
+            .oneshot(request(method.clone(), uri, body, None))
             .await
             .expect("drain request should respond");
         assert_eq!(
@@ -199,15 +277,26 @@ async fn shutdown_gate_covers_the_full_mutating_set() {
             "{method} {uri} must 503 during drain"
         );
     }
-    // Reads stay admissible: GET is never gated to 503 (the run may
-    // 404, but the gate must not convert it to 503).
-    let request = axum::http::Request::builder()
-        .method(Method::GET)
-        .uri("/api/runs/x")
-        .body(axum::body::Body::empty())
-        .expect("request should build");
+    // A wrong credential is still 503, never 401: the gate runs before auth.
     let response = app
-        .oneshot(request)
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/api/runs",
+            Some("{}"),
+            Some("Bearer wrong"),
+        ))
+        .await
+        .expect("shutdown request should respond");
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "wrong credential during drain must still be 503, not 401"
+    );
+    // Reads stay admissible: GET is never gated to 503 (it may 401 or 404,
+    // but the gate must not convert it to 503).
+    let response = app
+        .oneshot(request(Method::GET, "/api/runs/x", None, None))
         .await
         .expect("read during drain should respond");
     assert_ne!(
@@ -358,14 +447,7 @@ async fn resident_task_panic_fails_shutdown() {
         #[allow(unreachable_code)]
         Ok::<(), service::ServiceError>(())
     });
-    let mut tasks = ResidentTasks {
-        handles: vec![handle],
-        abort_handles: vec![],
-        waiters: tokio::task::JoinSet::new(),
-        service: None,
-        otlp_handle: None,
-        otlp_abort: None,
-    };
+    let mut tasks = resident_tasks(vec![handle], vec![], None);
     let error = tasks
         .shutdown(std::time::Duration::from_secs(5))
         .await
@@ -411,10 +493,7 @@ async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
     // while still failing shutdown with a static category. Drives the
     // production shutdown helper with auto-GC enabled and a sentinel GC
     // error so the real `ResidentTasks::shutdown` boundary is exercised.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("gc-shutdown-redact-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("gc-shutdown-redact");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -522,14 +601,7 @@ async fn resident_and_otlp_tasks_obey_grace_concurrently() {
             })
             .collect();
         let abort_handles = handles.iter().map(|h| h.abort_handle()).collect();
-        let mut tasks = ResidentTasks {
-            handles,
-            abort_handles,
-            waiters: tokio::task::JoinSet::new(),
-            service: None,
-            otlp_handle: None,
-            otlp_abort: None,
-        };
+        let mut tasks = resident_tasks(handles, abort_handles, None);
         tasks.spawn_otlp(finish_later());
         let started = tokio::time::Instant::now();
         let result = tasks
@@ -564,63 +636,12 @@ async fn abort_path_releases_engine_tasks_and_the_store_lock() {
     // E05: aborting the serve future must not strand per-run engine
     // tasks holding service clones and the run-store lock: after
     // abort-all plus drop, the same directory rebuilds cleanly.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e05-abort-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e05-abort");
     let generators = root.join("generators");
     let runs = root.join("runs");
-    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
-    std::fs::write(
-            generators.join("slow/qcg.toml"),
-            r#"
-[generator]
-id = "slow"
-name = "Slow"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "abort test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest");
+    write_slow_generator(&generators);
     let service = single_run_service(&generators, &runs);
-    let run_id = service
-        .start_run(api::StartRun {
-            generator_id: "slow".into(),
-            inputs: Default::default(),
-            ..Default::default()
-        })
-        .await
-        .expect("slow run should start");
-    // Wait until the engine task is live (not merely registered).
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let live = service
-                .snapshot(run_id.clone())
-                .await
-                .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Running);
-            if live {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the engine task should go live");
+    start_live_slow_run(&service).await;
     service.abort_all_engine_tasks();
     drop(service);
     // Cancellation and task-drop cleanup are asynchronous; bounded
@@ -633,10 +654,7 @@ async fn aborted_serve_future_releases_the_store_lock() {
     // E05: aborting `serve_with_listener` itself (not graceful
     // shutdown) must still free the run-store lock via drop cleanup,
     // so an embedding host can rebuild on the same directory.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e05-serve-abort-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e05-serve-abort");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -646,24 +664,10 @@ async fn aborted_serve_future_releases_the_store_lock() {
     let addr = listener
         .local_addr()
         .expect("listener should have an address");
-    let config = ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
-        max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: service::RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
-    };
-    let server = tokio::spawn(serve_with_listener(config, listener));
+    let server = tokio::spawn(serve_with_listener(
+        boot_config(&generators, &runs),
+        listener,
+    ));
     // Wait until the listener accepts: the serve future owns the
     // service (and its store lock) from here on. The probe uses
     // `Connection: close` and drains to EOF so no idle keep-alive
@@ -716,14 +720,7 @@ async fn dropped_resident_tasks_abort_wedged_loops() {
     });
     let abort = handle.abort_handle();
     {
-        let _tasks = ResidentTasks {
-            handles: vec![handle],
-            abort_handles: vec![abort],
-            waiters: tokio::task::JoinSet::new(),
-            service: None,
-            otlp_handle: None,
-            otlp_abort: None,
-        };
+        let _tasks = resident_tasks(vec![handle], vec![abort], None);
         // Drop aborts the wedged loop here.
     }
     assert!(
@@ -741,14 +738,7 @@ async fn abort_handles_survive_graceful_drain() {
         Ok::<(), service::ServiceError>(())
     });
     let abort = handle.abort_handle();
-    let mut tasks = ResidentTasks {
-        handles: vec![handle],
-        abort_handles: vec![abort.clone()],
-        waiters: tokio::task::JoinSet::new(),
-        service: None,
-        otlp_handle: None,
-        otlp_abort: None,
-    };
+    let mut tasks = resident_tasks(vec![handle], vec![abort.clone()], None);
     tasks.spawn_otlp(std::future::pending());
     let otlp_abort = tasks.otlp_abort.clone().unwrap();
     let started = tokio::time::Instant::now();
@@ -771,10 +761,7 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
     // go through the production `settle_shutdown_with_deadline` helper,
     // which owns `tasks` and its disarm, so a regression in the
     // production ordering fails this test.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("h04-graceful-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("h04-graceful");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir");
@@ -794,14 +781,7 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
             Ok::<(), service::ServiceError>(())
         });
         let abort = handle.abort_handle();
-        let tasks = ResidentTasks {
-            handles: vec![handle],
-            abort_handles: vec![abort],
-            waiters: tokio::task::JoinSet::new(),
-            service: Some(service.clone()),
-            otlp_handle: None,
-            otlp_abort: None,
-        };
+        let tasks = resident_tasks(vec![handle], vec![abort], Some(service.clone()));
         drop(service);
 
         let fake_run_settlement = async {
@@ -878,23 +858,13 @@ async fn h04_abort_path_still_armed_without_disarm() {
         Ok::<(), service::ServiceError>(())
     });
     let abort = handle.abort_handle();
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("h04-abort-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("h04-abort");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir");
     let service = single_run_service(&generators, &runs);
     {
-        let _tasks = ResidentTasks {
-            handles: vec![handle],
-            abort_handles: vec![abort.clone()],
-            waiters: tokio::task::JoinSet::new(),
-            service: Some(service.clone()),
-            otlp_handle: None,
-            otlp_abort: None,
-        };
+        let _tasks = resident_tasks(vec![handle], vec![abort.clone()], Some(service.clone()));
         // Drop without disarm = abort path.
     }
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -911,77 +881,23 @@ async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
     // surface an error through the shared helper's outer deadline instead
     // of reporting clean success. Production and this test run the same
     // join/disarm/timeout sequence; only the run future is replaced.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e05-deadline-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e05-deadline");
     let generators = root.join("generators");
     let runs = root.join("runs");
-    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
-    std::fs::write(
-            generators.join("slow/qcg.toml"),
-            r#"
-[generator]
-id = "slow"
-name = "Slow"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "deadline test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest");
+    write_slow_generator(&generators);
     let service = single_run_service(&generators, &runs);
-    let run_id = service
-        .start_run(api::StartRun {
-            generator_id: "slow".into(),
-            inputs: Default::default(),
-            ..Default::default()
-        })
-        .await
-        .expect("slow run should start");
-    // Wait until the engine task is live.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if service
-                .snapshot(run_id.clone())
-                .await
-                .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Running)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the engine task should go live");
+    start_live_slow_run(&service).await;
     // A wedged resident task that never exits on its own.
     let wedged = tokio::spawn(async move {
         std::future::pending::<()>().await;
         Ok::<(), service::ServiceError>(())
     });
     let wedged_abort = wedged.abort_handle();
-    let tasks = ResidentTasks {
-        handles: vec![wedged],
-        abort_handles: vec![wedged_abort.clone()],
-        waiters: tokio::task::JoinSet::new(),
-        service: Some(service.clone()),
-        otlp_handle: None,
-        otlp_abort: None,
-    };
+    let tasks = resident_tasks(
+        vec![wedged],
+        vec![wedged_abort.clone()],
+        Some(service.clone()),
+    );
     service.mark_shutting_down();
     // The outer deadline from serve (short for the test) covers both
     // resident join time and run convergence: a wedged task plus a
@@ -1008,31 +924,6 @@ command = ["sh", "-c", "sleep 30"]"#,
         wedged_abort.is_finished(),
         "the deadline path must abort residents, not detach them"
     );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-// Async-aware mutex: tests mutate process-global environment, so the
-// guard is held across awaits by design and must not block the executor.
-static BOOT_ENV_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn boot_config(generators: &camino::Utf8PathBuf, runs: &camino::Utf8PathBuf) -> ServerConfig {
-    ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
-        max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: service::RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
-    }
 }
 
 #[tokio::test]
@@ -1043,25 +934,17 @@ async fn container_timeout_env_is_resolved_once_and_fail_closed() {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("container-policy-{}", uuid::Uuid::now_v7()));
-    let config = boot_config(&root.join("generators"), &root.join("runs"));
-    // SAFETY: this test runs alone in a subprocess under the boot guard.
-    unsafe {
-        for name in policy::ContainerTimeouts::ENV_NAMES {
-            std::env::remove_var(name);
-        }
+    let (_temp_guard, root) = temp_root("container-policy");
+    let config = env_config();
+    for name in policy::ContainerTimeouts::ENV_NAMES {
+        unset_env(name);
     }
     assert_eq!(
         resolve_server_policy(&config).unwrap().container_timeouts,
         policy::ContainerTimeouts::default()
     );
-    // SAFETY: same isolated subprocess as above.
-    unsafe {
-        for (index, name) in policy::ContainerTimeouts::ENV_NAMES.iter().enumerate() {
-            std::env::set_var(name, (index + 1).to_string());
-        }
+    for (index, name) in policy::ContainerTimeouts::ENV_NAMES.iter().enumerate() {
+        set_env(name, (index + 1).to_string());
     }
     let frozen = resolve_server_policy(&config).unwrap();
     assert_eq!(
@@ -1070,10 +953,7 @@ async fn container_timeout_env_is_resolved_once_and_fail_closed() {
     );
     for name in policy::ContainerTimeouts::ENV_NAMES {
         for value in ["bad", "0", "3601", "18446744073709551616"] {
-            // SAFETY: same isolated subprocess as above.
-            unsafe {
-                std::env::set_var(name, value);
-            }
+            set_env(name, value);
             let error = resolve_server_policy(&config).unwrap_err();
             assert!(error.contains(name), "{error}");
             assert_eq!(
@@ -1081,10 +961,7 @@ async fn container_timeout_env_is_resolved_once_and_fail_closed() {
                 policy::ContainerTimeouts::from_seconds([1, 2, 3, 4, 5]).unwrap()
             );
         }
-        // SAFETY: same isolated subprocess as above.
-        unsafe {
-            std::env::remove_var(name);
-        }
+        unset_env(name);
     }
     assert!(!root.exists(), "resolution must precede filesystem work");
 }
@@ -1100,28 +977,9 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
     // negative, and empty values refuse boot, and so does a burst without
     // an rps; valid values freeze into the resolved policy.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-rate-limit-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let config = boot_config(&generators, &runs);
-    let unset = |variable: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe {
-            std::env::remove_var(variable);
-        }
-    };
-    let set = |variable: &str, value: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe {
-            std::env::set_var(variable, value);
-        }
-    };
-    unset("RATE_LIMIT_RPS");
-    unset("RATE_LIMIT_BURST");
+    let config = env_config();
+    unset_env("RATE_LIMIT_RPS");
+    unset_env("RATE_LIMIT_BURST");
     assert_eq!(
         resolve_server_policy(&config)
             .expect("unset rate limit should resolve")
@@ -1141,12 +999,12 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         (None, Some("5"), "RATE_LIMIT_RPS"),
     ] {
         match rps {
-            Some(value) => set("RATE_LIMIT_RPS", value),
-            None => unset("RATE_LIMIT_RPS"),
+            Some(value) => set_env("RATE_LIMIT_RPS", value),
+            None => unset_env("RATE_LIMIT_RPS"),
         }
         match burst {
-            Some(value) => set("RATE_LIMIT_BURST", value),
-            None => unset("RATE_LIMIT_BURST"),
+            Some(value) => set_env("RATE_LIMIT_BURST", value),
+            None => unset_env("RATE_LIMIT_BURST"),
         }
         let error =
             resolve_server_policy(&config).expect_err("invalid rate limit env must refuse boot");
@@ -1177,12 +1035,12 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
             "RATE_LIMIT_RPS",
         ),
     ] {
-        unset("RATE_LIMIT_RPS");
-        unset("RATE_LIMIT_BURST");
-        unset("RATE_LIMIT_IDENTITY_HEADER");
-        unset("RATE_LIMIT_MAX_IDENTITIES");
-        unset("RATE_LIMIT_OVERFLOW");
-        set(name, value);
+        unset_env("RATE_LIMIT_RPS");
+        unset_env("RATE_LIMIT_BURST");
+        unset_env("RATE_LIMIT_IDENTITY_HEADER");
+        unset_env("RATE_LIMIT_MAX_IDENTITIES");
+        unset_env("RATE_LIMIT_OVERFLOW");
+        set_env(name, value);
         let error = resolve_server_policy(&config)
             .expect_err("a companion knob without RATE_LIMIT_RPS must refuse boot");
         assert!(
@@ -1190,11 +1048,11 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
             "refusal must name {part}: {error}"
         );
     }
-    unset("RATE_LIMIT_IDENTITY_HEADER");
-    unset("RATE_LIMIT_MAX_IDENTITIES");
-    unset("RATE_LIMIT_OVERFLOW");
-    set("RATE_LIMIT_RPS", "10");
-    unset("RATE_LIMIT_BURST");
+    unset_env("RATE_LIMIT_IDENTITY_HEADER");
+    unset_env("RATE_LIMIT_MAX_IDENTITIES");
+    unset_env("RATE_LIMIT_OVERFLOW");
+    set_env("RATE_LIMIT_RPS", "10");
+    unset_env("RATE_LIMIT_BURST");
     assert_eq!(
         resolve_server_policy(&config)
             .expect("a positive rps should resolve")
@@ -1208,7 +1066,7 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         }),
         "an unset burst must default to the rps value"
     );
-    set("RATE_LIMIT_BURST", "25");
+    set_env("RATE_LIMIT_BURST", "25");
     assert_eq!(
         resolve_server_policy(&config)
             .expect("a positive burst should resolve")
@@ -1222,8 +1080,8 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         })
     );
     // Identity capacity and overflow default to the bounded fold policy.
-    unset("RATE_LIMIT_MAX_IDENTITIES");
-    unset("RATE_LIMIT_OVERFLOW");
+    unset_env("RATE_LIMIT_MAX_IDENTITIES");
+    unset_env("RATE_LIMIT_OVERFLOW");
     let resolved = resolve_server_policy(&config).expect("defaults should resolve");
     let limited = resolved.rate_limit.expect("rate limit should resolve");
     assert_eq!(
@@ -1241,7 +1099,7 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         "65537",
         "99999999999999999999",
     ] {
-        set("RATE_LIMIT_MAX_IDENTITIES", bad);
+        set_env("RATE_LIMIT_MAX_IDENTITIES", bad);
         let error =
             resolve_server_policy(&config).expect_err("invalid identity budget must refuse boot");
         assert!(
@@ -1249,17 +1107,17 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
             "refusal must name the budget: {error}"
         );
     }
-    unset("RATE_LIMIT_MAX_IDENTITIES");
-    set("RATE_LIMIT_OVERFLOW", "evict");
+    unset_env("RATE_LIMIT_MAX_IDENTITIES");
+    set_env("RATE_LIMIT_OVERFLOW", "evict");
     let error = resolve_server_policy(&config).expect_err("unknown overflow must refuse boot");
     assert!(error.contains("RATE_LIMIT_OVERFLOW"), "{error}");
     // A nondefault budget with explicit reject resolves.
-    set("RATE_LIMIT_MAX_IDENTITIES", "2");
-    set("RATE_LIMIT_OVERFLOW", "reject");
+    set_env("RATE_LIMIT_MAX_IDENTITIES", "2");
+    set_env("RATE_LIMIT_OVERFLOW", "reject");
     // The trusted identity header must be a name HTTP can carry, since the
     // limiter looks it up on real requests.
     for (value, expected) in [("X-Client-Id", "x-client-id"), ("x_trace", "x_trace")] {
-        set("RATE_LIMIT_IDENTITY_HEADER", value);
+        set_env("RATE_LIMIT_IDENTITY_HEADER", value);
         let resolved = resolve_server_policy(&config).expect("a usable header name should resolve");
         assert_eq!(
             resolved
@@ -1271,7 +1129,7 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         );
     }
     for value in ["authorization", "", "x y", "x:y", "x,y", "x(client-id)"] {
-        set("RATE_LIMIT_IDENTITY_HEADER", value);
+        set_env("RATE_LIMIT_IDENTITY_HEADER", value);
         let error = resolve_server_policy(&config)
             .expect_err("an unusable identity header must refuse boot");
         assert!(
@@ -1279,15 +1137,15 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
             "refusal must name the header: {error}"
         );
     }
-    unset("RATE_LIMIT_IDENTITY_HEADER");
+    unset_env("RATE_LIMIT_IDENTITY_HEADER");
     let resolved = resolve_server_policy(&config).expect("valid capacity knobs should resolve");
     let limited = resolved.rate_limit.expect("rate limit should resolve");
     assert_eq!(limited.max_identities, 2);
     assert_eq!(limited.overflow, RateLimitOverflow::RejectNew);
-    unset("RATE_LIMIT_RPS");
-    unset("RATE_LIMIT_BURST");
-    unset("RATE_LIMIT_MAX_IDENTITIES");
-    unset("RATE_LIMIT_OVERFLOW");
+    unset_env("RATE_LIMIT_RPS");
+    unset_env("RATE_LIMIT_BURST");
+    unset_env("RATE_LIMIT_MAX_IDENTITIES");
+    unset_env("RATE_LIMIT_OVERFLOW");
 }
 
 #[tokio::test]
@@ -1301,28 +1159,9 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
     // out-of-range, and malformed pin lists refuse boot; valid values
     // freeze into the resolved policy with deterministic pin order.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-metrics-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let config = boot_config(&generators, &runs);
-    let unset = |variable: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe {
-            std::env::remove_var(variable);
-        }
-    };
-    let set = |variable: &str, value: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe {
-            std::env::set_var(variable, value);
-        }
-    };
-    unset("METRICS_GENERATOR_LIMIT");
-    unset("METRICS_PINNED_GENERATORS");
+    let config = env_config();
+    unset_env("METRICS_GENERATOR_LIMIT");
+    unset_env("METRICS_PINNED_GENERATORS");
     let resolved = resolve_server_policy(&config).expect("unset metrics knobs should resolve");
     assert_eq!(
         resolved.metrics_policy.generator_limit,
@@ -1330,7 +1169,7 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
     );
     assert!(resolved.metrics_policy.pinned_generators.is_empty());
     for bad in ["0", "fast", "", "-1", "1.5", "257", "99999999999999999999"] {
-        set("METRICS_GENERATOR_LIMIT", bad);
+        set_env("METRICS_GENERATOR_LIMIT", bad);
         let error =
             resolve_server_policy(&config).expect_err("invalid metrics budget must refuse boot");
         assert!(
@@ -1338,12 +1177,12 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
             "refusal must name the budget: {error}"
         );
     }
-    unset("METRICS_GENERATOR_LIMIT");
+    unset_env("METRICS_GENERATOR_LIMIT");
     for bad in ["a,,b", ",", "a, ,b", " "] {
         // " " trims to empty and means unset, so it resolves; the rest
         // must refuse. Handle the whitespace-only case explicitly.
         if bad.trim().is_empty() {
-            set("METRICS_PINNED_GENERATORS", bad);
+            set_env("METRICS_PINNED_GENERATORS", bad);
             assert!(
                 resolve_server_policy(&config)
                     .expect("whitespace-only pins should resolve empty")
@@ -1353,7 +1192,7 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
             );
             continue;
         }
-        set("METRICS_PINNED_GENERATORS", bad);
+        set_env("METRICS_PINNED_GENERATORS", bad);
         let error =
             resolve_server_policy(&config).expect_err("malformed pin list must refuse boot");
         assert!(
@@ -1366,21 +1205,21 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
         .map(|i| format!("gen-{i}"))
         .collect::<Vec<_>>()
         .join(",");
-    set("METRICS_PINNED_GENERATORS", &many);
+    set_env("METRICS_PINNED_GENERATORS", &many);
     let error = resolve_server_policy(&config).expect_err("oversized pin list must refuse boot");
     assert!(error.contains("METRICS_PINNED_GENERATORS"), "{error}");
     // A nondefault budget with pins resolves and pins sort
     // deterministically.
-    set("METRICS_GENERATOR_LIMIT", "2");
-    set("METRICS_PINNED_GENERATORS", "b,a,b");
+    set_env("METRICS_GENERATOR_LIMIT", "2");
+    set_env("METRICS_PINNED_GENERATORS", "b,a,b");
     let resolved = resolve_server_policy(&config).expect("valid metrics knobs should resolve");
     assert_eq!(resolved.metrics_policy.generator_limit, 2);
     assert_eq!(
         resolved.metrics_policy.pinned_generators,
         vec!["a".to_string(), "b".to_string()]
     );
-    unset("METRICS_GENERATOR_LIMIT");
-    unset("METRICS_PINNED_GENERATORS");
+    unset_env("METRICS_GENERATOR_LIMIT");
+    unset_env("METRICS_PINNED_GENERATORS");
 }
 
 #[test]
@@ -1466,10 +1305,7 @@ async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    // SAFETY: this test runs alone in a subprocess under the boot guard.
-    unsafe {
-        std::env::remove_var("OAUTH_PUBLIC_ORIGIN");
-    }
+    unset_env("OAUTH_PUBLIC_ORIGIN");
     assert_eq!(
         resolve_oauth_public_origin().expect("unset must keep the loopback default"),
         None
@@ -1477,13 +1313,10 @@ async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        // SAFETY: isolated child process and guard as above.
-        unsafe {
-            std::env::set_var(
-                "OAUTH_PUBLIC_ORIGIN",
-                std::ffi::OsString::from_vec(vec![0xff]),
-            );
-        }
+        set_env(
+            "OAUTH_PUBLIC_ORIGIN",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        );
         let error = resolve_oauth_public_origin().expect_err("non-Unicode origin must refuse boot");
         assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{error}");
         assert!(error.contains("Unicode"), "{error}");
@@ -1497,10 +1330,7 @@ async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
             !error.contains(&display),
             "raw VarError Display must not reach startup errors: {error}"
         );
-        // SAFETY: isolated process and guard as above.
-        unsafe {
-            std::env::remove_var("OAUTH_PUBLIC_ORIGIN");
-        }
+        unset_env("OAUTH_PUBLIC_ORIGIN");
         assert_eq!(
             resolve_oauth_public_origin().expect("cleanup must restore the loopback default"),
             None
@@ -1552,22 +1382,7 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
     ) {
         return;
     }
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("env-bounds-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let config = boot_config(&generators, &runs);
-    let unset = |variable: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe { std::env::remove_var(variable) };
-    };
-    let set = |variable: &str, value: &str| {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe { std::env::set_var(variable, value) };
-    };
+    let config = env_config();
     // Defaults resolve to the documented values.
     for variable in [
         "READ_CACHE_MAX_BYTES",
@@ -1580,11 +1395,11 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
         "SHUTDOWN_SETTLE_SECS",
         "SHUTDOWN_TASK_GRACE_SECS",
     ] {
-        unset(variable);
+        unset_env(variable);
     }
-    unset("GC_RETRY_ATTEMPTS");
-    unset("GC_RETRY_DELAY_MS");
-    unset("OAUTH_PUBLIC_ORIGIN");
+    unset_env("GC_RETRY_ATTEMPTS");
+    unset_env("GC_RETRY_DELAY_MS");
+    unset_env("OAUTH_PUBLIC_ORIGIN");
     let policy = resolve_server_policy(&config).expect("defaults should resolve");
     assert_eq!(
         policy.live_event_channel_capacity,
@@ -1615,18 +1430,18 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
         ),
     ] {
         for value in invalid {
-            set(name, value);
+            set_env(name, value);
             let error = resolve_server_policy(&config).unwrap_err();
             assert!(error.contains(name), "{error}");
         }
-        unset(name);
+        unset_env(name);
     }
     for (attempts, delay_ms) in [(1, 0), (7, 1234), (u32::MAX, u32::MAX)] {
-        set("GC_RETRY_ATTEMPTS", &attempts.to_string());
-        set("GC_RETRY_DELAY_MS", &delay_ms.to_string());
+        set_env("GC_RETRY_ATTEMPTS", attempts.to_string());
+        set_env("GC_RETRY_DELAY_MS", delay_ms.to_string());
         let frozen = resolve_server_policy(&config).unwrap();
-        unset("GC_RETRY_ATTEMPTS");
-        unset("GC_RETRY_DELAY_MS");
+        unset_env("GC_RETRY_ATTEMPTS");
+        unset_env("GC_RETRY_DELAY_MS");
         assert_eq!(frozen.gc_retry_attempts, attempts);
         assert_eq!(frozen.gc_retry_delay_ms, delay_ms);
     }
@@ -1634,7 +1449,7 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
     assert_eq!(policy.shutdown_settle.as_secs(), 150);
     assert_eq!(policy.shutdown_task_grace.as_secs(), 5);
     assert_eq!(policy.oauth_public_origin, None);
-    set("OAUTH_PUBLIC_ORIGIN", "https://qcg.example.com:8443/");
+    set_env("OAUTH_PUBLIC_ORIGIN", "https://qcg.example.com:8443/");
     assert_eq!(
         resolve_server_policy(&config)
             .expect("valid public origin should resolve")
@@ -1642,73 +1457,73 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
             .as_deref(),
         Some("https://qcg.example.com:8443")
     );
-    set("OAUTH_PUBLIC_ORIGIN", "http://qcg.example.com");
+    set_env("OAUTH_PUBLIC_ORIGIN", "http://qcg.example.com");
     assert!(
         resolve_server_policy(&config)
             .unwrap_err()
             .contains("OAUTH_PUBLIC_ORIGIN")
     );
-    unset("OAUTH_PUBLIC_ORIGIN");
+    unset_env("OAUTH_PUBLIC_ORIGIN");
     for value in ["-1", "3601", "no", "18446744073709551616"] {
-        set("SHUTDOWN_TASK_GRACE_SECS", value);
+        set_env("SHUTDOWN_TASK_GRACE_SECS", value);
         let error = resolve_server_policy(&config).unwrap_err();
         assert!(error.contains("SHUTDOWN_TASK_GRACE_SECS"), "{error}");
     }
     for seconds in [0, 1, 3600] {
-        set("SHUTDOWN_TASK_GRACE_SECS", &seconds.to_string());
+        set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
         let frozen = resolve_server_policy(&config).unwrap();
-        unset("SHUTDOWN_TASK_GRACE_SECS");
+        unset_env("SHUTDOWN_TASK_GRACE_SECS");
         assert_eq!(frozen.shutdown_task_grace.as_secs(), seconds);
     }
 
-    unset("READ_CACHE_MAX_BYTES");
+    unset_env("READ_CACHE_MAX_BYTES");
     assert_eq!(
         resolve_server_policy(&config).unwrap().read_cache_max_bytes,
         policy::DEFAULT_READ_CACHE_BYTES
     );
-    set("READ_CACHE_MAX_BYTES", "0");
+    set_env("READ_CACHE_MAX_BYTES", "0");
     assert!(
         resolve_server_policy(&config)
             .unwrap_err()
             .contains("READ_CACHE_MAX_BYTES")
     );
-    set("READ_CACHE_MAX_BYTES", "268435456");
+    set_env("READ_CACHE_MAX_BYTES", "268435456");
     assert_eq!(
         resolve_server_policy(&config).unwrap().read_cache_max_bytes,
         256 * 1024 * 1024
     );
-    unset("READ_CACHE_MAX_BYTES");
+    unset_env("READ_CACHE_MAX_BYTES");
 
     // Out-of-range values refuse boot with the variable named.
-    set("LIVE_EVENT_CHANNEL_CAPACITY", "1");
+    set_env("LIVE_EVENT_CHANNEL_CAPACITY", "1");
     let error = resolve_server_policy(&config).expect_err("below-minimum capacity must refuse");
     assert!(error.contains("LIVE_EVENT_CHANNEL_CAPACITY"), "{error}");
-    unset("LIVE_EVENT_CHANNEL_CAPACITY");
-    set("JOURNAL_POLL_INTERVAL_MS", "5001");
+    unset_env("LIVE_EVENT_CHANNEL_CAPACITY");
+    set_env("JOURNAL_POLL_INTERVAL_MS", "5001");
     let error = resolve_server_policy(&config).expect_err("above-maximum cadence must refuse");
     assert!(error.contains("JOURNAL_POLL_INTERVAL_MS"), "{error}");
-    unset("JOURNAL_POLL_INTERVAL_MS");
+    unset_env("JOURNAL_POLL_INTERVAL_MS");
 
     // A settle deadline shorter than the drain refuses boot.
-    set("SHUTDOWN_DRAIN_SECS", "60");
-    set("SHUTDOWN_SETTLE_SECS", "30");
+    set_env("SHUTDOWN_DRAIN_SECS", "60");
+    set_env("SHUTDOWN_SETTLE_SECS", "30");
     let error = resolve_server_policy(&config).expect_err("settle < drain must refuse");
     assert!(error.contains("SHUTDOWN_SETTLE_SECS"), "{error}");
     // A valid explicit pair resolves.
-    set("SHUTDOWN_SETTLE_SECS", "120");
+    set_env("SHUTDOWN_SETTLE_SECS", "120");
     let policy = resolve_server_policy(&config).expect("valid shutdown phases should resolve");
     assert_eq!(policy.shutdown_drain.as_secs(), 60);
     assert_eq!(policy.shutdown_settle.as_secs(), 120);
 
     // The configured upper bounds may exceed the old fixed 180 s total;
     // runtime shutdown uses this resolved pair as its single source.
-    set("SHUTDOWN_DRAIN_SECS", "3600");
-    set("SHUTDOWN_SETTLE_SECS", "3600");
+    set_env("SHUTDOWN_DRAIN_SECS", "3600");
+    set_env("SHUTDOWN_SETTLE_SECS", "3600");
     let policy = resolve_server_policy(&config).expect("maximum phase values should resolve");
     assert_eq!(policy.shutdown_drain.as_secs(), 3600);
     assert_eq!(policy.shutdown_settle.as_secs(), 3600);
-    unset("SHUTDOWN_DRAIN_SECS");
-    unset("SHUTDOWN_SETTLE_SECS");
+    unset_env("SHUTDOWN_DRAIN_SECS");
+    unset_env("SHUTDOWN_SETTLE_SECS");
 }
 
 #[tokio::test]
@@ -1718,10 +1533,7 @@ async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
     // Retry-After, while a draining server still answers 503 before the
     // limiter can answer 429 (E05).
     use tower::ServiceExt as _;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("rate-limit-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("rate-limit");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -1786,15 +1598,8 @@ async fn elapsed_budget_env_is_strict_shared_and_independent() {
         return;
     }
     let _guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("elapsed-env-{}", uuid::Uuid::now_v7()));
-    let _temp = TempGuard(root.clone());
-    let config = boot_config(&root.join("generators"), &root.join("runs"));
-    // SAFETY: isolated child process, serialized by the boot env guard.
-    unsafe {
-        std::env::remove_var("ELAPSED_BUDGET_MODE");
-    }
+    let config = env_config();
+    unset_env("ELAPSED_BUDGET_MODE");
     assert_eq!(
         resolve_server_policy(&config).unwrap().elapsed_budget_mode,
         policy::ElapsedBudgetMode::WallClock
@@ -1802,13 +1607,10 @@ async fn elapsed_budget_env_is_strict_shared_and_independent() {
     for preemption in ["true", "false"] {
         for mode in ["step_boundary", "interrupt"] {
             for queue in ["preserve", "tail"] {
-                // SAFETY: isolated child process and guard as above.
-                unsafe {
-                    std::env::set_var("PREEMPTION", preemption);
-                    std::env::set_var("PREEMPTION_MODE", mode);
-                    std::env::set_var("PREEMPTION_QUEUE_POSITION", queue);
-                    std::env::set_var("ELAPSED_BUDGET_MODE", "active_execution");
-                }
+                set_env("PREEMPTION", preemption);
+                set_env("PREEMPTION_MODE", mode);
+                set_env("PREEMPTION_QUEUE_POSITION", queue);
+                set_env("ELAPSED_BUDGET_MODE", "active_execution");
                 let server = resolve_server_policy(&config).unwrap();
                 let host = service::ServiceDeploymentPolicy::default()
                     .with_scheduling_env()
@@ -1828,10 +1630,7 @@ async fn elapsed_budget_env_is_strict_shared_and_independent() {
         " wall_clock",
         "active_execution ",
     ] {
-        // SAFETY: isolated child process and guard as above.
-        unsafe {
-            std::env::set_var("ELAPSED_BUDGET_MODE", bad);
-        }
+        set_env("ELAPSED_BUDGET_MODE", bad);
         assert!(
             resolve_server_policy(&config)
                 .unwrap_err()
@@ -1846,13 +1645,10 @@ async fn elapsed_budget_env_is_strict_shared_and_independent() {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        // SAFETY: isolated child process and guard as above.
-        unsafe {
-            std::env::set_var(
-                "ELAPSED_BUDGET_MODE",
-                std::ffi::OsString::from_vec(vec![0xff]),
-            );
-        }
+        set_env(
+            "ELAPSED_BUDGET_MODE",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        );
         assert!(
             resolve_server_policy(&config)
                 .unwrap_err()
@@ -1874,27 +1670,17 @@ async fn preemption_queue_position_env_is_shared_strict_and_independent() {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("preemption-queue-policy-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let config = boot_config(&root.join("generators"), &root.join("runs"));
-    // SAFETY: this test runs in an isolated child process under the env guard.
-    unsafe {
-        std::env::remove_var("PREEMPTION_QUEUE_POSITION");
-        std::env::set_var("PREEMPTION", "false");
-        std::env::set_var("PREEMPTION_MODE", "interrupt");
-    }
+    let config = env_config();
+    unset_env("PREEMPTION_QUEUE_POSITION");
+    set_env("PREEMPTION", "false");
+    set_env("PREEMPTION_MODE", "interrupt");
     for (value, expected) in [
         (None, policy::PreemptionQueuePosition::Preserve),
         (Some("tail"), policy::PreemptionQueuePosition::Tail),
         (Some("preserve"), policy::PreemptionQueuePosition::Preserve),
     ] {
-        // SAFETY: isolated process and guard as above.
-        unsafe {
-            if let Some(value) = value {
-                std::env::set_var("PREEMPTION_QUEUE_POSITION", value);
-            }
+        if let Some(value) = value {
+            set_env("PREEMPTION_QUEUE_POSITION", value);
         }
         let server = resolve_server_policy(&config).unwrap();
         let host = service::ServiceDeploymentPolicy::default()
@@ -1909,13 +1695,10 @@ async fn preemption_queue_position_env_is_shared_strict_and_independent() {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        // SAFETY: isolated process and guard as above.
-        unsafe {
-            std::env::set_var(
-                "PREEMPTION_QUEUE_POSITION",
-                std::ffi::OsString::from_vec(vec![0xff]),
-            );
-        }
+        set_env(
+            "PREEMPTION_QUEUE_POSITION",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        );
         assert!(
             resolve_server_policy(&config)
                 .unwrap_err()
@@ -1950,10 +1733,7 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
     // wrapper plus lock release (which do not depend on the knob) are
     // asserted once per group through a representative boot.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-boot-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e04-boot");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -2016,13 +1796,10 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
         ("IDEMPOTENCY_PEER_POLL_MS", "0", "IDEMPOTENCY_PEER_POLL_MS"),
     ];
     for (variable, value, part) in cases {
-        // SAFETY: the guard serializes environment mutation across tests.
-        unsafe {
-            std::env::set_var(variable, value);
-            if matches!(variable, "PREEMPTION_MODE" | "PREEMPTION_QUEUE_POSITION") {
-                // Scheduling choices are validated even with preemption disabled.
-                std::env::set_var("PREEMPTION", "false");
-            }
+        set_env(variable, value);
+        if matches!(variable, "PREEMPTION_MODE" | "PREEMPTION_QUEUE_POSITION") {
+            // Scheduling choices are validated even with preemption disabled.
+            set_env("PREEMPTION", "false");
         }
         let error = resolve_server_policy(&config)
             .expect_err(&format!("invalid {variable} must refuse boot"));
@@ -2030,17 +1807,13 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
             error.contains(part),
             "refusal must name its cause for {variable}: {error}"
         );
-        // SAFETY: still holding the guard.
-        unsafe {
-            std::env::remove_var(variable);
-            if matches!(variable, "PREEMPTION_MODE" | "PREEMPTION_QUEUE_POSITION") {
-                std::env::remove_var("PREEMPTION");
-            }
+        unset_env(variable);
+        if matches!(variable, "PREEMPTION_MODE" | "PREEMPTION_QUEUE_POSITION") {
+            unset_env("PREEMPTION");
         }
     }
     // One env knob still refuses through serve itself.
-    // SAFETY: still holding the guard.
-    unsafe { std::env::set_var("AUTO_GC", "maybe") };
+    set_env("AUTO_GC", "maybe");
     assert_serve_refuses(
         config.clone(),
         &generators,
@@ -2049,8 +1822,7 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
         &["GC"],
     )
     .await;
-    // SAFETY: still holding the guard.
-    unsafe { std::env::remove_var("AUTO_GC") };
+    unset_env("AUTO_GC");
 
     // Inconsistent run limits refuse at the same gate.
     for (active, tracked) in [(0usize, 10usize), (4usize, 2usize)] {
@@ -2099,10 +1871,7 @@ async fn service_construction_failure_starts_no_resident_tasks() {
     // E04: provider path and lock contention fail at service
     // construction, still before router, resume, and resident start.
     // No marker journal or resident task may exist afterwards.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-construction-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e04-construction");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -2136,19 +1905,14 @@ async fn every_server_config_knob_has_an_explicit_fail_closed_bound() {
     // bound instead of degrading silently. One case per knob, all
     // through the single `resolve_server_policy` gate.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("e04-knobs-{}", uuid::Uuid::now_v7())),
-    )
-    .expect("temp path must be UTF-8");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    let mut config = boot_config(&generators, &runs);
+    let mut config = env_config();
     // Valid baseline resolves.
     resolve_server_policy(&config).expect("baseline config should resolve");
-    // Zero explicit-max knobs refuse. Named alias keeps the
+    // Explicit bounds refuse: zero maxima, upper bounds, inconsistent
+    // pairs, empty paths and an empty token. Named alias keeps the
     // `Vec<fn + str>` shape below the type-complexity lint (E04).
     type KnobCase = (fn(&mut ServerConfig), &'static str);
-    let zero_cases: Vec<KnobCase> = vec![
+    let refused_cases: Vec<KnobCase> = vec![
         (
             |config: &mut ServerConfig| config.max_artifact_response_bytes = Some(0),
             "max_artifact_response_bytes",
@@ -2182,87 +1946,51 @@ async fn every_server_config_knob_has_an_explicit_fail_closed_bound() {
             |config: &mut ServerConfig| config.max_tracked_runs = 0,
             "max_tracked_runs",
         ),
+        (
+            |config: &mut ServerConfig| config.max_active_runs = 65_537,
+            "max_active_runs",
+        ),
+        (
+            |config: &mut ServerConfig| {
+                config.max_active_runs = 4;
+                config.max_tracked_runs = 2;
+            },
+            "max_tracked_runs",
+        ),
+        (
+            |config: &mut ServerConfig| config.max_tracked_runs = 1_000_001,
+            "max_tracked_runs",
+        ),
+        (
+            |config: &mut ServerConfig| config.generators_dir = camino::Utf8PathBuf::new(),
+            "generators_dir",
+        ),
+        (
+            |config: &mut ServerConfig| config.runs_dir = camino::Utf8PathBuf::new(),
+            "runs_dir",
+        ),
+        (
+            |config: &mut ServerConfig| {
+                config.extra_generators_dirs = vec![camino::Utf8PathBuf::new()];
+            },
+            "extra_generators_dirs",
+        ),
+        (
+            |config: &mut ServerConfig| {
+                config.providers_path = Some(camino::Utf8PathBuf::new());
+            },
+            "providers_path",
+        ),
+        (
+            |config: &mut ServerConfig| config.api_token = Some(String::new()),
+            "api_token",
+        ),
     ];
-    for (set, name) in zero_cases {
+    for (set, name) in refused_cases {
         let mut bad = config.clone();
         set(&mut bad);
         let error = resolve_server_policy(&bad).expect_err(&format!("{name} must refuse boot"));
         assert!(error.contains(name), "refusal must name {name}: {error}");
-    }
-    // Upper bounds refuse.
-    {
-        let mut bad = config.clone();
-        bad.max_active_runs = 65_537;
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("oversized max_active_runs must refuse")
-                .contains("max_active_runs")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.max_active_runs = 4;
-        bad.max_tracked_runs = 2;
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("inconsistent limits must refuse")
-                .contains("max_tracked_runs")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.max_tracked_runs = 1_000_001;
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("oversized max_tracked_runs must refuse")
-                .contains("max_tracked_runs")
-        );
-    }
-    // Directory knobs refuse empty paths (would silently resolve to cwd).
-    {
-        let mut bad = config.clone();
-        bad.generators_dir = camino::Utf8PathBuf::new();
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("empty generators_dir must refuse")
-                .contains("generators_dir")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.runs_dir = camino::Utf8PathBuf::new();
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("empty runs_dir must refuse")
-                .contains("runs_dir")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.extra_generators_dirs = vec![camino::Utf8PathBuf::new()];
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("empty extra dir must refuse")
-                .contains("extra_generators_dirs")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.providers_path = Some(camino::Utf8PathBuf::new());
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("empty providers_path must refuse")
-                .contains("providers_path")
-        );
-    }
-    {
-        let mut bad = config.clone();
-        bad.api_token = Some(String::new());
-        assert!(
-            resolve_server_policy(&bad)
-                .expect_err("empty api_token must refuse")
-                .contains("api_token")
-        );
     }
     // Non-zero explicit maxima resolve (omitted request bytes fall
     // back to the documented default, never unlimited).
@@ -2272,7 +2000,6 @@ async fn every_server_config_knob_has_an_explicit_fail_closed_bound() {
     config.max_asset_bytes = Some(1024);
     config.api_token = Some("secret".into());
     resolve_server_policy(&config).expect("non-zero maxima should resolve");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -2288,10 +2015,7 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
     // (failing later at service construction for the bad providers path),
     // while a fresh resolve refuses with the env error.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-freeze-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e04-freeze");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -2299,11 +2023,9 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
     let registry = root.join("providers.toml");
     std::fs::write(&registry, "").expect("empty providers registry should be valid");
     config.providers_path = Some(registry);
-    unsafe {
-        std::env::set_var("IDEMPOTENCY_PENDING_LEASE_SECS", "17");
-        std::env::set_var("IDEMPOTENCY_PEER_WAIT_SECS", "3");
-        std::env::set_var("IDEMPOTENCY_PEER_POLL_MS", "11");
-    }
+    set_env("IDEMPOTENCY_PENDING_LEASE_SECS", "17");
+    set_env("IDEMPOTENCY_PEER_WAIT_SECS", "3");
+    set_env("IDEMPOTENCY_PEER_POLL_MS", "11");
     let boot = resolve_server_boot(&config).expect("full server boot should resolve cleanly");
     let policy = boot.policy().clone();
     assert_eq!(policy.idempotency_timing.pending_lease_secs, 17);
@@ -2321,12 +2043,10 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
 
     // A later environment change cannot change the resolved policy or
     // force the provider registry to be loaded a second time.
-    unsafe {
-        std::env::set_var("AUTO_GC", "maybe");
-        std::env::set_var("IDEMPOTENCY_PENDING_LEASE_SECS", "0");
-        std::env::set_var("IDEMPOTENCY_PEER_WAIT_SECS", "invalid");
-        std::env::set_var("IDEMPOTENCY_PEER_POLL_MS", "0");
-    }
+    set_env("AUTO_GC", "maybe");
+    set_env("IDEMPOTENCY_PENDING_LEASE_SECS", "0");
+    set_env("IDEMPOTENCY_PEER_WAIT_SECS", "invalid");
+    set_env("IDEMPOTENCY_PEER_POLL_MS", "0");
     assert!(
         resolve_server_policy(&config).is_err(),
         "fresh resolve with poisoned env must refuse"
@@ -2337,12 +2057,10 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
         .expect("service must use the exact preflighted provider runtime");
     drop(service);
 
-    unsafe {
-        std::env::remove_var("AUTO_GC");
-        std::env::remove_var("IDEMPOTENCY_PENDING_LEASE_SECS");
-        std::env::remove_var("IDEMPOTENCY_PEER_WAIT_SECS");
-        std::env::remove_var("IDEMPOTENCY_PEER_POLL_MS");
-    }
+    unset_env("AUTO_GC");
+    unset_env("IDEMPOTENCY_PENDING_LEASE_SECS");
+    unset_env("IDEMPOTENCY_PEER_WAIT_SECS");
+    unset_env("IDEMPOTENCY_PEER_POLL_MS");
 }
 
 #[tokio::test]
@@ -2354,10 +2072,7 @@ async fn router_failure_starts_zero_recovery_and_releases_the_lock() {
     // post-service) must start zero recovery, release the lock, and
     // journal no markers. Directories are intentionally left (they may
     // hold foreign runs); only the lock is released.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-router-fail-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e04-router-fail");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -2417,10 +2132,7 @@ async fn omitted_request_body_limit_enforces_documented_default() {
     // `policy::DEFAULT_MAX_REQUEST_BYTES` (never unlimited), and an
     // explicit flag overrides it.
     use tower::ServiceExt as _;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("e04-body-default-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("e04-body-default");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generators).expect("generators dir should create");
@@ -2482,10 +2194,7 @@ async fn omitted_request_body_limit_enforces_documented_default() {
 }
 #[tokio::test]
 async fn healthz_reports_degraded_recovery_without_failing_liveness_or_leaking_details() {
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("health-recovery-{}", uuid::Uuid::now_v7()));
-    let _guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("health-recovery");
     let runs = root.join("runs");
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![root.join("generators")],
@@ -2540,142 +2249,122 @@ async fn healthz_reports_degraded_recovery_without_failing_liveness_or_leaking_d
 }
 
 #[tokio::test]
-async fn policy_registry_parse_failure_reports_static_category() {
+async fn registry_parse_failure_reports_static_category_for_explicit_and_environment_sources() {
     // Server-boundary redaction: the service layer has already
-    // stringified the registry error, so its Display would carry the
-    // explicit path and the TOML parser message. Boot must refuse with
-    // one static actionable category instead.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let path_sentinel = format!("qcg-leak-path-{}", uuid::Uuid::now_v7());
-    let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("policy-registry-leak-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
-    // Sentinel directory fragment proves a leaked path would be
-    // detected; the invalid TOML line proves a leaked parser message
-    // would be too.
-    let registry_dir = root.join(&path_sentinel);
-    std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
-    let registry = registry_dir.join("providers.toml");
-    std::fs::write(
-        registry.as_std_path(),
-        format!("{parser_sentinel} = [[[not-toml\n"),
-    )
-    .expect("sentinel registry should write");
-    let mut config = boot_config(&generators, &runs);
-    config.providers_path = Some(registry.clone());
-    let error = resolve_server_policy_with_container_timeouts(
-        &config,
-        policy::ContainerTimeouts::default(),
-    )
-    .expect_err("invalid registry must refuse boot fail-closed");
-    assert!(
-        error.contains("invalid providers registry"),
-        "refusal must keep the safe category: {error}"
-    );
-    assert!(
-        !error.contains(&path_sentinel),
-        "refusal must not leak the registry path: {error}"
-    );
-    assert!(
-        !error.contains(registry.as_str()),
-        "refusal must not leak the full registry path: {error}"
-    );
-    assert!(
-        !error.contains(&parser_sentinel),
-        "refusal must not leak parser text: {error}"
-    );
-    assert!(
-        !error.contains("failed to parse"),
-        "refusal must not leak registry parser detail: {error}"
-    );
-    let boot_error =
-        resolve_server_boot_with_container_timeouts(&config, policy::ContainerTimeouts::default())
-            .expect_err("full registry loader must refuse invalid TOML too");
-    assert_eq!(boot_error, ServerBootError::InvalidProvidersRegistry);
-    assert!(
-        !boot_error.to_string().contains(&parser_sentinel)
-            && !boot_error.to_string().contains(&path_sentinel),
-        "full loader refusal must keep path and parser details private: {boot_error}"
-    );
-    assert!(
-        !runs.exists(),
-        "invalid registry must not create the run store"
-    );
-}
-
-#[tokio::test]
-async fn missing_explicit_registry_refuses_preflight_without_run_store_or_path_disclosure() {
+    // stringified the registry error, so its Display would carry the path
+    // and the TOML parser message. Boot must refuse with one static
+    // actionable category instead, whichever source selected the registry.
     if crate::tests::isolate_environment_test(
-        "server::serve::tests::missing_explicit_registry_refuses_preflight_without_run_store_or_path_disclosure",
+        "server::serve::tests::registry_parse_failure_reports_static_category_for_explicit_and_environment_sources",
     ) {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("missing-registry-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let path_sentinel = format!("private-provider-path-{}", uuid::Uuid::now_v7());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let mut config = boot_config(&generators, &runs);
-    config.providers_path = Some(root.join(format!("{path_sentinel}.toml")));
-
-    let error =
-        resolve_server_boot_with_container_timeouts(&config, policy::ContainerTimeouts::default())
-            .expect_err("missing explicit registry must refuse before serving");
-    assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
-    assert!(!error.to_string().contains(&path_sentinel));
-    assert!(
-        !runs.exists(),
-        "registry refusal must precede run-store creation"
-    );
-}
-
-#[tokio::test]
-async fn missing_providers_environment_registry_refuses_preflight_before_run_store() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::missing_providers_environment_registry_refuses_preflight_before_run_store",
-    ) {
-        return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("missing-providers-env-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let path_sentinel = format!("private-env-provider-path-{}", uuid::Uuid::now_v7());
-    let registry = root.join(format!("{path_sentinel}.toml"));
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
-    let config = boot_config(&generators, &runs);
-    let previous = std::env::var_os("PROVIDERS");
-    // SAFETY: this test runs in an isolated child process under the boot guard.
-    unsafe { std::env::set_var("PROVIDERS", registry.as_str()) };
-
-    let result =
-        resolve_server_boot_with_container_timeouts(&config, policy::ContainerTimeouts::default());
-    // SAFETY: restore the inherited value before asserting or returning.
-    unsafe {
-        match previous {
-            Some(value) => std::env::set_var("PROVIDERS", value),
-            None => std::env::remove_var("PROVIDERS"),
+    for from_environment in [false, true] {
+        let (_temp_guard, root) = temp_root("policy-registry-leak");
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
+        let (path_sentinel, registry) =
+            write_sentinel_registry(&root, format!("{parser_sentinel} = [[[not-toml\n"));
+        let mut config = boot_config(&generators, &runs);
+        let previous = std::env::var_os("PROVIDERS");
+        if from_environment {
+            set_env("PROVIDERS", registry.as_str());
+        } else {
+            config.providers_path = Some(registry.clone());
         }
+        let error = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("invalid registry must refuse boot fail-closed");
+        let boot_error = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        )
+        .expect_err("full registry loader must refuse invalid TOML too");
+        if from_environment {
+            match previous {
+                Some(value) => set_env("PROVIDERS", value),
+                None => unset_env("PROVIDERS"),
+            }
+        }
+        assert!(
+            error.contains("invalid providers registry"),
+            "refusal must keep the safe category: {error}"
+        );
+        assert!(
+            !error.contains(&path_sentinel),
+            "refusal must not leak the registry path: {error}"
+        );
+        assert!(
+            !error.contains(registry.as_str()),
+            "refusal must not leak the full registry path: {error}"
+        );
+        assert!(
+            !error.contains(&parser_sentinel),
+            "refusal must not leak parser text: {error}"
+        );
+        assert!(
+            !error.contains("failed to parse"),
+            "refusal must not leak registry parser detail: {error}"
+        );
+        assert_eq!(boot_error, ServerBootError::InvalidProvidersRegistry);
+        assert!(
+            !boot_error.to_string().contains(&parser_sentinel)
+                && !boot_error.to_string().contains(&path_sentinel),
+            "full loader refusal must keep path and parser details private: {boot_error}"
+        );
+        assert!(
+            !runs.exists(),
+            "invalid registry must not create the run store"
+        );
     }
-    let error = result.expect_err("missing PROVIDERS registry must refuse preflight");
-    assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
-    assert!(!error.to_string().contains(&path_sentinel));
-    assert!(
-        !runs.exists(),
-        "environment registry refusal must precede run-store creation"
-    );
+}
+
+#[tokio::test]
+async fn missing_registry_refuses_preflight_before_run_store_from_explicit_and_environment_sources()
+{
+    if crate::tests::isolate_environment_test(
+        "server::serve::tests::missing_registry_refuses_preflight_before_run_store_from_explicit_and_environment_sources",
+    ) {
+        return;
+    }
+    let _env_guard = BOOT_ENV_GUARD.lock().await;
+    for from_environment in [false, true] {
+        let (_temp_guard, root) = temp_root("missing-registry");
+        let path_sentinel = format!("private-provider-path-{}", uuid::Uuid::now_v7());
+        let registry = root.join(format!("{path_sentinel}.toml"));
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let mut config = boot_config(&generators, &runs);
+        let previous = std::env::var_os("PROVIDERS");
+        if from_environment {
+            set_env("PROVIDERS", registry.as_str());
+        } else {
+            config.providers_path = Some(registry.clone());
+        }
+        let result = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        );
+        if from_environment {
+            match previous {
+                Some(value) => set_env("PROVIDERS", value),
+                None => unset_env("PROVIDERS"),
+            }
+        }
+        let error = result.expect_err("missing registry must refuse preflight");
+        assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+        assert!(!error.to_string().contains(&path_sentinel));
+        assert!(
+            !runs.exists(),
+            "registry refusal must precede run-store creation"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2686,10 +2375,7 @@ async fn full_registry_loader_refusal_is_not_hidden_by_policy_resolution() {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("full-registry-loader-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("full-registry-loader");
     let path_sentinel = format!("provider-directory-sentinel-{}", uuid::Uuid::now_v7());
     let generators = root.join("generators");
     let runs = root.join("runs");
@@ -2722,19 +2408,11 @@ async fn policy_registry_invalid_bytes_report_static_category() {
     // naming the path; the server boundary must still refuse with the
     // static category only.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let path_sentinel = format!("qcg-leak-bytes-{}", uuid::Uuid::now_v7());
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("policy-registry-bytes-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("policy-registry-bytes");
     let generators = root.join("generators");
     let runs = root.join("runs");
-    std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
-    let registry_dir = root.join(&path_sentinel);
-    std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
-    let registry = registry_dir.join("providers.toml");
-    std::fs::write(registry.as_std_path(), [0xff, 0xfe, b'x', b'\n'])
-        .expect("non-UTF8 registry should write");
+    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (path_sentinel, registry) = write_sentinel_registry(&root, [0xff, 0xfe, b'x', b'\n']);
     let mut config = boot_config(&generators, &runs);
     config.providers_path = Some(registry.clone());
     let error = resolve_server_policy_with_container_timeouts(
@@ -2760,72 +2438,6 @@ async fn policy_registry_invalid_bytes_report_static_category() {
     );
 }
 
-#[tokio::test]
-async fn policy_registry_providers_env_parse_failure_reports_static_category() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::policy_registry_providers_env_parse_failure_reports_static_category",
-    ) {
-        return;
-    }
-    // PROVIDERS-path route: the service layer has already stringified
-    // the registry error, so its Display would carry the environment
-    // path and the TOML parser message. Boot must refuse with one
-    // static actionable category instead.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let path_sentinel = format!("qcg-leak-env-path-{}", uuid::Uuid::now_v7());
-    let parser_sentinel = format!("qcg-leak-env-parser-{}", uuid::Uuid::now_v7());
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("policy-registry-env-leak-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
-    let registry_dir = root.join(&path_sentinel);
-    std::fs::create_dir_all(registry_dir.as_std_path()).expect("sentinel dir should create");
-    let registry = registry_dir.join("providers.toml");
-    std::fs::write(
-        registry.as_std_path(),
-        format!("{parser_sentinel} = [[[not-toml\n"),
-    )
-    .expect("sentinel registry should write");
-    let config = boot_config(&generators, &runs);
-    // SAFETY: this test runs alone in a subprocess under the boot guard.
-    unsafe {
-        std::env::set_var("PROVIDERS", registry.as_str());
-    }
-    let error = resolve_server_policy_with_container_timeouts(
-        &config,
-        policy::ContainerTimeouts::default(),
-    )
-    .expect_err("invalid PROVIDERS registry must refuse boot fail-closed");
-    // SAFETY: isolated subprocess and guard as above; restore the
-    // environment so the child exits clean.
-    unsafe {
-        std::env::remove_var("PROVIDERS");
-    }
-    assert!(
-        error.contains("invalid providers registry"),
-        "refusal must keep the safe category: {error}"
-    );
-    assert!(
-        !error.contains(&path_sentinel),
-        "refusal must not leak the PROVIDERS path: {error}"
-    );
-    assert!(
-        !error.contains(registry.as_str()),
-        "refusal must not leak the full PROVIDERS path: {error}"
-    );
-    assert!(
-        !error.contains(&parser_sentinel),
-        "refusal must not leak parser text: {error}"
-    );
-    assert!(
-        !error.contains("failed to parse"),
-        "refusal must not leak registry parser detail: {error}"
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
@@ -2839,13 +2451,7 @@ async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
     // with the static category only.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
     let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!(
-            "policy-registry-env-nonutf8-{}",
-            uuid::Uuid::now_v7()
-        ));
-    let _temp_guard = TempGuard(root.clone());
+    let (_temp_guard, root) = temp_root("policy-registry-env-nonutf8");
     let generators = root.join("generators");
     let runs = root.join("runs");
     std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
@@ -2855,20 +2461,14 @@ async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
         let mut bytes = sentinel.clone().into_bytes();
         bytes.extend_from_slice(&[0xff, 0xfe]);
         let value = std::ffi::OsString::from_vec(bytes);
-        // SAFETY: this test runs alone in a subprocess under the boot guard.
-        unsafe {
-            std::env::set_var("PROVIDERS", &value);
-        }
+        set_env("PROVIDERS", &value);
     }
     let error = resolve_server_policy_with_container_timeouts(
         &config,
         policy::ContainerTimeouts::default(),
     )
     .expect_err("non-UTF8 PROVIDERS path must refuse boot fail-closed");
-    // SAFETY: isolated subprocess and guard as above.
-    unsafe {
-        std::env::remove_var("PROVIDERS");
-    }
+    unset_env("PROVIDERS");
     assert!(
         error.contains("invalid providers registry"),
         "refusal must keep the safe category: {error}"
