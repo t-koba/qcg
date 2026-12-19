@@ -265,6 +265,29 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             );
         }
     }
+    // Details of the wrong shape fail like malformed counts; a message-start
+    // output count is never overwritten by a later delta.
+    for details in [json!(null), json!(false), json!("4"), json!([])] {
+        let usage =
+            json!({"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":details});
+        assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
+        assert!(stream_chat(usage).await.is_err());
+        let usage = json!({"input_tokens":100,"output_tokens":10,"input_tokens_details":details});
+        assert!(
+            parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)
+                .is_err()
+        );
+        assert!(stream_responses(usage).await.is_err());
+    }
+    assert!(
+        stream_anthropic(
+            json!({"input_tokens":100,"output_tokens":-1}),
+            json!({"output_tokens":10})
+        )
+        .await
+        .is_err()
+    );
+
     // Even when both subsets fit individually, their sum must fit and not overflow.
     for (total, read, creation) in [(100, 60, 50), (u64::MAX, u64::MAX, 1)] {
         assert!(
@@ -332,30 +355,6 @@ fn cache_rates_validate_and_preserve_explicit_zero_in_model_config() {
     let pricing = file.provider[0].pricing_for_model("m").unwrap();
     assert_eq!(pricing.cache_read_input_cost_per_million_usd, Some(0.0));
     assert_eq!(pricing.cache_creation_input_cost_per_million_usd, Some(4.0));
-}
-
-#[tokio::test]
-async fn malformed_usage_details_and_start_output_cannot_be_overwritten() {
-    for details in [json!(null), json!(false), json!("4"), json!([])] {
-        let usage =
-            json!({"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":details});
-        assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
-        assert!(stream_chat(usage).await.is_err());
-        let usage = json!({"input_tokens":100,"output_tokens":10,"input_tokens_details":details});
-        assert!(
-            parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)
-                .is_err()
-        );
-        assert!(stream_responses(usage).await.is_err());
-    }
-    assert!(
-        stream_anthropic(
-            json!({"input_tokens":100,"output_tokens":-1}),
-            json!({"output_tokens":10})
-        )
-        .await
-        .is_err()
-    );
 }
 
 #[tokio::test]

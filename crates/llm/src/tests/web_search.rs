@@ -141,50 +141,42 @@ fn parses_hosted_search_calls_and_citations() {
 }
 
 #[test]
-fn openai_search_count_is_zero_with_no_search_actions() {
-    let response = parse_responses_response(
-        json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "answer" }]
-            }],
-            "usage": { "input_tokens": 4, "output_tokens": 1 }
-        }),
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the response should parse");
-    assert_eq!(
-        response
-            .web_search
-            .expect("the hosted search outcome should be reported")
-            .calls,
-        Some(0),
-        "a response without a hosted call reports zero calls"
-    );
-}
-
-#[test]
-fn hosted_search_count_is_unknown_without_an_output_array() {
-    let response = parse_responses_response(
-        json!({
-            "status": "completed",
-            "output_text": "answer",
-            "usage": { "input_tokens": 4, "output_tokens": 1 }
-        }),
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the response should parse");
-    assert_eq!(
-        response
-            .web_search
-            .expect("the hosted search outcome should be reported")
-            .calls,
-        None,
-        "an unreported count is unknown, never zero"
-    );
+fn hosted_search_count_distinguishes_zero_from_unknown() {
+    for (terminal, calls, reason) in [
+        (
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "content": [{ "type": "output_text", "text": "answer" }]
+                }],
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            }),
+            Some(0),
+            "a response without a hosted call reports zero calls",
+        ),
+        (
+            json!({
+                "status": "completed",
+                "output_text": "answer",
+                "usage": { "input_tokens": 4, "output_tokens": 1 }
+            }),
+            None,
+            "an unreported count is unknown, never zero",
+        ),
+    ] {
+        let response =
+            parse_responses_response(terminal, true, WebSearchBilling::OpenaiSearchActions)
+                .expect("the response should parse");
+        assert_eq!(
+            response
+                .web_search
+                .expect("the hosted search outcome should be reported")
+                .calls,
+            calls,
+            "{reason}"
+        );
+    }
 }
 
 #[test]
@@ -305,69 +297,44 @@ async fn openai_search_stream_falls_back_to_observed_search_actions() {
 }
 
 #[tokio::test]
-async fn hosted_search_is_refused_on_chat_completions() {
-    let router = LlmRouter::parse_text(&test_provider_row(
-        "chat",
-        "chat_completions",
-        "https://example.invalid/v1",
-        "",
-    ))
-    .expect("the registry should build");
-    let provider = router
-        .providers
-        .get("chat")
-        .expect("the provider should be registered");
-    let mut request = sample_request();
-    // The row advertises no sampling controls, so the request must not
-    // carry any: the refusal under test is the hosted search's.
-    request.seed = None;
-    request.temperature = None;
-    request.provider = "chat".into();
-    request.provider_web_search = Some(ProviderWebSearch::default());
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("the hosted search must be refused before the request");
-    assert!(
-        error
-            .message
-            .contains("a Responses or Anthropic Messages endpoint"),
-        "{error}"
-    );
-    assert!(!error.is_retryable(), "the refusal must not be retried");
-}
-
-#[tokio::test]
-async fn hosted_search_is_refused_without_the_capability() {
-    let router = LlmRouter::parse_text(&test_provider_row(
-        "responses",
-        "responses",
-        "https://example.invalid/v1",
-        "",
-    ))
-    .expect("the registry should build");
-    let provider = router
-        .providers
-        .get("responses")
-        .expect("the provider should be registered");
-    let mut request = sample_request();
-    // The row advertises no sampling controls, so the request must not
-    // carry any: the refusal under test is the hosted search's.
-    request.seed = None;
-    request.temperature = None;
-    request.provider = "responses".into();
-    request.provider_web_search = Some(ProviderWebSearch::default());
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("the hosted search must be refused before the request");
-    assert!(
-        error
-            .message
-            .contains("does not support provider web search"),
-        "{error}"
-    );
-    assert!(!error.is_retryable(), "the refusal must not be retried");
+async fn hosted_search_is_refused_before_the_request() {
+    for (id, api, reason) in [
+        (
+            "chat",
+            "chat_completions",
+            "a Responses or Anthropic Messages endpoint",
+        ),
+        (
+            "responses",
+            "responses",
+            "does not support provider web search",
+        ),
+    ] {
+        let router = LlmRouter::parse_text(&test_provider_row(
+            id,
+            api,
+            "https://example.invalid/v1",
+            "",
+        ))
+        .expect("the registry should build");
+        let provider = router
+            .providers
+            .get(id)
+            .expect("the provider should be registered");
+        let mut request = sample_request();
+        // The row advertises no sampling controls, so the request must not
+        // carry any: the refusal under test is the hosted search's.
+        request.seed = None;
+        request.temperature = None;
+        request.provider = id.into();
+        request.provider_web_search = Some(ProviderWebSearch::default());
+        let error = provider
+            .complete(request)
+            .await
+            .expect_err("the hosted search must be refused before the request");
+        assert!(error.message.contains(reason), "{id}: {error}");
+        assert!(!error.is_retryable(), "the refusal must not be retried");
+    }
 }
 
 #[test]

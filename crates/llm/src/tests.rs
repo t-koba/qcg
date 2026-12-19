@@ -1,5 +1,4 @@
 use super::*;
-use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use model::{ReasoningEffort, ResponseVerbosity, StructuredOutputMode, ToolChoice};
 use serde_json::{Value, json};
@@ -7,7 +6,6 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -38,23 +36,73 @@ fn sample_request() -> ChatRequest {
     }
 }
 
-fn spawn_http_response(status: u16, body: String, headers: String) -> (String, JoinHandle<()>) {
+/// Captured HTTP request: the header block as text plus the raw body.
+type CapturedRequest = Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>;
+
+/// Serves `responses` requests on a loopback listener with one fixed reply,
+/// capturing the last request it read. Reading the whole body by
+/// `Content-Length` keeps the capture complete across TCP segments.
+fn spawn_http_responses(
+    responses: usize,
+    status: u16,
+    body: String,
+    headers: String,
+) -> (String, CapturedRequest, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
     let address = listener
         .local_addr()
         .expect("test listener should have an address");
+    let captured: CapturedRequest = Arc::new(std::sync::Mutex::new(None));
+    let server_captured = Arc::clone(&captured);
     let handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("test request should arrive");
-        let mut request = [0_u8; 4096];
-        let _ = stream.read(&mut request);
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes());
+        for _ in 0..responses {
+            let (mut stream, _) = listener.accept().expect("test request should arrive");
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).expect("request should arrive");
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let request_headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_length = request_headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.trim().eq_ignore_ascii_case("content-length"))
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let n = stream.read(&mut buf).expect("body should arrive");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            *server_captured.lock().unwrap() = Some((request_headers, raw[header_end..].to_vec()));
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
     });
-    (format!("http://{address}"), handle)
+    (format!("http://{address}"), captured, handle)
+}
+
+fn spawn_http_response(status: u16, body: String, headers: String) -> (String, JoinHandle<()>) {
+    let (url, _, server) = spawn_http_responses(1, status, body, headers);
+    (url, server)
 }
 
 /// A `providers.toml` document holding exactly one `[[provider]]` row,
@@ -941,24 +989,8 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
 
 #[tokio::test]
 async fn circuit_breaker_opens_after_declared_failures() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
-    let address = listener
-        .local_addr()
-        .expect("test listener should have an address");
-    let server = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().expect("test request should arrive");
-            let mut request = [0_u8; 4096];
-            let _ = stream.read(&mut request);
-            let body = "unavailable";
-            let response = format!(
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    let mut spec = spec_with_base_url("guarded", &format!("http://{address}/v1/"));
+    let (base_url, _, server) = spawn_http_responses(2, 503, "unavailable".into(), "".into());
+    let mut spec = spec_with_base_url("guarded", &format!("{base_url}/v1/"));
     spec.circuit_breaker_failures = Some(2);
     spec.retry_attempts = Some(1);
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
@@ -1664,46 +1696,31 @@ fn credentialed_http_requires_https_except_for_loopback() {
 }
 
 #[tokio::test]
-async fn redirects_are_not_followed() {
-    let (base_url, server) = spawn_http_response(
-        302,
-        "upstream redirect body must stay private".into(),
-        "Location: http://127.0.0.1:1/redirected\r\n".into(),
-    );
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("redirect", &base_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut request = sample_request();
-    request.seed = None;
+async fn http_errors_neither_follow_redirects_nor_return_upstream_bodies() {
+    for (status, body, headers) in [
+        (
+            302,
+            "upstream redirect body must stay private",
+            "Location: http://127.0.0.1:1/redirected\r\n",
+        ),
+        (401, "sensitive upstream error details", ""),
+    ] {
+        let (base_url, server) = spawn_http_response(status, body.into(), headers.into());
+        let provider = HttpProvider::from_spec(
+            spec_with_base_url("status", &base_url),
+            &policy::OperationalLimits::default(),
+        );
+        let mut request = sample_request();
+        request.seed = None;
 
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("redirect responses must not be followed");
-    assert_eq!(error.kind, LlmErrorKind::HttpStatus(302));
-    assert!(!error.message.contains("upstream redirect body"));
-    server.join().expect("test server should stop");
-}
-
-#[tokio::test]
-async fn non_success_body_is_not_returned_in_error() {
-    let (base_url, server) =
-        spawn_http_response(401, "sensitive upstream error details".into(), "".into());
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("status", &base_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut request = sample_request();
-    request.seed = None;
-
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("non-success responses must fail");
-    assert_eq!(error.kind, LlmErrorKind::HttpStatus(401));
-    assert!(!error.message.contains("sensitive upstream error details"));
-    server.join().expect("test server should stop");
+        let error = provider
+            .complete(request)
+            .await
+            .expect_err("error responses must fail");
+        assert_eq!(error.kind, LlmErrorKind::HttpStatus(status));
+        assert!(!error.message.contains(body));
+        server.join().expect("test server should stop");
+    }
 }
 
 #[tokio::test]
@@ -2271,58 +2288,6 @@ fn anthropic_sampling_removal_version_rejects_invalid_rows() {
 
 #[tokio::test]
 async fn anthropic_version_header_is_sent_on_the_wire() {
-    use std::sync::{Arc, Mutex};
-    fn spawn_header_server(body: String) -> (String, Arc<Mutex<Option<String>>>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
-        let address = listener.local_addr().expect("listener address");
-        let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let server_captured = Arc::clone(&captured);
-        let handle = std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut raw = Vec::new();
-            let mut buf = [0_u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut buf).expect("request should arrive");
-                if n == 0 {
-                    break None;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
-                return;
-            };
-            let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.trim()
-                        .eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            while raw.len() < header_end + content_length {
-                let n = stream.read(&mut buf).expect("body should arrive");
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-            }
-            *server_captured.lock().unwrap() = Some(headers);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-        });
-        (format!("http://{address}"), captured, handle)
-    }
     let body = serde_json::to_string(&json!({
         "content": [{"type": "text", "text": "hello"}],
         "stop_reason": "end_turn",
@@ -2330,7 +2295,7 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
     }))
     .expect("fixture should serialize");
     for expected in ["2023-06-01", "2026-10-21"] {
-        let (base_url, captured, server) = spawn_header_server(body.clone());
+        let (base_url, captured, server) = spawn_http_responses(1, 200, body.clone(), "".into());
         let source = format!(
             "\n[[provider]]\nid = \"anthropic-wire\"\napi = \"anthropic_messages\"\nbase_url = \"{base_url}\"\napi_version = \"{expected}\"\n"
         );
@@ -2343,30 +2308,16 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
             provider: "anthropic-wire".into(),
             model: "wire-model".into(),
             system: None,
-            messages: vec![ChatMessage::text("user", "hello")],
-            tools: vec![],
-            response_schema: None,
-            structured_output: StructuredOutputMode::Auto,
             temperature: None,
-            top_p: None,
             max_tokens: 16,
-            stop_sequences: vec![],
             seed: None,
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_calls: None,
-            verbosity: None,
-            stream: false,
-            prompt_cache: PromptCache::Off,
-            cache_write: CacheWritePolicy::Allow,
-            cache_retention: None,
-            provider_web_search: None,
+            ..sample_request()
         };
         provider
             .complete(request)
             .await
             .expect("wire request should succeed");
-        let headers = captured
+        let (headers, _) = captured
             .lock()
             .unwrap()
             .take()
@@ -2762,34 +2713,24 @@ fn workspace_commented_rows_enable_into_valid_toml() {
 }
 
 #[test]
-fn load_prefers_explicit_path_and_lists_candidates_when_missing() {
+fn registry_loading_prefers_explicit_paths_and_environment_overrides() {
     let dir = std::env::temp_dir().join(format!(
         "llm-load-test-{}-{}",
         std::process::id(),
         uuid_like_suffix()
     ));
     std::fs::create_dir_all(&dir).expect("temp dir should be created");
-    let explicit = dir.join("explicit.toml");
+    let registry = dir.join("registry.toml");
     std::fs::write(
-        &explicit,
-        r#"
-[default]
-model = { provider = "fake", model = "fake" }
-
-[[provider]]
-id = "local"
-api = "chat_completions"
-base_url = "http://127.0.0.1:9/v1"
-"#,
+        &registry,
+        format!(
+            "[default]\nmodel = {{ provider = \"fake\", model = \"fake\" }}\n{REGISTRY_FIXTURE}"
+        ),
     )
     .expect("registry should be written");
 
-    let router = LlmRouter::load(Some(
-        Utf8PathBuf::from_path_buf(explicit.clone())
-            .unwrap()
-            .as_path(),
-    ))
-    .expect("explicit registry should load");
+    let explicit = Utf8PathBuf::from_path_buf(registry.clone()).unwrap();
+    let router = LlmRouter::load(Some(explicit.as_path())).expect("explicit registry should load");
     assert!(router.capabilities_for("local").is_some());
     assert_eq!(
         router.default_model(),
@@ -2800,46 +2741,34 @@ base_url = "http://127.0.0.1:9/v1"
     );
 
     let missing = dir.join("missing.toml");
-    let error = LlmRouter::load(Some(Utf8PathBuf::from_path_buf(missing).unwrap().as_path()))
-        .expect_err("missing explicit registry should fail");
+    let error = LlmRouter::load(Some(
+        Utf8PathBuf::from_path_buf(missing.clone())
+            .unwrap()
+            .as_path(),
+    ))
+    .expect_err("missing explicit registry should fail");
     assert!(error.to_string().contains("looked at"), "{error}");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn load_optional_honors_the_environment_override() {
-    if env_process::isolated() {
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "llm-load-optional-env-{}-{}",
-        std::process::id(),
-        uuid_like_suffix()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir should be created");
-    let present = dir.join("present.toml");
-    std::fs::write(&present, REGISTRY_FIXTURE).expect("registry should be written");
-    let missing = dir.join("missing.toml");
 
     // SAFETY: environment mutation is serialized with ENV_LOCK.
     // PROVIDERS is read by production loading paths, so this
     // shared name must not race any parallel test.
-    let _guard = super::ENV_LOCK.blocking_lock();
-    // SAFETY: lock held; restored below.
-    unsafe { std::env::set_var("PROVIDERS", &present) };
-    let router = LlmRouter::load_optional(None)
-        .expect("configured env registry should load")
-        .expect("env override should resolve");
-    assert!(router.capabilities_for("local").is_some());
+    if !env_process::isolated() {
+        let _guard = super::ENV_LOCK.blocking_lock();
+        // SAFETY: lock held; restored below.
+        unsafe { std::env::set_var("PROVIDERS", &registry) };
+        let router = LlmRouter::load_optional(None)
+            .expect("configured env registry should load")
+            .expect("env override should resolve");
+        assert!(router.capabilities_for("local").is_some());
 
-    unsafe { std::env::set_var("PROVIDERS", &missing) };
-    let error =
-        LlmRouter::load_optional(None).expect_err("missing env registry must stay a hard error");
-    assert!(error.is_not_found());
+        unsafe { std::env::set_var("PROVIDERS", &missing) };
+        let error = LlmRouter::load_optional(None)
+            .expect_err("missing env registry must stay a hard error");
+        assert!(error.is_not_found());
 
-    // SAFETY: see above; the variable is removed to restore state.
-    unsafe { std::env::remove_var("PROVIDERS") };
+        // SAFETY: see above; the variable is removed to restore state.
+        unsafe { std::env::remove_var("PROVIDERS") };
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2858,124 +2787,6 @@ id = "local"
 api = "chat_completions"
 base_url = "http://127.0.0.1:9/v1"
 "#;
-
-struct RetryProvider {
-    emit_before_failure: bool,
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl LlmProvider for RetryProvider {
-    fn id(&self) -> &str {
-        "retry"
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
-    }
-
-    async fn complete(&self, _req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if call == 0 {
-            return Err(LlmError {
-                message: "rate limited".into(),
-                kind: LlmErrorKind::HttpStatus(429),
-                ..Default::default()
-            });
-        }
-        Ok(ChatResponse {
-            content: vec![ChatContent::Text("ok".into())],
-            usage: TokenUsage::default(),
-            stop: StopReason::EndTurn,
-            provider_state: None,
-            web_search: None,
-        })
-    }
-
-    fn stream_retry_attempts(&self) -> usize {
-        1
-    }
-
-    async fn stream(
-        &self,
-        _req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if call == 0 {
-            if self.emit_before_failure {
-                let _ = events
-                    .send(ChatStreamEvent::TextDelta {
-                        text: "partial".into(),
-                    })
-                    .await;
-            }
-            return Err(LlmError {
-                message: "stream failed".into(),
-                kind: LlmErrorKind::HttpStatus(503),
-                ..Default::default()
-            });
-        }
-        let _ = events
-            .send(ChatStreamEvent::TextDelta {
-                text: "recovered".into(),
-            })
-            .await;
-        Ok(())
-    }
-}
-
-fn stream_request() -> ChatRequest {
-    ChatRequest {
-        provider: "retry".into(),
-        model: "test".into(),
-        system: None,
-        messages: vec![],
-        temperature: None,
-        max_tokens: 8,
-        seed: None,
-        stream: true,
-        ..sample_request()
-    }
-}
-
-fn retry_router(emit_before_failure: bool) -> (LlmRouter, Arc<RetryProvider>) {
-    let provider = Arc::new(RetryProvider {
-        calls: AtomicUsize::new(0),
-        emit_before_failure,
-    });
-    let mut router = LlmRouter::parse_text("").unwrap();
-    router.register(provider.clone());
-    (router, provider)
-}
-
-#[tokio::test(start_paused = true)]
-async fn stream_retries_only_before_the_first_delta() {
-    for (emitted, calls, delta) in [(false, 2, "recovered"), (true, 1, "partial")] {
-        let (router, provider) = retry_router(emitted);
-        let (events, mut receiver) = mpsc::channel(4);
-        let result = router.stream(stream_request(), events).await;
-        assert_eq!(result.is_err(), emitted);
-        assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
-        assert!(
-            matches!(receiver.recv().await, Some(ChatStreamEvent::TextDelta { text }) if text == delta)
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn router_retries_retryable_provider_error() {
-    let (router, provider) = retry_router(false);
-    let response = router
-        .complete(ChatRequest {
-            provider: "retry".into(),
-            ..sample_request()
-        })
-        .await
-        .unwrap();
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-    assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "ok"));
-}
 
 #[test]
 fn retry_bounds_have_defaults_and_explicit_overrides() {
@@ -3049,67 +2860,6 @@ fn retryability_is_structural_not_string_based() {
     }
 }
 
-/// Captured decision HTTP request: path plus raw JSON body.
-type CapturedDecisionRequest = Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>;
-
-fn spawn_decision_server(
-    response_body: String,
-) -> (String, CapturedDecisionRequest, JoinHandle<()>) {
-    use std::sync::{Arc, Mutex};
-    let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
-    let address = listener.local_addr().expect("address");
-    let captured: CapturedDecisionRequest = Arc::new(Mutex::new(None));
-    let captured_server = Arc::clone(&captured);
-    let handle = std::thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        // Read headers then exactly Content-Length bytes so the JSON body is
-        // complete even when it arrives in multiple TCP segments.
-        let mut raw = Vec::new();
-        let mut buf = [0_u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut buf).expect("request should arrive");
-            if n == 0 {
-                break None;
-            }
-            raw.extend_from_slice(&buf[..n]);
-            if let Some(pos) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
-                break Some(pos + 4);
-            }
-        };
-        let Some(header_end) = header_end else {
-            return;
-        };
-        let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                (name.trim().eq_ignore_ascii_case("content-length"))
-                    .then(|| value.trim().parse::<usize>().ok())?
-            })
-            .unwrap_or(0);
-        while raw.len() < header_end + content_length {
-            let n = stream.read(&mut buf).expect("body should arrive");
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&buf[..n]);
-        }
-        let request_line = headers.lines().next().unwrap_or_default().to_string();
-        let body = raw[header_end..].to_vec();
-        *captured_server.lock().unwrap() = Some((request_line, body));
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        let _ = stream.write_all(response.as_bytes());
-    });
-    (format!("http://{address}"), captured, handle)
-}
-
 fn decision_fixture_request(provider: &str, model: &str) -> DecisionRequest {
     serde_json::from_value(json!({
         "provider": provider, "model": model,
@@ -3144,7 +2894,12 @@ async fn decide_supports_cloudflare_body_and_path_envelopes() {
         ),
     ] {
         let envelope = json!({"result": decision_fixture_answer("jev-1.13.0"), "success": true, "errors": [], "messages": []});
-        let (base_url, captured, server) = spawn_decision_server(envelope.to_string());
+        let (base_url, captured, server) = spawn_http_responses(
+            1,
+            200,
+            envelope.to_string(),
+            "Content-Type: application/json\r\n".into(),
+        );
         let router = LlmRouter::parse_text(&format!(
             r#"
 [[provider]]
@@ -3160,7 +2915,8 @@ path_template = "{template}"
         response.validate(&request).unwrap();
         assert_eq!(response.model, "jev-1.13.0");
         server.join().unwrap();
-        let (line, body) = captured.lock().unwrap().take().unwrap();
+        let (headers, body) = captured.lock().unwrap().take().unwrap();
+        let line = headers.lines().next().unwrap_or_default();
         assert!(line.starts_with(&format!("POST {path} ")), "{line}");
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
     }
@@ -3538,11 +3294,27 @@ async fn anthropic_context_exhaustion_retains_unfinished_tool_json_but_unknown_s
 }
 
 #[tokio::test]
-async fn unsupported_cache_controls_fail_before_network() {
-    let mut spec = spec_with_base_url("openai", "http://127.0.0.1:9/v1/");
-    spec.capabilities.prompt_cache = true;
-    spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+async fn cache_policies_the_row_cannot_honor_fail_before_network() {
+    async fn refused(spec: ProviderSpec, request: ChatRequest, reason: &str) {
+        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+        let error = provider
+            .complete(request)
+            .await
+            .expect_err("the row cannot honor this cache policy");
+        assert!(
+            error.to_string().contains(reason),
+            "expected `{reason}` in {error}"
+        );
+    }
+    let keyed = |id: &str, retention: Option<PromptCacheRetention>| {
+        let mut spec = spec_with_base_url(id, "http://127.0.0.1:9/v1/");
+        spec.capabilities.prompt_cache = true;
+        spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
+        spec.prompt_cache_retention = retention;
+        spec
+    };
+
+    // A declared prompt-cache key alone cannot disable or extend retention.
     for (cache_write, cache_retention, reason) in [
         (CacheWritePolicy::Forbid, None, "cannot disable caching"),
         (
@@ -3551,52 +3323,20 @@ async fn unsupported_cache_controls_fail_before_network() {
             "does not declare an extended-retention mechanism",
         ),
     ] {
-        let request = ChatRequest {
-            seed: None,
-            prompt_cache: PromptCache::Auto,
-            cache_write,
-            cache_retention,
-            ..sample_request()
-        };
-        let error = provider.complete(request).await.unwrap_err();
-        assert!(error.to_string().contains(reason), "{error}");
+        refused(
+            keyed("openai", None),
+            ChatRequest {
+                seed: None,
+                prompt_cache: PromptCache::Auto,
+                cache_write,
+                cache_retention,
+                ..sample_request()
+            },
+            reason,
+        )
+        .await;
     }
-}
-
-#[tokio::test]
-async fn anthropic_write_disable_fails_before_network_even_without_markers() {
-    let mut spec = spec_with_base_url("anthropic", "http://127.0.0.1:9/v1/");
-    spec.api = ApiFlavor::AnthropicMessages;
-    spec.api_version = Some("2023-06-01".into());
-    spec.capabilities.prompt_cache = true;
-    spec.prompt_cache_field = Some(PromptCacheField::CacheControlAuto);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    for cache in [PromptCache::Off, PromptCache::Auto] {
-        let mut request = sample_request();
-        request.provider = "anthropic".into();
-        request.seed = None;
-        request.prompt_cache = cache;
-        request.cache_write = CacheWritePolicy::Forbid;
-        let error = provider
-            .complete(request)
-            .await
-            .expect_err("Anthropic cannot guarantee writes are disabled");
-        assert!(
-            error
-                .to_string()
-                .contains("cannot guarantee no cache writes"),
-            "unexpected error: {error}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn retention_requires_auto_and_allow_before_network() {
-    let mut spec = spec_with_base_url("retention-combo", "http://127.0.0.1:9/v1/");
-    spec.capabilities.prompt_cache = true;
-    spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    spec.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    // A declared 24h mechanism still requires the opt-in and allowed writes.
     for (prompt_cache, cache_write, reason) in [
         (
             PromptCache::Off,
@@ -3609,55 +3349,66 @@ async fn retention_requires_auto_and_allow_before_network() {
             "requires cache_write_policy",
         ),
     ] {
-        let request = ChatRequest {
-            provider: "retention-combo".into(),
-            seed: None,
-            prompt_cache,
-            cache_write,
-            cache_retention: Some(CacheRetention::Extended),
-            ..sample_request()
-        };
-        let error = provider.complete(request).await.unwrap_err();
-        assert!(error.to_string().contains(reason), "{error}");
+        refused(
+            keyed("retention-combo", Some(PromptCacheRetention::Retention24h)),
+            ChatRequest {
+                provider: "retention-combo".into(),
+                seed: None,
+                prompt_cache,
+                cache_write,
+                cache_retention: Some(CacheRetention::Extended),
+                ..sample_request()
+            },
+            reason,
+        )
+        .await;
     }
-}
-
-#[tokio::test]
-async fn system_one_rejects_advanced_cache_before_network() {
-    let mut spec = spec_with_base_url("decisions", "http://127.0.0.1:9/v1/");
-    spec.api = ApiFlavor::SystemOne;
-    spec.capabilities = Capabilities::default();
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    for (prompt_cache, cache_write, cache_retention, hint) in [
-        (
-            PromptCache::Auto,
-            CacheWritePolicy::Allow,
-            None,
-            "cache=auto",
-        ),
-        (PromptCache::Off, CacheWritePolicy::Forbid, None, "forbid"),
+    // Anthropic cache markers cannot guarantee that writes are disabled.
+    let mut anthropic = keyed("anthropic", None);
+    anthropic.api = ApiFlavor::AnthropicMessages;
+    anthropic.api_version = Some("2023-06-01".into());
+    anthropic.prompt_cache_field = Some(PromptCacheField::CacheControlAuto);
+    for prompt_cache in [PromptCache::Off, PromptCache::Auto] {
+        refused(
+            anthropic.clone(),
+            ChatRequest {
+                provider: "anthropic".into(),
+                seed: None,
+                prompt_cache,
+                cache_write: CacheWritePolicy::Forbid,
+                ..sample_request()
+            },
+            "cannot guarantee no cache writes",
+        )
+        .await;
+    }
+    // System-one decisions have no advanced cache mechanism at all.
+    let mut decisions = spec_with_base_url("decisions", "http://127.0.0.1:9/v1/");
+    decisions.api = ApiFlavor::SystemOne;
+    decisions.capabilities = Capabilities::default();
+    for (prompt_cache, cache_write, cache_retention) in [
+        (PromptCache::Auto, CacheWritePolicy::Allow, None),
+        (PromptCache::Off, CacheWritePolicy::Forbid, None),
         (
             PromptCache::Auto,
             CacheWritePolicy::Allow,
             Some(CacheRetention::Extended),
-            "retention",
         ),
     ] {
-        let mut request = sample_request();
-        request.provider = "decisions".into();
-        request.seed = None;
-        request.temperature = None;
-        request.prompt_cache = prompt_cache;
-        request.cache_write = cache_write;
-        request.cache_retention = cache_retention;
-        let error = provider
-            .complete(request)
-            .await
-            .expect_err("system_one must reject advanced cache policies");
-        assert!(
-            error.to_string().contains("system_one"),
-            "{hint}: unexpected error: {error}"
-        );
+        refused(
+            decisions.clone(),
+            ChatRequest {
+                provider: "decisions".into(),
+                seed: None,
+                temperature: None,
+                prompt_cache,
+                cache_write,
+                cache_retention,
+                ..sample_request()
+            },
+            "system_one",
+        )
+        .await;
     }
 }
 

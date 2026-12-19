@@ -1,5 +1,7 @@
 use super::*;
+use async_trait::async_trait;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn error(kind: LlmErrorKind, phase: TransportPhase, dispatch: RequestDispatch) -> LlmError {
     LlmError {
@@ -356,7 +358,27 @@ impl LlmProvider for PolicyProvider {
             .await
             .unwrap();
         }
-        self.fail()
+        self.fail()?;
+        tx.send(ChatStreamEvent::TextDelta {
+            text: "recovered".into(),
+        })
+        .await
+        .unwrap();
+        Ok(())
+    }
+}
+
+fn stream_request() -> ChatRequest {
+    ChatRequest {
+        provider: "retry".into(),
+        model: "test".into(),
+        system: None,
+        messages: vec![],
+        temperature: None,
+        max_tokens: 8,
+        seed: None,
+        stream: true,
+        ..sample_request()
     }
 }
 
@@ -505,9 +527,13 @@ async fn successful_stream_retry_reports_the_recovered_attempt() {
     );
     let mut request = stream_request();
     request.provider = "policy".into();
-    let (tx, _) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
     router.stream_observed(request, tx, observer).await.unwrap();
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(rx.recv().await, Some(ChatStreamEvent::TextDelta { text }) if text == "recovered"),
+        "the retried attempt's delta must reach the caller"
+    );
     let trace = decisions.lock().unwrap();
     assert_eq!(trace.len(), 1);
     assert_eq!(trace[0].source, "rule:0");
@@ -887,22 +913,33 @@ fn registry_rejects_invalid_provider_codes() {
     assert!(LlmRouter::parse_text(&typo).is_err());
 }
 
+/// Sends one request to a loopback 429 responder and returns the provider
+/// with the mapped error. `api_key_env` optionally pins a credential.
+async fn loopback_429(
+    body: String,
+    headers: String,
+    api_key_env: Option<&str>,
+) -> (HttpProvider, LlmError) {
+    let (base_url, server) = spawn_http_response(429, body, headers);
+    let mut spec = spec_with_base_url("loopback", &base_url);
+    spec.api_key_env = api_key_env.map(Into::into);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let mut request = sample_request();
+    request.seed = None;
+    let error = provider.complete(request).await.expect_err("429 must fail");
+    server.join().expect("test server should stop");
+    (provider, error)
+}
+
 #[tokio::test]
 async fn loopback_error_code_and_retry_after_roundtrip() {
-    let body = serde_json::json!({"error": {
+    let body = json!({"error": {
         "code": "slow_down",
         "message": "sensitive upstream detail",
         "type": "rate_limit_error"
     }})
     .to_string();
-    let (base_url, server) = spawn_http_response(429, body, "Retry-After: 120\r\n".into());
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &base_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut request = sample_request();
-    request.seed = None;
-    let error = provider.complete(request).await.expect_err("429 must fail");
+    let (provider, error) = loopback_429(body, "Retry-After: 120\r\n".into(), None).await;
     assert_eq!(error.kind, LlmErrorKind::HttpStatus(429));
     assert_eq!(error.provider_code.as_deref(), Some("slow_down"));
     assert_eq!(error.retry_after_secs, Some(120));
@@ -911,67 +948,37 @@ async fn loopback_error_code_and_retry_after_roundtrip() {
     assert_eq!(decision.retry_after_secs, Some(60));
     assert!(!error.message.contains("sensitive upstream detail"));
     assert!(!error.message.contains("slow_down"));
-    server.join().expect("test server should stop");
 
     // Identical status, distinct quota code.
-    let quota_body = serde_json::json!({"error": {"code": "insufficient_quota"}}).to_string();
-    let (quota_url, quota_server) = spawn_http_response(429, quota_body, "".into());
-    let quota_provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &quota_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut quota_request = sample_request();
-    quota_request.seed = None;
-    let quota_error = quota_provider
-        .complete(quota_request)
-        .await
-        .expect_err("429 must fail");
+    let (_, quota_error) = loopback_429(
+        json!({"error": {"code": "insufficient_quota"}}).to_string(),
+        "".into(),
+        None,
+    )
+    .await;
     assert_eq!(
         quota_error.provider_code.as_deref(),
         Some("insufficient_quota")
     );
     assert_eq!(quota_error.retry_after_secs, None);
-    quota_server.join().expect("test server should stop");
 
     // Missing code shape preserves current behavior.
-    let (plain_url, plain_server) = spawn_http_response(429, r#"{"oops": true}"#.into(), "".into());
-    let plain_provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &plain_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut plain_request = sample_request();
-    plain_request.seed = None;
-    let plain_error = plain_provider
-        .complete(plain_request)
-        .await
-        .expect_err("429 must fail");
+    let (_, plain_error) = loopback_429(r#"{"oops": true}"#.into(), "".into(), None).await;
     assert_eq!(plain_error.provider_code, None);
     assert_eq!(plain_error.retry_after_secs, None);
-    plain_server.join().expect("test server should stop");
 }
 
 #[tokio::test]
 async fn loopback_malformed_and_oversized_bodies_yield_no_code() {
     // Malformed JSON keeps the status without a code.
-    let (bad_url, bad_server) =
-        spawn_http_response(429, "not-json{{{".into(), "Retry-After: 3\r\n".into());
-    let bad_provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &bad_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut bad_request = sample_request();
-    bad_request.seed = None;
-    let bad_error = bad_provider
-        .complete(bad_request)
-        .await
-        .expect_err("429 must fail");
+    let (_, bad_error) =
+        loopback_429("not-json{{{".into(), "Retry-After: 3\r\n".into(), None).await;
     assert_eq!(bad_error.provider_code, None);
     assert_eq!(
         bad_error.retry_after_secs,
         Some(3),
         "header survives a bad body"
     );
-    bad_server.join().expect("test server should stop");
 
     // Oversized bodies are not inspected, but the header still applies.
     let big_code = "a".repeat(64);
@@ -979,43 +986,22 @@ async fn loopback_malformed_and_oversized_bodies_yield_no_code() {
         r#"{{"error": {{"code": "{big_code}"}}, "pad": "{}"}}"#,
         "x".repeat(16 * 1024)
     );
-    let (big_url, big_server) = spawn_http_response(429, big_body, "Retry-After: 4\r\n".into());
-    let big_provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &big_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut big_request = sample_request();
-    big_request.seed = None;
-    let big_error = big_provider
-        .complete(big_request)
-        .await
-        .expect_err("429 must fail");
+    let (_, big_error) = loopback_429(big_body, "Retry-After: 4\r\n".into(), None).await;
     assert_eq!(
         big_error.provider_code, None,
         "oversized body must not yield a code"
     );
     assert_eq!(big_error.retry_after_secs, Some(4));
-    big_server.join().expect("test server should stop");
 
     // Invalid Retry-After values preserve current behavior.
-    let (invalid_url, invalid_server) = spawn_http_response(
-        429,
-        serde_json::json!({"error": {"code": "slow_down"}}).to_string(),
+    let (_, invalid_error) = loopback_429(
+        json!({"error": {"code": "slow_down"}}).to_string(),
         "Retry-After: soon\r\n".into(),
-    );
-    let invalid_provider = HttpProvider::from_spec(
-        spec_with_base_url("loopback", &invalid_url),
-        &policy::OperationalLimits::default(),
-    );
-    let mut invalid_request = sample_request();
-    invalid_request.seed = None;
-    let invalid_error = invalid_provider
-        .complete(invalid_request)
-        .await
-        .expect_err("429 must fail");
+        None,
+    )
+    .await;
     assert_eq!(invalid_error.provider_code.as_deref(), Some("slow_down"));
     assert_eq!(invalid_error.retry_after_secs, None);
-    invalid_server.join().expect("test server should stop");
 }
 
 #[tokio::test]
@@ -1027,40 +1013,21 @@ async fn loopback_reflected_credential_never_becomes_a_code() {
     let _guard = super::ENV_LOCK.lock().await;
     unsafe { std::env::set_var("LLM_CODE_CRED_XYZ", key) };
     // Raw reflection fails closed without retaining the secret.
-    let (raw_url, raw_server) = spawn_http_response(
-        429,
+    let (_, raw_error) = loopback_429(
         format!(r#"{{"error": {{"code": "slow_down"}}, "detail": "{key}"}}"#),
         "".into(),
-    );
-    let mut raw_spec = spec_with_base_url("loopback", &raw_url);
-    raw_spec.api_key_env = Some("LLM_CODE_CRED_XYZ".into());
-    let raw_provider = HttpProvider::from_spec(raw_spec, &policy::OperationalLimits::default());
-    let mut raw_request = sample_request();
-    raw_request.seed = None;
-    let raw_error = raw_provider
-        .complete(raw_request)
-        .await
-        .expect_err("reflected credential must fail closed");
+        Some("LLM_CODE_CRED_XYZ"),
+    )
+    .await;
     assert!(raw_error.message.contains("configured credential"));
     assert!(!raw_error.message.contains(key));
     assert_eq!(raw_error.provider_code, None);
-    raw_server.join().expect("test server should stop");
 
     // A decoded JSON fragment containing the secret fails the same way.
-    let fragmented = serde_json::json!({"error": {"code": "slow_down"}, "detail": key}).to_string();
-    let (frag_url, frag_server) = spawn_http_response(429, fragmented, "".into());
-    let mut frag_spec = spec_with_base_url("loopback", &frag_url);
-    frag_spec.api_key_env = Some("LLM_CODE_CRED_XYZ".into());
-    let frag_provider = HttpProvider::from_spec(frag_spec, &policy::OperationalLimits::default());
-    let mut frag_request = sample_request();
-    frag_request.seed = None;
-    let frag_error = frag_provider
-        .complete(frag_request)
-        .await
-        .expect_err("fragmented credential must fail closed");
+    let fragmented = json!({"error": {"code": "slow_down"}, "detail": key}).to_string();
+    let (_, frag_error) = loopback_429(fragmented, "".into(), Some("LLM_CODE_CRED_XYZ")).await;
     assert!(!frag_error.message.contains(key));
     assert_eq!(frag_error.provider_code, None);
-    frag_server.join().expect("test server should stop");
     unsafe { std::env::remove_var("LLM_CODE_CRED_XYZ") };
 }
 
