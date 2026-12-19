@@ -3,6 +3,20 @@ use api::{RunDiagnosticCause, RunStatus, StartRun};
 use camino::Utf8PathBuf;
 use std::collections::BTreeMap;
 
+/// Static diagnostic categories: the bearer-protected diagnostics response
+/// carries them, durable and public surfaces never do.
+const DIAGNOSTIC_CAUSES: [&str; 9] = [
+    "engine_failed",
+    "engine_step",
+    "admission_stale_incomplete_wiped",
+    "admission_meta_cleanup_not_empty",
+    "admission_meta_cleanup_denied",
+    "admission_meta_cleanup_failed",
+    "admission_run_cleanup_not_empty",
+    "admission_run_cleanup_denied",
+    "admission_run_cleanup_failed",
+];
+
 /// Writes a generator with a `fail` step carrying `content` and an optional static reason.
 /// Ordinary step failures settle as the joined generic `EngineError::Failed`
 /// completion, which the service records as `engine_failed` in memory only.
@@ -173,6 +187,79 @@ async fn wait_for_causes(
     panic!("diagnostics for `{id}` did not settle to {expected:?}; last causes: {last_causes:?}");
 }
 
+/// Drains the subscribed event stream for `id` into its joined JSON frames.
+async fn collect_events(service: &crate::LocalService, id: &str) -> String {
+    let mut stream = service
+        .subscribe(id.to_string())
+        .await
+        .expect("events should subscribe");
+    let mut frames = Vec::new();
+    while let Some(event) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        futures_util::StreamExt::next(&mut stream),
+    )
+    .await
+    .expect("event stream must terminate")
+    {
+        frames.push(serde_json::to_string(&event).expect("event must serialize"));
+    }
+    frames.join("\n")
+}
+
+/// Starts `generator_id`, waits for the terminal snapshot, and asserts the
+/// run failed.
+async fn start_failed_run(
+    service: &crate::LocalService,
+    generator_id: &str,
+) -> (String, api::RunSnapshot) {
+    let id = service
+        .start_run(fail_start(generator_id))
+        .await
+        .expect("run should start");
+    let snapshot = wait_for_terminal_snapshot(service, &id).await;
+    assert_eq!(snapshot.state, RunStatus::Failed);
+    (id, snapshot)
+}
+
+/// Starts `start` under the reserved id, waits for the terminal snapshot,
+/// and asserts the run failed.
+async fn start_reserved_failed_run(
+    service: &crate::LocalService,
+    start: StartRun,
+    reserved: &str,
+) -> (String, api::RunSnapshot) {
+    let id = service
+        .start_run_with_id(start, Some(reserved.to_string()))
+        .await
+        .expect("run should start");
+    assert_eq!(id, reserved);
+    let snapshot = wait_for_terminal_snapshot(service, &id).await;
+    assert_eq!(snapshot.state, RunStatus::Failed);
+    (id, snapshot)
+}
+
+/// Asserts a surface carries none of the caller's secret sentinels.
+fn assert_no_secrets(surface: &str, label: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(
+            !surface.contains(secret),
+            "{label} must not echo {secret:?}: {surface}"
+        );
+    }
+}
+
+/// Asserts a durable or public surface carries neither the static
+/// diagnostic categories nor any of the caller's secret sentinels.
+fn assert_surface_redacted(surface: &str, label: &str, secrets: &[&str]) {
+    assert_no_secrets(surface, label, secrets);
+    for cause in DIAGNOSTIC_CAUSES {
+        assert!(
+            !surface.contains(cause),
+            "{label} must not carry {cause}: {surface}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn two_runs_carry_distinct_per_run_causes() {
     let root = temp_run_dir("diagnostics-two-causes");
@@ -184,12 +271,7 @@ async fn two_runs_carry_distinct_per_run_causes() {
     let service = test_service(vec![generators], root.join("runs"));
 
     // Run one fails fresh: the only retained cause is the engine completion.
-    let first = service
-        .start_run(fail_start("diag-fail"))
-        .await
-        .expect("first run should start");
-    let snapshot = wait_for_terminal_snapshot(&service, &first).await;
-    assert_eq!(snapshot.state, RunStatus::Failed);
+    let (first, _) = start_failed_run(&service, "diag-fail").await;
 
     // Run two reserves an id over a stale incomplete directory: admission
     // wipes it (mailbox preserved) and the snapshot carries that cleanup
@@ -198,13 +280,8 @@ async fn two_runs_carry_distinct_per_run_causes() {
     let stale = root.join("runs").join(&reserved);
     std::fs::create_dir_all(stale.join("meta").join("control"))
         .expect("stale incomplete directory should be planted");
-    let second = service
-        .start_run_with_id(fail_start("diag-budget"), Some(reserved.clone()))
-        .await
-        .expect("second run should start");
-    assert_eq!(second, reserved);
-    let snapshot = wait_for_terminal_snapshot(&service, &second).await;
-    assert_eq!(snapshot.state, RunStatus::Failed);
+    let (second, _) =
+        start_reserved_failed_run(&service, fail_start("diag-budget"), &reserved).await;
 
     let first_diag = wait_for_causes(&service, &first, &[RunDiagnosticCause::EngineFailed]).await;
     let second_diag = wait_for_causes(
@@ -248,12 +325,7 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     let sentinel = format!("diag-secret-{}-token", uuid::Uuid::now_v7().simple());
     write_fail_generator(&generators, "diag-fail", &sentinel, None);
     let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(fail_start("diag-fail"))
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Failed);
+    let (id, snapshot) = start_failed_run(&service, "diag-fail").await;
 
     let diagnostics = wait_for_causes(&service, &id, &[RunDiagnosticCause::EngineFailed]).await;
     let rendered = serde_json::to_string(&diagnostics).expect("diagnostics must serialize");
@@ -271,88 +343,16 @@ async fn diagnostics_stay_out_of_public_error_and_event_surfaces() {
     // carry no diagnostic categories.
     let journal = read_journal_string(&service, id.clone()).await;
     assert!(
-        !journal.contains(&sentinel),
-        "journal must not echo generator-controlled failure content: {journal}"
-    );
-    assert!(
         journal.contains("fail step reached"),
         "the failure event keeps its static diagnostic: {journal}"
     );
-    for cause in [
-        "engine_failed",
-        "engine_step",
-        "admission_stale_incomplete_wiped",
-        "admission_meta_cleanup_not_empty",
-        "admission_meta_cleanup_denied",
-        "admission_meta_cleanup_failed",
-        "admission_run_cleanup_not_empty",
-        "admission_run_cleanup_denied",
-        "admission_run_cleanup_failed",
-    ] {
-        assert!(
-            !journal.contains(cause),
-            "journal must not carry {cause}: {journal}"
-        );
-    }
-    assert!(
-        !journal.contains("admission_stale_incomplete_wiped"),
-        "journal: {journal}"
-    );
+    assert_surface_redacted(&journal, "journal", &[&sentinel]);
     let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
-    assert!(!snapshot_json.contains(&sentinel));
-    for cause in [
-        "engine_failed",
-        "engine_step",
-        "admission_stale_incomplete_wiped",
-        "admission_meta_cleanup_not_empty",
-        "admission_meta_cleanup_denied",
-        "admission_meta_cleanup_failed",
-        "admission_run_cleanup_not_empty",
-        "admission_run_cleanup_denied",
-        "admission_run_cleanup_failed",
-    ] {
-        assert!(
-            !snapshot_json.contains(cause),
-            "snapshot must not carry {cause}"
-        );
-    }
     assert!(!snapshot_json.contains("diagnostics"));
-    let mut stream = service
-        .subscribe(id.clone())
-        .await
-        .expect("events should subscribe");
-    let mut frames = Vec::new();
-    while let Some(event) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        futures_util::StreamExt::next(&mut stream),
-    )
-    .await
-    .expect("event stream must terminate")
-    {
-        frames.push(serde_json::to_string(&event).expect("event must serialize"));
-    }
-    assert!(!frames.is_empty(), "a failed run must have events");
-    let events = frames.join("\n");
-    assert!(
-        !events.contains(&sentinel),
-        "event stream must not echo generator-controlled failure content: {events}"
-    );
-    for cause in [
-        "engine_failed",
-        "engine_step",
-        "admission_stale_incomplete_wiped",
-        "admission_meta_cleanup_not_empty",
-        "admission_meta_cleanup_denied",
-        "admission_meta_cleanup_failed",
-        "admission_run_cleanup_not_empty",
-        "admission_run_cleanup_denied",
-        "admission_run_cleanup_failed",
-    ] {
-        assert!(
-            !events.contains(cause),
-            "events must not carry {cause}: {events}"
-        );
-    }
+    assert_surface_redacted(&snapshot_json, "snapshot", &[&sentinel]);
+    let events = collect_events(&service, &id).await;
+    assert!(!events.is_empty(), "a failed run must have events");
+    assert_surface_redacted(&events, "event stream", &[&sentinel]);
 
     // Errors stay redacted too: an unknown run fails as not-found without
     // echoing journal content or the sentinel.
@@ -394,52 +394,24 @@ async fn fail_reason_categories_are_static_in_service_failure_evidence() {
     let service = test_service(vec![generators], root.join("runs"));
 
     for ((id, _, expected), secret) in cases.into_iter().zip(&secrets) {
-        let run_id = service
-            .start_run(fail_start(id))
-            .await
-            .expect("run should start");
-        let snapshot = wait_for_terminal_snapshot(&service, &run_id).await;
-        assert_eq!(snapshot.state, RunStatus::Failed);
+        let (run_id, snapshot) = start_failed_run(&service, id).await;
 
         let journal = read_journal_string(&service, run_id.clone()).await;
         assert!(
             journal.contains(expected),
             "journal must retain the safe category: {journal}"
         );
-        assert!(
-            !journal.contains(secret),
-            "journal leaked fail content: {journal}"
-        );
+        assert_surface_redacted(&journal, "journal", &[secret.as_str()]);
 
         let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
-        assert!(
-            !snapshot_json.contains(secret),
-            "snapshot leaked fail content: {snapshot_json}"
-        );
+        assert_surface_redacted(&snapshot_json, "snapshot", &[secret.as_str()]);
 
-        let mut stream = service
-            .subscribe(run_id.clone())
-            .await
-            .expect("events should subscribe");
-        let mut events = Vec::new();
-        while let Some(event) = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            futures_util::StreamExt::next(&mut stream),
-        )
-        .await
-        .expect("event stream must terminate")
-        {
-            events.push(serde_json::to_string(&event).expect("event must serialize"));
-        }
-        let events = events.join("\n");
+        let events = collect_events(&service, &run_id).await;
         assert!(
             events.contains(expected),
             "event stream must retain safe category: {events}"
         );
-        assert!(
-            !events.contains(secret),
-            "event stream leaked fail content: {events}"
-        );
+        assert_surface_redacted(&events, "event stream", &[secret.as_str()]);
     }
 }
 
@@ -452,12 +424,7 @@ async fn fail_unknown_reason_is_rejected_without_echo_during_execution() {
     write_fail_generator(&generators, "fail-invalid", &secret, Some(&secret));
     let service = test_service(vec![generators], root.join("runs"));
 
-    let run_id = service
-        .start_run(fail_start("fail-invalid"))
-        .await
-        .expect("the executor rejects unknown reason labels safely");
-    let snapshot = wait_for_terminal_snapshot(&service, &run_id).await;
-    assert_eq!(snapshot.state, RunStatus::Failed);
+    let (run_id, snapshot) = start_failed_run(&service, "fail-invalid").await;
     let journal = read_journal_string(&service, run_id.clone()).await;
     assert!(
         journal.contains("invalid fail params"),
@@ -469,21 +436,7 @@ async fn fail_unknown_reason_is_rejected_without_echo_during_execution() {
     );
     let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot must serialize");
     assert!(!snapshot_json.contains(&secret));
-    let mut stream = service
-        .subscribe(run_id)
-        .await
-        .expect("events should subscribe");
-    let mut events = Vec::new();
-    while let Some(event) = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        futures_util::StreamExt::next(&mut stream),
-    )
-    .await
-    .expect("event stream must terminate")
-    {
-        events.push(serde_json::to_string(&event).expect("event must serialize"));
-    }
-    let events = events.join("\n");
+    let events = collect_events(&service, &run_id).await;
     assert!(
         events.contains("invalid fail params"),
         "failure must stay diagnosable: {events}"
@@ -497,53 +450,54 @@ async fn fail_unknown_reason_is_rejected_without_echo_during_execution() {
 // --- Typed wipe-site cleanup failure diagnostics (auditor seq 721) ---
 
 /// The wipe-site classifier maps typed `io::ErrorKind` to fixed per-site
-/// categories without carrying displays: `NotFound` is already clean, two
-/// different kinds at the same site map to different causes, and the same
-/// kind at different sites maps to different causes.
+/// categories: `NotFound` is already clean, every kind maps to its site's
+/// category, and unmapped kinds collapse to that site's `Failed` category.
 #[test]
 fn cleanup_remove_cause_classifies_typed_kinds_per_site() {
     use crate::run_dirs::cleanup_remove_cause;
     use api::RunDiagnosticCause::*;
-    // `NotFound` is already gone: not a failure, no diagnostic.
-    assert_eq!(
-        cleanup_remove_cause(true, std::io::ErrorKind::NotFound),
-        None
-    );
-    assert_eq!(
-        cleanup_remove_cause(false, std::io::ErrorKind::NotFound),
-        None
-    );
-    // Same site, different kinds: distinct causes.
-    let meta_denied = cleanup_remove_cause(true, std::io::ErrorKind::PermissionDenied)
-        .expect("permission failure must classify");
-    let meta_not_empty = cleanup_remove_cause(true, std::io::ErrorKind::DirectoryNotEmpty)
-        .expect("non-empty failure must classify");
-    assert_eq!(meta_denied, AdmissionMetaCleanupDenied);
-    assert_eq!(meta_not_empty, AdmissionMetaCleanupNotEmpty);
-    assert_ne!(
-        meta_denied, meta_not_empty,
-        "different kinds at the same site must be distinguishable"
-    );
-    // Same kind, different sites: distinct causes.
-    let run_denied = cleanup_remove_cause(false, std::io::ErrorKind::PermissionDenied)
-        .expect("run permission failure must classify");
-    assert_eq!(run_denied, AdmissionRunCleanupDenied);
-    assert_ne!(
-        meta_denied, run_denied,
-        "same kind at different sites must be distinguishable"
-    );
-    // Unmapped kinds collapse to the fixed per-site `Failed` category,
-    // never to a display string.
-    assert_eq!(
-        cleanup_remove_cause(true, std::io::ErrorKind::Other),
-        Some(AdmissionMetaCleanupFailed)
-    );
-    assert_eq!(
-        cleanup_remove_cause(false, std::io::ErrorKind::Other),
-        Some(AdmissionRunCleanupFailed)
-    );
+    use std::io::ErrorKind;
+
+    // `NotFound` is already gone at either site: not a failure, no diagnostic.
+    for is_meta in [true, false] {
+        assert_eq!(cleanup_remove_cause(is_meta, ErrorKind::NotFound), None);
+    }
+    // Each site maps each kind to its own fixed category; unmapped kinds
+    // collapse to the site's `Failed` category, never to a display string.
+    let cases = [
+        (
+            true,
+            ErrorKind::PermissionDenied,
+            AdmissionMetaCleanupDenied,
+        ),
+        (
+            true,
+            ErrorKind::DirectoryNotEmpty,
+            AdmissionMetaCleanupNotEmpty,
+        ),
+        (true, ErrorKind::Other, AdmissionMetaCleanupFailed),
+        (
+            false,
+            ErrorKind::PermissionDenied,
+            AdmissionRunCleanupDenied,
+        ),
+        (
+            false,
+            ErrorKind::DirectoryNotEmpty,
+            AdmissionRunCleanupNotEmpty,
+        ),
+        (false, ErrorKind::Other, AdmissionRunCleanupFailed),
+    ];
+    for (is_meta, kind, expected) in cases {
+        assert_eq!(
+            cleanup_remove_cause(is_meta, kind),
+            Some(expected),
+            "site meta={is_meta} kind={kind:?}"
+        );
+    }
     // Serialized causes carry only the static snake_case category.
-    let rendered = serde_json::to_string(&meta_denied).expect("cause must serialize");
+    let rendered =
+        serde_json::to_string(&AdmissionMetaCleanupDenied).expect("cause must serialize");
     assert_eq!(rendered, "\"admission_meta_cleanup_denied\"");
     assert!(!rendered.contains("permission"));
 }
@@ -556,7 +510,6 @@ fn cleanup_remove_cause_classifies_typed_kinds_per_site() {
 #[test]
 fn same_wipe_site_warns_redacted_for_each_injected_kind() {
     use crate::run_dirs::{inject_cleanup_remove_failure, try_remove_empty_dir};
-    use camino::Utf8PathBuf;
 
     let root = temp_run_dir("diagnostics-wipe-site-redacted");
     let _guard = TempGuard(root.clone());
@@ -574,7 +527,6 @@ fn same_wipe_site_warns_redacted_for_each_injected_kind() {
         .expect("secret content should be planted");
     std::fs::write(run_dir_b.join("secret.txt"), secret.as_bytes())
         .expect("secret content should be planted");
-    let _ = Utf8PathBuf::from(secret.clone());
 
     let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
     let _subscriber = tracing::subscriber::set_default(collected.clone());
@@ -770,21 +722,10 @@ async fn same_cleanup_site_failures_distinguish_kinds_per_run() {
     std::fs::write(stale_b.join("partial.txt"), b"stale-b").expect("stale B content");
     inject_cleanup_remove_failure(&stale_b, true, std::io::ErrorKind::DirectoryNotEmpty);
 
-    let id_a = service
-        .start_run_with_id(fail_start("diag-fail"), Some(reserved_a.clone()))
-        .await
-        .expect("run A should start");
-    assert_eq!(id_a, reserved_a);
-    let id_b = service
-        .start_run_with_id(fail_start("diag-fail"), Some(reserved_b.clone()))
-        .await
-        .expect("run B should start");
-    assert_eq!(id_b, reserved_b);
-
-    let snapshot_a = wait_for_terminal_snapshot(&service, &id_a).await;
-    assert_eq!(snapshot_a.state, RunStatus::Failed);
-    let snapshot_b = wait_for_terminal_snapshot(&service, &id_b).await;
-    assert_eq!(snapshot_b.state, RunStatus::Failed);
+    let (id_a, snapshot_a) =
+        start_reserved_failed_run(&service, fail_start("diag-fail"), &reserved_a).await;
+    let (id_b, snapshot_b) =
+        start_reserved_failed_run(&service, fail_start("diag-fail"), &reserved_b).await;
 
     // Settlement records the engine completion cause in the same step as
     // the terminal state, but the snapshot can observe the durable journal
@@ -843,17 +784,10 @@ async fn same_cleanup_site_failures_distinguish_kinds_per_run() {
     // stale path, the sentinel, or raw error text.
     for diag in [&diag_a, &diag_b] {
         let rendered = serde_json::to_string(diag).expect("diagnostics must serialize");
-        assert!(
-            !rendered.contains(&sentinel),
-            "response must not leak secrets: {rendered}"
-        );
-        assert!(
-            !rendered.contains("partial.txt"),
-            "response must not leak paths: {rendered}"
-        );
-        assert!(
-            !rendered.contains("permission") && !rendered.contains("PermissionDenied"),
-            "response must not leak kind displays: {rendered}"
+        assert_no_secrets(
+            &rendered,
+            "response",
+            &[&sentinel, "partial.txt", "permission", "PermissionDenied"],
         );
     }
     let rendered_a = serde_json::to_string(&diag_a).expect("diag A must serialize");
@@ -868,20 +802,10 @@ async fn same_cleanup_site_failures_distinguish_kinds_per_run() {
     // diagnostic categories.
     for (id, snapshot) in [(&id_a, &snapshot_a), (&id_b, &snapshot_b)] {
         let journal = read_journal_string(&service, (*id).clone()).await;
-        for cause in [
-            "admission_stale_incomplete_wiped",
-            "admission_meta_cleanup_denied",
-            "admission_meta_cleanup_not_empty",
-        ] {
-            assert!(
-                !journal.contains(cause),
-                "journal must not carry {cause} for {id}"
-            );
-        }
+        assert_surface_redacted(&journal, &format!("journal for {id}"), &[]);
         let snapshot_json = serde_json::to_string(snapshot).expect("snapshot must serialize");
-        assert!(!snapshot_json.contains("admission_meta_cleanup"));
-        assert!(!snapshot_json.contains("admission_stale_incomplete_wiped"));
         assert!(!snapshot_json.contains("diagnostics"));
+        assert_surface_redacted(&snapshot_json, &format!("snapshot for {id}"), &[&sentinel]);
     }
 }
 
@@ -912,20 +836,10 @@ async fn operation_completion_record_failure_is_static_run_scoped_cause() {
         inputs: BTreeMap::new(),
         ..Default::default()
     };
-    let control = service
-        .start_run_with_id(http_start(), Some(control_id.clone()))
-        .await
-        .expect("control run should start");
-    assert_eq!(control, control_id);
-    let injected = service
-        .start_run_with_id(http_start(), Some(injected_id.clone()))
-        .await
-        .expect("injected run should start");
-    assert_eq!(injected, injected_id);
-    let control_snapshot = wait_for_terminal_snapshot(&service, &control).await;
-    assert_eq!(control_snapshot.state, RunStatus::Failed);
-    let injected_snapshot = wait_for_terminal_snapshot(&service, &injected).await;
-    assert_eq!(injected_snapshot.state, RunStatus::Failed);
+    let (control, control_snapshot) =
+        start_reserved_failed_run(&service, http_start(), &control_id).await;
+    let (injected, injected_snapshot) =
+        start_reserved_failed_run(&service, http_start(), &injected_id).await;
     assert_eq!(
         control_snapshot.state, injected_snapshot.state,
         "fault injection must not change settlement"
@@ -987,8 +901,6 @@ async fn operation_completion_record_failure_is_static_run_scoped_cause() {
             "diagnostics must not repeat untrusted text {leaked:?}: {rendered}"
         );
     }
-    assert_eq!(control_snapshot.state, RunStatus::Failed);
-    assert_eq!(injected_snapshot.state, RunStatus::Failed);
     for (id, snapshot) in [
         (&control, &control_snapshot),
         (&injected, &injected_snapshot),
@@ -998,49 +910,32 @@ async fn operation_completion_record_failure_is_static_run_scoped_cause() {
             !journal.contains("engine_operation_completion_record_failed"),
             "journal must not carry the diagnostic cause for {id}: {journal}"
         );
-        assert!(
-            !journal.contains(&sentinel),
-            "journal must not echo generator-controlled failure content for {id}"
-        );
-        assert!(
-            !journal.contains("SENTINEL-SECRET"),
-            "journal must not echo credential content for {id}: {journal}"
+        assert_surface_redacted(
+            &journal,
+            &format!("journal for {id}"),
+            &[&sentinel, "SENTINEL-SECRET"],
         );
         let snapshot_json = serde_json::to_string(snapshot).expect("snapshot must serialize");
         assert!(
             !snapshot_json.contains("engine_operation_completion_record_failed"),
             "snapshot must not carry the diagnostic cause for {id}"
         );
-        assert!(!snapshot_json.contains(&sentinel));
-        assert!(!snapshot_json.contains("SENTINEL-SECRET"));
         assert!(!snapshot_json.contains("diagnostics"));
-        let mut stream = service
-            .subscribe((*id).clone())
-            .await
-            .expect("events should subscribe");
-        let mut frames = Vec::new();
-        while let Some(event) = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            futures_util::StreamExt::next(&mut stream),
-        )
-        .await
-        .expect("event stream must terminate")
-        {
-            frames.push(serde_json::to_string(&event).expect("event must serialize"));
-        }
-        assert!(!frames.is_empty(), "a failed run must have events");
-        let events = frames.join("\n");
+        assert_surface_redacted(
+            &snapshot_json,
+            &format!("snapshot for {id}"),
+            &[&sentinel, "SENTINEL-SECRET"],
+        );
+        let events = collect_events(&service, id).await;
+        assert!(!events.is_empty(), "a failed run must have events");
         assert!(
             !events.contains("engine_operation_completion_record_failed"),
             "events must not carry the diagnostic cause for {id}: {events}"
         );
-        assert!(
-            !events.contains(&sentinel),
-            "event stream must not echo generator-controlled failure content for {id}"
-        );
-        assert!(
-            !events.contains("SENTINEL-SECRET"),
-            "event stream must not echo credential content for {id}"
+        assert_surface_redacted(
+            &events,
+            &format!("event stream for {id}"),
+            &[&sentinel, "SENTINEL-SECRET"],
         );
     }
 }
@@ -1049,23 +944,25 @@ async fn operation_completion_record_failure_is_static_run_scoped_cause() {
 /// mailbox object while failing closed. A regular file squatting at the
 /// control-dir path forces `read_dir` to fail deterministically (no chmod),
 /// so the scan returns an I/O error and `has_pending` assumes pending.
+/// Credential-like path segments are redacted while the stable code,
+/// operation, and safe cause stay visible.
 #[test]
-fn cancel_scan_io_warn_carries_kind_and_object() {
+fn cancel_scan_io_warn_classifies_sanitizes_and_redacts() {
     use crate::run_dirs::{control_dir, has_pending_cancel_control, list_pending_cancel_controls};
 
     let root = temp_run_dir("diagnostics-cancel-scan-io");
     let _guard = TempGuard(root.clone());
+    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
+    let _subscriber = tracing::subscriber::set_default(collected.clone());
+
+    // A file at the mailbox path makes the scan fail with a classified I/O
+    // error instead of returning an empty mailbox.
     let run_dir = root.join(format!("run-{}", uuid::Uuid::now_v7().simple()));
     let control = control_dir(&run_dir);
     std::fs::create_dir_all(control.parent().expect("control must have a parent"))
         .expect("meta dir should exist");
-    // A file at the mailbox path makes the scan fail with a classified I/O
-    // error instead of returning an empty mailbox.
     std::fs::write(control.as_std_path(), b"not-a-directory")
         .expect("control file should be planted");
-
-    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
-    let _subscriber = tracing::subscriber::set_default(collected.clone());
 
     let error = list_pending_cancel_controls(&run_dir).expect_err("scan must fail");
     assert!(
@@ -1096,6 +993,44 @@ fn cancel_scan_io_warn_carries_kind_and_object() {
     assert!(
         events.contains(&sanitized),
         "scan warn must identify the sanitized mailbox: {events:?}"
+    );
+
+    // The same classified warn sanitizes credential-like host path segments
+    // while keeping the stable code, operation, and safe cause visible.
+    let secret_tag = uuid::Uuid::now_v7().simple().to_string();
+    let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
+    let secret_component = format!("credential-{secret_value}");
+    let sensitive = root
+        .join(format!("run-{}", uuid::Uuid::now_v7().simple()))
+        .join(&secret_component)
+        .join("child");
+    std::fs::create_dir_all(sensitive.as_std_path()).expect("sensitive dir should exist");
+    let control = control_dir(&sensitive);
+    std::fs::create_dir_all(control.parent().expect("control must have a parent"))
+        .expect("meta dir should exist");
+    std::fs::write(control.as_std_path(), b"not-a-directory")
+        .expect("control file should be planted");
+
+    let _ = list_pending_cancel_controls(&sensitive).expect_err("scan must fail");
+
+    let events = collected.0.lock().unwrap().join("\n");
+    assert!(
+        events.contains("cancel_control_scan_failed"),
+        "redacted warn must keep its code: {events:?}"
+    );
+    for needle in ["operation", "failure_kind", "os_code", "[REDACTED]"] {
+        assert!(
+            events.contains(needle),
+            "redacted warn must carry {needle}: {events:?}"
+        );
+    }
+    assert!(
+        !events.contains(&secret_value),
+        "credential path value must never reach the log: {events:?}"
+    );
+    assert!(
+        !events.contains("SENTINEL_SECRET"),
+        "credential marker must never reach the log: {events:?}"
     );
 }
 
@@ -1144,54 +1079,6 @@ fn cancel_malformed_and_nonfile_reaps_carry_cause() {
             "reap warn must carry {needle}: {events:?}"
         );
     }
-}
-
-/// Cancel warnings sanitize credential-like host path segments while keeping
-/// the stable code, operation, and safe cause visible.
-#[test]
-fn cancel_warns_redact_credential_path_segment() {
-    use crate::run_dirs::{control_dir, list_pending_cancel_controls};
-
-    let root = temp_run_dir("diagnostics-cancel-redact");
-    let _guard = TempGuard(root.clone());
-    let secret_tag = uuid::Uuid::now_v7().simple().to_string();
-    let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
-    let secret_component = format!("credential-{secret_value}");
-    let run_dir = root.join(format!("run-{}", uuid::Uuid::now_v7().simple()));
-    let sensitive = run_dir.join(&secret_component).join("child");
-    std::fs::create_dir_all(sensitive.as_std_path()).expect("sensitive dir should exist");
-    // File at the mailbox path forces a classified I/O warn whose object is
-    // the sensitive path.
-    let control = control_dir(&sensitive);
-    std::fs::create_dir_all(control.parent().expect("control must have a parent"))
-        .expect("meta dir should exist");
-    std::fs::write(control.as_std_path(), b"not-a-directory")
-        .expect("control file should be planted");
-
-    let collected = crate::tests::cancel_observation::ObservationDiagnostics::default();
-    let _subscriber = tracing::subscriber::set_default(collected.clone());
-
-    let _ = list_pending_cancel_controls(&sensitive).expect_err("scan must fail");
-
-    let events = collected.0.lock().unwrap().join("\n");
-    assert!(
-        events.contains("cancel_control_scan_failed"),
-        "redacted warn must keep its code: {events:?}"
-    );
-    for needle in ["operation", "failure_kind", "os_code", "[REDACTED]"] {
-        assert!(
-            events.contains(needle),
-            "redacted warn must carry {needle}: {events:?}"
-        );
-    }
-    assert!(
-        !events.contains(&secret_value),
-        "credential path value must never reach the log: {events:?}"
-    );
-    assert!(
-        !events.contains("SENTINEL_SECRET"),
-        "credential marker must never reach the log: {events:?}"
-    );
 }
 
 #[test]
