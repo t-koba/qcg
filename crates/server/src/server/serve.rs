@@ -3418,7 +3418,49 @@ command = ["sh", "-c", "sleep 30"]"#,
         // path and lock contention fail later at service construction, still
         // before router/resume/resident start (see
         // service_construction_failure_starts_no_resident_tasks).
+        //
+        // Every case refuses in the policy resolution that
+        // `serve_with_listener` runs before it touches the run store, so each
+        // case asserts its own refusal against that gate, and the serve
+        // wrapper plus lock release (which do not depend on the knob) are
+        // asserted once per group through a representative boot.
         let _env_guard = BOOT_ENV_GUARD.lock().await;
+        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .expect("temporary directory path should be UTF-8")
+            .join(format!("e04-boot-{}", uuid::Uuid::now_v7()));
+        let _temp_guard = TempGuard(root.clone());
+        let generators = root.join("generators");
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let config = boot_config(&generators, &runs);
+
+        /// Boots one representative invalid config through the public serve
+        /// entry point: the refusal must name its cause and must not pin the
+        /// run-store lock.
+        async fn assert_serve_refuses(
+            config: ServerConfig,
+            generators: &camino::Utf8Path,
+            runs: &camino::Utf8Path,
+            label: &str,
+            parts: &[&str],
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let error = serve_with_listener(config, listener)
+                .await
+                .expect_err(&format!("{label} must refuse boot"))
+                .to_string();
+            assert!(
+                error.starts_with("invalid server configuration")
+                    && parts.iter().any(|part| error.contains(part)),
+                "{label} refusal must name its cause: {error}"
+            );
+            // A refused boot must not pin the run-store lock.
+            try_single_run_service(generators, runs)
+                .expect("the run-store lock must be released after a refused boot");
+        }
+
         let cases: Vec<(&str, &str, &str)> = vec![
             ("AUTO_GC", "maybe", "GC"),
             ("PREEMPTION", "maybe", "preemption"),
@@ -3449,13 +3491,6 @@ command = ["sh", "-c", "sleep 30"]"#,
             ("IDEMPOTENCY_PEER_POLL_MS", "0", "IDEMPOTENCY_PEER_POLL_MS"),
         ];
         for (variable, value, part) in cases {
-            let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                .expect("temporary directory path should be UTF-8")
-                .join(format!("e04-boot-{}", uuid::Uuid::now_v7()));
-            let _temp_guard = TempGuard(root.clone());
-            let generators = root.join("generators");
-            let runs = root.join("runs");
-            std::fs::create_dir_all(&generators).expect("generators dir should create");
             // SAFETY: the guard serializes environment mutation across tests.
             unsafe {
                 std::env::set_var(variable, value);
@@ -3464,14 +3499,10 @@ command = ["sh", "-c", "sleep 30"]"#,
                     std::env::set_var("PREEMPTION", "false");
                 }
             }
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("listener should bind");
-            let error = serve_with_listener(boot_config(&generators, &runs), listener)
-                .await
+            let error = resolve_server_policy(&config)
                 .expect_err(&format!("invalid {variable} must refuse boot"));
             assert!(
-                error.to_string().contains(part),
+                error.contains(part),
                 "refusal must name its cause for {variable}: {error}"
             );
             // SAFETY: still holding the guard.
@@ -3481,61 +3512,62 @@ command = ["sh", "-c", "sleep 30"]"#,
                     std::env::remove_var("PREEMPTION");
                 }
             }
-            // A refused boot must not pin the run-store lock.
-            try_single_run_service(&generators, &runs)
-                .expect("the run-store lock must be released after a refused boot");
         }
-        // Inconsistent run limits refuse through the same serve path with
-        // zero side effects and a released lock (E04).
+        // One env knob still refuses through serve itself.
+        // SAFETY: still holding the guard.
+        unsafe { std::env::set_var("AUTO_GC", "maybe") };
+        assert_serve_refuses(
+            config.clone(),
+            &generators,
+            &runs,
+            "invalid AUTO_GC",
+            &["GC"],
+        )
+        .await;
+        // SAFETY: still holding the guard.
+        unsafe { std::env::remove_var("AUTO_GC") };
+
+        // Inconsistent run limits refuse at the same gate.
         for (active, tracked) in [(0usize, 10usize), (4usize, 2usize)] {
-            let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                .expect("temporary directory path should be UTF-8")
-                .join(format!("e04-limits-{}", uuid::Uuid::now_v7()));
-            let _temp_guard = TempGuard(root.clone());
-            let generators = root.join("generators");
-            let runs = root.join("runs");
-            std::fs::create_dir_all(&generators).expect("generators dir should create");
-            let mut config = boot_config(&generators, &runs);
-            config.max_active_runs = active;
-            config.max_tracked_runs = tracked;
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("listener should bind");
-            let error = serve_with_listener(config, listener)
-                .await
+            let mut limits = config.clone();
+            limits.max_active_runs = active;
+            limits.max_tracked_runs = tracked;
+            let error = resolve_server_policy(&limits)
                 .expect_err("inconsistent run limits must refuse boot");
             assert!(
-                error.to_string().contains("max_active_runs")
-                    || error.to_string().contains("max_tracked_runs"),
+                error.contains("max_active_runs") || error.contains("max_tracked_runs"),
                 "limit refusal must name its cause: {error}"
             );
-            try_single_run_service(&generators, &runs)
-                .expect("the run-store lock must be released after a refused boot");
         }
-        // Invalid CORS origins refuse through the same serve path.
-        {
-            let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                .expect("temporary directory path should be UTF-8")
-                .join(format!("e04-boot-cors-{}", uuid::Uuid::now_v7()));
-            let _temp_guard = TempGuard(root.clone());
-            let generators = root.join("generators");
-            let runs = root.join("runs");
-            std::fs::create_dir_all(&generators).expect("generators dir should create");
-            let mut config = boot_config(&generators, &runs);
-            config.cors_origins = vec!["not a valid origin \n".to_string()];
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("listener should bind");
-            let error = serve_with_listener(config, listener)
-                .await
-                .expect_err("invalid CORS origins must refuse boot");
-            assert!(
-                error.to_string().contains("CORS") || error.to_string().contains("origin"),
-                "CORS refusal must name its cause: {error}"
-            );
-            try_single_run_service(&generators, &runs)
-                .expect("the run-store lock must be released after a refused boot");
-        }
+        let mut limits = config.clone();
+        limits.max_active_runs = 0;
+        limits.max_tracked_runs = 10;
+        assert_serve_refuses(
+            limits,
+            &generators,
+            &runs,
+            "inconsistent run limits",
+            &["max_active_runs", "max_tracked_runs"],
+        )
+        .await;
+
+        // Invalid CORS origins refuse at the same gate.
+        let mut cors = config.clone();
+        cors.cors_origins = vec!["not a valid origin \n".to_string()];
+        let error =
+            resolve_server_policy(&cors).expect_err("invalid CORS origins must refuse boot");
+        assert!(
+            error.contains("CORS") || error.contains("origin"),
+            "CORS refusal must name its cause: {error}"
+        );
+        assert_serve_refuses(
+            cors,
+            &generators,
+            &runs,
+            "invalid CORS origins",
+            &["CORS", "origin"],
+        )
+        .await;
     }
 
     #[tokio::test]
