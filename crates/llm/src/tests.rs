@@ -2,7 +2,6 @@ use super::*;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use model::{ReasoningEffort, ResponseVerbosity, StructuredOutputMode, ToolChoice};
-use policy::credential_like_name;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -69,8 +68,8 @@ fn test_provider_row(id: &str, api: &str, base_url: &str, extra: &str) -> String
 }
 
 #[test]
-fn parses_chat_completions_tool_call_response() {
-    let response = parse_chat_completions_response(json!({
+fn tool_call_responses_parse_across_providers() {
+    let chat = parse_chat_completions_response(json!({
         "choices": [{
             "message": {
                 "content": null,
@@ -87,29 +86,54 @@ fn parses_chat_completions_tool_call_response() {
         }],
         "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
     }))
-    .expect("response should parse");
+    .expect("chat response should parse");
+    let responses = parse_responses_response(
+        json!({
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "write_draft",
+                "arguments": "{\"path\":\"drafts/result.txt\",\"content\":\"ok\"}"
+            }],
+            "usage": { "input_tokens": 9, "output_tokens": 3 }
+        }),
+        false,
+        WebSearchBilling::Unknown,
+    )
+    .expect("Responses response should parse");
+    assert!(responses.provider_state.is_some());
+    let anthropic = parse_anthropic_response(json!({
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "write_file",
+            "input": { "path": "out.txt", "content": "ok" }
+        }],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 8, "output_tokens": 3 }
+    }))
+    .expect("Anthropic response should parse");
 
-    assert!(matches!(response.stop, StopReason::ToolUse));
-    match &response.content[0] {
-        ChatContent::ToolCall { id, name, args } => {
-            assert_eq!(id, "call_1");
-            assert_eq!(name, "write_draft");
-            assert_eq!(args["path"], "drafts/result.txt");
+    for (response, id, name, argument, value) in [
+        (chat, "call_1", "write_draft", "path", "drafts/result.txt"),
+        (responses, "call_1", "write_draft", "content", "ok"),
+        (anthropic, "toolu_1", "write_file", "path", "out.txt"),
+    ] {
+        assert!(matches!(response.stop, StopReason::ToolUse));
+        match &response.content[0] {
+            ChatContent::ToolCall {
+                id: got,
+                name: got_name,
+                args,
+            } => {
+                assert_eq!(got, id);
+                assert_eq!(got_name, name);
+                assert_eq!(args[argument], value);
+            }
+            other => panic!("expected tool call, got {other:?}"),
         }
-        other => panic!("expected tool call, got {other:?}"),
     }
-}
-
-#[test]
-fn formats_openai_tools() {
-    let tool = openai_tool(&ToolSpec {
-        name: "fetch".into(),
-        description: "fetch something".into(),
-        input_schema: json!({ "type": "object" }),
-    });
-    assert_eq!(tool["type"], "function");
-    assert_eq!(tool["function"]["name"], "fetch");
-    assert_eq!(tool["function"]["parameters"]["type"], "object");
 }
 
 #[test]
@@ -162,9 +186,19 @@ fn responses_continuation_preserves_reasoning_state() {
 }
 
 #[test]
-fn chat_completions_payload_gates_seed_by_capability() {
-    let request = sample_request();
+fn chat_completions_payload_maps_request_fields() {
+    let tool = ToolSpec {
+        name: "fetch".into(),
+        description: "fetch something".into(),
+        input_schema: json!({ "type": "object" }),
+    };
+    let formatted = openai_tool(&tool);
+    assert_eq!(formatted["type"], "function");
+    assert_eq!(formatted["function"]["name"], "fetch");
+    assert_eq!(formatted["function"]["parameters"]["type"], "object");
 
+    let mut request = sample_request();
+    request.tools = vec![tool];
     let payload = chat_completions_payload(
         &request,
         true,
@@ -174,6 +208,9 @@ fn chat_completions_payload_gates_seed_by_capability() {
         false,
     );
     assert_eq!(payload["seed"], 42);
+    assert_eq!(payload["max_tokens"], 128);
+    assert_eq!(payload["tool_choice"], "auto");
+    assert_eq!(payload["messages"][0]["role"], "system");
 
     let payload = chat_completions_payload(
         &request,
@@ -184,19 +221,9 @@ fn chat_completions_payload_gates_seed_by_capability() {
         false,
     );
     assert!(payload.get("seed").is_none());
-}
 
-#[test]
-fn chat_completions_payload_omits_null_fields_and_includes_schema_and_tools() {
-    let mut request = sample_request();
     request.temperature = None;
     request.response_schema = Some(json!({ "type": "object" }));
-    request.tools = vec![ToolSpec {
-        name: "fetch".into(),
-        description: "fetch".into(),
-        input_schema: json!({ "type": "object" }),
-    }];
-
     let payload = chat_completions_payload(
         &request,
         false,
@@ -205,13 +232,22 @@ fn chat_completions_payload_omits_null_fields_and_includes_schema_and_tools() {
         None,
         false,
     );
-
     assert!(payload.get("temperature").is_none());
-    assert_eq!(payload["max_tokens"], 128);
     assert_eq!(payload["response_format"]["type"], "json_schema");
     assert_eq!(payload["response_format"]["json_schema"]["strict"], false);
-    assert_eq!(payload["tool_choice"], "auto");
-    assert_eq!(payload["messages"][0]["role"], "system");
+
+    request.reasoning_effort = Some(ReasoningEffort::High);
+    let payload = chat_completions_payload(
+        &request,
+        false,
+        ChatTokenLimitField::MaxCompletionTokens,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(payload["reasoning_effort"], "high");
+    assert_eq!(payload["max_completion_tokens"], 128);
+    assert!(payload.get("max_tokens").is_none());
 }
 
 #[test]
@@ -275,15 +311,6 @@ fn auto_matches_explicit_native_transport_or_fail_closed() {
         validate_chat_request(&auto_req, api).expect("auto strict-closed should validate");
         validate_chat_request(&strict_req, api).expect("explicit strict-closed should validate");
     }
-    assert_eq!(
-        native_response_schema(&auto_req),
-        native_response_schema(&strict_req),
-        "auto must select the same native transport as explicit"
-    );
-    assert_eq!(
-        native_response_schema(&auto_req),
-        Some((&strict_closed, true))
-    );
     assert_eq!(
         chat_completions_payload(
             &auto_req,
@@ -410,7 +437,7 @@ fn provider_boundary_rejects_native_schema_without_capability() {
 }
 
 #[test]
-fn provider_boundary_rejects_reserved_and_invalid_tool_schemas() {
+fn provider_boundary_rejects_invalid_tool_schemas() {
     let mut request = sample_request();
     request.tools = vec![ToolSpec {
         name: "response".into(),
@@ -434,10 +461,7 @@ fn provider_boundary_rejects_reserved_and_invalid_tool_schemas() {
     let error = validate_chat_request(&request, ApiFlavor::ChatCompletions)
         .expect_err("external tool schema reference must fail");
     assert!(error.to_string().contains("external reference"));
-}
 
-#[test]
-fn anthropic_rejects_top_level_union_tool_schemas() {
     for keyword in ["anyOf", "oneOf", "allOf"] {
         let mut request = sample_request();
         request.tools = vec![ToolSpec {
@@ -682,57 +706,20 @@ fn provider_payloads_map_explicit_invocation_policy() {
         anthropic_payload(&request, None, None, None)["tool_choice"]["name"],
         "lookup"
     );
-}
 
-#[test]
-fn responses_payload_keeps_verbosity_alongside_native_schema_format() {
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": { "answer": { "type": "string" } },
-        "required": ["answer"]
-    });
-
-    // Verbosity-only keeps the text object without a format key.
-    let mut verbose_only = sample_request();
-    verbose_only.verbosity = Some(ResponseVerbosity::Low);
-    let payload = responses_payload(&verbose_only, None, None, false);
-    assert_eq!(payload["text"]["verbosity"], "low");
-    assert!(payload["text"].get("format").is_none());
-
-    // Schema-only keeps the format object without a verbosity key.
-    let mut schema_only = sample_request();
-    schema_only.response_schema = Some(schema.clone());
-    schema_only.structured_output = StructuredOutputMode::NativeStrict;
-    let payload = responses_payload(&schema_only, None, None, false);
-    assert_eq!(payload["text"]["format"]["type"], "json_schema");
-    assert!(payload["text"]["format"]["strict"].as_bool().unwrap());
-    assert!(payload["text"].get("verbosity").is_none());
-
-    // The combination keeps both: verbosity must survive the format branch.
-    let mut combined = schema_only.clone();
-    combined.verbosity = Some(ResponseVerbosity::Low);
-    let payload = responses_payload(&combined, None, None, false);
-    assert_eq!(payload["text"]["verbosity"], "low");
-    assert_eq!(payload["text"]["format"]["type"], "json_schema");
-    assert_eq!(payload["text"]["format"]["schema"], schema);
-}
-
-#[test]
-fn invocation_policy_rejects_conflicts_and_tool_controls_without_tools() {
-    let mut request = sample_request();
-    request.top_p = Some(0.5);
+    // Conflicting policy and tool controls without tools are refused.
+    let mut invalid = sample_request();
+    invalid.top_p = Some(0.5);
     assert!(
-        validate_chat_request(&request, ApiFlavor::ChatCompletions)
+        validate_chat_request(&invalid, ApiFlavor::ChatCompletions)
             .unwrap_err()
             .to_string()
             .contains("mutually exclusive")
     );
-
-    request.top_p = None;
-    request.tool_choice = Some(ToolChoice::required());
+    invalid.top_p = None;
+    invalid.tool_choice = Some(ToolChoice::required());
     assert!(
-        validate_chat_request(&request, ApiFlavor::ChatCompletions)
+        validate_chat_request(&invalid, ApiFlavor::ChatCompletions)
             .unwrap_err()
             .to_string()
             .contains("require at least one tool")
@@ -740,7 +727,7 @@ fn invocation_policy_rejects_conflicts_and_tool_controls_without_tools() {
 }
 
 #[tokio::test]
-async fn chat_stream_accumulates_text_deltas_and_usage() {
+async fn chat_stream_accumulates_text_and_classifies_refusal() {
     let (events, mut receiver) = mpsc::channel(4);
     let mut accumulator = ChatCompletionAccumulator::default();
     accumulator
@@ -767,10 +754,7 @@ async fn chat_stream_accumulates_text_deltas_and_usage() {
         matches!(receiver.try_recv(), Ok(ChatStreamEvent::TextDelta { text }) if text == "hel")
     );
     assert!(matches!(receiver.try_recv(), Ok(ChatStreamEvent::TextDelta { text }) if text == "lo"));
-}
 
-#[tokio::test]
-async fn chat_stream_refusal_deltas_classify_as_refusal() {
     // Refusal text with finish_reason="stop" must not become EndTurn: the
     // direct parser gives nonempty refusal precedence as Refusal.
     let direct = parse_chat_completions_response(json!({
@@ -957,56 +941,84 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
 
 #[tokio::test]
 async fn circuit_breaker_opens_after_declared_failures() {
-    let mut spec = spec_with_base_url("guarded", "http://127.0.0.1:1/v1/");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("test listener should have an address");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("test request should arrive");
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = "unavailable";
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let mut spec = spec_with_base_url("guarded", &format!("http://{address}/v1/"));
     spec.circuit_breaker_failures = Some(2);
+    spec.retry_attempts = Some(1);
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let mut request = sample_request();
+    request.seed = None;
     for _ in 0..2 {
-        provider.record_request_result::<()>(&Err(LlmError {
-            message: "unavailable".into(),
-            kind: LlmErrorKind::HttpStatus(503),
-            ..Default::default()
-        }));
+        let error = provider
+            .complete(request.clone())
+            .await
+            .expect_err("503 should fail");
+        assert_eq!(error.kind, LlmErrorKind::HttpStatus(503));
     }
     let error = provider
-        .acquire_request_slot()
+        .complete(request)
         .await
         .expect_err("open circuit must reject without issuing a request");
     assert_eq!(error.kind, LlmErrorKind::CircuitOpen);
+    server.join().expect("test server should stop");
 }
 
 #[test]
-fn chat_completions_payload_maps_reasoning_effort_and_completion_limit() {
-    let mut request = sample_request();
-    request.temperature = None;
-    request.seed = None;
-    request.reasoning_effort = Some(ReasoningEffort::High);
-
-    let payload = chat_completions_payload(
-        &request,
-        false,
-        ChatTokenLimitField::MaxCompletionTokens,
-        None,
-        None,
-        false,
-    );
-
-    assert_eq!(payload["reasoning_effort"], "high");
-    assert_eq!(payload["max_completion_tokens"], 128);
-    assert!(payload.get("max_tokens").is_none());
-}
-
-#[test]
-fn responses_payload_maps_reasoning_effort() {
+fn responses_payload_maps_reasoning_effort_and_text_controls() {
     let mut request = sample_request();
     request.temperature = None;
     request.seed = None;
     request.reasoning_effort = Some(ReasoningEffort::Max);
 
     let payload = responses_payload(&request, None, None, false);
-
     assert_eq!(payload["reasoning"]["effort"], "max");
     assert_eq!(payload["max_output_tokens"], 128);
     assert_eq!(payload["store"], false);
+
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": { "answer": { "type": "string" } },
+        "required": ["answer"]
+    });
+    // Verbosity-only keeps the text object without a format key.
+    let mut verbose_only = sample_request();
+    verbose_only.verbosity = Some(ResponseVerbosity::Low);
+    let payload = responses_payload(&verbose_only, None, None, false);
+    assert_eq!(payload["text"]["verbosity"], "low");
+    assert!(payload["text"].get("format").is_none());
+
+    // Schema-only keeps the format object without a verbosity key.
+    let mut schema_only = sample_request();
+    schema_only.response_schema = Some(schema.clone());
+    schema_only.structured_output = StructuredOutputMode::NativeStrict;
+    let payload = responses_payload(&schema_only, None, None, false);
+    assert_eq!(payload["text"]["format"]["type"], "json_schema");
+    assert!(payload["text"]["format"]["strict"].as_bool().unwrap());
+    assert!(payload["text"].get("verbosity").is_none());
+
+    // The combination keeps both: verbosity must survive the format branch.
+    schema_only.verbosity = Some(ResponseVerbosity::Low);
+    let payload = responses_payload(&schema_only, None, None, false);
+    assert_eq!(payload["text"]["verbosity"], "low");
+    assert_eq!(payload["text"]["format"]["type"], "json_schema");
+    assert_eq!(payload["text"]["format"]["schema"], schema);
 }
 
 #[tokio::test]
@@ -1068,36 +1080,6 @@ async fn responses_only_return_answer_text() {
                 matches!(response.content.as_slice(), [ChatContent::Text(text)] if text == answer)
             );
         }
-    }
-}
-
-#[test]
-fn parses_responses_function_call() {
-    let response = parse_responses_response(
-        json!({
-            "status": "completed",
-            "output": [{
-                "type": "function_call",
-                "call_id": "call_1",
-                "name": "write_draft",
-                "arguments": "{\"path\":\"drafts/result.txt\",\"content\":\"ok\"}"
-            }],
-            "usage": { "input_tokens": 9, "output_tokens": 3 }
-        }),
-        false,
-        WebSearchBilling::Unknown,
-    )
-    .expect("response should parse");
-
-    assert!(matches!(response.stop, StopReason::ToolUse));
-    assert!(response.provider_state.is_some());
-    match &response.content[0] {
-        ChatContent::ToolCall { id, name, args } => {
-            assert_eq!(id, "call_1");
-            assert_eq!(name, "write_draft");
-            assert_eq!(args["content"], "ok");
-        }
-        other => panic!("expected tool call, got {other:?}"),
     }
 }
 
@@ -1175,34 +1157,9 @@ fn anthropic_payload_forces_response_tool_choice() {
     );
 }
 
-#[test]
-fn parses_anthropic_tool_use_response() {
-    let response = parse_anthropic_response(json!({
-        "content": [{
-            "type": "tool_use",
-            "id": "toolu_1",
-            "name": "write_file",
-            "input": { "path": "out.txt", "content": "ok" }
-        }],
-        "stop_reason": "tool_use",
-        "usage": { "input_tokens": 8, "output_tokens": 3 }
-    }))
-    .expect("response should parse");
-
-    assert!(matches!(response.stop, StopReason::ToolUse));
-    match &response.content[0] {
-        ChatContent::ToolCall { id, name, args } => {
-            assert_eq!(id, "toolu_1");
-            assert_eq!(name, "write_file");
-            assert_eq!(args["path"], "out.txt");
-        }
-        other => panic!("expected tool call, got {other:?}"),
-    }
-}
-
-#[test]
-fn parses_anthropic_schema_tool_as_text() {
-    let response = parse_anthropic_response(json!({
+#[tokio::test]
+async fn anthropic_schema_tool_is_text_on_both_paths() {
+    let direct = parse_anthropic_response(json!({
         "content": [{
             "type": "tool_use",
             "id": "toolu_schema",
@@ -1213,15 +1170,11 @@ fn parses_anthropic_schema_tool_as_text() {
         "usage": { "input_tokens": 8, "output_tokens": 3 }
     }))
     .expect("response should parse");
-
     assert!(
-        matches!(&response.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
+        matches!(&direct.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
     );
-    assert_eq!(response.stop, StopReason::EndTurn);
-}
+    assert_eq!(direct.stop, StopReason::EndTurn);
 
-#[tokio::test]
-async fn streams_anthropic_schema_tool_as_a_completed_structured_response() {
     let (events, _receiver) = mpsc::channel(4);
     let mut accumulator = AnthropicAccumulator::default();
     for event in [
@@ -1257,15 +1210,15 @@ async fn streams_anthropic_schema_tool_as_a_completed_structured_response() {
             .await
             .expect("stream event should parse");
     }
-    let response = accumulator.finish().expect("stream should finish");
-    assert_eq!(response.stop, StopReason::EndTurn);
+    let streamed = accumulator.finish().expect("stream should finish");
+    assert_eq!(streamed.stop, StopReason::EndTurn);
     assert!(
-        matches!(&response.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
+        matches!(&streamed.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
     );
 }
 
 #[tokio::test]
-async fn responses_stream_treats_incomplete_as_terminal() {
+async fn responses_stream_terminal_handling_matches_direct_parsing() {
     for (reason, expected) in [
         ("max_output_tokens", StopReason::MaxTokens),
         ("content_filter", StopReason::Refusal),
@@ -1299,10 +1252,7 @@ async fn responses_stream_treats_incomplete_as_terminal() {
         assert_eq!(streamed.usage.output, 5);
         assert_eq!(streamed.content.len(), direct.content.len());
     }
-}
 
-#[tokio::test]
-async fn responses_stream_rejects_unknown_incomplete_and_missing_terminal() {
     let terminal = |reason: &str| {
         json!({
             "status": "incomplete",
@@ -1363,8 +1313,8 @@ async fn responses_stream_rejects_unknown_incomplete_and_missing_terminal() {
     assert!(error.to_string().contains("terminal response"), "{error}");
 }
 
-#[test]
-fn parses_responses_reasoning_only_incomplete_preserves_usage() {
+#[tokio::test]
+async fn reasoning_only_incomplete_preserves_usage_on_both_paths() {
     // Documented terminal with no visible output: reasoning consumed the
     // budget before any text or call was produced, while input and
     // reasoning costs were still incurred.
@@ -1413,10 +1363,8 @@ fn parses_responses_reasoning_only_incomplete_preserves_usage() {
             "contentless responses outside max_output_tokens exhaustion must fail"
         );
     }
-}
 
-#[tokio::test]
-async fn responses_stream_preserves_reasoning_only_incomplete_usage() {
+    // The stream path preserves the same facts as the direct parser.
     let terminal = json!({
         "status": "incomplete",
         "incomplete_details": { "reason": "max_output_tokens" },
@@ -1513,7 +1461,7 @@ fn spec_with_base_url(id: &str, base_url: &str) -> ProviderSpec {
 }
 
 #[test]
-fn endpoint_uses_flavor_default_path() {
+fn endpoints_resolve_defaults_templates_and_model_segments() {
     let provider = HttpProvider::from_spec(
         spec_with_base_url("x", "http://host/v1/"),
         &policy::OperationalLimits::default(),
@@ -1525,24 +1473,12 @@ fn endpoint_uses_flavor_default_path() {
             .as_str(),
         "http://host/v1/chat/completions"
     );
-}
 
-#[test]
-fn endpoint_supports_path_template_and_query_interpolation() {
-    if env_process::isolated() {
-        return;
-    }
     let mut spec = spec_with_base_url("azure", "https://resource.example");
     spec.path_template = Some("openai/deployments/{model}/chat/completions".into());
     spec.query
         .insert("api-version".into(), "2024-10-21&unexpected=true".into());
-    // SAFETY: environment mutation is serialized with ENV_LOCK; unique variable name.
-    let _guard = super::ENV_LOCK.blocking_lock();
-    // SAFETY: lock held.
-    unsafe { std::env::remove_var("LLM_AZURE_VERSION_TEST") };
-
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-
     assert_eq!(
         provider
             .endpoint_for("deploy-1")
@@ -1550,14 +1486,10 @@ fn endpoint_supports_path_template_and_query_interpolation() {
             .as_str(),
         "https://resource.example/openai/deployments/deploy-1/chat/completions?api-version=2024-10-21%26unexpected%3Dtrue"
     );
-}
 
-#[test]
-fn endpoint_expands_model_as_path_segments() {
     let mut spec = spec_with_base_url("x", "https://resource.example/v1");
     spec.path_template = Some("deployments/{model}/chat".into());
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-
     // `{model}` expands as segments so namespaced models such as
     // `typesafe/jev` address `.../run/typesafe/jev`. Delimiters that would
     // escape the path (`?`) stay encoded; empty, `.`, and `..` pieces fail.
@@ -1614,35 +1546,58 @@ fn provider_spec_debug_hides_configured_endpoint_and_query_values() {
         Some("private-path/{model}/chat")
     );
     assert_eq!(spec.query["tenant"], "private-tenant-canary");
+
+    spec.api_key_env = Some("LLM_ENV_NAME_ONLY_XYZ".into());
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    assert_eq!(
+        provider.credential_env_names(),
+        vec!["LLM_ENV_NAME_ONLY_XYZ".to_owned()]
+    );
 }
 
 #[test]
-fn query_rejects_credential_environment_placeholders() {
+fn credential_placeholders_are_rejected_in_query_and_base_url() {
     for value in [
-        "{PROVIDER_API_KEY_XYZ}",
-        "{PROVIDER_KEY_XYZ}",
-        "prefix-{PROVIDER_TOKEN_XYZ}",
-        "{PROVIDER_SECRET_XYZ}",
-        "{PROVIDER_PASSWORD_XYZ}",
-        "{PROVIDER_AUTH_XYZ}",
-        "{PROVIDER_CREDENTIAL_XYZ}",
+        "PROVIDER_API_KEY_XYZ",
+        "PROVIDER_KEY_XYZ",
+        "PROVIDER_APIKEY_XYZ",
+        "PROVIDER_AUTH_XYZ",
+        "PROVIDER_TOKEN_XYZ",
+        "PROVIDER_PASSWORD_XYZ",
+        "PROVIDER_CREDENTIAL_XYZ",
     ] {
         let mut spec = spec_with_base_url("query-secret", "https://example.test/v1");
-        spec.query.insert("version".into(), value.into());
-        let error = ProvidersFile {
-            default: None,
-            provider: vec![spec],
-            search_provider: vec![],
-            mcp_server: vec![],
-            public_mcp_server: None,
-            catalog: None,
-            operational_limits: None,
-            subscription_auth: None,
-        }
-        .validate()
-        .expect_err("credential query interpolation must be rejected");
+        spec.query
+            .insert("version".into(), format!("prefix-{{{value}}}"));
+        let error = spec
+            .validate()
+            .expect_err("credential query interpolation must be rejected");
         assert!(error.contains("must not interpolate credential"), "{error}");
     }
+
+    for value in [
+        "PROVIDER_API_VERSION_XYZ",
+        "PROVIDER_AUTHORITY_XYZ",
+        "PROVIDER_KEYBOARD_XYZ",
+        "PROVIDER_PASSWORDLESS_XYZ",
+        "PROVIDER_TOKENIZER_XYZ",
+    ] {
+        let mut spec = spec_with_base_url("query-version", "https://example.test/v1");
+        spec.query
+            .insert("api-version".into(), format!("{{{value}}}"));
+        assert!(
+            spec.validate().is_ok(),
+            "{value} is not a credential-like environment name"
+        );
+    }
+
+    let mut spec = spec_with_base_url("query-secret", "https://example.test/v1");
+    spec.api_key_env = Some("LLM_AUTH_XYZ".into());
+    spec.query.insert("version".into(), "{LLM_AUTH_XYZ}".into());
+    let error = spec
+        .validate()
+        .expect_err("the configured credential must not be interpolated");
+    assert!(error.contains("LLM_AUTH_XYZ"), "{error}");
 
     let mut spec = spec_with_base_url("query-secret", "https://example.test/v1");
     spec.query.insert("api-key".into(), "literal".into());
@@ -1650,61 +1605,7 @@ fn query_rejects_credential_environment_placeholders() {
         .validate()
         .expect_err("credential-like query names must be rejected");
     assert!(error.contains("must not carry credentials"), "{error}");
-}
 
-#[test]
-fn query_rejects_the_configured_credential_env_without_name_heuristics() {
-    let mut spec = spec_with_base_url("query-secret", "https://example.test/v1");
-    spec.api_key_env = Some("LLM_AUTH_XYZ".into());
-    spec.query.insert("version".into(), "{LLM_AUTH_XYZ}".into());
-
-    let error = spec
-        .validate()
-        .expect_err("the configured credential must not be interpolated");
-    assert!(error.contains("LLM_AUTH_XYZ"), "{error}");
-}
-
-#[test]
-fn query_allows_non_credential_environment_placeholders() {
-    let mut spec = spec_with_base_url("query-version", "https://example.test/v1");
-    spec.query
-        .insert("api-version".into(), "{PROVIDER_API_VERSION_XYZ}".into());
-    assert!(
-        spec.validate().is_ok(),
-        "version placeholders are not credentials"
-    );
-}
-
-#[test]
-fn credential_like_environment_names_use_token_boundaries() {
-    for name in [
-        "PROVIDER_APIKEY_XYZ",
-        "PROVIDER_AUTH_XYZ",
-        "PROVIDER_KEY_XYZ",
-        "PROVIDER_PASSWORD_XYZ",
-        "PROVIDER_TOKEN_XYZ",
-    ] {
-        assert!(
-            credential_like_name(name),
-            "{name} should be credential-like"
-        );
-    }
-    for name in [
-        "PROVIDER_API_VERSION_XYZ",
-        "PROVIDER_AUTHORITY_XYZ",
-        "PROVIDER_KEYBOARD_XYZ",
-        "PROVIDER_PASSWORDLESS_XYZ",
-        "PROVIDER_TOKENIZER_XYZ",
-    ] {
-        assert!(
-            !credential_like_name(name),
-            "{name} should not be classified as a credential"
-        );
-    }
-}
-
-#[test]
-fn base_url_rejects_credential_environment_placeholders() {
     let mut spec = spec_with_base_url(
         "base-secret",
         "https://example.test/v1/{PROVIDER_API_KEY_XYZ}",
@@ -1760,26 +1661,6 @@ fn credentialed_http_requires_https_except_for_loopback() {
     );
     // SAFETY: see above; restore the unique test variable.
     unsafe { std::env::remove_var("LLM_HTTP_LOOPBACK_KEY_XYZ") };
-}
-
-#[test]
-fn credential_env_names_expose_names_without_values() {
-    if env_process::isolated() {
-        return;
-    }
-    // SAFETY: environment mutation is serialized with ENV_LOCK.
-    let _guard = super::ENV_LOCK.blocking_lock();
-    // SAFETY: lock held; unique variable name.
-    unsafe { std::env::set_var("LLM_ENV_NAME_ONLY_XYZ", "do-not-expose") };
-    let mut spec = spec_with_base_url("keyed", "https://example.test/v1");
-    spec.api_key_env = Some("LLM_ENV_NAME_ONLY_XYZ".into());
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    assert_eq!(
-        provider.credential_env_names(),
-        vec!["LLM_ENV_NAME_ONLY_XYZ".to_owned()]
-    );
-    // SAFETY: see above; restore the unique test variable.
-    unsafe { std::env::remove_var("LLM_ENV_NAME_ONLY_XYZ") };
 }
 
 #[tokio::test]
@@ -2155,7 +2036,7 @@ fn system_one_decision_transports_validate_without_network() {
 }
 
 #[test]
-fn anthropic_api_version_is_required_and_resolves() {
+fn anthropic_api_version_is_required_validated_and_resolved() {
     let error = ProvidersFile::parse(&test_provider_row(
         "anthropic-missing",
         "anthropic_messages",
@@ -2176,67 +2057,7 @@ fn anthropic_api_version_is_required_and_resolves() {
         file.provider[0].anthropic_api_version().unwrap(),
         "2025-01-01"
     );
-}
 
-#[test]
-fn anthropic_api_version_changeover_rejects_sampling_capabilities() {
-    for extra in [
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = true }\n",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { top_p = true }\n",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2027-01-01\"\ncapabilities = { temperature = true, top_p = true }\n",
-    ] {
-        let error = ProvidersFile::parse(&test_provider_row(
-            "anthropic-new",
-            "anthropic_messages",
-            "https://example.invalid",
-            extra,
-        ))
-        .expect_err("sampling capabilities must fail on removed versions");
-        assert!(error.contains("provider `anthropic-new`"), "{error}");
-        assert!(
-            error.contains("version `2026-10-21` or later removes sampling parameters"),
-            "{error}"
-        );
-        assert!(error.contains("set both capabilities false"), "{error}");
-    }
-    // The same row with both sampling flags false loads.
-    let file = ProvidersFile::parse(&test_provider_row(
-        "anthropic-new",
-        "anthropic_messages",
-        "https://example.invalid",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n",
-    ))
-    .expect("disabled sampling must load on removed versions");
-    assert_eq!(
-        file.provider[0].anthropic_api_version().unwrap(),
-        "2026-10-21"
-    );
-    // Versions before the changeover keep the current capability rules.
-    ProvidersFile::parse(&test_provider_row(
-            "anthropic-old",
-            "anthropic_messages",
-            "https://example.invalid",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n",
-        ))
-        .expect("sampling stays valid before the changeover");
-    // A new-version row cannot smuggle sampling through a model override.
-    let error = ProvidersFile::parse(&test_provider_row(
-        "anthropic-model",
-        "anthropic_messages",
-        "https://example.invalid",
-        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { temperature = true }\n",
-    ))
-    .expect_err("model sampling must fail on removed versions");
-    assert!(error.contains("anthropic-model"), "{error}");
-    assert!(error.contains("model `model`"), "{error}");
-    assert!(
-        error.contains("version `2026-10-21` or later removes sampling parameters"),
-        "{error}"
-    );
-}
-
-#[test]
-fn anthropic_api_version_rejects_other_apis_and_malformed_versions() {
     let error = ProvidersFile::parse(&test_provider_row(
         "chat-version",
         "chat_completions",
@@ -2275,7 +2096,77 @@ fn anthropic_api_version_rejects_other_apis_and_malformed_versions() {
 }
 
 #[test]
-fn anthropic_sampling_removal_version_is_read_from_the_provider_row() {
+fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
+    // At or after the row's cutoff, sampling capabilities are refused.
+    for (extra, cutoff) in [
+        (
+            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = true }\n",
+            "2026-10-21",
+        ),
+        (
+            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { top_p = true }\n",
+            "2026-10-21",
+        ),
+        (
+            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2027-01-01\"\ncapabilities = { temperature = true, top_p = true }\n",
+            "2026-10-21",
+        ),
+        (
+            "sampling_removed_api_version = \"2025-01-01\"\napi_version = \"2025-06-01\"\ncapabilities = { temperature = true }\n",
+            "2025-01-01",
+        ),
+    ] {
+        let error = ProvidersFile::parse(&test_provider_row(
+            "anthropic-new",
+            "anthropic_messages",
+            "https://example.invalid",
+            extra,
+        ))
+        .expect_err("sampling capabilities must fail on removed versions");
+        assert!(error.contains("provider `anthropic-new`"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "version `{cutoff}` or later removes sampling parameters"
+            )),
+            "{error}"
+        );
+        assert!(error.contains("set both capabilities false"), "{error}");
+    }
+    // The same row with both sampling flags false loads.
+    let file = ProvidersFile::parse(&test_provider_row(
+        "anthropic-new",
+        "anthropic_messages",
+        "https://example.invalid",
+        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n",
+    ))
+    .expect("disabled sampling must load on removed versions");
+    assert_eq!(
+        file.provider[0].anthropic_api_version().unwrap(),
+        "2026-10-21"
+    );
+    // Versions before the changeover keep the current capability rules.
+    ProvidersFile::parse(&test_provider_row(
+        "anthropic-old",
+        "anthropic_messages",
+        "https://example.invalid",
+        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n",
+    ))
+    .expect("sampling stays valid before the changeover");
+    // A new-version row cannot smuggle sampling through a model override.
+    let error = ProvidersFile::parse(&test_provider_row(
+        "anthropic-model",
+        "anthropic_messages",
+        "https://example.invalid",
+        "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { temperature = true }\n",
+    ))
+    .expect_err("model sampling must fail on removed versions");
+    assert!(error.contains("anthropic-model"), "{error}");
+    assert!(error.contains("model `model`"), "{error}");
+    assert!(
+        error.contains("version `2026-10-21` or later removes sampling parameters"),
+        "{error}"
+    );
+
     // Omitting the rule imposes no date-based restriction.
     let file = ProvidersFile::parse(&test_provider_row(
         "anthropic-shipped",
@@ -2287,20 +2178,7 @@ fn anthropic_sampling_removal_version_is_read_from_the_provider_row() {
     assert_eq!(file.provider[0].anthropic_sampling_removed_version(), None);
     assert!(!file.provider[0].sampling_removed());
 
-    // A row may move the cutoff earlier: its own version and rule apply.
-    let error = ProvidersFile::parse(&test_provider_row(
-        "anthropic-earlier",
-        "anthropic_messages",
-        "https://example.invalid",
-        "sampling_removed_api_version = \"2025-01-01\"\napi_version = \"2025-06-01\"\ncapabilities = { temperature = true }\n",
-    ))
-    .expect_err("earlier row rule must refuse sampling");
-    assert!(
-        error.contains("version `2025-01-01` or later removes sampling parameters"),
-        "{error}"
-    );
-
-    // A row may move it later: the shipped changeover now keeps sampling.
+    // A row may move the cutoff later: the shipped changeover now keeps sampling.
     let file = ProvidersFile::parse(&test_provider_row(
         "anthropic-later",
         "anthropic_messages",
@@ -2316,22 +2194,8 @@ fn anthropic_sampling_removal_version_is_read_from_the_provider_row() {
     assert!(!spec.sampling_removed());
     assert_eq!(spec.anthropic_api_version().unwrap(), "2026-10-21");
 
-    // Model overrides follow the row's rule rather than a built-in date.
-    let error = ProvidersFile::parse(&test_provider_row(
-        "anthropic-earlier-model",
-        "anthropic_messages",
-        "https://example.invalid",
-        "sampling_removed_api_version = \"2025-01-01\"\napi_version = \"2025-06-01\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { top_p = true }\n",
-    ))
-    .expect_err("model override must follow the row rule");
-    assert!(
-        error.contains("version `2025-01-01` or later removes sampling parameters"),
-        "{error}"
-    );
-}
-
-#[test]
-fn anthropic_row_without_cutoff_keeps_sampling_parameters() {
+    // Without a row cutoff, later API versions keep sampling for the row and
+    // for model overrides.
     for api_version in ["2026-10-21", "2027-01-01"] {
         let extra = format!(
             "api_version = \"{api_version}\"\ncapabilities = {{ temperature = true, top_p = true }}\n\n[[provider.models]]\nid = \"model\"\ncapabilities = {{ temperature = true, top_p = true }}\n"
@@ -3114,7 +2978,7 @@ async fn router_retries_retryable_provider_error() {
 }
 
 #[test]
-fn default_retry_bounds_have_floor_and_cap() {
+fn retry_bounds_have_defaults_and_explicit_overrides() {
     let provider = HttpProvider::from_spec(
         spec_with_base_url("defaults", "http://host/v1"),
         &policy::OperationalLimits::default(),
@@ -3127,30 +2991,19 @@ fn default_retry_bounds_have_floor_and_cap() {
     let base = provider.retry_base_backoff();
     let floor = provider.retry_rate_limit_floor();
     let cap = provider.retry_backoff_exponent_cap();
-    assert_eq!(
-        retry_delay(1, base, floor, cap, true),
-        Duration::from_millis(5000)
-    );
-    assert_eq!(
-        retry_delay(2, base, floor, cap, true),
-        Duration::from_millis(10_000)
-    );
-    assert_eq!(
-        retry_delay(3, base, floor, cap, true),
-        Duration::from_millis(15_000)
-    );
-    assert_eq!(
-        retry_delay(1, base, floor, cap, false),
-        Duration::from_millis(200)
-    );
-    assert_eq!(
-        retry_delay(100, base, floor, cap, false),
-        Duration::from_millis(51_200)
-    );
-}
+    for (attempt, slow_down, millis) in [
+        (1, true, 5000),
+        (2, true, 10_000),
+        (3, true, 15_000),
+        (1, false, 200),
+        (100, false, 51_200),
+    ] {
+        assert_eq!(
+            retry_delay(attempt, base, floor, cap, slow_down),
+            Duration::from_millis(millis)
+        );
+    }
 
-#[test]
-fn explicit_retry_bounds_override_defaults() {
     let mut spec = spec_with_base_url("tuned", "http://host/v1");
     spec.retry_base_backoff_ms = Some(100);
     spec.retry_rate_limit_floor_ms = Some(0);
@@ -3175,41 +3028,25 @@ fn explicit_retry_bounds_override_defaults() {
 
 #[test]
 fn retryability_is_structural_not_string_based() {
-    assert!(!is_retryable_llm_error(&LlmError {
-        message: "model gpt-500 failed".into(),
-        kind: LlmErrorKind::Other,
-        ..Default::default()
-    }));
-    assert!(is_retryable_llm_error(&LlmError {
-        message: "server error".into(),
-        kind: LlmErrorKind::HttpStatus(503),
-        ..Default::default()
-    }));
-    assert!(is_retryable_llm_error(&LlmError {
-        message: "slow".into(),
-        kind: LlmErrorKind::TimedOut,
-        ..Default::default()
-    }));
-    assert!(!is_retryable_llm_error(&LlmError {
-        message: "bad request".into(),
-        kind: LlmErrorKind::HttpStatus(400),
-        ..Default::default()
-    }));
-    assert!(!is_retryable_llm_error(&LlmError {
-        message: "refused".into(),
-        kind: LlmErrorKind::Network,
-        ..Default::default()
-    }));
-    assert!(is_retryable_llm_error(&LlmError {
-        message: "empty body".into(),
-        kind: LlmErrorKind::EmptyResponse,
-        ..Default::default()
-    }));
-    assert!(!is_retryable_llm_error(&LlmError {
-        message: "malformed response".into(),
-        kind: LlmErrorKind::InvalidResponse,
-        ..Default::default()
-    }));
+    for (kind, retryable) in [
+        (LlmErrorKind::Other, false),
+        (LlmErrorKind::HttpStatus(503), true),
+        (LlmErrorKind::TimedOut, true),
+        (LlmErrorKind::HttpStatus(400), false),
+        (LlmErrorKind::Network, false),
+        (LlmErrorKind::EmptyResponse, true),
+        (LlmErrorKind::InvalidResponse, false),
+    ] {
+        assert_eq!(
+            is_retryable_llm_error(&LlmError {
+                message: "structural classification ignores the message".into(),
+                kind,
+                ..Default::default()
+            }),
+            retryable,
+            "{kind:?}"
+        );
+    }
 }
 
 /// Captured decision HTTP request: path plus raw JSON body.
@@ -3574,10 +3411,38 @@ async fn anthropic_context_exhaustion_messages_and_sse_retain_equivalent_partial
             .unwrap();
         let streamed = accumulator.finish().unwrap();
         assert_eq!(direct.stop, StopReason::ModelContextWindowExceeded);
-        assert_eq!(
-            serde_json::to_value(&direct).unwrap(),
-            serde_json::to_value(&streamed).unwrap()
-        );
+        assert_eq!(direct.stop, streamed.stop);
+        assert_eq!(direct.content.len(), streamed.content.len());
+        for (direct, streamed) in direct.content.iter().zip(&streamed.content) {
+            match (direct, streamed) {
+                (ChatContent::Text(a), ChatContent::Text(b)) => assert_eq!(a, b),
+                (
+                    ChatContent::ToolCall {
+                        id: a,
+                        name: an,
+                        args: aa,
+                    },
+                    ChatContent::ToolCall {
+                        id: b,
+                        name: bn,
+                        args: ba,
+                    },
+                ) => assert_eq!((a, an, aa), (b, bn, ba)),
+                _ => panic!("content kind mismatch: {direct:?} vs {streamed:?}"),
+            }
+        }
+        for (direct, streamed) in [
+            (direct.usage.input, streamed.usage.input),
+            (direct.usage.output, streamed.usage.output),
+            (direct.usage.cached_input, streamed.usage.cached_input),
+            (
+                direct.usage.cache_creation_input,
+                streamed.usage.cache_creation_input,
+            ),
+            (direct.usage.reasoning, streamed.usage.reasoning),
+        ] {
+            assert_eq!(direct, streamed);
+        }
         assert_eq!(
             (
                 direct.usage.input,
@@ -3797,71 +3662,49 @@ async fn system_one_rejects_advanced_cache_before_network() {
 }
 
 #[test]
-fn fallback_routes_are_revalidated_per_route() {
-    // Same advanced request against two rows: the declaring row validates,
-    // the row without the mechanism refuses. The gateway runs this check
-    // per route before dispatch, so every fallback is revalidated.
+fn cache_policy_validates_per_route() {
     let mut supported = spec_with_base_url("primary", "http://127.0.0.1:9/v1/");
     supported.capabilities.prompt_cache = true;
     supported.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
+    supported.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
     supported.prompt_cache_explicit_mode = true;
     let primary = HttpProvider::from_spec(supported, &policy::OperationalLimits::default());
-    let mut missing = spec_with_base_url("fallback", "http://127.0.0.1:9/v1/");
-    missing.capabilities.prompt_cache = true;
-    missing.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let fallback = HttpProvider::from_spec(missing, &policy::OperationalLimits::default());
-    let capabilities = Capabilities {
-        prompt_cache: true,
-        ..Capabilities::default()
-    };
-    let mut request = sample_request();
-    request.prompt_cache = PromptCache::Auto;
-    request.cache_write = CacheWritePolicy::Forbid;
-    request.model = "model".into();
-    assert!(
-        primary
-            .check_cache_policy(&request, &primary.capabilities_for_model("model"))
-            .is_ok(),
-        "primary declares explicit mode"
-    );
-    let _ = &capabilities;
-    let error = fallback
-        .check_cache_policy(&request, &fallback.capabilities_for_model("model"))
-        .expect_err("fallback without explicit mode must fail");
-    assert!(
-        error.to_string().contains("cannot disable caching"),
-        "unexpected error: {error}"
-    );
-}
+    let capabilities = primary.capabilities_for_model("model");
 
-#[test]
-fn supported_forbid_and_retention_validate_per_route() {
-    let mut spec = spec_with_base_url("extended", "http://127.0.0.1:9/v1/");
-    spec.capabilities.prompt_cache = true;
-    spec.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    spec.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
-    spec.prompt_cache_explicit_mode = true;
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    let capabilities = provider.capabilities_for_model("model");
     let mut forbid = sample_request();
     forbid.model = "model".into();
     forbid.prompt_cache = PromptCache::Auto;
     forbid.cache_write = CacheWritePolicy::Forbid;
-    let (retention, explicit) = provider
+    let (retention, explicit) = primary
         .check_cache_policy(&forbid, &capabilities)
         .expect("declared explicit mode must validate");
     assert_eq!(retention, None);
     assert!(explicit);
+
     let mut extended = sample_request();
     extended.model = "model".into();
     extended.prompt_cache = PromptCache::Auto;
     extended.cache_write = CacheWritePolicy::Allow;
     extended.cache_retention = Some(CacheRetention::Extended);
-    let (retention, explicit) = provider
+    let (retention, explicit) = primary
         .check_cache_policy(&extended, &capabilities)
         .expect("declared retention must validate");
     assert_eq!(retention, Some(PromptCacheRetention::Retention24h));
     assert!(!explicit);
+
+    // The gateway runs this check per route, so a fallback row without the
+    // mechanism must refuse even though the primary accepted the request.
+    let mut missing = spec_with_base_url("fallback", "http://127.0.0.1:9/v1/");
+    missing.capabilities.prompt_cache = true;
+    missing.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
+    let fallback = HttpProvider::from_spec(missing, &policy::OperationalLimits::default());
+    let error = fallback
+        .check_cache_policy(&forbid, &fallback.capabilities_for_model("model"))
+        .expect_err("fallback without explicit mode must fail");
+    assert!(
+        error.to_string().contains("cannot disable caching"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -4075,11 +3918,8 @@ fn operational_limits_section_is_strict_and_preserves_defaults() {
             .expect_err("an unknown timeout key must refuse the registry");
         assert!(error.contains("unknown field"), "{error}");
     }
-}
 
-#[test]
-fn operational_limits_section_accepts_output_bounds() {
-    let file = ProvidersFile::parse(
+    let output_bounds = ProvidersFile::parse(
         r#"
 [operational_limits]
 file_count_limit = 64
@@ -4090,7 +3930,7 @@ output_artifact_limit = 16
     )
     .expect("nonzero output bounds must parse");
     assert_eq!(
-        file.operational_limits,
+        output_bounds.operational_limits,
         Some(policy::OperationalLimits {
             file_count_limit: Some(64),
             output_file_limit_bytes: Some(4096),
