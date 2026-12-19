@@ -13,20 +13,48 @@ use tokio_util::sync::CancellationToken;
 
 /// A real executor: all runtime reads pass through ValueBag or are explicitly
 /// recorded as raw workspace bytes. The second node produces a failed check.
-struct Probe(Option<&'static str>);
+struct Probe {
+    version: Option<&'static str>,
+    safety: ContinuationSafety,
+    coverage: ContinuationReadCoverage,
+}
+impl Probe {
+    fn read_only(version: Option<&'static str>) -> Self {
+        Self {
+            version,
+            safety: ContinuationSafety::ReadOnly,
+            coverage: ContinuationReadCoverage::Complete,
+        }
+    }
+    /// The settled-metered effect safety of a paid executor; execution and
+    /// coverage proof are unchanged.
+    fn metered(version: Option<&'static str>) -> Self {
+        Self {
+            safety: ContinuationSafety::SettledMetered,
+            ..Self::read_only(version)
+        }
+    }
+    /// Read-only, but with no complete-read attestation.
+    fn without_coverage() -> Self {
+        Self {
+            coverage: ContinuationReadCoverage::Unsupported,
+            ..Self::read_only(Some("1"))
+        }
+    }
+}
 #[async_trait]
 impl StepExecutor for Probe {
     fn type_id(&self) -> &'static str {
         "test.probe"
     }
     fn continuation_semantics_version(&self) -> Option<&'static str> {
-        self.0
+        self.version
     }
     fn continuation_safety(&self, _: &NodeDef) -> ContinuationSafety {
-        ContinuationSafety::ReadOnly
+        self.safety
     }
     fn continuation_read_coverage(&self, _: &NodeDef) -> ContinuationReadCoverage {
-        ContinuationReadCoverage::Complete
+        self.coverage
     }
     async fn execute(
         &self,
@@ -89,62 +117,30 @@ impl StepExecutor for Probe {
         }
     }
 }
-/// Same execution and coverage as `Probe`, but declares the settled-metered
-/// effect safety of a paid executor. Nothing else changes in the proof.
-struct MeteredProbe(Probe);
-#[async_trait]
-impl StepExecutor for MeteredProbe {
-    fn type_id(&self) -> &'static str {
-        "test.probe"
-    }
-    fn continuation_semantics_version(&self) -> Option<&'static str> {
-        self.0.continuation_semantics_version()
-    }
-    fn continuation_safety(&self, _: &NodeDef) -> ContinuationSafety {
-        ContinuationSafety::SettledMetered
-    }
-    fn continuation_read_coverage(&self, _: &NodeDef) -> ContinuationReadCoverage {
-        ContinuationReadCoverage::Complete
-    }
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        self.0.execute(ctx, node).await
-    }
-}
-
 fn metered_registry() -> StepRegistry {
     let mut registry = StepRegistry::new();
-    registry.register(MeteredProbe(Probe(Some("1"))));
+    registry.register(Probe::metered(Some("1")));
     registry
 }
 
-struct ReadOnlyWithoutCoverage;
-#[async_trait]
-impl StepExecutor for ReadOnlyWithoutCoverage {
-    fn continuation_semantics_version(&self) -> Option<&'static str> {
-        Some("1")
-    }
-    fn type_id(&self) -> &'static str {
-        "test.probe"
-    }
-    fn continuation_safety(&self, _: &NodeDef) -> ContinuationSafety {
-        ContinuationSafety::ReadOnly
-    }
-    async fn execute(
-        &self,
-        _: &mut StepContext<'_>,
-        _: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        unreachable!()
-    }
-}
 fn registry() -> StepRegistry {
     let mut registry = StepRegistry::new();
-    registry.register(Probe(Some("1")));
+    registry.register(Probe::read_only(Some("1")));
     registry
+}
+
+/// The public entry plans from the service-owned run layout, never from
+/// caller-supplied state or workspace handles.
+fn plan_public_entry(
+    f: &Fixture,
+    registry: &StepRegistry,
+) -> Result<ResetPlanCandidate, ContinuationRefusal> {
+    plan_continuation(
+        f.path.parent().unwrap().parent().unwrap(),
+        registry,
+        JournalLimits::default(),
+        &policy::OperationalLimits::default(),
+    )
 }
 
 fn probe_options(output_dir: Utf8PathBuf) -> RunOptions {
@@ -278,11 +274,11 @@ type = "test.probe"
         std::fs::create_dir_all(&workspace).unwrap();
         let options = probe_options(workspace.clone());
         let mut executing_registry = StepRegistry::new();
-        if metered {
-            executing_registry.register(MeteredProbe(Probe(version)));
+        executing_registry.register(if metered {
+            Probe::metered(version)
         } else {
-            executing_registry.register(Probe(version));
-        }
+            Probe::read_only(version)
+        });
         let failure = Engine::new(executing_registry)
             .run_with_id(
                 "source-probe".into(),
@@ -333,20 +329,30 @@ type = "test.probe"
         )
     }
     fn analyze(&self) -> Result<ResetPlanCandidate, Refusal> {
-        let registry = if self.metered {
-            metered_registry()
-        } else {
-            registry()
-        };
+        self.analyze_with(&self.registry(), &self.fs(), JournalLimits::default())
+    }
+    fn analyze_with(
+        &self,
+        registry: &StepRegistry,
+        fs: &FsGateway,
+        limits: JournalLimits,
+    ) -> Result<ResetPlanCandidate, Refusal> {
         analyze_source(
             &self.path,
             &self.state,
             &self.events,
             &self.contract,
-            &registry,
-            &self.fs(),
-            JournalLimits::default(),
+            registry,
+            fs,
+            limits,
         )
+    }
+    fn registry(&self) -> StepRegistry {
+        if self.metered {
+            metered_registry()
+        } else {
+            registry()
+        }
     }
     /// Bind a deliberately changed synthetic source journal, preserving the
     /// original read evidence to test currentness against its folded values.
@@ -366,6 +372,46 @@ type = "test.probe"
     }
 }
 
+/// Clone `from` as a new independent node `id`: no inherited needs edge.
+fn add_node(contract: &mut Contract, from: &str, id: &str) {
+    let mut node = contract.graph.nodes[from].clone();
+    node.id = id.into();
+    node.needs.clear();
+    contract.graph.nodes.insert(id.into(), node);
+}
+
+/// A captured read of `path` by `owner`, with the evidence the test supplies.
+fn read_dependency(
+    owner: &str,
+    path: &[&str],
+    kind: ReadKind,
+    identity: ReadIdentity,
+) -> ReadDependency {
+    ReadDependency {
+        owner: ReadOwner::Node(owner.into()),
+        path: path.iter().map(|part| (*part).to_owned()).collect(),
+        kind,
+        identity,
+    }
+}
+
+/// A minimal synthetic candidate: tests change only the fields they assert.
+fn plan_candidate(f: &Fixture, contract: &Contract) -> ResetPlanCandidate {
+    ResetPlanCandidate {
+        identity: DiagnosticIdentity([0; 32]),
+        required_files: Some(BTreeMap::new()),
+        source_run_id: "synthetic".into(),
+        source_contract_sha256: contract.sha256.clone(),
+        source_last_seq: 0,
+        retry_roots: Vec::new(),
+        stale_outcomes: Vec::new(),
+        preserved_outcomes: Vec::new(),
+        inherited_budget: f.state.budget.clone(),
+        reset_nodes: BTreeMap::new(),
+        expected_executor_attestations: BTreeMap::new(),
+    }
+}
+
 #[tokio::test]
 async fn source_diagnostic_refuses_a_different_run_workspace() {
     let f = Fixture::new().await;
@@ -379,16 +425,8 @@ async fn source_diagnostic_refuses_a_different_run_workspace() {
         &f.contract.manifest.permissions,
     );
     assert_eq!(
-        analyze_source(
-            &f.path,
-            &f.state,
-            &f.events,
-            &f.contract,
-            &registry(),
-            &other_fs,
-            JournalLimits::default(),
-        )
-        .unwrap_err(),
+        f.analyze_with(&registry(), &other_fs, JournalLimits::default())
+            .unwrap_err(),
         Refusal::SourceBinding
     );
 }
@@ -560,6 +598,50 @@ async fn cross_graph_reset_cycle_refuses_instead_of_stalling_child() {
     assert_eq!(f.analyze().unwrap_err(), Refusal::ResetDependency);
 }
 
+/// Schedule reset nodes for a source whose retry root `b` declares
+/// AnySucceeded over readers `a` and `c` (both gated on `b`) plus `extra`
+/// nodes. Nodes in `preserved` are source successes outside the reset set.
+fn any_succeeded_schedule(
+    contract: &Contract,
+    extra: &[&str],
+    preserved: &[&str],
+    needs: &[&str],
+) -> Result<BTreeMap<String, ResetNode>, Refusal> {
+    let mut contract = contract.clone();
+    for id in extra {
+        add_node(&mut contract, "b", id);
+    }
+    let b = contract.graph.nodes.get_mut("b").unwrap();
+    b.needs = needs.iter().map(|id| (*id).to_owned()).collect();
+    b.on_deps = contract::OnDeps::AnySucceeded;
+
+    let read = |owner: &str, name: &str| {
+        read_dependency(
+            owner,
+            &["steps", name, "output"],
+            ReadKind::Lookup,
+            ReadIdentity::Missing,
+        )
+    };
+    let mut reads = BTreeMap::from([
+        ("a", BTreeSet::from([read("a", "b")])),
+        ("b", BTreeSet::new()),
+        ("c", BTreeSet::from([read("c", "b")])),
+    ]);
+    for id in extra {
+        reads.entry(id).or_default();
+    }
+    let owners = ["a", "b", "c"]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .filter(|id| !preserved.contains(id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    reset_schedule(&contract, owners.iter(), |owner| reads.get(owner))
+}
+
 #[tokio::test]
 async fn multi_need_any_succeeded_all_alternatives_gated_refuses() {
     // b (retry root) has AnySucceeded needs=[a, c]. Both a and c read b's
@@ -567,29 +649,8 @@ async fn multi_need_any_succeeded_all_alternatives_gated_refuses() {
     // alternative can reach a terminal state before b, so the child would
     // stall with no runnable node; analysis must refuse instead of admitting it.
     let f = Fixture::new().await;
-    let mut contract = f.contract.clone();
-    let mut c = contract.graph.nodes["b"].clone();
-    c.id = "c".into();
-    c.needs.clear();
-    contract.graph.nodes.insert("c".into(), c);
-    let b = contract.graph.nodes.get_mut("b").unwrap();
-    b.needs = vec!["a".into(), "c".into()];
-    b.on_deps = contract::OnDeps::AnySucceeded;
-
-    let read = |owner: &str, name: &str| ReadDependency {
-        owner: ReadOwner::Node(owner.into()),
-        path: vec!["steps".into(), name.into(), "output".into()],
-        kind: ReadKind::Lookup,
-        identity: ReadIdentity::Missing,
-    };
-    let owners = ["a", "b", "c"].map(String::from);
-    let reads = BTreeMap::from([
-        ("a", BTreeSet::from([read("a", "b")])),
-        ("b", BTreeSet::new()),
-        ("c", BTreeSet::from([read("c", "b")])),
-    ]);
     assert_eq!(
-        reset_schedule(&contract, owners.iter(), |owner| reads.get(owner)),
+        any_succeeded_schedule(&f.contract, &["c"], &[], &["a", "c"]),
         Err(Refusal::ResetDependency),
     );
 }
@@ -602,32 +663,8 @@ async fn multi_need_any_succeeded_free_reset_alternative_refuses() {
     // not a reliable opener. With a and c still gated on b, the child would
     // stall. Analysis must refuse instead of admitting this plan.
     let f = Fixture::new().await;
-    let mut contract = f.contract.clone();
-    for id in ["c", "y"] {
-        let mut node = contract.graph.nodes["b"].clone();
-        node.id = id.into();
-        node.needs.clear();
-        contract.graph.nodes.insert(id.into(), node);
-    }
-    let b = contract.graph.nodes.get_mut("b").unwrap();
-    b.needs = vec!["a".into(), "c".into(), "y".into()];
-    b.on_deps = contract::OnDeps::AnySucceeded;
-
-    let read = |owner: &str, name: &str| ReadDependency {
-        owner: ReadOwner::Node(owner.into()),
-        path: vec!["steps".into(), name.into(), "output".into()],
-        kind: ReadKind::Lookup,
-        identity: ReadIdentity::Missing,
-    };
-    let owners = ["a", "b", "c", "y"].map(String::from);
-    let reads = BTreeMap::from([
-        ("a", BTreeSet::from([read("a", "b")])),
-        ("b", BTreeSet::new()),
-        ("c", BTreeSet::from([read("c", "b")])),
-        ("y", BTreeSet::new()),
-    ]);
     assert_eq!(
-        reset_schedule(&contract, owners.iter(), |owner| reads.get(owner)),
+        any_succeeded_schedule(&f.contract, &["c", "y"], &[], &["a", "c", "y"]),
         Err(Refusal::ResetDependency),
     );
 }
@@ -640,32 +677,8 @@ async fn multi_need_any_succeeded_preserved_success_alternative_is_admitted() {
     // settle. Refusing this plan would over-refuse a genuinely schedulable
     // reset.
     let f = Fixture::new().await;
-    let mut contract = f.contract.clone();
-    for id in ["c", "x"] {
-        let mut node = contract.graph.nodes["b"].clone();
-        node.id = id.into();
-        node.needs.clear();
-        contract.graph.nodes.insert(id.into(), node);
-    }
-    let b = contract.graph.nodes.get_mut("b").unwrap();
-    b.needs = vec!["a".into(), "c".into(), "x".into()];
-    b.on_deps = contract::OnDeps::AnySucceeded;
-
-    let read = |owner: &str, name: &str| ReadDependency {
-        owner: ReadOwner::Node(owner.into()),
-        path: vec!["steps".into(), name.into(), "output".into()],
-        kind: ReadKind::Lookup,
-        identity: ReadIdentity::Missing,
-    };
-    // x is intentionally absent from owners: it is preserved from the source,
-    // not reset, so it is a guaranteed Success in the child.
-    let owners = ["a", "b", "c"].map(String::from);
-    let reads = BTreeMap::from([
-        ("a", BTreeSet::from([read("a", "b")])),
-        ("b", BTreeSet::new()),
-        ("c", BTreeSet::from([read("c", "b")])),
-    ]);
-    let schedule = reset_schedule(&contract, owners.iter(), |owner| reads.get(owner)).unwrap();
+    let schedule =
+        any_succeeded_schedule(&f.contract, &["c", "x"], &["x"], &["a", "c", "x"]).unwrap();
     assert_eq!(schedule["a"].predecessors, BTreeSet::from(["b".to_owned()]));
     assert_eq!(schedule["c"].predecessors, BTreeSet::from(["b".to_owned()]));
 }
@@ -675,16 +688,16 @@ async fn stale_output_propagates_to_transitive_alias_consumers() {
     let f = Fixture::new().await;
     let mut contract = f.contract.clone();
     contract.graph.nodes.get_mut("a").unwrap().output = Some("a_result".into());
-    let mut c = contract.graph.nodes["b"].clone();
-    c.id = "c".into();
-    c.output = Some("c_result".into());
-    contract.graph.nodes.insert(c.id.clone(), c);
+    add_node(&mut contract, "b", "c");
+    contract.graph.nodes.get_mut("c").unwrap().output = Some("c_result".into());
 
-    let dependency = |owner: &str, step: &str| ReadDependency {
-        owner: ReadOwner::Node(owner.into()),
-        path: vec!["steps".into(), step.into(), "output".into()],
-        kind: ReadKind::Lookup,
-        identity: ReadIdentity::Missing,
+    let dependency = |owner: &str, step: &str| {
+        read_dependency(
+            owner,
+            &["steps", step, "output"],
+            ReadKind::Lookup,
+            ReadIdentity::Missing,
+        )
     };
     let mut readers_by_step = BTreeMap::new();
     let mut aggregate_readers = BTreeSet::new();
@@ -700,19 +713,9 @@ async fn stale_output_propagates_to_transitive_alias_consumers() {
         &mut readers_by_step,
         &mut aggregate_readers,
     );
-    let mut result = ResetPlanCandidate {
-        identity: DiagnosticIdentity([0; 32]),
-        required_files: Some(BTreeMap::new()),
-        source_run_id: "synthetic".into(),
-        source_contract_sha256: contract.sha256.clone(),
-        source_last_seq: 0,
-        retry_roots: vec!["b".into()],
-        stale_outcomes: Vec::new(),
-        preserved_outcomes: vec!["a".into(), "c".into()],
-        inherited_budget: f.state.budget.clone(),
-        reset_nodes: BTreeMap::new(),
-        expected_executor_attestations: BTreeMap::new(),
-    };
+    let mut result = plan_candidate(&f, &contract);
+    result.retry_roots = vec!["b".into()];
+    result.preserved_outcomes = vec!["a".into(), "c".into()];
 
     propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
         .unwrap();
@@ -732,9 +735,7 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
         "reader_gate",
         "unrelated",
     ] {
-        let mut node = contract.graph.nodes["a"].clone();
-        node.id = id.into();
-        contract.graph.nodes.insert(id.into(), node);
+        add_node(&mut contract, "a", id);
     }
     let c = contract.graph.nodes.get_mut("c").unwrap();
     c.needs = vec!["a".into(), "b".into()];
@@ -751,12 +752,12 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
     ] {
         index_step_readers(
             owner,
-            &BTreeSet::from([ReadDependency {
-                owner: ReadOwner::Node(owner.into()),
-                path: vec!["steps".into(), step.into(), field.into()],
-                kind: ReadKind::Lookup,
-                identity: ReadIdentity::Missing,
-            }]),
+            &BTreeSet::from([read_dependency(
+                owner,
+                &["steps", step, field],
+                ReadKind::Lookup,
+                ReadIdentity::Missing,
+            )]),
             &mut readers_by_step,
             &mut aggregate_readers,
         );
@@ -764,47 +765,29 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
     // A succeeded, B failed, C succeeded through AnySucceeded. A is now
     // stale and may fail/skip on retry while B remains failed: C may skip.
     // Neither C nor D captured any data read of its gate prerequisites.
-    let mut result = ResetPlanCandidate {
-        identity: DiagnosticIdentity([0; 32]),
-        required_files: Some(BTreeMap::new()),
-        source_run_id: "synthetic".into(),
-        source_contract_sha256: contract.sha256.clone(),
-        source_last_seq: 0,
-        retry_roots: vec!["b".into()],
-        stale_outcomes: vec!["a".into()],
-        preserved_outcomes: [
-            "c",
-            "d",
-            "output_reader",
-            "status_reader",
-            "reader_gate",
-            "unrelated",
-        ]
-        .map(String::from)
-        .into(),
-        inherited_budget: f.state.budget.clone(),
-        reset_nodes: BTreeMap::new(),
-        expected_executor_attestations: BTreeMap::new(),
-    };
+    let mut result = plan_candidate(&f, &contract);
+    result.retry_roots = vec!["b".into()];
+    result.stale_outcomes = vec!["a".into()];
+    result.preserved_outcomes = [
+        "c",
+        "d",
+        "output_reader",
+        "status_reader",
+        "reader_gate",
+        "unrelated",
+    ]
+    .map(String::from)
+    .into();
     // First isolate the already-stale seed, then the failed retry root.
     // Either prerequisite changing must invalidate C without a captured read.
     for (retry_roots, stale_outcomes, preserved_a) in [
         (vec![], vec!["a".into()], false),
         (vec!["b".into()], vec![], true),
     ] {
-        let mut seeded = ResetPlanCandidate {
-            identity: DiagnosticIdentity([0; 32]),
-            required_files: Some(BTreeMap::new()),
-            retry_roots,
-            stale_outcomes,
-            preserved_outcomes: result.preserved_outcomes.clone(),
-            source_run_id: result.source_run_id.clone(),
-            source_contract_sha256: result.source_contract_sha256.clone(),
-            source_last_seq: result.source_last_seq,
-            inherited_budget: result.inherited_budget.clone(),
-            reset_nodes: BTreeMap::new(),
-            expected_executor_attestations: BTreeMap::new(),
-        };
+        let mut seeded = plan_candidate(&f, &contract);
+        seeded.retry_roots = retry_roots;
+        seeded.stale_outcomes = stale_outcomes;
+        seeded.preserved_outcomes = result.preserved_outcomes.clone();
         if preserved_a {
             seeded.preserved_outcomes.push("a".into());
         }
@@ -843,9 +826,7 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
 async fn steps_ancestor_presence_does_not_invalidate_an_unrelated_precise_read() {
     let f = Fixture::new().await;
     let mut contract = f.contract.clone();
-    let mut c = contract.graph.nodes["b"].clone();
-    c.id = "c".into();
-    contract.graph.nodes.insert(c.id.clone(), c);
+    add_node(&mut contract, "b", "c");
     let mut bag = ValueBag::default();
     bag.set_step_status("c", "success");
     TemplateService
@@ -873,37 +854,17 @@ async fn steps_ancestor_presence_does_not_invalidate_an_unrelated_precise_read()
     assert!(aggregate_readers.is_empty());
     assert_eq!(readers_by_step["c"], BTreeSet::from(["a".into()]));
 
-    let mut result = ResetPlanCandidate {
-        identity: DiagnosticIdentity([0; 32]),
-        required_files: Some(BTreeMap::new()),
-        source_run_id: "synthetic".into(),
-        source_contract_sha256: contract.sha256.clone(),
-        source_last_seq: 0,
-        retry_roots: vec!["b".into()],
-        stale_outcomes: Vec::new(),
-        preserved_outcomes: vec!["a".into()],
-        inherited_budget: f.state.budget.clone(),
-        reset_nodes: BTreeMap::new(),
-        expected_executor_attestations: BTreeMap::new(),
-    };
+    let mut result = plan_candidate(&f, &contract);
+    result.retry_roots = vec!["b".into()];
+    result.preserved_outcomes = vec!["a".into()];
     propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
         .unwrap();
     assert!(result.stale_outcomes.is_empty());
     assert_eq!(result.preserved_outcomes, ["a"]);
 
-    let mut result = ResetPlanCandidate {
-        identity: DiagnosticIdentity([0; 32]),
-        required_files: Some(BTreeMap::new()),
-        source_run_id: "synthetic".into(),
-        source_contract_sha256: contract.sha256.clone(),
-        source_last_seq: 0,
-        retry_roots: vec!["c".into()],
-        stale_outcomes: Vec::new(),
-        preserved_outcomes: vec!["a".into()],
-        inherited_budget: f.state.budget.clone(),
-        reset_nodes: BTreeMap::new(),
-        expected_executor_attestations: BTreeMap::new(),
-    };
+    let mut result = plan_candidate(&f, &contract);
+    result.retry_roots = vec!["c".into()];
+    result.preserved_outcomes = vec!["a".into()];
     propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
         .unwrap();
     assert_eq!(result.stale_outcomes, ["a"]);
@@ -935,12 +896,7 @@ async fn actual_steps_collection_read_is_invalidated_by_any_retry() {
     index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
     assert_eq!(aggregate_readers, BTreeSet::from(["a".into()]));
 
-    let uncertain_root = ReadDependency {
-        owner: ReadOwner::Node("a".into()),
-        path: vec!["steps".into()],
-        kind: ReadKind::Lookup,
-        identity: ReadIdentity::Missing,
-    };
+    let uncertain_root = read_dependency("a", &["steps"], ReadKind::Lookup, ReadIdentity::Missing);
     let mut uncertain_aggregate = BTreeSet::new();
     index_step_readers(
         "a",
@@ -950,19 +906,9 @@ async fn actual_steps_collection_read_is_invalidated_by_any_retry() {
     );
     assert_eq!(uncertain_aggregate, BTreeSet::from(["a".into()]));
 
-    let mut result = ResetPlanCandidate {
-        identity: DiagnosticIdentity([0; 32]),
-        required_files: Some(BTreeMap::new()),
-        source_run_id: "synthetic".into(),
-        source_contract_sha256: contract.sha256.clone(),
-        source_last_seq: 0,
-        retry_roots: vec!["b".into()],
-        stale_outcomes: Vec::new(),
-        preserved_outcomes: vec!["a".into()],
-        inherited_budget: f.state.budget.clone(),
-        reset_nodes: BTreeMap::new(),
-        expected_executor_attestations: BTreeMap::new(),
-    };
+    let mut result = plan_candidate(&f, &contract);
+    result.retry_roots = vec!["b".into()];
+    result.preserved_outcomes = vec!["a".into()];
     propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
         .unwrap();
     assert_eq!(result.stale_outcomes, ["a"]);
@@ -975,23 +921,15 @@ async fn read_only_and_unknown_executors_do_not_attest_complete_reads() {
     for read_only in [false, true] {
         let mut registry = StepRegistry::new();
         if read_only {
-            registry.register(ReadOnlyWithoutCoverage);
+            registry.register(Probe::without_coverage());
         }
         assert_eq!(
             registry.continuation_read_coverage(&f.contract.graph.nodes["a"]),
             ContinuationReadCoverage::Unsupported
         );
         assert_eq!(
-            analyze_source(
-                &f.path,
-                &f.state,
-                &f.events,
-                &f.contract,
-                &registry,
-                &f.fs(),
-                JournalLimits::default()
-            )
-            .unwrap_err(),
+            f.analyze_with(&registry, &f.fs(), JournalLimits::default())
+                .unwrap_err(),
             Refusal::Executor
         );
     }
@@ -1003,18 +941,10 @@ async fn same_type_id_requires_the_executed_semantics_version() {
     assert!(f.analyze().is_ok());
     for version in [Some("2"), Some("unknown"), Some(""), None] {
         let mut changed = StepRegistry::new();
-        changed.register(Probe(version));
+        changed.register(Probe::read_only(version));
         assert_eq!(
-            analyze_source(
-                &f.path,
-                &f.state,
-                &f.events,
-                &f.contract,
-                &changed,
-                &f.fs(),
-                JournalLimits::default(),
-            )
-            .unwrap_err(),
+            f.analyze_with(&changed, &f.fs(), JournalLimits::default())
+                .unwrap_err(),
             Refusal::Executor,
         );
     }
@@ -1165,16 +1095,8 @@ async fn ambiguous_file_and_unsupported_identity_refuse_even_after_stale_input()
     let mut f = Fixture::new().await;
     let denied = FsGateway::new(f.workspace.clone(), &Permissions::default());
     assert_eq!(
-        analyze_source(
-            &f.path,
-            &f.state,
-            &f.events,
-            &f.contract,
-            &registry(),
-            &denied,
-            JournalLimits::default()
-        )
-        .unwrap_err(),
+        f.analyze_with(&registry(), &denied, JournalLimits::default())
+            .unwrap_err(),
         Refusal::InputIo
     );
     let file = f.workspace.join("files/upload/private.json");
@@ -1235,12 +1157,12 @@ async fn ambiguous_file_and_unsupported_identity_refuse_even_after_stale_input()
 #[tokio::test]
 async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() {
     let f = Fixture::new().await;
-    let mut read = ReadDependency {
-        owner: ReadOwner::Node("a".into()),
-        path: vec!["files".into(), "upload".into(), "private.json".into()],
-        kind: ReadKind::WorkspaceFile,
-        identity: ReadIdentity::Digest(Sha256::digest(b"{}").into()),
-    };
+    let mut read = read_dependency(
+        "a",
+        &["files", "upload", "private.json"],
+        ReadKind::WorkspaceFile,
+        ReadIdentity::Digest(Sha256::digest(b"{}").into()),
+    );
     assert_eq!(
         workspace_observation(&f.fs(), &read, &f.contract, f.original_inputs()),
         Ok(Some(Sha256::digest(b"{}").into()))
@@ -1274,12 +1196,12 @@ async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() 
 #[tokio::test]
 async fn workspace_file_binding_refuses_missing_invalid_ambiguous_or_over_limit_inputs() {
     let mut f = Fixture::new().await;
-    let read = ReadDependency {
-        owner: ReadOwner::Node("a".into()),
-        path: vec!["files".into(), "upload".into(), "private.json".into()],
-        kind: ReadKind::WorkspaceFile,
-        identity: ReadIdentity::Digest(Sha256::digest(b"{}").into()),
-    };
+    let read = read_dependency(
+        "a",
+        &["files", "upload", "private.json"],
+        ReadKind::WorkspaceFile,
+        ReadIdentity::Digest(Sha256::digest(b"{}").into()),
+    );
     for inputs in [
         json!({}),
         json!({"upload": "files/upload/private.json"}),
@@ -1488,16 +1410,7 @@ async fn unsupported_state_budget_and_limits_refuse() {
         ..JournalLimits::default()
     };
     assert_eq!(
-        analyze_source(
-            &f.path,
-            &f.state,
-            &f.events,
-            &f.contract,
-            &registry(),
-            &f.fs(),
-            limits
-        )
-        .unwrap_err(),
+        f.analyze_with(&registry(), &f.fs(), limits).unwrap_err(),
         Refusal::Limit
     );
     // A newline alone is not a clean shutdown proof.
@@ -1661,7 +1574,6 @@ async fn package_file_currentness_uses_exact_consumed_bytes_under_source_root() 
     let schema = f.contract.root.join("schema.json");
     let target = f.contract.root.join("schema-target.json");
     std::fs::write(&target, b"{}").unwrap();
-    #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &schema).unwrap();
     assert_eq!(f.analyze().unwrap_err(), Refusal::InputIo);
 
@@ -1673,28 +1585,19 @@ async fn package_file_currentness_uses_exact_consumed_bytes_under_source_root() 
 async fn reset_schedule_resolves_exact_captured_names_and_refuses_uncertain_edges() {
     let f = Fixture::new().await;
     let mut contract = f.contract.clone();
+    // The new nodes have no inherited needs: this test is about captured read
+    // resolution, and a c->a needs edge would form a genuine cycle with a's
+    // captured read of c.
     for id in ["c", "preserved"] {
-        let mut node = contract.graph.nodes["b"].clone();
-        node.id = id.into();
-        // Clear the inherited implicit needs; this test is about captured read
-        // resolution, and a c->a needs edge would form a genuine cycle with a's
-        // captured read of c.
-        node.needs.clear();
-        contract.graph.nodes.insert(id.into(), node);
+        add_node(&mut contract, "b", id);
     }
     contract.graph.nodes.get_mut("b").unwrap().output = Some("b_result".into());
     // Scheduler needs are not evidence of value reads. Point at a preserved
     // node so this fixture stays acyclic (a reads b; b needs a would be a real
     // cross-graph deadlock, covered by its own test below).
     contract.graph.nodes.get_mut("b").unwrap().needs = vec!["preserved".into()];
-    let read = |owner: &str, path: &[&str], kind, identity| ReadDependency {
-        owner: ReadOwner::Node(owner.into()),
-        path: path.iter().map(|part| (*part).to_owned()).collect(),
-        kind,
-        identity,
-    };
     let missing = |owner: &str, name: &str, field: &str| {
-        read(
+        read_dependency(
             owner,
             &["steps", name, field],
             ReadKind::Lookup,
@@ -1708,14 +1611,14 @@ async fn reset_schedule_resolves_exact_captured_names_and_refuses_uncertain_edge
             BTreeSet::from([
                 missing("a", "c", "reason"),
                 missing("a", "b_result", "output"),
-                read(
+                read_dependency(
                     "a",
                     &["steps", "b", "status"],
                     ReadKind::Lookup,
                     ReadIdentity::of(Some(&json!("failed"))),
                 ),
                 missing("a", "preserved", "output"),
-                read("a", &["steps"], ReadKind::Lookup, ReadIdentity::Present),
+                read_dependency("a", &["steps"], ReadKind::Lookup, ReadIdentity::Present),
             ]),
         ),
         ("b", BTreeSet::new()),
@@ -1790,8 +1693,12 @@ async fn reset_schedule_resolves_exact_captured_names_and_refuses_uncertain_edge
     let reset_ids = reset.keys().cloned().collect();
     for path in [vec!["steps"], vec![]] {
         for kind in [ReadKind::Collection, ReadKind::Lookup] {
-            let aggregate =
-                BTreeSet::from([read("a", &path, kind, ReadIdentity::of(Some(&json!({}))))]);
+            let aggregate = BTreeSet::from([read_dependency(
+                "a",
+                &path,
+                kind,
+                ReadIdentity::of(Some(&json!({}))),
+            )]);
             assert_eq!(
                 reset_predecessors(&aggregate, &BTreeMap::new(), &reset_ids),
                 Err(Refusal::ResetDependency)
@@ -2361,6 +2268,9 @@ fn stage_child(f: &Fixture, events: &[Value]) -> (Utf8PathBuf, Utf8PathBuf) {
         .parent()
         .unwrap()
         .join("child");
+    // Start from journal bytes only: a previous case's cache or traces must not
+    // leak into this one.
+    let _ = std::fs::remove_dir_all(&child);
     let meta = child.join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     std::fs::write(
@@ -2378,6 +2288,26 @@ fn stage_child(f: &Fixture, events: &[Value]) -> (Utf8PathBuf, Utf8PathBuf) {
 async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
     use ContinuationReadCoverage::{Complete, Unsupported as Incomplete};
     use ContinuationSafety::{ReadOnly, Unsupported as Unsafe};
+    let f = Fixture::new().await;
+    let candidate = f.analyze().unwrap();
+    assert_eq!(
+        candidate
+            .expected_executor_attestations
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    let mut events = reset_child_events(&f, &candidate);
+    append_child_queue(&f, &mut events);
+    let (meta, _) = stage_child(&f, &events);
+    let folded = RunState::fold_journal(&meta.join("journal.jsonl")).unwrap();
+    assert_eq!(
+        folded.reset_expected_attestations,
+        candidate.expected_executor_attestations
+    );
+    let cached: RunState = serde_json::from_value(serde_json::to_value(&folded).unwrap()).unwrap();
+    assert!(cached.reset_expected_attestations.is_empty());
     // Each case starts from journal bytes, without a usable state cache. The
     // corrupt-cache cases reproduce process restart without cache assistance.
     for corrupt_cache in [false, true] {
@@ -2390,27 +2320,7 @@ async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
             (Some("1"), ReadOnly, Incomplete),
         ] {
             for owner in ["a", "b"] {
-                let f = Fixture::new().await;
-                let candidate = f.analyze().unwrap();
-                assert_eq!(
-                    candidate
-                        .expected_executor_attestations
-                        .keys()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    ["a", "b"]
-                );
-                let mut events = reset_child_events(&f, &candidate);
-                append_child_queue(&f, &mut events);
                 let (meta, workspace) = stage_child(&f, &events);
-                let folded = RunState::fold_journal(&meta.join("journal.jsonl")).unwrap();
-                assert_eq!(
-                    folded.reset_expected_attestations,
-                    candidate.expected_executor_attestations
-                );
-                let cached: RunState =
-                    serde_json::from_value(serde_json::to_value(&folded).unwrap()).unwrap();
-                assert!(cached.reset_expected_attestations.is_empty());
                 if corrupt_cache {
                     std::fs::write(meta.join("state.json"), b"unusable").unwrap();
                 }
@@ -2550,14 +2460,7 @@ async fn ordinary_fork_does_not_require_reset_executor_proofs() {
 #[tokio::test]
 async fn public_entry_plans_only_from_the_sealed_source_run_layout() {
     let f = Fixture::with_package(Some("1"), true).await;
-    let run_dir = f.path.parent().unwrap().parent().unwrap();
-    let planned = plan_continuation(
-        run_dir,
-        &registry(),
-        JournalLimits::default(),
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let planned = plan_public_entry(&f, &registry()).unwrap();
     assert_eq!(
         serde_json::to_value(&planned).unwrap(),
         serde_json::to_value(f.analyze().unwrap()).unwrap()
@@ -2573,17 +2476,10 @@ async fn public_entry_plans_only_from_the_sealed_source_run_layout() {
 #[tokio::test]
 async fn public_entry_refuses_unsealed_and_non_failed_sources() {
     let f = Fixture::with_package(Some("1"), true).await;
-    let run_dir = f.path.parent().unwrap().parent().unwrap();
     let marker = crate::journal::writer::clean_shutdown_marker_path(&f.path);
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(
-        plan_continuation(
-            run_dir,
-            &registry(),
-            JournalLimits::default(),
-            &policy::OperationalLimits::default(),
-        )
-        .unwrap_err(),
+        plan_public_entry(&f, &registry()).unwrap_err(),
         ContinuationRefusal::Unsealed
     );
     let mut events = f.events.clone();
@@ -2602,13 +2498,7 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
     .unwrap();
     crate::journal::writer::write_clean_shutdown_marker(&f.path).unwrap();
     assert_eq!(
-        plan_continuation(
-            run_dir,
-            &registry(),
-            JournalLimits::default(),
-            &policy::OperationalLimits::default(),
-        )
-        .unwrap_err(),
+        plan_public_entry(&f, &registry()).unwrap_err(),
         ContinuationRefusal::NotFailed
     );
     assert_eq!(
@@ -2620,68 +2510,67 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
 #[tokio::test]
 async fn public_entry_refuses_a_changed_executor_declaration() {
     let f = Fixture::with_package(Some("1"), true).await;
-    let run_dir = f.path.parent().unwrap().parent().unwrap();
     let mut changed = StepRegistry::new();
-    changed.register(Probe(None));
+    changed.register(Probe::read_only(None));
     assert_eq!(
-        plan_continuation(
-            run_dir,
-            &changed,
-            JournalLimits::default(),
-            &policy::OperationalLimits::default(),
-        )
-        .unwrap_err(),
+        plan_public_entry(&f, &changed).unwrap_err(),
         ContinuationRefusal::Executor
     );
 }
 
 #[test]
 fn exact_elapsed_accepts_only_mode_consistent_durable_evidence() {
+    use policy::ElapsedBudgetMode::{ActiveExecution, WallClock};
     let closed = || api::ElapsedAccountedEventData {
         active_nanoseconds: 0,
         active_started_at: None,
     };
-    let mut budget = BudgetState {
-        elapsed_budget_mode: policy::ElapsedBudgetMode::ActiveExecution,
-        elapsed: Some(closed()),
-        started_at: Some("2026-01-01T00:00:00Z".into()),
+    let open = api::ElapsedAccountedEventData {
+        active_nanoseconds: 1,
+        active_started_at: Some("2026-01-01T00:00:01Z".into()),
+    };
+    let anchored = Some("2026-01-01T00:00:00Z".into());
+    let budget = |mode, elapsed, started_at| BudgetState {
+        elapsed_budget_mode: mode,
+        elapsed,
+        started_at,
         ..Default::default()
     };
-    assert!(exact_elapsed(&budget));
-
-    budget.elapsed.as_mut().unwrap().active_started_at = Some("2026-01-01T00:00:01Z".into());
-    assert!(
-        !exact_elapsed(&budget),
-        "an open active ledger is not exact"
-    );
-
-    budget.elapsed = None;
-    assert!(
-        !exact_elapsed(&budget),
-        "ActiveExecution must have a closed ledger"
-    );
-
-    budget.elapsed_budget_mode = policy::ElapsedBudgetMode::WallClock;
-    assert!(
-        exact_elapsed(&budget),
-        "an anchored ledgerless WallClock source is exact"
-    );
-
-    budget.started_at = None;
-    assert!(
-        !exact_elapsed(&budget),
-        "a WallClock source must be anchored"
-    );
-
-    budget.started_at = Some("not-a-timestamp".into());
-    assert!(!exact_elapsed(&budget), "a malformed anchor is not exact");
-
-    budget.started_at = Some("2026-01-01T00:00:00Z".into());
-    budget.elapsed = Some(closed());
-    assert!(
-        !exact_elapsed(&budget),
-        "a WallClock source must not carry an active ledger"
-    );
+    for (budget, exact, reason) in [
+        (
+            budget(ActiveExecution, Some(closed()), anchored.clone()),
+            true,
+            "closed active",
+        ),
+        (
+            budget(ActiveExecution, Some(open), anchored.clone()),
+            false,
+            "open active",
+        ),
+        (
+            budget(ActiveExecution, None, anchored.clone()),
+            false,
+            "active without ledger",
+        ),
+        (
+            budget(WallClock, None, anchored.clone()),
+            true,
+            "wallclock anchored",
+        ),
+        (budget(WallClock, None, None), false, "wallclock unanchored"),
+        (
+            budget(WallClock, None, Some("not-a-timestamp".into())),
+            false,
+            "malformed anchor",
+        ),
+        (
+            budget(WallClock, Some(closed()), anchored),
+            false,
+            "wallclock with ledger",
+        ),
+    ] {
+        assert_eq!(exact_elapsed(&budget), exact, "{reason}");
+    }
 }
 
 /// A settled, fully recorded provider charge as the engine journals it. Only
@@ -2844,43 +2733,32 @@ async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_cha
     assert_inherited_model_counters(&child.budget);
 }
 
+/// A paid executor declaration is not a blanket allowance: every charge must
+/// still be attributable to a preserved outcome, with settled accounting.
 #[tokio::test]
-async fn paid_charges_on_non_preserved_or_unattributable_nodes_refuse_with_budget() {
-    for node in [Some("b"), Some("ghost"), None] {
-        let mut f = Fixture::new().await;
-        inject_settled_charge(&mut f, node, "a");
-        assert_eq!(
-            f.analyze().unwrap_err(),
-            Refusal::Budget,
-            "charged owner {node:?} must refuse"
-        );
-    }
-    let mut f = Fixture::new().await;
-    inject_settled_charge(&mut f, Some("a"), "a");
-    f.state.budget.unresolved_llm_cost = true;
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Budget);
-}
-
-/// `SettledMetered` is not a blanket allowance: the accounting gates stay
-/// authoritative for a paid executor just as they are for a read-only one.
-#[tokio::test]
-async fn settled_metered_declaration_still_refuses_unproven_charges() {
-    for (node, unresolved) in [
-        (Some("b"), false),     // reset charged owner
-        (Some("ghost"), false), // unattributable charge
-        (None, false),          // charge without an owner
-        (Some("a"), true),      // unsettled cost
-    ] {
-        let mut f = Fixture::with_metered_executor().await;
-        inject_settled_charge(&mut f, node, "a");
-        if unresolved {
-            f.state.budget.unresolved_llm_cost = true;
+async fn settled_charges_on_non_preserved_or_unattributable_nodes_refuse_with_budget() {
+    for metered in [false, true] {
+        for (node, unresolved) in [
+            (Some("b"), false),     // reset charged owner
+            (Some("ghost"), false), // unattributable charge
+            (None, false),          // charge without an owner
+            (Some("a"), true),      // unsettled cost
+        ] {
+            let mut f = if metered {
+                Fixture::with_metered_executor().await
+            } else {
+                Fixture::new().await
+            };
+            inject_settled_charge(&mut f, node, "a");
+            if unresolved {
+                f.state.budget.unresolved_llm_cost = true;
+            }
+            assert_eq!(
+                f.analyze().unwrap_err(),
+                Refusal::Budget,
+                "metered={metered}, charge owner {node:?}, unresolved={unresolved}"
+            );
         }
-        assert_eq!(
-            f.analyze().unwrap_err(),
-            Refusal::Budget,
-            "metered executor with charge owner {node:?}, unresolved={unresolved}"
-        );
     }
 }
 
@@ -2890,16 +2768,8 @@ async fn settled_metered_declaration_still_requires_a_matching_executor_proof() 
     // A read-only attestation for the same type/semantics is a changed
     // declaration, not an equivalent spelling of settled metered work.
     assert_eq!(
-        analyze_source(
-            &f.path,
-            &f.state,
-            &f.events,
-            &f.contract,
-            &registry(),
-            &f.fs(),
-            JournalLimits::default(),
-        )
-        .unwrap_err(),
+        f.analyze_with(&registry(), &f.fs(), JournalLimits::default())
+            .unwrap_err(),
         Refusal::Executor
     );
 }
