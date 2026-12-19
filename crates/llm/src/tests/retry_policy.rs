@@ -19,6 +19,18 @@ fn policy(action: &str, exhausted: &str) -> RetryPolicy {
     .unwrap()
 }
 
+fn decided(policy: &RetryPolicy, error: &LlmError) -> RetryDecision {
+    policy.decide(error, 1, 3, false, false)
+}
+
+fn registry(extra: &str) -> Result<LlmRouter, RegistryError> {
+    LlmRouter::parse_text(&format!("{REGISTRY_FIXTURE}\n{extra}"))
+}
+
+fn local_policy(router: &LlmRouter) -> RetryPolicy {
+    router.providers["local"].retry_policy()
+}
+
 #[test]
 fn policy_matches_structured_facts_in_order_and_reports_bounds() {
     let policy: RetryPolicy = serde_json::from_value(json!({"rules": [
@@ -31,16 +43,14 @@ fn policy_matches_structured_facts_in_order_and_reports_bounds() {
         TransportPhase::Connect,
         RequestDispatch::NotSent,
     );
-    let first = policy.decide(&connect, 1, 3, false, false);
+    let first = decided(&policy, &connect);
     assert_eq!(
         (first.source.as_str(), first.action),
         ("rule:0", RetryAction::Retry)
     );
-    assert_eq!(policy.decide(&connect, 2, 3, false, false).source, "rule:1");
-    assert_eq!(
-        policy.decide(&connect, 2, 3, false, false).action,
-        RetryAction::NextRoute
-    );
+    let second = policy.decide(&connect, 2, 3, false, false);
+    assert_eq!(second.source, "rule:1");
+    assert_eq!(second.action, RetryAction::NextRoute);
     let bounded = policy.decide(&connect, 1, 1, false, false);
     assert_eq!(
         (bounded.action, bounded.guard),
@@ -51,13 +61,10 @@ fn policy_matches_structured_facts_in_order_and_reports_bounds() {
         TransportPhase::Unknown,
         RequestDispatch::Unknown,
     );
+    let unmatched = decided(&policy, &ambiguous);
     assert_eq!(
-        policy.decide(&ambiguous, 1, 3, false, false).source,
-        "default"
-    );
-    assert_eq!(
-        policy.decide(&ambiguous, 1, 3, false, false).action,
-        RetryAction::FailFast
+        (unmatched.source.as_str(), unmatched.action),
+        ("default", RetryAction::FailFast)
     );
     assert_eq!(
         policy.decide(&ambiguous, 1, 3, true, false).source,
@@ -87,10 +94,7 @@ fn defaults_and_mechanism_guards_are_explicit() {
             kind,
             ..Default::default()
         };
-        assert_eq!(
-            default.decide(&error, 1, 3, false, false).action,
-            RetryAction::Retry
-        );
+        assert_eq!(decided(&default, &error).action, RetryAction::Retry);
         assert_eq!(
             default.decide(&error, 3, 3, false, false).action,
             RetryAction::NextRoute
@@ -109,30 +113,24 @@ fn defaults_and_mechanism_guards_are_explicit() {
         LlmErrorKind::PartialStream,
         LlmErrorKind::Other,
     ] {
-        let decision = any.decide(
+        let decision = decided(
+            &any,
             &LlmError {
                 kind,
                 ..Default::default()
             },
-            1,
-            3,
-            false,
-            false,
         );
         assert_eq!(
             (decision.action, decision.guard),
             (RetryAction::FailFast, Some(RetryGuard::TerminalError))
         );
     }
-    let circuit = default.decide(
+    let circuit = decided(
+        &default,
         &LlmError {
             kind: LlmErrorKind::CircuitOpen,
             ..Default::default()
         },
-        1,
-        3,
-        false,
-        false,
     );
     assert_eq!(
         (circuit.action, circuit.guard),
@@ -144,60 +142,46 @@ fn defaults_and_mechanism_guards_are_explicit() {
         (RetryAction::FailFast, Some(RetryGuard::StreamEmitted))
     );
     assert_eq!(
-        default
-            .decide(
-                &error(
-                    LlmErrorKind::Network,
-                    TransportPhase::Connect,
-                    RequestDispatch::NotSent
-                ),
-                1,
-                3,
-                false,
-                false
+        decided(
+            &default,
+            &error(
+                LlmErrorKind::Network,
+                TransportPhase::Connect,
+                RequestDispatch::NotSent
             )
-            .action,
+        )
+        .action,
         RetryAction::FailFast
     );
 }
 
 #[test]
-fn registry_owns_policy_and_rejects_invalid_rules() {
-    let text = format!(
-        "{REGISTRY_FIXTURE}\n[[provider.retry_policy.rules]]\nkind = 'network'\nphase = 'connect'\ndispatch = 'not_sent'\naction = 'next_route'\n"
-    );
-    let router = LlmRouter::parse_text(&text).unwrap();
-    assert_eq!(router.providers["local"].retry_policy().rules.len(), 1);
-    assert_eq!(
-        router.providers["local"]
-            .retry_policy()
-            .max_retry_after_secs,
-        60
-    );
+fn registry_owns_policy_and_rejects_invalid_configuration() {
+    let base = "[[provider.retry_policy.rules]]\nkind = 'network'\nphase = 'connect'\ndispatch = 'not_sent'\naction = 'next_route'\n";
+    let policy = local_policy(&registry(base).unwrap());
+    assert_eq!(policy.rules.len(), 1);
+    assert_eq!(policy.max_retry_after_secs, 60);
     for cap in [0, 5, 120] {
-        let text =
-            format!("{REGISTRY_FIXTURE}\n[provider.retry_policy]\nmax_retry_after_secs = {cap}\n");
-        let configured = LlmRouter::parse_text(&text).unwrap();
-        assert_eq!(
-            configured.providers["local"]
-                .retry_policy()
-                .max_retry_after_secs,
-            cap
-        );
+        let configured = registry(&format!(
+            "[provider.retry_policy]\nmax_retry_after_secs = {cap}\n"
+        ))
+        .unwrap();
+        assert_eq!(local_policy(&configured).max_retry_after_secs, cap);
     }
     for cap in ["-1", "1.5", "'60'", "18446744073709551616"] {
-        let text =
-            format!("{REGISTRY_FIXTURE}\n[provider.retry_policy]\nmax_retry_after_secs = {cap}\n");
-        assert!(LlmRouter::parse_text(&text).is_err());
+        assert!(
+            registry(&format!(
+                "[provider.retry_policy]\nmax_retry_after_secs = {cap}\n"
+            ))
+            .is_err()
+        );
     }
-    let http = format!(
-        "{text}\n[[provider.retry_policy.rules]]\nkind = {{ http_status = 503 }}\naction = 'retry'\non_exhausted = 'next_route'\n"
-    );
+    let http = registry(&format!(
+        "{base}[[provider.retry_policy.rules]]\nkind = {{ http_status = 503 }}\naction = 'retry'\non_exhausted = 'next_route'\n"
+    ))
+    .unwrap();
     assert_eq!(
-        LlmRouter::parse_text(&http).unwrap().providers["local"]
-            .retry_policy()
-            .rules[1]
-            .kind,
+        local_policy(&http).rules[1].kind,
         Some(LlmErrorKind::HttpStatus(503))
     );
 
@@ -208,10 +192,31 @@ fn registry_owns_policy_and_rejects_invalid_rules() {
         "typo = true",
     ] {
         assert!(
-            LlmRouter::parse_text(&format!("{text}\n{invalid}\n")).is_err(),
+            registry(&format!("{base}{invalid}\n")).is_err(),
             "{invalid}"
         );
     }
+
+    let valid = registry(
+        "[[provider.retry_policy.rules]]\nkind = { http_status = 429 }\nprovider_code = 'slow_down'\naction = 'retry'\n",
+    );
+    assert!(valid.is_ok());
+    for bad in ["", "has space", "semi;colon", &"a".repeat(65)] {
+        assert!(
+            registry(&format!(
+                "[[provider.retry_policy.rules]]\nkind = {{ http_status = 429 }}\nprovider_code = '{bad}'\naction = 'retry'\n"
+            ))
+            .is_err(),
+            "code `{bad}` must fail"
+        );
+    }
+    // Unknown rule fields still fail closed.
+    assert!(
+        registry(
+            "[[provider.retry_policy.rules]]\nkind = { http_status = 429 }\nprovidercode = 'slow_down'\naction = 'retry'\n"
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -298,6 +303,10 @@ struct PolicyProvider {
     emit: bool,
 }
 
+fn calls(provider: &PolicyProvider) -> usize {
+    provider.calls.load(Ordering::SeqCst)
+}
+
 impl PolicyProvider {
     fn fail(&self) -> Result<(), LlmError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) < self.fail_count {
@@ -368,9 +377,9 @@ impl LlmProvider for PolicyProvider {
     }
 }
 
-fn stream_request() -> ChatRequest {
+fn stream_request(provider: &str) -> ChatRequest {
     ChatRequest {
-        provider: "retry".into(),
+        provider: provider.into(),
         model: "test".into(),
         system: None,
         messages: vec![],
@@ -432,10 +441,7 @@ async fn retry_success_and_exhaustion_keep_provenance_for_complete_and_decide() 
                     .await
                     .map(|_| ())
             };
-            assert_eq!(
-                provider.calls.load(Ordering::SeqCst),
-                if failures == 1 { 2 } else { 3 }
-            );
+            assert_eq!(calls(&provider), if failures == 1 { 2 } else { 3 });
             let trace = decisions.lock().unwrap();
             assert_eq!(trace.len(), if failures == 1 { 1 } else { 3 });
             assert!(trace.iter().all(|d| d.source == "rule:0"));
@@ -466,7 +472,7 @@ async fn next_route_and_fail_fast_do_not_spend_internal_attempts() {
             .complete_observed(request, observer)
             .await
             .unwrap_err();
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls(&provider), 1);
         assert_eq!(decisions.lock().unwrap().len(), 1);
         assert_eq!(error.allows_next_route(), action == "next_route");
     }
@@ -481,17 +487,13 @@ async fn stream_uses_policy_bounds_and_never_retries_or_falls_back_after_emissio
             LlmErrorKind::Network,
             emit,
         );
-        let mut request = stream_request();
-        request.provider = "policy".into();
+        let request = stream_request("policy");
         let (tx, mut rx) = mpsc::channel(8);
         let error = router
             .stream_observed(request, tx, observer)
             .await
             .unwrap_err();
-        assert_eq!(
-            provider.calls.load(Ordering::SeqCst),
-            if emit { 1 } else { 3 }
-        );
+        assert_eq!(calls(&provider), if emit { 1 } else { 3 });
         let trace = decisions.lock().unwrap();
         assert_eq!(
             trace.last().unwrap().guard,
@@ -506,12 +508,11 @@ async fn stream_uses_policy_bounds_and_never_retries_or_falls_back_after_emissio
     }
     let (router, provider, _, observer) =
         setup(RetryPolicy::default(), 10, LlmErrorKind::Other, false);
-    let mut request = stream_request();
-    request.provider = "policy".into();
+    let request = stream_request("policy");
     let (tx, _) = mpsc::channel(8);
     assert!(router.stream_observed(request, tx, observer).await.is_err());
     assert_eq!(
-        provider.calls.load(Ordering::SeqCst),
+        calls(&provider),
         1,
         "untyped errors no longer get blanket stream retries"
     );
@@ -525,11 +526,10 @@ async fn successful_stream_retry_reports_the_recovered_attempt() {
         LlmErrorKind::Network,
         false,
     );
-    let mut request = stream_request();
-    request.provider = "policy".into();
+    let request = stream_request("policy");
     let (tx, mut rx) = mpsc::channel(8);
     router.stream_observed(request, tx, observer).await.unwrap();
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls(&provider), 2);
     assert!(
         matches!(rx.recv().await, Some(ChatStreamEvent::TextDelta { text }) if text == "recovered"),
         "the retried attempt's delta must reach the caller"
@@ -557,7 +557,7 @@ fn coded_error(code: &str) -> LlmError {
 }
 
 #[test]
-fn provider_code_match_distinguishes_identical_429() {
+fn provider_code_matching_is_exact_and_inert_without_a_rule() {
     // One rule names only the transient code; the quota code keeps defaults.
     let policy: RetryPolicy = serde_json::from_value(json!({"rules": [{
         "kind": {"http_status": 429},
@@ -567,21 +567,12 @@ fn provider_code_match_distinguishes_identical_429() {
     }]}))
     .unwrap();
     let slow = coded_error("slow_down");
-    let quota = LlmError {
-        message: "quota".into(),
-        kind: LlmErrorKind::HttpStatus(429),
-        facts: TransportFacts {
-            phase: TransportPhase::Response,
-            dispatch: RequestDispatch::Sent,
-        },
-        provider_code: Some("insufficient_quota".into()),
-        ..Default::default()
-    };
-    let slow_decision = policy.decide(&slow, 1, 3, false, false);
+    let quota = coded_error("insufficient_quota");
+    let slow_decision = decided(&policy, &slow);
     assert_eq!(slow_decision.source, "rule:0");
     assert_eq!(slow_decision.action, RetryAction::Retry);
     assert_eq!(slow_decision.provider_code.as_deref(), Some("slow_down"));
-    let quota_decision = policy.decide(&quota, 1, 3, false, false);
+    let quota_decision = decided(&policy, &quota);
     assert_eq!(quota_decision.source, "default");
     assert_eq!(quota_decision.action, RetryAction::Retry);
     assert_eq!(
@@ -597,36 +588,32 @@ fn provider_code_match_distinguishes_identical_429() {
         "action": "next_route"
     }]}))
     .unwrap();
-    let quota_route = billing.decide(&quota, 1, 3, false, false);
+    let quota_route = decided(&billing, &quota);
     assert_eq!(
         (quota_route.source.as_str(), quota_route.action),
         ("rule:0", RetryAction::NextRoute)
     );
-    let slow_default = billing.decide(&slow, 1, 3, false, false);
+    let slow_default = decided(&billing, &slow);
     assert_eq!(slow_default.source, "default");
     assert_eq!(slow_default.action, RetryAction::Retry);
-}
 
-#[test]
-fn generic_code_capture_is_inert_without_a_matching_rule() {
+    // Same status, same defaults: the captured code alone changes nothing.
     let default = RetryPolicy::default();
     let plain = error(
         LlmErrorKind::HttpStatus(429),
         TransportPhase::Response,
         RequestDispatch::Sent,
     );
-    let coded = coded_error("slow_down");
-    // Same status, same defaults: the captured code alone changes nothing.
     assert_eq!(
-        default.decide(&plain, 1, 3, false, false).action,
-        default.decide(&coded, 1, 3, false, false).action
+        decided(&default, &plain).action,
+        decided(&default, &slow).action
     );
     assert_eq!(
         default.decide(&plain, 3, 3, false, false).action,
         RetryAction::NextRoute
     );
     assert_eq!(
-        default.decide(&coded, 3, 3, false, false).action,
+        default.decide(&slow, 3, 3, false, false).action,
         RetryAction::NextRoute
     );
     // A rule without a code still matches coded failures (wildcard).
@@ -634,10 +621,7 @@ fn generic_code_capture_is_inert_without_a_matching_rule() {
         json!({"rules": [{"kind": {"http_status": 429}, "action": "fail_fast"}]}),
     )
     .unwrap();
-    assert_eq!(
-        any.decide(&coded, 1, 3, false, false).action,
-        RetryAction::FailFast
-    );
+    assert_eq!(decided(&any, &slow).action, RetryAction::FailFast);
 }
 
 #[test]
@@ -647,19 +631,24 @@ fn error_code_extraction_accepts_only_the_supported_shape() {
         extract_provider_error_code(&json!({"error": {"code": "slow_down"}})).as_deref(),
         Some("slow_down")
     );
-    // Non-string, missing, or misplaced codes are dropped.
-    assert!(extract_provider_error_code(&json!({"error": {"code": 42}})).is_none());
-    assert!(extract_provider_error_code(&json!({"error": {}})).is_none());
-    assert!(extract_provider_error_code(&json!({"code": "slow_down"})).is_none());
-    assert!(extract_provider_error_code(&json!({"error": {"code": ""}})).is_none());
-    assert!(extract_provider_error_code(&json!({"error": {"code": "has space"}})).is_none());
-    assert!(extract_provider_error_code(&json!({"error": {"code": "semi;colon"}})).is_none());
-    assert!(
-        extract_provider_error_code(&json!({"error": {"code": "a".repeat(65).as_str()}})).is_none()
+    // Non-string, empty, malformed, or oversized codes are dropped.
+    for code in [
+        json!(42),
+        json!(""),
+        json!("has space"),
+        json!("semi;colon"),
+        json!("a".repeat(65)),
+    ] {
+        let value = json!({"error": {"code": code}});
+        assert_eq!(extract_provider_error_code(&value), None, "{value}");
+    }
+    // Missing or misplaced codes are dropped.
+    assert_eq!(extract_provider_error_code(&json!({"error": {}})), None);
+    assert_eq!(
+        extract_provider_error_code(&json!({"code": "slow_down"})),
+        None
     );
-    assert!(
-        extract_provider_error_code(&json!({"error": {"code": "a".repeat(64).as_str()}})).is_some()
-    );
+    assert!(extract_provider_error_code(&json!({"error": {"code": "a".repeat(64)}})).is_some());
 }
 
 #[test]
@@ -674,27 +663,29 @@ fn retry_after_parsing_preserves_representable_observations() {
         );
         map
     }
-    assert_eq!(parse_retry_after(&headers("2")), Some(2));
-    assert_eq!(parse_retry_after(&headers("0")), Some(0));
-    assert_eq!(parse_retry_after(&headers("120")), Some(120));
-    assert_eq!(parse_retry_after(&headers("  7  ")), Some(7));
-    assert!(parse_retry_after(&headers("abc")).is_none());
-    assert!(parse_retry_after(&headers("1.5")).is_none());
-    assert!(parse_retry_after(&headers("-5")).is_none());
-    assert!(parse_retry_after(&HeaderMap::new()).is_none());
-    assert_eq!(
-        parse_retry_after(&headers(&u64::MAX.to_string())),
-        Some(u64::MAX)
-    );
-    for invalid in ["", "+5", "18446744073709551616"] {
-        assert!(parse_retry_after(&headers(invalid)).is_none());
+    for (value, expected) in [
+        ("2", Some(2)),
+        ("0", Some(0)),
+        ("120", Some(120)),
+        ("  7  ", Some(7)),
+        ("abc", None),
+        ("1.5", None),
+        ("-5", None),
+        ("", None),
+        ("+5", None),
+        ("18446744073709551616", None),
+    ] {
+        assert_eq!(parse_retry_after(&headers(value)), expected, "{value:?}");
     }
+    assert_eq!(parse_retry_after(&HeaderMap::new()), None);
+    let max = u64::MAX.to_string();
+    assert_eq!(parse_retry_after(&headers(&max)), Some(u64::MAX));
     let mut non_utf8 = HeaderMap::new();
     non_utf8.insert(
         reqwest::header::RETRY_AFTER,
         HeaderValue::from_bytes(b"\xff").unwrap(),
     );
-    assert!(parse_retry_after(&non_utf8).is_none());
+    assert_eq!(parse_retry_after(&non_utf8), None);
     // Future HTTP-date retains seconds above 60; the past yields no observation.
     // Bound the result by wall-clock samples, not a flaky exact countdown.
     let before = chrono::Utc::now().timestamp();
@@ -707,14 +698,17 @@ fn retry_after_parsing_preserves_representable_observations() {
     assert!(((advertised - after) as u64..=(advertised - before) as u64).contains(&parsed));
     assert!(parsed > 60);
     let past = (chrono::Utc::now() - chrono::Duration::seconds(3600)).to_rfc2822();
-    assert!(parse_retry_after(&headers(&past)).is_none());
+    assert_eq!(parse_retry_after(&headers(&past)), None);
     // IMF-fixdate GMT spelling retains the same raw observation.
     let gmt_future = (chrono::Utc::now() + chrono::Duration::seconds(3600))
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();
     let parsed_gmt = parse_retry_after(&headers(&gmt_future)).unwrap();
     assert!(parsed_gmt > 60 && parsed_gmt <= 3600);
-    assert!(parse_retry_after(&headers("Wed, 21 Oct 2015 07:28:00 GMT")).is_none());
+    assert_eq!(
+        parse_retry_after(&headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+        None
+    );
 }
 
 #[test]
@@ -722,7 +716,7 @@ fn retry_after_opt_in_controls_delay_provenance() {
     let mut base = coded_error("slow_down");
     base.retry_after_secs = Some(7);
     let plain_default = RetryPolicy::default();
-    let observed = plain_default.decide(&base, 1, 3, false, false);
+    let observed = decided(&plain_default, &base);
     assert_eq!(observed.retry_after_observed_secs, Some(7));
     assert_eq!(observed.retry_after_secs, Some(7));
     assert!(
@@ -738,7 +732,7 @@ fn retry_after_opt_in_controls_delay_provenance() {
         "on_exhausted": "next_route"
     }]}))
     .unwrap();
-    let applied = opt_in.decide(&base, 1, 3, false, false);
+    let applied = decided(&opt_in, &base);
     assert_eq!(applied.source, "rule:0");
     assert!(applied.retry_after_applied);
     assert_eq!(applied.retry_after_secs, Some(7));
@@ -749,15 +743,6 @@ fn retry_after_opt_in_controls_delay_provenance() {
         .remove("retry_after_observed_secs");
     let legacy: RetryDecision = serde_json::from_value(wire).unwrap();
     assert_eq!(legacy.retry_after_observed_secs, None);
-
-    // The header is not reported as applied after an attempt-limit fallback
-    // or a stream-emission guard prevents the retry.
-    let exhausted = opt_in.decide(&base, 3, 3, false, false);
-    assert_eq!(exhausted.action, RetryAction::NextRoute);
-    assert!(!exhausted.retry_after_applied);
-    let emitted = opt_in.decide(&base, 1, 3, true, true);
-    assert_eq!(emitted.action, RetryAction::FailFast);
-    assert!(!emitted.retry_after_applied);
 
     let invalid_opt_in: RetryPolicy = serde_json::from_value(json!({"rules": [{
         "use_retry_after": true,
@@ -772,20 +757,12 @@ fn retry_after_opt_in_controls_delay_provenance() {
         "action": "retry"
     }]}))
     .unwrap();
-    assert!(
-        !explicit_off
-            .decide(&base, 1, 3, false, false)
-            .retry_after_applied
-    );
+    assert!(!decided(&explicit_off, &base).retry_after_applied);
 
     // Opt-in without an observed delay applies nothing.
     let mut no_header = coded_error("slow_down");
     no_header.retry_after_secs = None;
-    assert!(
-        !opt_in
-            .decide(&no_header, 1, 3, false, false)
-            .retry_after_applied
-    );
+    assert!(!decided(&opt_in, &no_header).retry_after_applied);
 }
 
 #[test]
@@ -824,7 +801,7 @@ fn policy_bounds_retry_after_once_and_preserves_raw_custom_observations() {
     let omitted: RetryPolicy = serde_json::from_value(json!({})).unwrap();
     for policy in [&default, &omitted] {
         assert_eq!(policy.max_retry_after_secs, 60);
-        let decision = policy.decide(&error, 1, 3, false, false);
+        let decision = decided(policy, &error);
         assert_eq!(decision.retry_after_observed_secs, Some(u64::MAX));
         assert_eq!(decision.retry_after_secs, Some(60));
         assert!(!decision.retry_after_applied);
@@ -845,30 +822,19 @@ fn policy_bounds_retry_after_once_and_preserves_raw_custom_observations() {
         assert!(policy.validate().is_ok());
         for raw in [7, 180, u64::MAX] {
             error.retry_after_secs = Some(raw);
-            let decision = policy.decide(&error, 1, 3, false, false);
+            let decision = decided(&policy, &error);
             let candidate = raw.min(cap);
             assert_eq!(decision.retry_after_observed_secs, Some(raw));
             assert_eq!(decision.retry_after_secs, Some(candidate));
             assert!(decision.retry_after_applied);
-            assert_eq!(
-                effective_retry_delay(base, decision.retry_after_secs),
-                base.max(Duration::from_secs(candidate))
-            );
+            let delay = effective_retry_delay(base, decision.retry_after_secs);
+            assert_eq!(delay, base.max(Duration::from_secs(candidate)));
         }
         // Attempt limits, stream guards and terminal failures do not apply a delay.
+        let rate_limited = LlmErrorKind::HttpStatus(429);
         for (attempt, emitted, kind, action) in [
-            (
-                3,
-                false,
-                LlmErrorKind::HttpStatus(429),
-                RetryAction::NextRoute,
-            ),
-            (
-                1,
-                true,
-                LlmErrorKind::HttpStatus(429),
-                RetryAction::FailFast,
-            ),
+            (3, false, rate_limited, RetryAction::NextRoute),
+            (1, true, rate_limited, RetryAction::FailFast),
             (1, false, LlmErrorKind::Canceled, RetryAction::FailFast),
             (1, false, LlmErrorKind::CircuitOpen, RetryAction::NextRoute),
         ] {
@@ -889,28 +855,20 @@ fn policy_bounds_retry_after_once_and_preserves_raw_custom_observations() {
             .is_err()
         );
     }
-}
-
-#[test]
-fn registry_rejects_invalid_provider_codes() {
-    let valid = format!(
-        "{REGISTRY_FIXTURE}\n[[provider.retry_policy.rules]]\nkind = {{ http_status = 429 }}\nprovider_code = 'slow_down'\naction = 'retry'\n"
-    );
-    assert!(LlmRouter::parse_text(&valid).is_ok());
-    for bad in ["", "has space", "semi;colon", &"a".repeat(65)] {
-        let text = format!(
-            "{REGISTRY_FIXTURE}\n[[provider.retry_policy.rules]]\nkind = {{ http_status = 429 }}\nprovider_code = '{bad}'\naction = 'retry'\n"
-        );
-        assert!(
-            LlmRouter::parse_text(&text).is_err(),
-            "code `{bad}` must fail"
-        );
+    // A Retry-After below the backoff floor never shortens it.
+    let floor = Duration::from_millis(5000);
+    for (base, applied, expected) in [
+        (floor, None, floor),
+        (floor, Some(2), floor),
+        (floor, Some(30), Duration::from_secs(30)),
+        (
+            Duration::from_millis(200),
+            Some(60),
+            Duration::from_secs(60),
+        ),
+    ] {
+        assert_eq!(effective_retry_delay(base, applied), expected);
     }
-    // Unknown rule fields still fail closed.
-    let typo = format!(
-        "{REGISTRY_FIXTURE}\n[[provider.retry_policy.rules]]\nkind = {{ http_status = 429 }}\nprovidercode = 'slow_down'\naction = 'retry'\n"
-    );
-    assert!(LlmRouter::parse_text(&typo).is_err());
 }
 
 /// Sends one request to a loopback 429 responder and returns the provider
@@ -1029,26 +987,6 @@ async fn loopback_reflected_credential_never_becomes_a_code() {
     assert!(!frag_error.message.contains(key));
     assert_eq!(frag_error.provider_code, None);
     unsafe { std::env::remove_var("LLM_CODE_CRED_XYZ") };
-}
-
-#[test]
-fn effective_retry_delay_never_shortens_backoff() {
-    use crate::retry::effective_retry_delay;
-    let base = Duration::from_millis(5000);
-    assert_eq!(effective_retry_delay(base, None), base);
-    assert_eq!(
-        effective_retry_delay(base, Some(2)),
-        base,
-        "a smaller Retry-After must not shorten the floor"
-    );
-    assert_eq!(
-        effective_retry_delay(base, Some(30)),
-        Duration::from_secs(30)
-    );
-    assert_eq!(
-        effective_retry_delay(Duration::from_millis(200), Some(60)),
-        Duration::from_secs(60)
-    );
 }
 
 #[tokio::test(start_paused = true)]
