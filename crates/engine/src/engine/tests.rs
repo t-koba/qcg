@@ -93,16 +93,7 @@ async fn resumed_file_inputs_reject_untracked_changes() {
         }],
     }))
     .expect("input spec should parse");
-    let contract = Contract {
-        root: root.clone(),
-        manifest,
-        graph: Graph {
-            nodes: BTreeMap::new(),
-            order: Vec::new(),
-        },
-        sha256: "sha256".into(),
-        operational_limits: policy::OperationalLimits::default(),
-    };
+    let contract = test_contract(&root, manifest);
     let fs = crate::FsGateway::new_with_operational_limits(
         root.join("workspace"),
         &contract.manifest.permissions,
@@ -306,13 +297,7 @@ api_key_env = "SECURE_API_KEY"
             file_env: None,
         },
     );
-    let contract = Contract {
-        root: Utf8PathBuf::from("generator"),
-        graph: Graph::build(&manifest).expect("empty graph should build"),
-        manifest,
-        sha256: "test".into(),
-        operational_limits: policy::OperationalLimits::default(),
-    };
+    let contract = test_contract(Utf8Path::new("generator"), manifest);
 
     let mut registry = StepRegistry::new();
     registry.reserve_secret_env_names(llm::LlmProvider::credential_env_names(&provider));
@@ -499,12 +484,18 @@ async fn failed_and_skipped_outcomes_are_visible_to_lifecycle_hooks() {
     let mut failed_manifest = manifest(vec![node("broken", "test.check_fail")]);
     failed_manifest.hooks.step_failed.push(hook(
         "inspect",
-        "test.assert_failure_metadata",
+        "test.assert_metadata",
         HookErrorPolicy::Fail,
     ));
     let failed_contract = test_contract(&failed_dir, failed_manifest);
     let mut registry = test_registry();
-    registry.register(AssertFailureMetadataStep);
+    registry.register(AssertMetadataStep {
+        node: "broken",
+        status: "failed",
+        reason_code: Some("check_failed"),
+        template: "{{ steps.broken.status }}:{{ steps.broken.reason.code }}",
+        rendered: "failed:check_failed",
+    });
     let error = Engine::new(registry)
         .run_with_id(
             "failed-outcome-hook-metadata".into(),
@@ -544,12 +535,18 @@ async fn failed_and_skipped_outcomes_are_visible_to_lifecycle_hooks() {
     let mut skipped_manifest = manifest(vec![skipped]);
     skipped_manifest.hooks.run_succeeded.push(hook(
         "inspect",
-        "test.assert_skipped_metadata",
+        "test.assert_metadata",
         HookErrorPolicy::Fail,
     ));
     let skipped_contract = test_contract(&skipped_dir, skipped_manifest);
     let mut registry = test_registry();
-    registry.register(AssertSkippedMetadataStep);
+    registry.register(AssertMetadataStep {
+        node: "skipped",
+        status: "skipped",
+        reason_code: Some("when_false"),
+        template: "{{ steps.skipped.status }}:{{ steps.skipped.reason.code }}",
+        rendered: "skipped:when_false",
+    });
     Engine::new(registry)
         .run_with_id(
             "skipped-outcome-hook-metadata".into(),
@@ -591,11 +588,17 @@ async fn repair_recheck_sees_the_journal_folded_repair_child_status() {
     let manifest = manifest(vec![
         broken,
         node("repair", "test.pass"),
-        node("recheck", "test.assert_repair_metadata"),
+        node("recheck", "test.assert_metadata"),
     ]);
     let run_dir = temp_run_dir("repair-child-status-visibility");
     let mut registry = test_registry();
-    registry.register(AssertRepairMetadataStep);
+    registry.register(AssertMetadataStep {
+        node: "broken@repair.1/repair",
+        status: "success",
+        reason_code: None,
+        template: r#"{{ steps["broken@repair.1/repair"].status }}"#,
+        rendered: "success",
+    });
     run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect("repair recheck should see the preceding repair child status");
@@ -718,7 +721,7 @@ async fn repair_node_honors_its_own_retry_policy() {
     let run_dir = temp_run_dir("repair-retry");
     let mut registry = StepRegistry::new();
     registry.register(flaky);
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     registry.register(TestCheckFailStep);
     let result = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100).await;
     assert!(
@@ -832,12 +835,20 @@ impl StepExecutor for AssertForeachVarsStep {
     }
 }
 
-struct AssertFailureMetadataStep;
+/// Asserts one folded node metadata path (and, when declared, its reason
+/// code), plus what a template renders from the same path.
+struct AssertMetadataStep {
+    node: &'static str,
+    status: &'static str,
+    reason_code: Option<&'static str>,
+    template: &'static str,
+    rendered: &'static str,
+}
 
 #[async_trait]
-impl StepExecutor for AssertFailureMetadataStep {
+impl StepExecutor for AssertMetadataStep {
     fn type_id(&self) -> &'static str {
-        "test.assert_failure_metadata"
+        "test.assert_metadata"
     }
 
     async fn execute(
@@ -847,108 +858,33 @@ impl StepExecutor for AssertFailureMetadataStep {
     ) -> Result<StepOutcome, StepError> {
         let status = ctx
             .vars
-            .get_path("steps.broken.status")
+            .get_path(&format!("steps.{}.status", self.node))
             .and_then(Value::as_str);
         let code = ctx
             .vars
-            .get_path("steps.broken.reason.code")
+            .get_path(&format!("steps.{}.reason.code", self.node))
             .and_then(Value::as_str);
-        if status != Some("failed") || code != Some("check_failed") {
+        if status != Some(self.status)
+            || self
+                .reason_code
+                .is_some_and(|expected| code != Some(expected))
+        {
             return Err(StepError::failed(
                 &node.id,
-                format!("expected failed/check_failed metadata, got {status:?}/{code:?}"),
+                format!(
+                    "expected {}/{:?} metadata for `{}`, got {status:?}/{code:?}",
+                    self.status, self.reason_code, self.node
+                ),
             ));
         }
-        let rendered = ctx.render_inline(
-            node,
-            "{{ steps.broken.status }}:{{ steps.broken.reason.code }}",
-        )?;
-        if rendered != "failed:check_failed" {
+        let rendered = ctx.render_inline(node, self.template)?;
+        if rendered != self.rendered {
             return Err(StepError::failed(
                 &node.id,
-                format!("template saw unexpected failure metadata: {rendered}"),
-            ));
-        }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
-    }
-}
-
-struct AssertSkippedMetadataStep;
-
-#[async_trait]
-impl StepExecutor for AssertSkippedMetadataStep {
-    fn type_id(&self) -> &'static str {
-        "test.assert_skipped_metadata"
-    }
-
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        let status = ctx
-            .vars
-            .get_path("steps.skipped.status")
-            .and_then(Value::as_str);
-        let code = ctx
-            .vars
-            .get_path("steps.skipped.reason.code")
-            .and_then(Value::as_str);
-        if status != Some("skipped") || code != Some("when_false") {
-            return Err(StepError::failed(
-                &node.id,
-                format!("expected skipped/when_false metadata, got {status:?}/{code:?}"),
-            ));
-        }
-        let rendered = ctx.render_inline(
-            node,
-            "{{ steps.skipped.status }}:{{ steps.skipped.reason.code }}",
-        )?;
-        if rendered != "skipped:when_false" {
-            return Err(StepError::failed(
-                &node.id,
-                format!("template saw unexpected skipped metadata: {rendered}"),
-            ));
-        }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
-    }
-}
-
-struct AssertRepairMetadataStep;
-
-#[async_trait]
-impl StepExecutor for AssertRepairMetadataStep {
-    fn type_id(&self) -> &'static str {
-        "test.assert_repair_metadata"
-    }
-
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        let status = ctx
-            .vars
-            .get_path("steps.broken@repair.1/repair.status")
-            .and_then(Value::as_str);
-        if status != Some("success") {
-            return Err(StepError::failed(
-                &node.id,
-                format!("repair child status was not visible: {status:?}"),
-            ));
-        }
-        let rendered =
-            ctx.render_inline(node, r#"{{ steps["broken@repair.1/repair"].status }}"#)?;
-        if rendered != "success" {
-            return Err(StepError::failed(
-                &node.id,
-                format!("template could not read canonical repair path: {rendered}"),
+                format!(
+                    "template saw unexpected metadata for `{}`: {rendered}",
+                    self.node
+                ),
             ));
         }
         Ok(StepOutcome::Success {
@@ -1441,7 +1377,7 @@ fn foreach_preflight_preserves_control_flow_and_on_fail_rules() {
         let contract = test_contract(&dir, manifest);
         let mut registry = StepRegistry::new();
         registry.register(TestForeachStep);
-        registry.register(TestPassStep);
+        registry.register(TestPassStep::default());
         let result = registry.validate_contract(&contract);
         match expected {
             Ok(()) => result.expect("permitted foreach child must validate"),
@@ -1660,7 +1596,7 @@ async fn repair_node_interaction_suspends_the_cycle() {
     let run_dir = temp_run_dir("repair-needs-user");
     let mut registry = StepRegistry::new();
     registry.register(TestNeedsUserStep);
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     registry.register(TestCheckFailStep);
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
@@ -2226,7 +2162,7 @@ async fn parallel_generic_agent_error_settles_without_resuming() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(ParallelGenericAgentFailure(calls.clone()));
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     let engine = Engine::new(registry);
     let contract = test_contract(&run_dir, manifest);
     for _ in 0..2 {
@@ -2586,18 +2522,11 @@ async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
     let run_dir = temp_run_dir("journal-replay");
     let counter = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&counter),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&counter)),
     });
     for _ in 0..2 {
-        let graph = Graph::build(&manifest).expect("test graph should build");
-        let contract = Contract {
-            root: run_dir.clone(),
-            manifest: manifest.clone(),
-            graph,
-            sha256: "test".into(),
-            operational_limits: policy::OperationalLimits::default(),
-        };
+        let contract = test_contract(&run_dir, manifest.clone());
         Engine::new(registry.clone())
             .run_with_id(
                 "journal-replay".into(),
@@ -2626,8 +2555,8 @@ async fn journal_replay_rejects_contract_drift_before_executing_steps() {
     let run_dir = temp_run_dir("journal-contract-drift");
     let counter = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&counter),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&counter)),
     });
     let graph = Graph::build(&manifest).expect("test graph should build");
     let options = || run_options(run_dir.join("workspace"));
@@ -2723,33 +2652,15 @@ async fn run_manifest(
 
 fn test_registry() -> StepRegistry {
     let mut registry = StepRegistry::new();
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     registry.register(TestCheckFailStep);
     registry.register(TestParallelFailStep);
     registry
 }
 
-struct TestPassStep;
-
-#[derive(Clone)]
-struct CountingPassStep {
-    calls: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl StepExecutor for CountingPassStep {
-    fn type_id(&self) -> &'static str {
-        "test.pass"
-    }
-
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        TestPassStep.execute(ctx, node).await
-    }
+#[derive(Clone, Default)]
+struct TestPassStep {
+    calls: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait]
@@ -2765,6 +2676,9 @@ impl StepExecutor for TestPassStep {
         _ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
+        if let Some(calls) = &self.calls {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(StepOutcome::Success {
             output: Some(json!({ "node": node.id })),
             files: vec![],
@@ -3141,8 +3055,8 @@ async fn elapsed_node_overrun_settles_and_skips_failure_hooks() {
     registry.register(CooperativeWaitStep {
         calls: Arc::clone(&slow_calls),
     });
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&later_calls),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&later_calls)),
     });
 
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
@@ -3234,8 +3148,8 @@ async fn elapsed_overrun_skips_failure_hooks_without_hook_failures() {
     registry.register(CooperativeWaitStep {
         calls: Arc::clone(&hook_calls),
     });
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&notify_calls),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&notify_calls)),
     });
 
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
@@ -3540,51 +3454,7 @@ async fn elapsed_grace_never_returns_success() {
 async fn parent_cancel_reaches_node_execution_promptly() {
     // B11: the node scope derives from the run token, so a parent
     // cancel stops node execution without waiting out any timeout.
-    let manifest = manifest(vec![retry_node(
-        "blocking",
-        "test.cooperative_wait",
-        1,
-        0,
-        None,
-    )]);
-    let run_dir = temp_run_dir("parent-cancel-propagation");
-    let contract = test_contract(&run_dir, manifest);
-    let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::new(AtomicUsize::new(0)),
-    });
-    let run_cancellation = CancellationToken::new();
-    let canceller = run_cancellation.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        canceller.cancel();
-    });
-    let started = std::time::Instant::now();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "parent-cancel-propagation".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                cancellation: run_cancellation,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("parent cancel must stop the run");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "parent cancel must not wait out the node work"
-    );
-    assert!(
-        matches!(
-            error,
-            EngineError::Canceled | EngineError::Step(StepError::Cancelled)
-        ),
-        "parent cancel must surface as cancellation, got: {error}"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
+    parent_cancel_case("parent-cancel-propagation", 1, None).await;
 }
 
 #[tokio::test]
@@ -3708,15 +3578,19 @@ async fn deadline_cancel_normalizes_to_timed_out_for_retry() {
 #[tokio::test]
 async fn parent_cancel_during_deadline_stays_canceled() {
     // C06 counterpart: an actual parent cancel on the deadline path
-    // keeps Cancelled — normalization must not rewrite it to TimedOut.
+    // keeps Cancelled - normalization must not rewrite it to TimedOut.
+    parent_cancel_case("parent-cancel-during-deadline", 2, Some(30)).await;
+}
+
+async fn parent_cancel_case(name: &str, max_attempts: u32, timeout_secs: Option<u64>) {
     let manifest = manifest(vec![retry_node(
-        "canceling-parent",
+        "blocking",
         "test.cooperative_wait",
-        2,
+        max_attempts,
         0,
-        Some(30),
+        timeout_secs,
     )]);
-    let run_dir = temp_run_dir("parent-cancel-during-deadline");
+    let run_dir = temp_run_dir(name);
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
     registry.register(CooperativeWaitStep {
@@ -3728,9 +3602,10 @@ async fn parent_cancel_during_deadline_stays_canceled() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         canceller.cancel();
     });
+    let started = std::time::Instant::now();
     let error = Engine::new(registry)
         .run_with_id(
-            "parent-cancel-during-deadline".into(),
+            name.into(),
             run_dir.join("meta"),
             contract,
             BTreeMap::new(),
@@ -3741,6 +3616,10 @@ async fn parent_cancel_during_deadline_stays_canceled() {
         )
         .await
         .expect_err("parent cancel must stop the run");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "parent cancel must not wait out the node work"
+    );
     assert!(
         matches!(
             error,
@@ -3978,8 +3857,8 @@ async fn lifecycle_hooks_execute_once_and_replay_across_resume() {
     let run_dir = temp_run_dir("hooks-once");
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&calls),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&calls)),
     });
     let mut manifest = manifest(vec![node("build", "test.pass")]);
     manifest
@@ -4142,7 +4021,7 @@ async fn pre_baseline_executed_history_refuses_resume_without_inferring_usage() 
     let before = std::fs::read(&journal_path).unwrap();
 
     let mut registry = StepRegistry::new();
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     let error = Engine::new(registry)
         .run_with_id(
             run_id.into(),
@@ -4282,7 +4161,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     registry.register(AnswerOnceStep(entered.clone()));
     registry.register(SlowPassStep(replay_safe, entered, calls.clone()));
-    registry.register(TestPassStep);
+    registry.register(TestPassStep::default());
     let mut observer = node("observer", "test.pass");
     observer.when = Some(contract::Expr("steps.seed.status == \"success\"".into()));
     let mut flow_manifest = manifest(vec![
@@ -4458,8 +4337,8 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
     let run_dir = temp_run_dir("hooks-warn-hitl");
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
-    registry.register(CountingPassStep {
-        calls: Arc::clone(&calls),
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&calls)),
     });
     registry.register(TestCheckFailStep);
     let mut manifest = manifest(vec![node("build", "test.pass")]);
@@ -4635,17 +4514,9 @@ async fn file_input_update_survives_resume_end_to_end() {
         }],
     }))
     .expect("input spec should parse");
-    let graph = Graph::build(&manifest).expect("test graph should build");
-    let base_manifest = manifest.clone();
-    let base_graph = graph.clone();
+    let contract = test_contract(&run_dir, manifest);
     let canonical = canonical_file_inputs(
-        &Contract {
-            root: run_dir.clone(),
-            manifest: base_manifest.clone(),
-            graph: base_graph.clone(),
-            sha256: "test".into(),
-            operational_limits: policy::OperationalLimits::default(),
-        },
+        &contract,
         BTreeMap::from([(
             "config_file".to_string(),
             json!({"name": "config.txt", "text": "original"}),
@@ -4662,13 +4533,7 @@ async fn file_input_update_survives_resume_end_to_end() {
         .run_with_id(
             run_id.clone(),
             run_dir.join("meta"),
-            Contract {
-                root: run_dir.clone(),
-                manifest: base_manifest.clone(),
-                graph: base_graph.clone(),
-                sha256: "test".into(),
-                operational_limits: policy::OperationalLimits::default(),
-            },
+            contract.clone(),
             canonical.clone(),
             run_options(run_dir.join("workspace")),
         )
@@ -4683,13 +4548,7 @@ async fn file_input_update_survives_resume_end_to_end() {
         .run_with_id(
             run_id,
             run_dir.join("meta"),
-            Contract {
-                root: run_dir.clone(),
-                manifest: base_manifest,
-                graph: base_graph,
-                sha256: "test".into(),
-                operational_limits: policy::OperationalLimits::default(),
-            },
+            contract,
             canonical,
             run_options(run_dir.join("workspace")),
         )
@@ -6243,8 +6102,8 @@ async fn active_elapsed_exhausted_or_crashed_run_starts_no_side_effects() {
         drop(journal);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut registry = StepRegistry::new();
-        registry.register(CountingPassStep {
-            calls: calls.clone(),
+        registry.register(TestPassStep {
+            calls: Some(calls.clone()),
         });
         let error = Engine::new(registry)
             .run_with_id(
