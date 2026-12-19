@@ -53,6 +53,6 @@ Callback `iss` values, when supplied, are checked against the same issuer.
 See [CLI authentication](../../docs/cli-reference.md#chatgpt-subscription-credentials-standalone)
 for explicit account selection, keyring persistence, callback, refresh and logout
 behavior. `cargo test -p cli --bin qcg cli::auth --locked --offline` uses only
-loopback protocol mocks and a memory credential store; the ignored `lock_child`
-test is invoked by the cross-process-lock test as a subprocess helper. No tests
-contact OpenAI, use real credentials or establish subscription eligibility.
+loopback protocol mocks, a memory credential store and a bounded subprocess
+helper that proves the cross-process lock. No tests contact OpenAI, use real
+credentials or establish subscription eligibility.

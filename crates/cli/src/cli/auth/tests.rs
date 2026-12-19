@@ -605,6 +605,104 @@ async fn lock_and_reread_serialize_refresh_and_skip_unexpired_credentials() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+const LOCK_CHILD_ENV: &str = "QCG_TEST_AUTH_LOCK";
+const LOCK_CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn child_report(output: &std::process::Output) -> String {
+    format!(
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+// Subprocess helper for cross_process_lock_excludes_child_and_is_released_on_close:
+// without LOCK_CHILD_ENV it does nothing, so a normal run only exercises the parent.
+#[tokio::test]
+async fn lock_child_observes_parent_lock_then_acquires_after_release() {
+    let Some(dir) = std::env::var_os(LOCK_CHILD_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let lock_path = dir.join(format!("{}.lock", hex::encode(Sha256::digest(b"account"))));
+    let probe = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    std::fs::write(dir.join("blocked"), b"ready").unwrap();
+    drop(probe);
+    let _lock = lock(&dir, "account").await.unwrap();
+    std::fs::write(dir.join("acquired"), b"ready").unwrap();
+}
+
+#[tokio::test]
+async fn cross_process_lock_excludes_child_and_is_released_on_close() {
+    let dir = std::env::temp_dir().join(format!("qcg-auth-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir(&dir).unwrap();
+    let held = lock(&dir, "account").await.unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cli::auth::tests::lock_child_observes_parent_lock_then_acquires_after_release",
+        ])
+        .env(LOCK_CHILD_ENV, &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + LOCK_CHILD_TIMEOUT;
+    while !dir.join("blocked").exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "lock child exited with {status} before reporting a blocked lock:\n{}",
+                child_report(&output)
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "lock child did not report a blocked lock within {LOCK_CHILD_TIMEOUT:?}:\n{}",
+                child_report(&output)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!dir.join("acquired").exists());
+    drop(held);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "lock child did not acquire the released lock within {LOCK_CHILD_TIMEOUT:?}:\n{}",
+                child_report(&output)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let output = child.wait_with_output().unwrap();
+    let report = child_report(&output);
+    assert!(status.success(), "lock child failed:\n{report}");
+    assert!(
+        report.contains("test result: ok. 1 passed; 0 failed"),
+        "lock child did not run exactly the helper test:\n{report}"
+    );
+    assert!(dir.join("acquired").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn logout_success_failure_and_local_only_always_clear_locally() {
     let mock = Mock::new().await;
