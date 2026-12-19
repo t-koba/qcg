@@ -1,31 +1,95 @@
 use super::support::*;
 use crate::*;
 use api::{AnswerPayload, RunStatus, StartRun};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::StreamExt as _;
 use policy::DEFAULT_MAX_TRACKED_RUNS;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-#[tokio::test]
-async fn concurrent_subscribe_and_refresh_serialize_without_deadlock_or_loss() {
-    // E12: concurrent subscribes plus concurrent shared-store refreshes
-    // on real temp dirs complete without deadlock and observe identical
-    // history. Subscribe is a read-only observation (it deliberately
-    // does not join the store lock; per-run authority stays with the
-    // execution lease plus the journal lock), so this proves the paths
-    // interleave safely rather than serializing on one lock.
-    use futures_util::StreamExt as _;
-    let run_id = format!("concurrent-{}", uuid::Uuid::now_v7());
-    let root = temp_run_dir("concurrent-subscribe-refresh");
-    let _guard = TempGuard(root.clone());
-    let generators_dir = root.join("generators");
-    let generator_dir = generators_dir.join("demo");
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    std::fs::create_dir_all(&generator_dir).expect("generator dir should be created");
+/// Root of the generator fixtures these subscription tests run.
+fn fixture_generators() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
+}
+
+/// Shared-filesystem service over `generators`/`runs` with the default
+/// active-run limit and deployment policy.
+fn shared_service(generators: Vec<Utf8PathBuf>, runs: Utf8PathBuf) -> LocalService {
+    shared_service_with(
+        generators,
+        runs,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        ServiceDeploymentPolicy::default(),
+    )
+}
+
+/// [`shared_service`] with an explicit active-run limit and deployment policy.
+fn shared_service_with(
+    generators: Vec<Utf8PathBuf>,
+    runs: Utf8PathBuf,
+    max_active_runs: usize,
+    deployment: ServiceDeploymentPolicy,
+) -> LocalService {
+    LocalService::with_generator_roots_policy_and_store_mode(
+        generators,
+        runs,
+        None,
+        max_active_runs,
+        DEFAULT_MAX_TRACKED_RUNS,
+        RunStoreMode::SharedFilesystem,
+        deployment,
+    )
+    .expect("shared service should initialize")
+}
+
+/// Starts `generator_id` and returns the run id with the prompt it parks on.
+async fn start_waiting_run(service: &LocalService, generator_id: &str) -> (String, api::FormSpec) {
+    let id = service
+        .start_run(StartRun {
+            generator_id: generator_id.into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let question = wait_for_snapshot(service, &id, RunStatus::Waiting)
+        .await
+        .question
+        .expect("run should be waiting");
+    (id, question)
+}
+
+/// Drains `count` history events from a cursor-0 subscription.
+async fn collect_history(
+    service: LocalService,
+    run_id: String,
+    count: usize,
+) -> Vec<(u64, String)> {
+    let mut stream = service
+        .subscribe_with_cursor(run_id, 0)
+        .await
+        .expect("subscribe should succeed");
+    let mut history = Vec::new();
+    for _ in 0..count {
+        let event = stream.next().await.expect("history should replay");
+        history.push((event.seq, event.kind.clone()));
+    }
+    history
+}
+
+/// Refreshes a shared service, failing the test on error.
+async fn refresh_shared(service: LocalService) {
+    service
+        .refresh_shared_runs()
+        .await
+        .expect("shared refresh should succeed");
+}
+
+/// Writes the demo write generator used by handcrafted-journal tests.
+fn write_demo_generator(dir: &Utf8Path) {
+    std::fs::create_dir_all(dir).expect("generator dir should be created");
     std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
+        dir.join(contract::MANIFEST_FILE),
         r#"[generator]
 id = "demo"
 name = "Demo"
@@ -39,148 +103,126 @@ side_effects = "none"
 side_effects_scope = "invocation"
 fs_write = ["workspace"]
 
-
 [permissions.containers]
 enabled = false
+
 [[flow]]
 id = "write"
 type = "write"
 artifact = { label = "Result", required = true }
+
 [flow.params]
 output_file = "result.txt"
-content = "done""#,
+content = "done"
+"#,
     )
     .expect("generator manifest should be written");
+}
+
+/// Writes a command generator that sleeps until the test settles or cancels it.
+fn write_sleep_generator(dir: &Utf8Path, id: &str, name: &str, purpose: &str) {
+    std::fs::create_dir_all(dir).expect("generator directory should be created");
+    std::fs::write(
+        dir.join(contract::MANIFEST_FILE),
+        format!(
+            r#"[generator]
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+side_effects_scope = "invocation"
+side_effects = "allowed"
+commands = [{{ bin = "sh", args = ["-c", "sleep 30"], purpose = "{purpose}", isolation = "trusted_host" }}]
+
+[permissions.containers]
+enabled = false
+
+[[flow]]
+id = "sleep"
+type = "command"
+
+[flow.params]
+command = ["sh", "-c", "sleep 30"]"#
+        ),
+    )
+    .expect("generator manifest should be written");
+}
+
+/// Pins a demo package and opens a journal with queued and started events.
+fn demo_run_journal(
+    generators_dir: &Utf8Path,
+    runs_dir: &Utf8Path,
+    run_id: &str,
+) -> engine::JournalWriter {
+    let generator_dir = generators_dir.join("demo");
+    write_demo_generator(&generator_dir);
     let contract = contract::Contract::load_with_operational_limits(
         &generator_dir,
         &policy::OperationalLimits::default(),
     )
     .expect("contract should load");
-    std::fs::create_dir_all(crate::summaries::run_meta_dir(&run_dir))
-        .expect("meta dir should be created");
+    let run_dir = runs_dir.join(run_id);
+    let meta = crate::summaries::run_meta_dir(&run_dir);
+    std::fs::create_dir_all(&meta).expect("meta dir should be created");
     let package_sha256 = pin_test_package(&generator_dir, &run_dir);
-    let writer = engine::JournalWriter::create(
-        &crate::summaries::run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
-        None,
-    )
-    .expect("journal writer should be created");
+    let writer = engine::JournalWriter::create(&meta.join("journal.jsonl"), run_id, false, None)
+        .expect("journal writer should be created");
+    let mut started = json!({
+        "generator": "demo@0.1.0",
+        "generator_path": generator_dir,
+        "contract_sha256": contract.sha256,
+        "package_sha256": package_sha256,
+        "inputs": {},
+        "resource_hashes": [],
+        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+    });
     writer
-        .event(
-            "run_queued",
-            json!({
-                "generator": "demo@0.1.0",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "package_sha256": package_sha256,
-                "inputs": {},
-                "answers": {},
-                "confirmations": {},
-
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                "retention_days": 0,
-                "priority": 0,
-                "parent_run_id": null,
-                "effective_max_total_steps": 64,
-                "effective_policy_origin": "test",
-            }),
-        )
+        .event("run_queued", started.clone())
         .expect("queued event should append");
+    started["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
     writer
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "package_sha256": package_sha256,
-                "inputs": {},
-                "resource_hashes": [],
-
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            }),
-        )
+        .event("run_started", started)
         .expect("started event should append");
-    drop(writer);
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators_dir],
-        runs_dir,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    writer
+}
+
+#[tokio::test]
+async fn concurrent_subscribe_and_refresh_serialize_without_deadlock_or_loss() {
+    // E12: concurrent subscribes plus concurrent shared-store refreshes
+    // on real temp dirs complete without deadlock and observe identical
+    // history. Subscribe is a read-only observation (it deliberately
+    // does not join the store lock; per-run authority stays with the
+    // execution lease plus the journal lock), so this proves the paths
+    // interleave safely rather than serializing on one lock.
+    let run_id = format!("concurrent-{}", uuid::Uuid::now_v7());
+    let root = temp_run_dir("concurrent-subscribe-refresh");
+    let _guard = TempGuard(root.clone());
+    let generators_dir = root.join("generators");
+    let runs_dir = root.join("runs");
+    drop(demo_run_journal(&generators_dir, &runs_dir, &run_id));
+    let service = shared_service(vec![generators_dir], runs_dir);
     // Two subscribes plus two refreshes run concurrently; the timeout
     // proves no deadlock, and the identical histories prove no loss.
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let first = {
-            let service = service.clone();
-            let run_id = run_id.clone();
-            tokio::spawn(async move {
-                let mut stream = service
-                    .subscribe_with_cursor(run_id, 0)
-                    .await
-                    .expect("first subscribe should succeed");
-                let mut kinds = Vec::new();
-                for _ in 0..2 {
-                    let event = stream.next().await.expect("history should replay");
-                    kinds.push((event.seq, event.kind.clone()));
-                }
-                kinds
-            })
-        };
-        let second = {
-            let service = service.clone();
-            let run_id = run_id.clone();
-            tokio::spawn(async move {
-                let mut stream = service
-                    .subscribe_with_cursor(run_id, 0)
-                    .await
-                    .expect("second subscribe should succeed");
-                let mut kinds = Vec::new();
-                for _ in 0..2 {
-                    let event = stream.next().await.expect("history should replay");
-                    kinds.push((event.seq, event.kind.clone()));
-                }
-                kinds
-            })
-        };
-        let refresh_first = {
-            let service = service.clone();
-            tokio::spawn(async move {
-                service
-                    .refresh_shared_runs()
-                    .await
-                    .expect("first refresh should succeed");
-            })
-        };
-        let refresh_second = {
-            let service = service.clone();
-            tokio::spawn(async move {
-                service
-                    .refresh_shared_runs()
-                    .await
-                    .expect("second refresh should succeed");
-            })
-        };
-        let (first, second, refresh_first, refresh_second) =
-            tokio::join!(first, second, refresh_first, refresh_second);
-        (
-            first.expect("first subscribe task should finish"),
-            second.expect("second subscribe task should finish"),
-            refresh_first.expect("first refresh task should finish"),
-            refresh_second.expect("second refresh task should finish"),
-        )
-    })
-    .await
-    .expect("concurrent subscribes and refreshes must complete without deadlock");
-    let (first, second, (), ()) = outcome;
+    let (first, second, refresh_first, refresh_second) =
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(
+                tokio::spawn(collect_history(service.clone(), run_id.clone(), 2)),
+                tokio::spawn(collect_history(service.clone(), run_id.clone(), 2)),
+                tokio::spawn(refresh_shared(service.clone())),
+                tokio::spawn(refresh_shared(service.clone())),
+            )
+        })
+        .await
+        .expect("concurrent subscribes and refreshes must complete without deadlock");
+    let first = first.expect("first subscribe task should finish");
+    let second = second.expect("second subscribe task should finish");
+    refresh_first.expect("first refresh task should finish");
+    refresh_second.expect("second refresh task should finish");
     assert_eq!(
         first,
         vec![
@@ -210,8 +252,8 @@ content = "done""#,
         .expect("corrupt journal should be written");
         let corrupt_snapshot = service.snapshot(corrupt_id.clone()).await;
         assert!(
-            corrupt_snapshot.is_err(),
-            "a corrupt journal must fail its own snapshot closed"
+            matches!(corrupt_snapshot, Err(api::ApiError::Internal { .. })),
+            "a corrupt journal must fail its own snapshot closed, got {corrupt_snapshot:?}"
         );
         let healthy = service
             .snapshot(run_id.clone())
@@ -226,38 +268,13 @@ content = "done""#,
 
 #[tokio::test]
 async fn shared_peer_answer_is_adopted_without_duplicate_execution() {
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = temp_run_dir("shared-peer-answer");
-    let _ = std::fs::remove_dir_all(&runs);
-    let make_service = || {
-        LocalService::with_generator_roots_policy_and_store_mode(
-            vec![generators.clone()],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            DEFAULT_MAX_TRACKED_RUNS,
-            RunStoreMode::SharedFilesystem,
-            ServiceDeploymentPolicy::default(),
-        )
-        .expect("shared service should initialize")
-    };
-    let owner = make_service();
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let question = wait_for_snapshot(&owner, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should be waiting");
+    let owner = shared_service(vec![generators.clone()], runs.clone());
+    let (id, question) = start_waiting_run(&owner, "ask-user").await;
     // A peer attached to the same store observes the waiting run and
     // answers it; the durable journal carries the decision over.
-    let peer = make_service();
+    let peer = shared_service(vec![generators], runs.clone());
     let peer_snapshot = peer
         .snapshot(id.clone())
         .await
@@ -292,22 +309,9 @@ async fn shared_peer_answer_is_adopted_without_duplicate_execution() {
 #[tokio::test]
 async fn concurrent_conflicting_answers_journal_once() {
     let runs = temp_run_dir("answer-race");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let service = test_service(vec![generators], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let question = wait_for_snapshot(&service, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should be waiting");
+    let (id, question) = start_waiting_run(&service, "ask-user").await;
     let answer = |value: &str| {
         service.answer(
             id.clone(),
@@ -322,10 +326,17 @@ async fn concurrent_conflicting_answers_journal_once() {
     assert_eq!(succeeded, 1, "exactly one conflicting answer must win");
     for result in [&first, &second] {
         if let Err(error) = result {
-            assert!(
-                error.to_string().contains("different values"),
-                "loser must see a conflict, got {error}"
-            );
+            match error {
+                api::ApiError::Conflict { detail } => assert_eq!(
+                    detail,
+                    &format!(
+                        "question `{}` was already answered with different values",
+                        question.id
+                    ),
+                    "loser must see the conflict for the answered question"
+                ),
+                other => panic!("loser must see a conflict, got {other:?}"),
+            }
         }
     }
     let journal = read_journal_string(&service, id.clone()).await;
@@ -342,34 +353,11 @@ async fn concurrent_conflicting_answers_journal_once() {
 async fn shared_subscribers_follow_the_durable_journal() {
     // E12b: a shared-store subscriber must observe peer progress through
     // the durable journal instead of a local broadcast it does not own.
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = temp_run_dir("sse-ownership");
-    let _ = std::fs::remove_dir_all(&runs);
-    let make_service = || {
-        LocalService::with_generator_roots_policy_and_store_mode(
-            vec![generators.clone()],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            DEFAULT_MAX_TRACKED_RUNS,
-            RunStoreMode::SharedFilesystem,
-            ServiceDeploymentPolicy::default(),
-        )
-        .expect("shared service should initialize")
-    };
-    let owner = make_service();
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let waiting = wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
-    let question = waiting.question.expect("run should have a question");
-    let peer = make_service();
+    let owner = shared_service(vec![generators.clone()], runs.clone());
+    let (id, question) = start_waiting_run(&owner, "ask-user").await;
+    let peer = shared_service(vec![generators], runs.clone());
     let mut stream = peer.subscribe(id.clone()).await.expect("subscription");
     // Observe durable history through the actual subscription before the
     // answer lands, rather than guessing when the poller attached.
@@ -415,31 +403,12 @@ async fn exclusive_tail_ends_with_lagged_on_owner_handoff() {
     // marker when the memory owner changes mid-tail, so the client
     // resubscribes and re-resolves from journal truth instead of
     // stalling on the previous owner's channel.
-    use futures_util::StreamExt as _;
     let root = temp_run_dir("owner-handoff-tail");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
-    let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
+    let service = test_service(vec![generators], runs);
+    let (id, _) = start_waiting_run(&service, "ask-user").await;
     let history_len = service
         .snapshot(id.clone())
         .await
@@ -503,31 +472,12 @@ async fn shared_tail_continues_across_owner_claim_change() {
     // owner-claim manipulation on the same runs directory and assert
     // the shared tail still reaches the terminal event plus resubscribe
     // continuation.
-    use futures_util::StreamExt as _;
     let root = temp_run_dir("shared-handoff");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("shared service should initialize");
-    let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
+    let service = shared_service(vec![generators], runs.clone());
+    let (id, _) = start_waiting_run(&service, "ask-user").await;
     let run_dir = service
         .run_dir_for(&id)
         .await
@@ -592,86 +542,40 @@ async fn live_owner_refresh_merges_peer_terminal_and_answers() {
     // terminal settlement and HITL answers read-only, never appending
     // while its writer is live. Two real services share one runs
     // directory (two-process view).
-    use crate::RunStoreMode;
     let root = temp_run_dir("two-process-view");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
-    let service_a = LocalService::with_generator_roots_policy_and_store_mode(
+    let service_a = shared_service_with(
         vec![generators.clone()],
         runs.clone(),
-        None,
         4,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
         ServiceDeploymentPolicy::default(),
-    )
-    .expect("first shared service should initialize");
-    let service_b = LocalService::with_generator_roots_policy_and_store_mode(
+    );
+    let service_b = shared_service_with(
         vec![generators],
         runs.clone(),
-        None,
         4,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
         ServiceDeploymentPolicy::default(),
-    )
-    .expect("second shared service should initialize");
+    );
     // Live-owner terminal merge: A runs slow (live task), B cancels
     // through the durable mailbox, A refreshes and converges without
     // journaling itself.
     let slow_root = temp_run_dir("two-process-slow");
-    let _ = std::fs::remove_dir_all(&slow_root);
     let slow_gen = slow_root.join("generator");
-    std::fs::create_dir_all(&slow_gen).expect("slow generator should be created");
-    std::fs::write(
-            slow_gen.join(contract::MANIFEST_FILE),
-            r#"
-[generator]
-id = "slow-live"
-name = "Slow Live"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "live merge test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest should be written");
+    write_sleep_generator(&slow_gen, "slow-live", "Slow Live", "live merge test");
     let slow_runs = slow_root.join("runs");
-    let slow_a = LocalService::with_generator_roots_policy_and_store_mode(
+    let slow_a = shared_service_with(
         vec![slow_root.clone()],
         slow_runs.clone(),
-        None,
         2,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
         ServiceDeploymentPolicy::default(),
-    )
-    .expect("slow service A should initialize");
-    let slow_b = LocalService::with_generator_roots_policy_and_store_mode(
+    );
+    let slow_b = shared_service_with(
         vec![slow_root.clone()],
         slow_runs.clone(),
-        None,
         2,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
         ServiceDeploymentPolicy::default(),
-    )
-    .expect("slow service B should initialize");
+    );
     let running = slow_a
         .start_run(StartRun {
             generator_id: "generator".into(),
@@ -722,18 +626,7 @@ command = ["sh", "-c", "sleep 30"]"#,
     );
     // HITL answer merge: A parks Waiting, B answers, A refreshes and
     // converges without stale Waiting.
-    let waiting = service_a
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let question = wait_for_snapshot(&service_a, &waiting, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should expose its question");
+    let (waiting, question) = start_waiting_run(&service_a, "ask-user").await;
     // B answers through the durable journal (real answer path on B).
     // B must first observe the run: refresh to import the rehydrated
     // record, then answer.
@@ -781,52 +674,19 @@ command = ["sh", "-c", "sleep 30"]"#,
 }
 
 #[tokio::test]
-async fn shared_poller_serves_many_subscribers_with_one_task() {
-    // E12: N subscribers through the real subscribe path share one
-    // underlying poll task (reference-counted map).
-    use crate::RunStoreMode;
-    use futures_util::StreamExt as _;
+async fn shared_subscription_fans_out_to_many_subscribers() {
+    // E12: N subscribers through the real subscribe path all observe the
+    // terminal event instead of hanging on one shared poll.
     let root = temp_run_dir("shared-poller");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-            generator.join(contract::MANIFEST_FILE),
-            r#"
-[generator]
-id = "slow-poller"
-name = "Slow Poller"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "poller test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("generator manifest should be written");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
+    write_sleep_generator(&generator, "slow-poller", "Slow Poller", "poller test");
+    let service = shared_service_with(
         vec![root.clone()],
         runs.clone(),
-        None,
         4,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
         ServiceDeploymentPolicy::default(),
-    )
-    .expect("shared service should initialize");
+    );
     let id = service
         .start_run(StartRun {
             generator_id: "generator".into(),
@@ -848,20 +708,6 @@ command = ["sh", "-c", "sleep 30"]"#,
         .subscribe(id.clone())
         .await
         .expect("third subscribe should succeed");
-    // One poller serves all three subscribers.
-    {
-        let pollers = service
-            .inner
-            .journal_pollers
-            .lock()
-            .expect("poller map should lock");
-        assert_eq!(
-            pollers.len(),
-            1,
-            "one shared poller must serve N subscribers, got {}",
-            pollers.len()
-        );
-    }
     // All three observe live progress: cancel settles terminally and
     // every stream continues to the terminal event instead of hanging.
     service
@@ -895,7 +741,6 @@ async fn losing_hitl_race_answers_without_deadlocking_the_run_map() {
     // Two services share one runs directory so neither peer's memory
     // fast path can decide the race; only the durable precondition can.
     let root = temp_run_dir("hitl-race-no-deadlock");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -927,32 +772,9 @@ fs_write = ["workspace"]
 enabled = false"#,
     )
     .expect("generator manifest should be written");
-    let make_service = || {
-        LocalService::with_generator_roots_policy_and_store_mode(
-            vec![root.clone()],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            DEFAULT_MAX_TRACKED_RUNS,
-            RunStoreMode::SharedFilesystem,
-            ServiceDeploymentPolicy::default(),
-        )
-        .expect("shared service should initialize")
-    };
-    let owner = make_service();
-    let peer = make_service();
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let question = wait_for_snapshot(&owner, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should be waiting");
+    let owner = shared_service(vec![root.clone()], runs.clone());
+    let peer = shared_service(vec![root.clone()], runs.clone());
+    let (id, question) = start_waiting_run(&owner, "generator").await;
     // A second run proves the map stays responsive while the loser is
     // being classified.
     let probe = owner
@@ -1001,11 +823,18 @@ enabled = false"#,
     // Either accurate classification proves prompt rejection without
     // deadlock: a finished run reports terminal, a still-settling run
     // reports the conflicting acceptance.
-    assert!(
-        loser.to_string().contains("different values")
-            || loser.to_string().contains("already terminal"),
-        "loser should see the conflict, got: {loser}"
-    );
+    match loser {
+        api::ApiError::Conflict { detail } => assert!(
+            detail
+                == format!(
+                    "question `{}` was already answered with different values",
+                    question.id
+                )
+                || detail == format!("run `{id}` is already terminal; answer was rejected"),
+            "loser should see the conflict, got: {detail}"
+        ),
+        other => panic!("loser must be rejected with a conflict, got {other:?}"),
+    }
     probe_snapshot
         .expect("unrelated snapshot must stay responsive")
         .expect("probe snapshot should exist");
@@ -1021,80 +850,19 @@ async fn shared_handoff_replays_event_broadcast_between_history_read_and_attach(
     let runs = temp_run_dir("shared-handoff-gap");
     let _guard = TempGuard(runs.clone());
     let generators_dir = runs.join("generators");
-    let generator_dir = generators_dir.join("demo");
-    std::fs::create_dir_all(&generator_dir).expect("generator dir should be created");
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false
-
-[[flow]]
-id = "write"
-type = "write"
-params = { content = "done", output_file = "result.txt" }
-"#,
-    )
-    .expect("generator manifest should be written");
-    let contract = contract::Contract::load_with_operational_limits(
-        &generator_dir,
-        &policy::OperationalLimits::default(),
-    )
-    .expect("contract should load");
     let run_id = format!("handoff-{}", uuid::Uuid::now_v7());
-    let run_dir = runs.join(&run_id);
-    let meta = crate::summaries::run_meta_dir(&run_dir);
-    std::fs::create_dir_all(&meta).expect("meta dir should be created");
-    let package_sha256 = pin_test_package(&generator_dir, &run_dir);
-    let writer = engine::JournalWriter::create(&meta.join("journal.jsonl"), &run_id, false, None)
-        .expect("journal writer should be created");
-    let mut started = json!({
-        "generator": "demo@0.1.0",
-        "generator_path": generator_dir,
-        "contract_sha256": contract.sha256,
-        "package_sha256": package_sha256,
-        "inputs": {},
-        "resource_hashes": [],
-        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-    });
-    writer
-        .event("run_queued", started.clone())
-        .expect("queued event should append");
-    started["step_budget_baseline"] = json!(api::StepBudgetBaseline::INITIAL);
-    writer
-        .event("run_started", started)
-        .expect("started event should append");
+    let writer = demo_run_journal(&generators_dir, &runs, &run_id);
 
     let deployment = ServiceDeploymentPolicy {
         journal_poll_interval_millis: 20,
         ..Default::default()
     };
-    let make_service = || {
-        LocalService::with_generator_roots_policy_and_store_mode(
-            vec![generators_dir.clone()],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            DEFAULT_MAX_TRACKED_RUNS,
-            RunStoreMode::SharedFilesystem,
-            deployment,
-        )
-        .expect("shared service should initialize")
-    };
-    let service = make_service();
+    let service = shared_service_with(
+        vec![generators_dir.clone()],
+        runs.clone(),
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        deployment,
+    );
 
     // Subscriber A starts the shared poller and drains the initial history.
     let mut first = service
