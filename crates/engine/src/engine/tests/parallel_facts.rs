@@ -24,12 +24,7 @@ impl StepExecutor for WaveFactStep {
     fn type_id(&self) -> &'static str {
         "test.wave_fact"
     }
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
     async fn execute(
         &self,
         ctx: &mut StepContext<'_>,
@@ -79,11 +74,30 @@ fn probe_registry() -> (StepRegistry, WaveFactStep) {
     (registry, probe)
 }
 
-fn setup(ids: &[&str]) -> (Manifest, StepRegistry, WaveFactStep) {
-    let mut manifest = manifest(ids.iter().map(|id| node(id, "test.wave_fact")).collect());
+fn parallel_manifest(ids: &[&str], kind: &str) -> Manifest {
+    let mut manifest = manifest(ids.iter().map(|id| node(id, kind)).collect());
     manifest.parallel = ids.iter().map(|id| (*id).into()).collect();
+    manifest
+}
+
+fn foreach_manifest(each: NodeDef, child_kind: &str) -> Manifest {
+    let mut manifest = manifest(vec![each]);
+    manifest.inputs = foreach_items_input();
+    manifest
+        .blocks
+        .insert("body".into(), vec![node("child", child_kind)]);
+    manifest
+}
+
+fn setup(ids: &[&str]) -> (Manifest, StepRegistry, WaveFactStep) {
     let (registry, probe) = probe_registry();
-    (manifest, registry, probe)
+    (parallel_manifest(ids, "test.wave_fact"), registry, probe)
+}
+
+async fn within_liveness<F: std::future::Future>(what: &str, future: F) -> F::Output {
+    tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, future)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
 }
 
 fn facts(events: &[Value]) -> Vec<&Value> {
@@ -100,6 +114,18 @@ fn fact<'a>(events: &'a [Value], node: &str) -> &'a Value {
         .collect();
     assert_eq!(found.len(), 1, "one join fact for {node}");
     found[0]
+}
+
+fn foreach_reports(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event["t"].as_str(),
+                Some("foreach_iteration_settled" | "foreach_sibling_drained")
+            )
+        })
+        .collect()
 }
 
 fn assert_join_before_settlement(events: &[Value]) {
@@ -133,12 +159,12 @@ fn assert_join_before_settlement(events: &[Value]) {
 async fn parallel_facts_attribute_fail_fast_abort_beside_interaction() {
     let (manifest, registry, probe) = setup(&["terminal", "pending"]);
     let dir = temp_run_dir("wave-facts-terminal");
-    let result = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    let _guard = TempGuard(dir.clone());
+    let result = within_liveness(
+        "the interaction wave must settle",
         run_wave(manifest, registry, dir.clone()),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(result, Err(EngineError::NeedsUser { .. })));
     assert_eq!(*probe.stops.lock().unwrap(), [false]);
     let events = journal_events(&dir);
@@ -151,7 +177,6 @@ async fn parallel_facts_attribute_fail_fast_abort_beside_interaction() {
     assert_eq!(pending["classification"], "scheduler_abort");
     assert_eq!(pending["cancellation_cause"], "fail_fast");
     assert_join_before_settlement(&events);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -159,12 +184,11 @@ async fn parallel_fail_fast_abort_marks_sibling_terminal() {
     let (manifest, registry, probe) = setup(&["failure", "pending"]);
     let dir = temp_run_dir("wave-terminal-stop");
     let _guard = TempGuard(dir.clone());
-    let error = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    let error = within_liveness(
+        "the fail-fast wave must settle",
         run_wave(manifest, registry, dir),
     )
     .await
-    .unwrap()
     .expect_err("the trigger must fail the wave");
     assert!(error.to_string().contains("fail-fast trigger"));
     assert_eq!(*probe.stops.lock().unwrap(), [true]);
@@ -179,17 +203,13 @@ async fn foreach_fail_fast_abort_preserves_sibling_until_retry_exhaustion() {
         timeout_secs: None,
         on_indeterminate: contract::RetryOnIndeterminate::Fail,
     });
-    let mut manifest = manifest(vec![each]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("body".into(), vec![node("child", "test.wave_fact")]);
+    let manifest = foreach_manifest(each, "test.wave_fact");
     let (mut registry, probe) = probe_registry();
     registry.register(TestForeachStep);
     let dir = temp_run_dir("foreach-sibling-stop");
     let _guard = TempGuard(dir.clone());
-    let error = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    let error = within_liveness(
+        "the foreach retry must exhaust",
         run_engine_with(
             manifest,
             registry,
@@ -199,7 +219,6 @@ async fn foreach_fail_fast_abort_preserves_sibling_until_retry_exhaustion() {
         ),
     )
     .await
-    .unwrap()
     .expect_err("the trigger must exhaust the foreach retry");
     assert!(error.to_string().contains("fail-fast trigger"));
     assert_eq!(*probe.stops.lock().unwrap(), [false, true]);
@@ -209,12 +228,12 @@ async fn foreach_fail_fast_abort_preserves_sibling_until_retry_exhaustion() {
 async fn parallel_facts_attribute_panic_without_payload() {
     let (manifest, registry, _) = setup(&["panic", "pending"]);
     let dir = temp_run_dir("wave-facts-panic");
-    let result = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    let _guard = TempGuard(dir.clone());
+    let result = within_liveness(
+        "the panicking wave must settle",
         run_wave(manifest, registry, dir.clone()),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(result.is_err());
     let events = journal_events(&dir);
     assert_eq!(facts(&events).len(), 2);
@@ -224,13 +243,13 @@ async fn parallel_facts_attribute_panic_without_payload() {
         "scheduler_abort"
     );
     assert_join_before_settlement(&events);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn parallel_facts_attribute_parent_cancellation() {
     let (manifest, registry, probe) = setup(&["pending", "other_pending"]);
     let dir = temp_run_dir("wave-facts-parent");
+    let _guard = TempGuard(dir.clone());
     let contract = test_contract(&dir, manifest);
     let cancellation = CancellationToken::new();
     let engine = Engine::new(registry);
@@ -248,11 +267,10 @@ async fn parallel_facts_attribute_parent_cancellation() {
         probe.ready.acquire_many(2).await.unwrap().forget();
         cancellation.cancel();
     };
-    let (result, ()) = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
+    let (result, ()) = within_liveness("the wave must observe parent cancellation", async {
         tokio::join!(run, cancel)
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(result, Err(EngineError::Canceled)));
     assert_eq!(*probe.stops.lock().unwrap(), [true, true]);
     let events = journal_events(&dir);
@@ -263,20 +281,19 @@ async fn parallel_facts_attribute_parent_cancellation() {
         assert_eq!(joined["drain_cause"], "parent_cancellation");
         assert_eq!(joined["cancellation_cause"], "parent_cancellation");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn parallel_facts_success_replays_and_streams_without_state_changes() {
     let (manifest, registry, _) = setup(&["success", "other_success"]);
     let dir = temp_run_dir("wave-facts-replay");
+    let _guard = TempGuard(dir.clone());
     for _ in 0..2 {
-        tokio::time::timeout(
-            crate::test_support::TEST_LIVENESS_GUARD,
+        within_liveness(
+            "the replayed wave must settle",
             run_wave(manifest.clone(), registry.clone(), dir.clone()),
         )
         .await
-        .unwrap()
         .unwrap();
     }
     let events = journal_events(&dir);
@@ -305,7 +322,6 @@ async fn parallel_facts_success_replays_and_streams_without_state_changes() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Failure-first with an already-ready durable continuation: the pending sibling's
@@ -326,12 +342,7 @@ impl StepExecutor for QueuedWaveStep {
         "test.queued_wave"
     }
 
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
 
     async fn execute(
         &self,
@@ -372,46 +383,30 @@ impl StepExecutor for QueuedWaveStep {
     }
 }
 
+fn queued_probe(question_id: &'static str) -> (QueuedWaveStep, Arc<Mutex<Vec<bool>>>) {
+    let probe = QueuedWaveStep {
+        entered: Arc::new(Semaphore::new(0)),
+        failure_signal: Arc::new(Semaphore::new(0)),
+        stops: Arc::default(),
+        question_id,
+    };
+    let stops = Arc::clone(&probe.stops);
+    (probe, stops)
+}
+
 #[tokio::test]
 async fn parallel_queued_interaction_preserves_pending_task() {
-    let entered = Arc::new(Semaphore::new(0));
-    let failure_signal = Arc::new(Semaphore::new(0));
-    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let probe = QueuedWaveStep {
-        entered: Arc::clone(&entered),
-        failure_signal: Arc::clone(&failure_signal),
-        stops: Arc::clone(&stops),
-        question_id: "wave-question",
-    };
+    let (probe, stops) = queued_probe("wave-question");
     let mut registry = StepRegistry::new();
     registry.register(probe);
-    let mut manifest = manifest(
-        ["failure", "interaction", "pending"]
-            .into_iter()
-            .map(|id| node(id, "test.queued_wave"))
-            .collect(),
-    );
-    manifest.parallel = ["failure", "interaction", "pending"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let manifest = parallel_manifest(&["failure", "interaction", "pending"], "test.queued_wave");
     let dir = temp_run_dir("wave-queued-interaction");
     let _guard = TempGuard(dir.clone());
-    let contract = test_contract(&dir, manifest);
-    let mut options = run_options(dir.join("workspace"));
-    options.max_parallel_steps = 3;
-    let result = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
-        Engine::new(registry).run_with_id(
-            "wave-queued".into(),
-            dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            options,
-        ),
+    let result = within_liveness(
+        "the queued-interaction wave must settle",
+        run_parallel(manifest, registry, dir.clone(), 3, "wave-queued"),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(
         matches!(result, Err(EngineError::NeedsUser { .. })),
         "queued interaction must win over the earlier failure: {result:?}"
@@ -429,10 +424,7 @@ async fn parallel_queued_interaction_preserves_pending_task() {
     assert_eq!(interaction["outcome"], "needs_user");
     let pending = fact(&events, "pending");
     assert_eq!(pending["classification"], "scheduler_abort");
-    let joins: Vec<_> = events
-        .iter()
-        .filter(|event| event["t"] == "parallel_task_joined")
-        .collect();
+    let joins = facts(&events);
     assert_eq!(joins[0]["node"], "failure");
     assert_eq!(joins[1]["node"], "interaction");
     assert_join_before_settlement(&events);
@@ -440,56 +432,34 @@ async fn parallel_queued_interaction_preserves_pending_task() {
 
 #[tokio::test]
 async fn parallel_wave_start_failure_stops_siblings_despite_queued_interaction() {
-    let entered = Arc::new(Semaphore::new(0));
-    let failure_signal = Arc::new(Semaphore::new(0));
-    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let probe = QueuedWaveStep {
-        entered,
-        failure_signal,
-        stops: Arc::clone(&stops),
-        question_id: "wave-question",
-    };
+    let (probe, stops) = queued_probe("wave-question");
     let mut registry = StepRegistry::new();
     registry.register(probe);
-    let mut manifest = manifest(
-        ["failure", "interaction", "pending", "zz_not_started"]
-            .into_iter()
-            .map(|id| node(id, "test.queued_wave"))
-            .collect(),
+    let manifest = parallel_manifest(
+        &["failure", "interaction", "pending", "zz_not_started"],
+        "test.queued_wave",
     );
-    manifest.parallel = ["failure", "interaction", "pending", "zz_not_started"]
-        .into_iter()
-        .map(String::from)
-        .collect();
 
     let hook = Arc::new(crate::engine::FailFastTestHook::default());
     hook.pause_wave_start
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = temp_run_dir("wave-start-error-queued-interaction");
     let _guard = TempGuard(dir.clone());
-    let contract = test_contract(&dir, manifest);
-    let mut options = run_options(dir.join("workspace"));
-    options.max_parallel_steps = 4;
-    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
-    let run_dir = dir.clone();
-    let run = tokio::spawn(async move {
-        engine
-            .run_with_id(
-                "wave-start-error-queued-interaction".into(),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::new(),
-                options,
-            )
-            .await
-    });
+    let run = spawn_hooked_run(
+        &dir,
+        "wave-start-error-queued-interaction",
+        manifest,
+        registry,
+        BTreeMap::new(),
+        4,
+        &hook,
+    );
 
-    tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    within_liveness(
+        "the scheduler must pause after spawning the first three wave tasks",
         hook.wave_start.notified(),
     )
-    .await
-    .expect("scheduler pauses after spawning the first three wave tasks");
+    .await;
     let handles = {
         let handles = hook.handles.lock().unwrap();
         assert_eq!(handles.len(), 3, "three siblings start before the failure");
@@ -505,9 +475,8 @@ async fn parallel_wave_start_failure_stops_siblings_despite_queued_interaction()
     hook.fail_next_wave_start
         .store(true, std::sync::atomic::Ordering::Relaxed);
     hook.wave_start_resume.notify_one();
-    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
+    let result = within_liveness("the run must settle after the wave-start failure", run)
         .await
-        .expect("run must settle after the wave-start failure")
         .expect("run task stays alive");
     let error = result.expect_err("start failure must win over the queued interaction");
     assert!(
@@ -571,28 +540,18 @@ async fn foreach_queued_terminal_case(
 ) {
     // A ready continuation preserves the pending task only if index order will
     // actually return that continuation. Semaphores fix report order; no sleeps.
-    let entered = Arc::new(Semaphore::new(0));
-    let failure_signal = Arc::new(Semaphore::new(0));
-    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let child = QueuedWaveStep {
-        entered: Arc::clone(&entered),
-        failure_signal: Arc::clone(&failure_signal),
-        stops: Arc::clone(&stops),
-        question_id: "foreach-question",
-    };
-    let each = foreach_node("each", "body", "inputs.items", 3, 10);
-    let mut manifest = manifest(vec![each]);
-    manifest.inputs = foreach_items_input();
-    manifest
-        .blocks
-        .insert("body".into(), vec![node("child", "test.queued_wave")]);
+    let (child, stops) = queued_probe("foreach-question");
+    let manifest = foreach_manifest(
+        foreach_node("each", "body", "inputs.items", 3, 10),
+        "test.queued_wave",
+    );
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
     registry.register(child);
     let dir = temp_run_dir(&format!("foreach-queued-{case}"));
     let _guard = TempGuard(dir.clone());
-    let result = tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
+    let result = within_liveness(
+        "the queued foreach wave must settle",
         run_engine_with(
             manifest,
             registry,
@@ -601,8 +560,7 @@ async fn foreach_queued_terminal_case(
             100,
         ),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         matches!(result, Err(EngineError::NeedsUser { .. })),
         expect_interaction,
@@ -614,12 +572,7 @@ async fn foreach_queued_terminal_case(
         "pending task stop did not match the selected terminal result"
     );
     let events = journal_events(&dir);
-    let reports: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event["t"] == "foreach_iteration_settled" || event["t"] == "foreach_sibling_drained"
-        })
-        .collect();
+    let reports = foreach_reports(&events);
     let failure_index = items.iter().position(|item| *item == "failure").unwrap();
     let interaction_index = items
         .iter()
@@ -639,12 +592,22 @@ async fn run_wave(
     registry: StepRegistry,
     dir: Utf8PathBuf,
 ) -> Result<OutputManifest, EngineError> {
+    run_parallel(manifest, registry, dir, 2, "wave-facts").await
+}
+
+async fn run_parallel(
+    manifest: Manifest,
+    registry: StepRegistry,
+    dir: Utf8PathBuf,
+    max_parallel_steps: usize,
+    run_id: &str,
+) -> Result<OutputManifest, EngineError> {
     let contract = test_contract(&dir, manifest);
     let mut options = run_options(dir.join("workspace"));
-    options.max_parallel_steps = 2;
+    options.max_parallel_steps = max_parallel_steps;
     Engine::new(registry)
         .run_with_id(
-            "wave-facts".into(),
+            run_id.into(),
             dir.join("meta"),
             contract,
             BTreeMap::new(),
@@ -653,19 +616,77 @@ async fn run_wave(
         .await
 }
 
+fn spawn_hooked_run(
+    dir: &Utf8PathBuf,
+    run_id: &'static str,
+    manifest: Manifest,
+    registry: StepRegistry,
+    inputs: BTreeMap<String, Value>,
+    max_parallel_steps: usize,
+    hook: &Arc<crate::engine::FailFastTestHook>,
+) -> tokio::task::JoinHandle<Result<OutputManifest, EngineError>> {
+    let contract = test_contract(dir, manifest);
+    let mut options = run_options(dir.join("workspace"));
+    options.max_parallel_steps = max_parallel_steps;
+    let engine = Engine::new(registry).with_test_hook(Arc::clone(hook));
+    let run_dir = dir.clone();
+    tokio::spawn(async move {
+        engine
+            .run_with_id(
+                run_id.into(),
+                run_dir.join("meta"),
+                contract,
+                inputs,
+                options,
+            )
+            .await
+    })
+}
+
 // Late-terminal cutoff regressions: the fail-fast cutoff is the candidate set
 // collected before sibling stop/abort. Late joins keep facts and quiescence
-// but never change the selected terminal outcome. No sleeps: the scheduler
-// pauses after the cutoff is collected, the test completes the late sibling
-// in that pause, waits for its JoinSet task to finish, then resumes.
+// but never change the selected terminal outcome.
 async fn wait_handle_finished(handle: &tokio::task::AbortHandle) {
-    tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("late sibling JoinSet task must finish while the scheduler is paused");
+    within_liveness(
+        "the late sibling JoinSet task must finish while the scheduler is paused",
+        async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+}
+
+// No sleeps: the scheduler pauses after the cutoff is collected, the test completes
+// one late sibling in that pause, waits for its JoinSet task to finish, then resumes.
+async fn resume_after_cutoff(
+    run: tokio::task::JoinHandle<Result<OutputManifest, EngineError>>,
+    hook: &Arc<crate::engine::FailFastTestHook>,
+    release: &Semaphore,
+    late_handle: usize,
+    siblings: &str,
+) -> Result<OutputManifest, EngineError> {
+    within_liveness(
+        "the scheduler must reach the fail-fast cutoff",
+        hook.cutoff.notified(),
+    )
+    .await;
+    release.add_permits(1);
+    let handle = {
+        let handles = hook.handles.lock().unwrap();
+        assert_eq!(
+            handles.len(),
+            3,
+            "all {siblings} must be spawned before the cutoff"
+        );
+        handles[late_handle].clone()
+    };
+    wait_handle_finished(&handle).await;
+    hook.resume.notify_one();
+    within_liveness("the run must settle", run)
+        .await
+        .expect("run task stays alive")
 }
 
 #[derive(Clone)]
@@ -680,12 +701,7 @@ impl StepExecutor for LateWaveStep {
     fn type_id(&self) -> &'static str {
         "test.late_wave"
     }
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..StepTraits::default()
-        }
-    }
+    crate::parallel_step_traits!();
     async fn execute(
         &self,
         ctx: &mut StepContext<'_>,
@@ -723,69 +739,29 @@ impl StepExecutor for LateWaveStep {
 
 #[tokio::test]
 async fn parallel_late_interaction_does_not_override_cutoff_failure() {
-    let entered = Arc::new(Semaphore::new(0));
     let release_late = Arc::new(Semaphore::new(0));
-    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
     let probe = LateWaveStep {
-        entered: Arc::clone(&entered),
+        entered: Arc::new(Semaphore::new(0)),
         release_late: Arc::clone(&release_late),
-        stops: Arc::clone(&stops),
+        stops: Arc::default(),
     };
+    let stops = Arc::clone(&probe.stops);
     let mut registry = StepRegistry::new();
     registry.register(probe);
-    let mut manifest = manifest(
-        ["failure", "late", "pending"]
-            .into_iter()
-            .map(|id| node(id, "test.late_wave"))
-            .collect(),
-    );
-    manifest.parallel = ["failure", "late", "pending"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let manifest = parallel_manifest(&["failure", "late", "pending"], "test.late_wave");
     let hook = Arc::new(crate::engine::FailFastTestHook::default());
     let dir = temp_run_dir("wave-late-cutoff");
     let _guard = TempGuard(dir.clone());
-    let contract = test_contract(&dir, manifest);
-    let mut options = run_options(dir.join("workspace"));
-    options.max_parallel_steps = 3;
-    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
-    let run_dir = dir.clone();
-    let run = tokio::spawn(async move {
-        engine
-            .run_with_id(
-                "wave-late-cutoff".into(),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::new(),
-                options,
-            )
-            .await
-    });
-    // Pause point: initial terminal plus all currently-ready joins collected.
-    tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
-        hook.cutoff.notified(),
-    )
-    .await
-    .expect("scheduler must reach the fail-fast cutoff");
-    // Complete the late sibling in the pause.
-    release_late.add_permits(1);
-    let late_handle = {
-        let handles = hook.handles.lock().unwrap();
-        assert_eq!(
-            handles.len(),
-            3,
-            "all wave siblings must be spawned before the cutoff"
-        );
-        handles[1].clone()
-    };
-    wait_handle_finished(&late_handle).await;
-    hook.resume.notify_one();
-    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
-        .await
-        .expect("run must settle")
-        .expect("run task stays alive");
+    let run = spawn_hooked_run(
+        &dir,
+        "wave-late-cutoff",
+        manifest,
+        registry,
+        BTreeMap::new(),
+        3,
+        &hook,
+    );
+    let result = resume_after_cutoff(run, &hook, &release_late, 1, "wave siblings").await;
     let error = result.expect_err("cutoff failure must win over the late interaction");
     assert!(
         error.to_string().contains("fail-fast trigger"),
@@ -869,20 +845,16 @@ impl StepExecutor for LateForeachChild {
 async fn foreach_late_failure_does_not_override_cutoff_interaction() {
     // Items: failure at 0 finishes late, pending at 1 stays in flight,
     // interaction at 2 settles first and owns the cutoff.
-    let entered = Arc::new(Semaphore::new(0));
     let release_failure = Arc::new(Semaphore::new(0));
-    let stops: Arc<Mutex<Vec<bool>>> = Arc::default();
     let child = LateForeachChild {
-        entered: Arc::clone(&entered),
+        entered: Arc::new(Semaphore::new(0)),
         release_failure: Arc::clone(&release_failure),
-        stops: Arc::clone(&stops),
+        stops: Arc::default(),
     };
-    let each = foreach_node("each", "body", "inputs.items", 3, 10);
-    let mut manifest = manifest(vec![each]);
-    manifest.inputs = foreach_items_input();
-    manifest.blocks.insert(
-        "body".into(),
-        vec![node("child", "test.late_foreach_child")],
+    let stops = Arc::clone(&child.stops);
+    let manifest = foreach_manifest(
+        foreach_node("each", "body", "inputs.items", 3, 10),
+        "test.late_foreach_child",
     );
     let mut registry = StepRegistry::new();
     registry.register(TestForeachStep);
@@ -890,45 +862,16 @@ async fn foreach_late_failure_does_not_override_cutoff_interaction() {
     let hook = Arc::new(crate::engine::FailFastTestHook::default());
     let dir = temp_run_dir("foreach-late-cutoff");
     let _guard = TempGuard(dir.clone());
-    let contract = test_contract(&dir, manifest);
-    let mut options = run_options(dir.join("workspace"));
-    options.max_parallel_steps = 3;
-    let engine = Engine::new(registry).with_test_hook(Arc::clone(&hook));
-    let run_dir = dir.clone();
-    let run = tokio::spawn(async move {
-        engine
-            .run_with_id(
-                "foreach-late-cutoff".into(),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::from([("items".into(), json!(["failure", "pending", "interaction"]))]),
-                options,
-            )
-            .await
-    });
-    tokio::time::timeout(
-        crate::test_support::TEST_LIVENESS_GUARD,
-        hook.cutoff.notified(),
-    )
-    .await
-    .expect("scheduler must reach the fail-fast cutoff");
-    // Lower-index failure finishes only in the pause.
-    release_failure.add_permits(1);
-    let failure_handle = {
-        let handles = hook.handles.lock().unwrap();
-        assert_eq!(
-            handles.len(),
-            3,
-            "all foreach iterations must be spawned before the cutoff"
-        );
-        handles[0].clone()
-    };
-    wait_handle_finished(&failure_handle).await;
-    hook.resume.notify_one();
-    let result = tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, run)
-        .await
-        .expect("run must settle")
-        .expect("run task stays alive");
+    let run = spawn_hooked_run(
+        &dir,
+        "foreach-late-cutoff",
+        manifest,
+        registry,
+        BTreeMap::from([("items".into(), json!(["failure", "pending", "interaction"]))]),
+        3,
+        &hook,
+    );
+    let result = resume_after_cutoff(run, &hook, &release_failure, 0, "foreach iterations").await;
     assert!(
         matches!(result, Err(EngineError::NeedsUser { .. })),
         "cutoff interaction must win over the late lower-index failure: {result:?}"
@@ -939,12 +882,7 @@ async fn foreach_late_failure_does_not_override_cutoff_interaction() {
         "pending task must stay resumable under the cutoff interaction"
     );
     let events = journal_events(&dir);
-    let reports: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event["t"] == "foreach_iteration_settled" || event["t"] == "foreach_sibling_drained"
-        })
-        .collect();
+    let reports = foreach_reports(&events);
     assert_eq!(
         reports.len(),
         3,
