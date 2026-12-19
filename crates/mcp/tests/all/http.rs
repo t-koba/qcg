@@ -139,55 +139,31 @@ impl ServerHandler for SessionServer {
 
 #[tokio::test]
 async fn modern_mrtr_is_exposed_for_durable_hitl_and_can_resume() {
-    let cancellation = CancellationToken::new();
-    let service: StreamableHttpService<SessionServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || {
-                Ok(SessionServer {
-                    session_number: 1,
-                    calls: Arc::new(AtomicU64::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
+    let (url, cancellation, server) = serve_mcp(
+        || session_server(1),
+        |config| {
+            config
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
-                .with_cancellation_token(cancellation.child_token()),
-        );
-    let app = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server_cancellation = cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(server_cancellation.cancelled_owned())
-            .await
-            .unwrap();
-    });
+        },
+    )
+    .await;
     let runtime = McpRuntime::from_specs(vec![spec_with_lifecycle(
         "mrtr",
-        &format!("http://{address}/mcp"),
+        &url,
         McpLifecycle::Discover,
     )])
     .unwrap();
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().unwrap(),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let session = runtime
         .connect("mrtr", &access, CancellationToken::new())
         .await
         .unwrap();
-    let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input("elicit", json!({}), McpCallInput::default())
-        .await
-        .unwrap()
-    else {
-        panic!("first MRTR response must require input");
-    };
+    let required = input_required(
+        session.call_tool_with_input("elicit", json!({}), McpCallInput::default()),
+        "first MRTR response must require input",
+    )
+    .await;
     assert_eq!(required.request_state.as_deref(), Some("opaque-state"));
     assert!(required.input_requests.contains_key("profile"));
     let McpCallOutcome::Complete(completed) = session
@@ -263,6 +239,53 @@ fn spec_with_lifecycle(id: &str, url: &str, lifecycle: McpLifecycle) -> McpServe
     }
 }
 
+fn access() -> McpAccess {
+    McpAccess {
+        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
+        commands: vec![],
+        workspace: std::env::current_dir().expect("workspace should exist"),
+        host_cgroup: None,
+        effects: None,
+    }
+}
+
+fn session_server(session_number: u64) -> SessionServer {
+    SessionServer {
+        session_number,
+        calls: Arc::new(AtomicU64::new(0)),
+    }
+}
+
+/// Serves `factory` over loopback streamable HTTP and returns the endpoint URL,
+/// the server's shutdown token, and its serving task.
+async fn serve_mcp<T>(
+    factory: impl Fn() -> T + Send + Sync + 'static,
+    configure: impl FnOnce(StreamableHttpServerConfig) -> StreamableHttpServerConfig,
+) -> (String, CancellationToken, tokio::task::JoinHandle<()>)
+where
+    T: ServerHandler + Send + 'static,
+{
+    let cancellation = CancellationToken::new();
+    let service: StreamableHttpService<T, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(factory()),
+        Arc::new(LocalSessionManager::default()),
+        configure(StreamableHttpServerConfig::default())
+            .with_cancellation_token(cancellation.child_token()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener should bind");
+    let address = listener.local_addr().expect("listener has an address");
+    let shutdown = cancellation.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .expect("MCP test server should run");
+    });
+    (format!("http://{address}/mcp"), cancellation, server)
+}
+
 #[derive(Clone)]
 struct PaginatedToolsServer {
     cursor_bytes: usize,
@@ -305,45 +328,26 @@ async fn pagination_fixture(
     CancellationToken,
     tokio::task::JoinHandle<()>,
 ) {
-    let cancellation = CancellationToken::new();
     let received_cursors = Arc::new(Mutex::new(Vec::new()));
-    let service: StreamableHttpService<PaginatedToolsServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            {
-                let received_cursors = received_cursors.clone();
-                let page = Arc::new(AtomicU64::new(0));
-                move || {
-                    Ok(PaginatedToolsServer {
-                        cursor_bytes,
-                        page_count,
-                        page: page.clone(),
-                        received_cursors: received_cursors.clone(),
-                    })
-                }
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
-        );
-    let app = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server_cancellation = cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(server_cancellation.cancelled_owned())
-            .await
-            .unwrap();
-    });
-    let mut server_spec = spec("pagination", &format!("http://{address}/mcp"));
+    let page = Arc::new(AtomicU64::new(0));
+    let (url, cancellation, server) = serve_mcp(
+        {
+            let received_cursors = received_cursors.clone();
+            let page = page.clone();
+            move || PaginatedToolsServer {
+                cursor_bytes,
+                page_count,
+                page: page.clone(),
+                received_cursors: received_cursors.clone(),
+            }
+        },
+        |config| config,
+    )
+    .await;
+    let mut server_spec = spec("pagination", &url);
     server_spec.max_response_bytes = max_response_bytes;
     let runtime = McpRuntime::from_specs(vec![server_spec]).unwrap();
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().unwrap(),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let session = runtime
         .connect("pagination", &access, CancellationToken::new())
         .await
@@ -407,13 +411,7 @@ async fn malformed_success_json_fails_immediately_instead_of_timing_out() {
     });
     let runtime = McpRuntime::from_specs(vec![spec("malformed", &format!("http://{address}/mcp"))])
         .expect("MCP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let started = std::time::Instant::now();
     let error = match runtime
         .connect("malformed", &access, CancellationToken::new())
@@ -434,43 +432,15 @@ async fn malformed_success_json_fails_immediately_instead_of_timing_out() {
 #[tokio::test]
 async fn streamable_http_sessions_use_real_protocol_and_keep_state_isolated() {
     let next_session = Arc::new(AtomicU64::new(0));
-    let factory_counter = next_session.clone();
-    let cancellation = CancellationToken::new();
-    let service: StreamableHttpService<SessionServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || {
-                Ok(SessionServer {
-                    session_number: factory_counter.fetch_add(1, Ordering::SeqCst) + 1,
-                    calls: Arc::new(AtomicU64::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(cancellation.child_token()),
-        );
-    let app = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let server_cancellation = cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(server_cancellation.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
+    let (url, cancellation, server) = serve_mcp(
+        move || session_server(next_session.fetch_add(1, Ordering::SeqCst) + 1),
+        |config| config,
+    )
+    .await;
 
-    let url = format!("http://{address}/mcp");
     let runtime =
         McpRuntime::from_specs(vec![spec("shared", &url)]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let (one, two) = tokio::join!(
         runtime.connect("shared", &access, CancellationToken::new()),
         runtime.connect("shared", &access, CancellationToken::new()),
@@ -525,30 +495,10 @@ impl ServerHandler for MissingToolsMethodServer {
 
 #[tokio::test]
 async fn reachable_missing_tools_method_remains_typed_and_private() {
-    let service = StreamableHttpService::new(
-        || Ok(MissingToolsMethodServer),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .unwrap();
-    });
-    let runtime = McpRuntime::from_specs(vec![spec(
-        "missing-tools",
-        &format!("http://{address}/mcp"),
-    )])
-    .unwrap();
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().unwrap(),
-        host_cgroup: None,
-        effects: None,
-    };
+    let (url, _cancellation, server) =
+        serve_mcp(|| MissingToolsMethodServer, |config| config).await;
+    let runtime = McpRuntime::from_specs(vec![spec("missing-tools", &url)]).unwrap();
+    let access = access();
     let session = runtime
         .connect("missing-tools", &access, CancellationToken::new())
         .await
@@ -589,13 +539,7 @@ async fn refused_loopback_connection_stays_a_transport_error() {
         &format!("http://{address}/mcp"),
     )])
     .unwrap();
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().unwrap(),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let error = match runtime
         .connect("connection-refused", &access, CancellationToken::new())
         .await
@@ -609,48 +553,23 @@ async fn refused_loopback_connection_stays_a_transport_error() {
 
 #[tokio::test]
 async fn streamable_http_bounds_raw_json_before_deserialization() {
-    let cancellation = CancellationToken::new();
-    let service: StreamableHttpService<SessionServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || {
-                Ok(SessionServer {
-                    session_number: 1,
-                    calls: Arc::new(AtomicU64::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
+    let (url, cancellation, server) = serve_mcp(
+        || session_server(1),
+        |config| {
+            config
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
-                .with_cancellation_token(cancellation.child_token()),
-        );
-    let app = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let server_cancellation = cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(server_cancellation.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
+        },
+    )
+    .await;
 
-    let url = format!("http://{address}/mcp");
     let runtime = McpRuntime::from_specs(vec![spec_with_lifecycle(
         "bounded",
         &url,
         McpLifecycle::Discover,
     )])
     .expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let session = runtime
         .connect("bounded", &access, CancellationToken::new())
         .await
@@ -671,40 +590,11 @@ async fn streamable_http_bounds_raw_json_before_deserialization() {
 
 #[tokio::test]
 async fn streamable_http_call_honors_run_cancellation() {
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<SessionServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || {
-                Ok(SessionServer {
-                    session_number: 1,
-                    calls: Arc::new(AtomicU64::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(server_cancellation.child_token()),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let shutdown = server_cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
+    let (url, server_cancellation, server) = serve_mcp(|| session_server(1), |config| config).await;
 
-    let runtime = McpRuntime::from_specs(vec![spec("cancel", &format!("http://{address}/mcp"))])
-        .expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let runtime =
+        McpRuntime::from_specs(vec![spec("cancel", &url)]).expect("HTTP profile should load");
+    let access = access();
     let run_cancellation = CancellationToken::new();
     let session = runtime
         .connect("cancel", &access, run_cancellation.clone())
@@ -856,41 +746,21 @@ async fn discover_http_tasks_carry_client_context_through_cancellation() {
         get_calls: Arc::clone(&get_calls),
         cancel_calls: Arc::clone(&cancel_calls),
     };
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<TaskStallServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(state.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
+    let (url, _server_cancellation, server) = serve_mcp(
+        move || state.clone(),
+        |config| {
+            config
                 .with_legacy_session_mode(false)
                 .with_json_response(true)
-                .with_cancellation_token(server_cancellation.child_token()),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .expect("MCP test server should run");
-    });
+        },
+    )
+    .await;
 
-    let mut profile = spec_with_lifecycle(
-        "task-cancel",
-        &format!("http://{address}/mcp"),
-        McpLifecycle::Discover,
-    );
+    let mut profile = spec_with_lifecycle("task-cancel", &url, McpLifecycle::Discover);
     profile.timeout_seconds = 15;
     profile.task_poll_interval_ms = 50;
     let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let run_cancellation = CancellationToken::new();
     let session = runtime
         .connect("task-cancel", &access, run_cancellation.clone())
@@ -964,35 +834,14 @@ async fn streamable_http_task_poll_honors_cancellation_near_deadline() {
         get_calls: Arc::clone(&get_calls),
         cancel_calls: Arc::clone(&cancel_calls),
     };
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<TaskStallServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(state.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(server_cancellation.child_token()),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .await
-            .expect("MCP test server should run");
-    });
+    let (url, _server_cancellation, server) =
+        serve_mcp(move || state.clone(), |config| config).await;
 
-    let mut profile = spec("task-deadline", &format!("http://{address}/mcp"));
+    let mut profile = spec("task-deadline", &url);
     profile.timeout_seconds = 3;
     profile.task_poll_interval_ms = 50;
     let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let run_cancellation = CancellationToken::new();
     let session = runtime
         .connect("task-deadline", &access, run_cancellation.clone())
@@ -1227,31 +1076,14 @@ impl TaskFixture {
             mode,
             events: Arc::clone(&events),
         };
-        let service = StreamableHttpService::new(
-            move || Ok(state.clone()),
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-                .await
-                .unwrap();
-        });
-        let mut profile = spec("tasks", &format!("http://{address}/mcp"));
+        let (url, _cancellation, server) = serve_mcp(move || state.clone(), |config| config).await;
+        let mut profile = spec("tasks", &url);
         if matches!(mode, TaskMode::EmptyInput) {
             profile.timeout_seconds = 1;
         }
         Self {
             runtime: McpRuntime::from_specs(vec![profile]).unwrap(),
-            access: McpAccess {
-                network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-                commands: vec![],
-                workspace: std::env::current_dir().unwrap(),
-                host_cgroup: None,
-                effects: None,
-            },
+            access: access(),
             events,
             server,
         }
@@ -1289,24 +1121,48 @@ async fn start_remote_task(session: &McpSession) -> McpTaskHandle {
     handle
 }
 
-#[tokio::test]
-async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
-    let fixture = TaskFixture::start(TaskMode::Completes).await;
+async fn started_task(mode: TaskMode) -> (TaskFixture, McpSession, McpTaskHandle) {
+    let fixture = TaskFixture::start(mode).await;
     let session = fixture.connect().await;
     let handle = start_remote_task(&session).await;
-    fixture.assert_events(&["call"]);
-    session.close().await.unwrap();
-    let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
-    let session = fixture.connect().await;
-    let McpCallOutcome::Complete(result) = session
+    (fixture, session, handle)
+}
+
+async fn call_task(
+    session: &McpSession,
+    handle: &McpTaskHandle,
+    input: McpCallInput<'_>,
+) -> Result<McpCallOutcome, McpError> {
+    session
         .call_tool_with_input(
             "task",
             json!({}),
             McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
+                task: Some(handle),
+                ..input
             },
         )
+        .await
+}
+
+async fn input_required(
+    call: impl std::future::Future<Output = Result<McpCallOutcome, McpError>>,
+    expectation: &str,
+) -> mcp::McpInputRequired {
+    match call.await.unwrap() {
+        McpCallOutcome::InputRequired(required) => required,
+        other => panic!("{expectation}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
+    let (fixture, session, handle) = started_task(TaskMode::Completes).await;
+    fixture.assert_events(&["call"]);
+    session.close().await.unwrap();
+    let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
+    let session = fixture.connect().await;
+    let McpCallOutcome::Complete(result) = call_task(&session, &handle, McpCallInput::default())
         .await
         .unwrap()
     else {
@@ -1318,23 +1174,12 @@ async fn streamable_http_task_starts_before_poll_and_resumes_across_sessions() {
 
 #[tokio::test]
 async fn streamable_http_task_rejects_a_repointed_profile_before_polling() {
-    let original = TaskFixture::start(TaskMode::RequiresInput).await;
-    let session = original.connect().await;
-    let handle = start_remote_task(&session).await;
-    let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("task must request input");
-    };
+    let (original, session, handle) = started_task(TaskMode::RequiresInput).await;
+    let required = input_required(
+        call_task(&session, &handle, McpCallInput::default()),
+        "task must request input",
+    )
+    .await;
     let profile_id = session.server_id().to_owned();
     session.close().await.unwrap();
     let handle = serde_json::from_value(serde_json::to_value(handle).unwrap()).unwrap();
@@ -1343,18 +1188,16 @@ async fn streamable_http_task_rejects_a_repointed_profile_before_polling() {
     let session = replacement.connect().await;
     assert_eq!(session.server_id(), profile_id);
     assert_eq!(session.supports_tasks(), Some(true));
-    let result = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
-                task: Some(&handle),
-                task_input_requests: Some(&required.input_requests),
-                ..Default::default()
-            },
-        )
-        .await;
+    let result = call_task(
+        &session,
+        &handle,
+        McpCallInput {
+            input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
+            task_input_requests: Some(&required.input_requests),
+            ..Default::default()
+        },
+    )
+    .await;
     replacement.assert_events(&[]);
     original.assert_events(&["call", "get"]);
     let error = result.unwrap_err();
@@ -1376,9 +1219,7 @@ async fn streamable_http_unadvertised_task_fails_without_polling_or_replay() {
 
 #[tokio::test]
 async fn streamable_http_task_rejects_empty_and_unbound_resumed_handles_without_polling() {
-    let fixture = TaskFixture::start(TaskMode::Completes).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
+    let (fixture, session, handle) = started_task(TaskMode::Completes).await;
     let saved = serde_json::to_value(handle).unwrap();
     let mut empty = saved.clone();
     empty["task_id"] = json!("");
@@ -1387,16 +1228,7 @@ async fn streamable_http_task_rejects_empty_and_unbound_resumed_handles_without_
 
     for value in [empty, unbound] {
         let handle = serde_json::from_value(value).unwrap();
-        let result = session
-            .call_tool_with_input(
-                "task",
-                json!({}),
-                McpCallInput {
-                    task: Some(&handle),
-                    ..Default::default()
-                },
-            )
-            .await;
+        let result = call_task(&session, &handle, McpCallInput::default()).await;
         fixture.assert_events(&["call"]);
         assert!(matches!(result, Err(McpError::TaskUnrecoverable)));
     }
@@ -1404,18 +1236,8 @@ async fn streamable_http_task_rejects_empty_and_unbound_resumed_handles_without_
 
 #[tokio::test]
 async fn streamable_http_task_failure_does_not_expose_private_remote_details() {
-    let fixture = TaskFixture::start(TaskMode::Failed).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let error = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
+    let (fixture, session, handle) = started_task(TaskMode::Failed).await;
+    let error = call_task(&session, &handle, McpCallInput::default())
         .await
         .expect_err("failed task must be reported");
     assert!(matches!(error, McpError::TaskFailed));
@@ -1427,18 +1249,8 @@ async fn streamable_http_task_failure_does_not_expose_private_remote_details() {
 
 #[tokio::test]
 async fn streamable_http_completed_task_error_details_stay_private() {
-    let fixture = TaskFixture::start(TaskMode::CompletedError).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let error = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
+    let (fixture, session, handle) = started_task(TaskMode::CompletedError).await;
+    let error = call_task(&session, &handle, McpCallInput::default())
         .await
         .expect_err("tool errors inside a completed task remain private");
     assert!(matches!(error, McpError::TaskFailed));
@@ -1449,18 +1261,8 @@ async fn streamable_http_completed_task_error_details_stay_private() {
 
 #[tokio::test]
 async fn streamable_http_task_rejects_its_private_handle_in_tool_output() {
-    let fixture = TaskFixture::start(TaskMode::EchoesId).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let error = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
+    let (fixture, session, handle) = started_task(TaskMode::EchoesId).await;
+    let error = call_task(&session, &handle, McpCallInput::default())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("private handle"));
@@ -1470,42 +1272,29 @@ async fn streamable_http_task_rejects_its_private_handle_in_tool_output() {
 
 #[tokio::test]
 async fn streamable_http_task_resumes_input_through_update() {
-    let fixture = TaskFixture::start(TaskMode::RequiresInput).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("task must request input")
-    };
+    let (fixture, session, handle) = started_task(TaskMode::RequiresInput).await;
+    let required = input_required(
+        call_task(&session, &handle, McpCallInput::default()),
+        "task must request input",
+    )
+    .await;
     assert!(required.request_state.is_none());
     assert!(required.input_requests.contains_key("profile"));
     session.close().await.unwrap();
     let session = fixture.connect().await;
     let responses = BTreeMap::from([("profile".into(), task_answer())]);
     assert!(matches!(
-        session
-            .call_tool_with_input(
-                "task",
-                json!({}),
-                McpCallInput {
-                    input_responses: Some(responses),
-                    task: Some(&handle),
-                    task_input_requests: Some(&required.input_requests),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap(),
+        call_task(
+            &session,
+            &handle,
+            McpCallInput {
+                input_responses: Some(responses),
+                task_input_requests: Some(&required.input_requests),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap(),
         McpCallOutcome::Complete(_)
     ));
     fixture.assert_events(&["call", "get", "get", "update", "get", "get"]);
@@ -1513,33 +1302,21 @@ async fn streamable_http_task_resumes_input_through_update() {
 
 #[tokio::test]
 async fn streamable_http_task_empty_input_surfaces_for_consent_and_otherwise_times_out() {
-    let fixture = TaskFixture::start(TaskMode::EmptyInput).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let McpCallOutcome::InputRequired(required) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("the caller still needs to surface URL consent");
-    };
+    let (fixture, session, handle) = started_task(TaskMode::EmptyInput).await;
+    let required = input_required(
+        call_task(&session, &handle, McpCallInput::default()),
+        "the caller still needs to surface URL consent",
+    )
+    .await;
     assert!(required.input_requests.is_empty());
     fixture.assert_events(&["call", "get"]);
 
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        session.call_tool_with_input(
-            "task",
-            json!({}),
+        call_task(
+            &session,
+            &handle,
             McpCallInput {
-                task: Some(&handle),
                 poll_empty_task_input: true,
                 ..Default::default()
             },
@@ -1552,41 +1329,33 @@ async fn streamable_http_task_empty_input_surfaces_for_consent_and_otherwise_tim
 
 #[tokio::test]
 async fn streamable_http_task_empty_input_does_not_reuse_a_stale_answer() {
-    let fixture = TaskFixture::start(TaskMode::InterruptedInput).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let McpCallOutcome::InputRequired(original) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
+    let (fixture, session, handle) = started_task(TaskMode::InterruptedInput).await;
+    let original = input_required(
+        call_task(
+            &session,
+            &handle,
             McpCallInput {
-                task: Some(&handle),
                 poll_empty_task_input: true,
                 ..Default::default()
             },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("task must request input");
-    };
-    let McpCallOutcome::InputRequired(current) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
+        ),
+        "task must request input",
+    )
+    .await;
+    let current = input_required(
+        call_task(
+            &session,
+            &handle,
             McpCallInput {
                 input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
-                task: Some(&handle),
                 task_input_requests: Some(&original.input_requests),
                 poll_empty_task_input: true,
                 ..Default::default()
             },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("the request must be shown again after the empty status");
-    };
+        ),
+        "the request must be shown again after the empty status",
+    )
+    .await;
     assert_eq!(current.input_requests, original.input_requests);
     fixture.assert_events(&["call", "get", "get", "get"]);
 }
@@ -1594,23 +1363,12 @@ async fn streamable_http_task_empty_input_does_not_reuse_a_stale_answer() {
 #[tokio::test]
 async fn streamable_http_task_update_refuses_changed_same_id_requests() {
     for mode in [TaskMode::ChangesUrl, TaskMode::ChangesForm] {
-        let fixture = TaskFixture::start(mode).await;
-        let session = fixture.connect().await;
-        let handle = start_remote_task(&session).await;
-        let McpCallOutcome::InputRequired(original) = session
-            .call_tool_with_input(
-                "task",
-                json!({}),
-                McpCallInput {
-                    task: Some(&handle),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("task must request its original input")
-        };
+        let (fixture, session, handle) = started_task(mode).await;
+        let original = input_required(
+            call_task(&session, &handle, McpCallInput::default()),
+            "task must request its original input",
+        )
+        .await;
         assert_eq!(
             original.input_requests,
             changed_task_inputs(mode, false)
@@ -1623,23 +1381,20 @@ async fn streamable_http_task_update_refuses_changed_same_id_requests() {
         } else {
             task_answer()
         };
-        let McpCallOutcome::InputRequired(changed) = session
-            .call_tool_with_input(
-                "task",
-                json!({}),
+        let changed = input_required(
+            call_task(
+                &session,
+                &handle,
                 McpCallInput {
                     input_responses: Some(BTreeMap::from([("approval".into(), response)])),
-                    task: Some(&handle),
                     task_input_requests: Some(&original.input_requests),
                     poll_empty_task_input: true,
                     ..Default::default()
                 },
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("changed request must be shown again, not updated")
-        };
+            ),
+            "changed request must be shown again, not updated",
+        )
+        .await;
         assert_ne!(original.input_requests, changed.input_requests);
         match mode {
             TaskMode::ChangesUrl => assert_eq!(
@@ -1659,61 +1414,43 @@ async fn streamable_http_task_update_refuses_changed_same_id_requests() {
 
 #[tokio::test]
 async fn streamable_http_task_update_refuses_missing_request_binding() {
-    let fixture = TaskFixture::start(TaskMode::RequiresInput).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
-    let McpCallOutcome::InputRequired(original) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
-            McpCallInput {
-                task: Some(&handle),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("task must request input")
-    };
-    let McpCallOutcome::InputRequired(current) = session
-        .call_tool_with_input(
-            "task",
-            json!({}),
+    let (fixture, session, handle) = started_task(TaskMode::RequiresInput).await;
+    let original = input_required(
+        call_task(&session, &handle, McpCallInput::default()),
+        "task must request input",
+    )
+    .await;
+    let current = input_required(
+        call_task(
+            &session,
+            &handle,
             McpCallInput {
                 input_responses: Some(BTreeMap::from([("profile".into(), task_answer())])),
-                task: Some(&handle),
                 ..Default::default()
             },
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("a missing request binding must not authorize an update")
-    };
+        ),
+        "a missing request binding must not authorize an update",
+    )
+    .await;
     assert_eq!(current.input_requests, original.input_requests);
     fixture.assert_events(&["call", "get", "get"]);
 }
 
 #[tokio::test]
 async fn streamable_http_task_expiry_does_not_restart_or_update() {
-    let fixture = TaskFixture::start(TaskMode::Expired).await;
-    let session = fixture.connect().await;
-    let handle = start_remote_task(&session).await;
+    let (fixture, session, handle) = started_task(TaskMode::Expired).await;
     let responses = BTreeMap::from([("profile".into(), task_answer())]);
     assert!(
-        session
-            .call_tool_with_input(
-                "task",
-                json!({}),
-                McpCallInput {
-                    input_responses: Some(responses),
-                    task: Some(&handle),
-                    ..Default::default()
-                },
-            )
-            .await
-            .is_err()
+        call_task(
+            &session,
+            &handle,
+            McpCallInput {
+                input_responses: Some(responses),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
     );
     fixture.assert_events(&["call", "get"]);
 }
@@ -1735,41 +1472,12 @@ async fn streamable_http_convenience_call_refuses_task_input() {
 
 #[tokio::test]
 async fn streamable_http_timeout_closes_the_session() {
-    let server_cancellation = CancellationToken::new();
-    let service: StreamableHttpService<SessionServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            || {
-                Ok(SessionServer {
-                    session_number: 1,
-                    calls: Arc::new(AtomicU64::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(server_cancellation.child_token()),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback listener should bind");
-    let address = listener.local_addr().expect("listener has an address");
-    let shutdown = server_cancellation.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .expect("MCP test server should run");
-    });
+    let (url, server_cancellation, server) = serve_mcp(|| session_server(1), |config| config).await;
 
-    let mut profile = spec("timeout", &format!("http://{address}/mcp"));
+    let mut profile = spec("timeout", &url);
     profile.timeout_seconds = 1;
     let runtime = McpRuntime::from_specs(vec![profile]).expect("HTTP profile should load");
-    let access = McpAccess {
-        network_hosts: BTreeSet::from(["127.0.0.1".into()]),
-        commands: vec![],
-        workspace: std::env::current_dir().expect("workspace should exist"),
-        host_cgroup: None,
-        effects: None,
-    };
+    let access = access();
     let session = runtime
         .connect("timeout", &access, CancellationToken::new())
         .await
