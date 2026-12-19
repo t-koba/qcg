@@ -1,5 +1,8 @@
 //! Idle shared-lock expiry ownership; peers apply their frozen TTL to indexed creation times.
 use super::*;
+
+#[cfg(test)]
+use super::tests::store_durable_ready;
 use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
 use std::sync::{Arc, Mutex};
 use std::{fs, time::Duration};

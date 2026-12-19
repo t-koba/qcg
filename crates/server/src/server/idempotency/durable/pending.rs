@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+use super::tests::test_gate;
+
 // Staging-file cleanup grace is independent of Pending adoption.
 pub(super) const TEMP_GRACE_SECS: u64 = 60;
 #[derive(Debug, Clone, Serialize, Deserialize)]
