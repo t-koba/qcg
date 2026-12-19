@@ -64,6 +64,59 @@ fn queue_test_record(
     record
 }
 
+/// Writes a generator whose single flow sleeps for `sleep_secs`: the shared
+/// shape of the admission tests that need an in-flight run.
+fn write_sleep_generator(
+    generator: &Utf8PathBuf,
+    id: &str,
+    name: &str,
+    sleep_secs: u64,
+    purpose: &str,
+) {
+    std::fs::create_dir_all(generator).expect("generator directory should be created");
+    std::fs::write(
+        generator.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+side_effects_scope = "invocation"
+side_effects = "allowed"
+commands = [{{ bin = "sh", args = ["-c", "sleep {sleep_secs}"], purpose = "{purpose}", isolation = "trusted_host" }}]
+
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "sleep"
+type = "command"
+
+[flow.params]
+command = ["sh", "-c", "sleep {sleep_secs}"]
+"#
+        ),
+    )
+    .expect("generator manifest should be written");
+}
+
+/// Pre-fix admission metadata: per-run lock files that old stores
+/// accumulated. Scans must skip them without consuming their budget.
+fn write_legacy_admission_locks(runs: &Utf8PathBuf) {
+    for index in 0..9 {
+        std::fs::write(
+            runs.join(format!(".admission-legacy{index:02}.lock")),
+            b"lock",
+        )
+        .expect("legacy lock should be written");
+    }
+}
+
 #[tokio::test]
 async fn queued_snapshots_expose_admission_order() {
     let root = temp_run_dir("queue-visibility");
@@ -80,6 +133,7 @@ async fn queued_snapshots_expose_admission_order() {
         ("q-second", Some(second_at), RunStatus::Queued),
         ("q-first", Some(first_at), RunStatus::Queued),
         ("q-running", None, RunStatus::Running),
+        ("q-unknown", None, RunStatus::Queued),
     ] {
         let record = queue_test_record(&root, &contract, run_id, state, at);
         service
@@ -116,6 +170,15 @@ async fn queued_snapshots_expose_admission_order() {
             .expect("journal should carry admission time")
             .to_rfc3339();
     assert_eq!(second.queued_at, Some(second_journal_at));
+    let unknown = service
+        .snapshot("q-unknown".into())
+        .await
+        .expect("unknown snapshot should load");
+    assert_eq!(
+        unknown.queue_position,
+        Some(3),
+        "runs without admission time must sort after dated equals"
+    );
     let running = service
         .snapshot("q-running".into())
         .await
@@ -425,34 +488,13 @@ async fn run_limits_bound_active_and_tracked_runs() {
     let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-            generator.join(contract::MANIFEST_FILE),
-            r#"
-[generator]
-id = "max-active"
-name = "Max Active"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 1"], purpose = "active run limit test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-
-[flow.params]
-command = ["sh", "-c", "sleep 1"]"#,
-        )
-        .expect("generator manifest should be written");
+    write_sleep_generator(
+        &generator,
+        "max-active",
+        "Max Active",
+        1,
+        "active run limit test",
+    );
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![root.clone()],
         runs,
@@ -573,16 +615,8 @@ async fn runs_directory_is_exclusive_between_services() {
     let generators = root.join("generators");
     let runs = root.join("runs");
     let first = test_service(vec![generators.clone()], runs.clone());
-    let error = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        policy::DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect_err("a second service must not share the runs directory");
+    let error = try_service(vec![generators.clone()], runs.clone())
+        .expect_err("a second service must not share the runs directory");
     assert!(
         error.to_string().contains("already owned"),
         "lock failure should explain ownership conflict, got {error}"
@@ -590,54 +624,6 @@ async fn runs_directory_is_exclusive_between_services() {
     drop(first);
     wait_for_runs_store_release(&runs).await;
     let second = test_service(vec![generators], runs);
-    drop(second);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn shared_filesystem_store_allows_multiple_services_and_serializes_each_run() {
-    let root = temp_run_dir("shared-runs-directory");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    let first = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators.clone()],
-        runs.clone(),
-        None,
-        1,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("first shared service should initialize");
-    let second = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs,
-        None,
-        1,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("second shared service should initialize");
-
-    let run_dir = root.join("shared-run");
-    let first_lease = try_lock_run_execution(&run_dir)
-        .expect("first lease attempt should succeed")
-        .expect("first process should own the run");
-    assert!(
-        try_lock_run_execution(&run_dir)
-            .expect("second lease attempt should be valid")
-            .is_none(),
-        "a run must have only one execution owner"
-    );
-    drop(first_lease);
-    assert!(
-        try_lock_run_execution(&run_dir)
-            .expect("released lease should be reusable")
-            .is_some()
-    );
-    drop(first);
     drop(second);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -778,34 +764,13 @@ async fn direct_runs_reject_the_same_active_output_directory() {
     let generator = root.join("generator");
     let output = root.join("output");
     let run_dir = direct_run_meta_dir(&output).parent().unwrap().to_owned();
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-            generator.join(contract::MANIFEST_FILE),
-            r#"
-[generator]
-id = "direct-output-lock"
-name = "Direct Output Lock"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 2"], purpose = "direct output lock test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-
-[flow.params]
-command = ["sh", "-c", "sleep 2"]"#,
-        )
-        .expect("generator manifest should be written");
+    write_sleep_generator(
+        &generator,
+        "direct-output-lock",
+        "Direct Output Lock",
+        2,
+        "direct output lock test",
+    );
     let service = test_service(vec![root.clone()], root.join("runs"));
     let direct_run = || DirectRun {
         generator_path: generator.clone(),
@@ -897,33 +862,7 @@ async fn retrying_admission_onto_a_live_run_keeps_its_record() {
     let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-            generator.join(contract::MANIFEST_FILE),
-            r#"
-[generator]
-id = "adopt-live"
-name = "Adopt Live"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "adoption test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("generator manifest should be written");
+    write_sleep_generator(&generator, "adopt-live", "Adopt Live", 30, "adoption test");
     let service = test_service(vec![root], runs);
     let request = || StartRun {
         generator_id: "generator".into(),
@@ -939,15 +878,11 @@ command = ["sh", "-c", "sleep 30"]"#,
         .expect("first start should win");
     assert_eq!(id, reserved);
     wait_for_snapshot(&service, &id, RunStatus::Running).await;
-    let before = service
-        .inner
-        .runs
-        .read()
-        .await
-        .get(&id)
-        .expect("live record should exist")
-        .task
-        .clone();
+    let (task_before, events_before) = {
+        let runs = service.inner.runs.read().await;
+        let record = runs.get(&id).expect("live record should exist");
+        (record.task.clone(), record.events.clone())
+    };
     let retried = service
         .start_run_with_id(request(), Some(reserved))
         .await
@@ -962,19 +897,11 @@ command = ["sh", "-c", "sleep 30"]"#,
         .expect("live record should still exist")
         .clone();
     assert!(
-        std::sync::Arc::ptr_eq(&before, &after_record.task),
+        std::sync::Arc::ptr_eq(&task_before, &after_record.task),
         "the live task handle must survive a retry admission"
     );
-    let before_record = service
-        .inner
-        .runs
-        .read()
-        .await
-        .get(&id)
-        .expect("live record should still exist")
-        .clone();
     assert!(
-        before_record.events.same_channel(&after_record.events),
+        events_before.same_channel(&after_record.events),
         "the live broadcast channel must survive a retry admission"
     );
     // The admitted answer and approval sets must survive as well: a
@@ -1010,10 +937,10 @@ command = ["sh", "-c", "sleep 30"]"#,
 
 #[tokio::test]
 async fn concurrent_admission_of_one_run_id_waits_then_converges() {
-    // E03/H01: while one admission holds this run's shard, a second caller
-    // for the SAME run id waits cancellably instead of wiping the live
-    // prepare. The waiter converges after the holder releases: no second
-    // journal init, no Conflict for the same semantic admission.
+    // E03/H01: while one admission holds this run's shard, rival callers
+    // for the SAME run id wait cancellably instead of wiping the live
+    // prepare. They converge after the holder releases: no second journal
+    // init, no Conflict for the same semantic admission.
     let runs = temp_run_dir("admission-lock");
     let _ = std::fs::remove_dir_all(&runs);
     let generators =
@@ -1028,18 +955,27 @@ async fn concurrent_admission_of_one_run_id_waits_then_converges() {
         inputs: BTreeMap::new(),
         ..Default::default()
     };
-    // The waiter must still be pending while the shard is held: shard
+    // Callers must still be pending while the shard is held: shard
     // contention is physical waiting, not an immediate semantic conflict.
     let waiter = tokio::spawn({
         let service = service.clone();
         let run_id = run_id.clone();
         async move { service.start_run_with_id(request(), Some(run_id)).await }
     });
-    // Give the waiter a chance to block on the held shard.
+    let rival = tokio::spawn({
+        let service = service.clone();
+        let run_id = run_id.clone();
+        async move { service.start_run_with_id(request(), Some(run_id)).await }
+    });
+    // Give both callers a chance to block on the held shard.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
         !waiter.is_finished(),
         "same-shard waiter must block while the shard is held (H01)"
+    );
+    assert!(
+        !rival.is_finished(),
+        "same-id rival must block while the shard is held (H01)"
     );
     drop(held);
     let id = waiter
@@ -1047,6 +983,19 @@ async fn concurrent_admission_of_one_run_id_waits_then_converges() {
         .expect("waiter should join")
         .expect("admission after release should succeed");
     assert_eq!(id, run_id);
+    let rival = rival
+        .await
+        .expect("rival should join")
+        .expect("same-id rival must converge, not duplicate");
+    assert_eq!(rival, run_id);
+    let journal = std::fs::read_to_string(runs.join(&run_id).join("meta").join("journal.jsonl"))
+        .expect("journal should read");
+    // Exactly one run_queued event: a second init would fork the journal.
+    assert_eq!(
+        journal.matches("run_queued").count(),
+        1,
+        "same-id admissions must initialize once: {journal}"
+    );
     wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     drop(service);
 }
@@ -1111,49 +1060,6 @@ async fn h01_distinct_ids_sharing_a_shard_both_admit() {
             "distinct run {id} must have its own journal"
         );
     }
-    drop(service);
-}
-
-#[tokio::test]
-async fn h01_same_id_concurrent_admission_initializes_once() {
-    // H01-02: two concurrent admissions for the SAME run id serialize on
-    // the shard and converge: exactly one journal init, no double execution.
-    let root = temp_run_dir("h01-same-id");
-    let _ = std::fs::remove_dir_all(&root);
-    write_generator_package(&root.join("generators"), "h01-same-gen");
-    let service = test_service(vec![root.join("generators")], root.join("runs"));
-    let run_id = "h01-same-run-1".to_string();
-    let request = || StartRun {
-        generator_id: "h01-same-gen".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
-    let first = tokio::spawn({
-        let service = service.clone();
-        let id = run_id.clone();
-        async move { service.start_run_with_id(request(), Some(id)).await }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    let second = service
-        .start_run_with_id(request(), Some(run_id.clone()))
-        .await
-        .expect("same-id rival must converge, not duplicate");
-    let first = first.await.expect("join").expect("first must succeed");
-    assert_eq!(first, run_id);
-    assert_eq!(second, run_id);
-    let journal = std::fs::read_to_string(
-        root.join("runs")
-            .join(&run_id)
-            .join("meta")
-            .join("journal.jsonl"),
-    )
-    .expect("journal should read");
-    // Exactly one run_queued event: a second init would fork the journal.
-    assert_eq!(
-        journal.matches("run_queued").count(),
-        1,
-        "same-id admissions must initialize once: {journal}"
-    );
     drop(service);
 }
 
@@ -1285,90 +1191,11 @@ async fn a_lease_loser_keeps_the_live_task_handle() {
 }
 
 #[tokio::test]
-async fn unknown_admission_time_sorts_last() {
-    let root = temp_run_dir("queue-unknown-last");
-    let _ = std::fs::remove_dir_all(&root);
-    write_generator_package(&root.join("generators"), "queue-gen");
-    let service = test_service(vec![root.join("generators")], root.join("runs"));
-    let contract = service
-        .load_generator("queue-gen")
-        .expect("fixture generator should load");
-    let first_at = chrono::Utc::now();
-    for (run_id, at) in [("q-first", Some(first_at)), ("q-unknown", None)] {
-        let run_dir = root.join("runs").join(run_id);
-        prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-        let (events, _) = broadcast::channel(512);
-        let record = RunRecord {
-            contract: contract.clone(),
-            contract_sha256: contract.sha256.clone(),
-            package_sha256: None,
-            inputs: BTreeMap::new(),
-            answers: BTreeMap::new(),
-            confirmations: BTreeMap::new(),
-            priority: 0,
-            parent_run_id: None,
-            preempted: false,
-            state: RunStatus::Queued,
-            run_dir: run_dir.clone(),
-            artifacts: None,
-            question: None,
-            confirm: None,
-            events,
-            cancellation: CancellationToken::new(),
-            scheduler_yield: CancellationToken::new(),
-            task: Arc::new(Mutex::new(None)),
-            queued_at: at,
-            owner_id: String::new(),
-            ephemeral: false,
-            diagnostics: Vec::new(),
-        };
-        write_run_event(
-            &record,
-            "run_queued",
-            json!({
-                "run_id": run_id,
-                "generator": "queue-gen@0.1.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256,
-                "inputs": {},
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            }),
-        )
-        .expect("queued event should append");
-        service
-            .inner
-            .runs
-            .write()
-            .await
-            .insert(run_id.into(), record);
-    }
-    let first = service
-        .snapshot("q-first".into())
-        .await
-        .expect("first snapshot should load");
-    assert_eq!(first.queue_position, Some(1));
-    assert_eq!(
-        first.queue_position_quality,
-        api::QueuePositionQuality::Exact
-    );
-    let unknown = service
-        .snapshot("q-unknown".into())
-        .await
-        .expect("unknown snapshot should load");
-    assert_eq!(
-        unknown.queue_position,
-        Some(2),
-        "runs without admission time must sort after dated equals"
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn store_modes_are_mutually_exclusive_on_one_runs_directory() {
+async fn store_modes_are_mutually_exclusive_and_shared_runs_serialize() {
     // E12c: shared peers coexist under a shared lock, an exclusive
-    // owner is refused while any shared peer remains, and shared peers
-    // are refused while the exclusive owner holds the store.
+    // owner is refused while any shared peer remains, shared peers are
+    // refused while the exclusive owner holds the store, and a run in a
+    // shared store still has exactly one execution owner.
     let runs = temp_run_dir("store-lock-modes");
     let _ = std::fs::remove_dir_all(&runs);
     let generators =
@@ -1386,6 +1213,23 @@ async fn store_modes_are_mutually_exclusive_on_one_runs_directory() {
     };
     let first = shared().expect("first shared service should initialize");
     let second = shared().expect("second shared service should initialize");
+    // A shared store still gives each run exactly one execution owner.
+    let run_dir = runs.join("shared-run");
+    let first_lease = try_lock_run_execution(&run_dir)
+        .expect("first lease attempt should succeed")
+        .expect("first process should own the run");
+    assert!(
+        try_lock_run_execution(&run_dir)
+            .expect("second lease attempt should be valid")
+            .is_none(),
+        "a run must have only one execution owner"
+    );
+    drop(first_lease);
+    assert!(
+        try_lock_run_execution(&run_dir)
+            .expect("released lease should be reusable")
+            .is_some()
+    );
     let exclusive_error = try_service(vec![generators.clone()], runs.clone())
         .expect_err("exclusive must be refused while shared peers hold the store");
     assert!(
@@ -1459,16 +1303,7 @@ fs_write = ["workspace"]
 enabled = false"#,
     )
     .expect("generator manifest should be written");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    let service = test_service(vec![root.clone()], runs.clone());
     let run_id = format!("generator-{}", uuid::Uuid::now_v7());
     let request = || StartRun {
         generator_id: "generator".into(),
@@ -1713,13 +1548,7 @@ async fn g03_gc_then_restart_recovers_under_small_budget() {
         .expect("waiting run should start");
     wait_for_snapshot(&service, &waiting, RunStatus::Waiting).await;
     // Pre-fix accumulation: legacy per-run locks from before the shard fix.
-    for index in 0..9 {
-        std::fs::write(
-            runs.join(format!(".admission-legacy{index:02}.lock")),
-            b"lock",
-        )
-        .expect("legacy lock should be written");
-    }
+    write_legacy_admission_locks(&runs);
     let deleted = crate::summaries::gc_run_directories(&runs, 0, 0, true, 8)
         .expect("gc must succeed despite the lock pile");
     assert!(
@@ -1783,13 +1612,7 @@ async fn g03_shared_refresh_recovers_despite_legacy_locks() {
         .await
         .expect("run should start");
     wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
-    for index in 0..9 {
-        std::fs::write(
-            runs.join(format!(".admission-legacy{index:02}.lock")),
-            b"lock",
-        )
-        .expect("legacy lock should be written");
-    }
+    write_legacy_admission_locks(&runs);
     let peer = LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators],
         runs.clone(),
@@ -1829,13 +1652,7 @@ fn g03_accumulated_admissions_do_not_exhaust_scan_budget() {
     let runs = root.join("runs");
     std::fs::create_dir_all(&runs).expect("runs dir should be created");
     // Simulate an old store: 9 legacy admission locks, no live run dirs.
-    for index in 0..9 {
-        std::fs::write(
-            runs.join(format!(".admission-legacy{index:02}.lock")),
-            b"lock",
-        )
-        .expect("legacy lock should be written");
-    }
+    write_legacy_admission_locks(&runs);
     std::fs::write(runs.join(".service.lock"), b"lock").expect("service lock");
     std::fs::write(runs.join(".maintenance.lock"), b"lock").expect("maintenance lock");
     // Zero live runs must rehydrate under a budget smaller than the
@@ -1884,13 +1701,7 @@ fn g03_store_scans_skip_coordination_in_lists_and_gc() {
     let _guard = TempGuard(root.clone());
     let runs = root.join("runs");
     std::fs::create_dir_all(&runs).expect("runs dir should be created");
-    for index in 0..9 {
-        std::fs::write(
-            runs.join(format!(".admission-legacy{index:02}.lock")),
-            b"lock",
-        )
-        .expect("legacy lock should be written");
-    }
+    write_legacy_admission_locks(&runs);
     let summaries = crate::summaries::list_run_summaries(&runs, 8)
         .expect("coordination-only listing must succeed");
     assert!(summaries.is_empty());
@@ -2031,9 +1842,11 @@ async fn h02_raise_survives_rehydrate_and_spawn_resolution() {
         .await
         .expect("raised run should start");
     // Admission journaled the raise.
-    let journal_path = run_meta_dir(&service.run_dir_for(&id).await.unwrap()).join("journal.jsonl");
-    let values = crate::summaries::read_journal_events(&service.run_dir_for(&id).await.unwrap())
-        .expect("journal should read");
+    let run_dir = service
+        .run_dir_for(&id)
+        .await
+        .expect("run directory should resolve");
+    let values = crate::summaries::read_journal_events(&run_dir).expect("journal should read");
     assert_eq!(
         crate::summaries::audit_raise_from_values(&values),
         Some(policy::AuditLevel::Standard),
@@ -2064,10 +1877,6 @@ async fn h02_raise_survives_rehydrate_and_spawn_resolution() {
         spawn_contract.manifest.audit.level,
         policy::AuditLevel::Standard
     );
-    // H02-04: a run without a raise rehydrates as Standard (default
-    // generator) and stays Standard; a Minimal contract without raise/floor
-    // stays Minimal by construction (covered by the matrix above).
-    let _ = journal_path;
     drop(service);
 }
 
