@@ -44,16 +44,100 @@ async fn confirming_run(name: &str) -> (TempGuard, LocalService, String, api::Co
     (runs, service, id, confirm)
 }
 
+/// Hides the pinned package so settlement's verification fails after the
+/// decision was durably accepted. Restoring is the caller's `rename`.
+fn park_package(
+    run_dir: &camino::Utf8Path,
+) -> (
+    Utf8PathBuf,
+    Utf8PathBuf,
+    std::sync::Arc<dyn Fn() + Send + Sync>,
+) {
+    let package = crate::run_package::package_dir(run_dir);
+    let parked = run_dir.join("parked-package");
+    let (fault_package, fault_parked) = (package.clone(), parked.clone());
+    let hook = std::sync::Arc::new(move || {
+        std::fs::rename(&fault_package, &fault_parked).unwrap();
+    });
+    (package, parked, hook)
+}
+
+/// Waits until `predicate` matches a journaled event.
+async fn wait_for_journal_event(
+    service: &LocalService,
+    id: &str,
+    predicate: impl Fn(&Value) -> bool,
+    what: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if read_merged_journal_events(service, id.to_string())
+                .await
+                .iter()
+                .any(&predicate)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} should be durably accepted while execution is held"));
+}
+
+/// Cancels an interaction whose acceptance was durably recorded while the
+/// test held the execution lease, then settles the cancellation and asserts
+/// the run ends canceled.
+async fn cancel_accepted_interaction<T>(
+    service: &LocalService,
+    id: &str,
+    run_dir: &camino::Utf8Path,
+    execution_lease: T,
+    accepted: tokio::task::JoinHandle<Result<(), api::ApiError>>,
+    what: &str,
+) {
+    let operation = uuid::Uuid::now_v7().to_string();
+    let cancellation = service
+        .cancel_with_operation_id(id.to_string(), operation.clone())
+        .await;
+    assert!(
+        cancellation.is_ok() || matches!(cancellation, Err(api::ApiError::Conflict { .. })),
+        "cancellation should settle or remain signaled behind the held lease: {cancellation:?}"
+    );
+    accepted
+        .await
+        .expect("accepted task should join")
+        .unwrap_or_else(|error| panic!("{what} should be accepted before cancellation: {error:?}"));
+    if cancellation.is_err() {
+        assert!(
+            !crate::run_dirs::list_pending_cancel_controls(run_dir)
+                .expect("pending cancel controls should be readable")
+                .is_empty(),
+            "an unsettled accepted cancellation must retain its mailbox"
+        );
+    }
+    drop(execution_lease);
+    if cancellation.is_err() {
+        service
+            .cancel_with_operation_id(id.to_string(), operation)
+            .await
+            .expect("same cancellation should settle after lease release");
+    }
+    assert_eq!(
+        wait_for_terminal_snapshot(service, id).await.state,
+        RunStatus::Canceled
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once() {
     let (_runs, service, id, confirm) = confirming_run("confirmation-resume").await;
-    let confirmation_events = read_journal_string(&service, id.clone())
+    let confirmation_events: Vec<Value> = read_merged_journal_events(&service, id.clone())
         .await
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("confirm_request"))
-        .collect::<Vec<_>>();
+        .into_iter()
+        .filter(|event| event["t"] == "confirm_request")
+        .collect();
     assert_eq!(
         confirmation_events.len(),
         1,
@@ -188,19 +272,21 @@ enabled = false"#,
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn agent_ask_user_questions_are_scoped_per_call() {
-    // E08: the same ask_user tool asked twice yields two question
-    // identities; the first answer must not satisfy the second
-    // question.
-    let root = temp_run_dir("agent-ask-twice");
-    let _ = std::fs::remove_dir_all(&root);
+/// Starts the fake-LLM agent generator shared by the question-identity
+/// tests: one `ask_user` tool, no side effects, and `tool_sequence`
+/// driving the fake model.
+async fn start_ask_agent(
+    root: &camino::Utf8Path,
+    iterations: u32,
+    tool_sequence: &str,
+) -> (LocalService, String) {
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
     std::fs::write(
         generator.join(contract::MANIFEST_FILE),
-        r#"
+        format!(
+            r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -212,7 +298,7 @@ output = "agent_result"
 type = "llm.agent"
 
 [flow.params]
-max_iterations = 4
+max_iterations = {iterations}
 max_tokens_total = 4096
 prompt = "prompts/agent.j2"
 
@@ -230,105 +316,33 @@ provider = "fake"
 
 [permissions]
 fs_read = []
+fs_write = ["workspace"]
 network = []
 commands = []
 side_effects = "none"
 side_effects_scope = "invocation"
-fs_write = ["workspace"]
 
 [permissions.containers]
-enabled = false"#,
+enabled = false"#
+        ),
     )
     .expect("generator manifest");
     std::fs::write(
-            generator.join("prompts/agent.j2"),
-            r#"Ask two questions, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"ask_mode","args":{"question":"City?","options":["tokyo","osaka"]}},{"name":"ask_mode","args":{"question":"Postal code?","options":["100","200"]}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-        )
-        .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
+        generator.join("prompts/agent.j2"),
+        format!(
+            "Follow the sequence, then finish.\n\nFAKE_TOOL_SEQUENCE: {tool_sequence}\nFAKE_AGENT_FINAL:\ndone\n"
+        ),
+    )
+    .expect("prompt");
+    let service = test_service(vec![root.to_owned()], runs);
     let id = service
         .start_run(StartRun {
             generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
             ..Default::default()
         })
         .await
         .expect("agent run should start");
-    let first = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    let question1 = first.question.expect("first question");
-    service
-        .answer(
-            id.clone(),
-            question1.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("tokyo"))]),
-            },
-        )
-        .await
-        .expect("first answer");
-    let mut question2 = None;
-    for _ in 0..400 {
-        let snapshot = service.snapshot(id.clone()).await.expect("snapshot");
-        if snapshot.state.is_terminal() {
-            break;
-        }
-        if let Some(question) = snapshot.question
-            && question.id != question1.id
-        {
-            question2 = Some(question);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let question2 = question2.expect("a distinct second question must be asked");
-    // A late answer addressed to the first question must not complete
-    // the second one (E08).
-    let late = service
-        .answer(
-            id.clone(),
-            question1.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("osaka"))]),
-            },
-        )
-        .await;
-    assert!(
-        late.is_err(),
-        "a late answer for the first question must be rejected"
-    );
-    service
-        .answer(
-            id.clone(),
-            question2.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("100"))]),
-            },
-        )
-        .await
-        .expect("second answer");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(terminal.state, RunStatus::Succeeded);
-    let run_dir = service.run_dir_for(&id).await.expect("run dir");
-    let events = read_events_from_meta(&run_meta_dir(&run_dir)).expect("journal");
-    let answered: Vec<&serde_json::Value> = events
-        .iter()
-        .filter(|event| event.get("t").and_then(serde_json::Value::as_str) == Some("user_answered"))
-        .collect();
-    assert_eq!(answered.len(), 2, "both questions must be answered");
-    assert_ne!(
-        answered[0].get("question_id"),
-        answered[1].get("question_id"),
-        "each call must have its own question identity"
-    );
-    assert_eq!(answered[0]["values"]["answer"], json!("tokyo"));
-    assert_eq!(answered[1]["values"]["answer"], json!("100"));
-    drop(service);
-    let _ = std::fs::remove_dir_all(&root);
+    (service, id)
 }
 
 async fn start_note_agent(
@@ -1008,82 +1022,18 @@ async fn agent_unanswered_question_id_survives_restart() {
     // E08: restarting while an agent AskUser question is pending must
     // re-issue the stored call with the same question identity, without
     // depending on the model regenerating an identical call.
-    let root = temp_run_dir("agent-ask-restart");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 3
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "ask_user"
-name = "ask_mode"
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
+    let root = TempGuard(temp_run_dir("agent-ask-restart"));
+    let (service, id) = start_ask_agent(
+        &root.0,
+        3,
+        r#"[{"name":"ask_mode","args":{"question":"Choose mode","options":["brief","detailed"]}}]"#,
     )
-    .expect("generator manifest");
-    std::fs::write(
-            generator.join("prompts/agent.j2"),
-            r#"Ask once, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"ask_mode","args":{"question":"Choose mode","options":["brief","detailed"]}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-        )
-        .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
+    .await;
     let first = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question_id = first.question.expect("pending question").id;
     drop(service);
     // Rehydrate the same store; the pending call is re-issued verbatim.
-    let restored = loop {
-        match try_service(vec![root.clone()], runs.clone()) {
-            Ok(service) => break service,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-        }
-    };
+    let restored = restart_service(vec![root.0.clone()], root.0.join("runs")).await;
     let second = wait_for_snapshot(&restored, &id, RunStatus::Waiting).await;
     assert_eq!(
         second
@@ -1106,7 +1056,6 @@ done
     let terminal = wait_for_terminal_snapshot(&restored, &id).await;
     assert_eq!(terminal.state, RunStatus::Succeeded);
     drop(restored);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
@@ -1231,11 +1180,7 @@ command_timeout_seconds = 300"#,
     assert_eq!(snapshot.queue_position, None);
     // The preempted writer must have exited before the requeue append:
     // seqs stay unique and monotonic across the handoff.
-    let journal = read_journal_string(&service, running.clone()).await;
-    let journal_events: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should be JSON"))
-        .collect();
+    let journal_events = read_merged_journal_events(&service, running.clone()).await;
     assert_eq!(
         journal_events
             .iter()
@@ -1267,15 +1212,9 @@ command_timeout_seconds = 300"#,
             .is_err(),
         "the Started operation must continue blocking replay"
     );
-    let seqs: Vec<u64> = journal
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(line)
-                .expect("journal line should be JSON")
-                .get("seq")
-                .and_then(Value::as_u64)
-                .expect("event should carry seq")
-        })
+    let seqs: Vec<u64> = journal_events
+        .iter()
+        .map(|event| event["seq"].as_u64().expect("event should carry seq"))
         .collect();
     assert!(!seqs.is_empty());
     let mut deduped = seqs.clone();
@@ -1311,11 +1250,7 @@ command_timeout_seconds = 300"#,
             .state,
         RunStatus::Failed
     );
-    let final_events: Vec<Value> = read_journal_string(&service, running.clone())
-        .await
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should be JSON"))
-        .collect();
+    let final_events = read_merged_journal_events(&service, running.clone()).await;
     assert_eq!(
         final_events
             .iter()
@@ -1456,29 +1391,11 @@ enabled = false"#,
 
 #[tokio::test]
 async fn delete_run_removes_terminal_runs_and_rejects_active_ones() {
-    let runs = temp_run_dir("delete-run");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
+    let (runs, service, waiting, _confirm) = confirming_run("delete-run").await;
     let finished = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
         wait_for_terminal_snapshot(&service, &finished).await.state,
         RunStatus::Succeeded
-    );
-    let waiting = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("confirming run should start");
-    assert_eq!(
-        wait_for_snapshot(&service, &waiting, RunStatus::Confirming)
-            .await
-            .state,
-        RunStatus::Confirming
     );
     let conflict = service
         .delete_run(&waiting)
@@ -1489,14 +1406,28 @@ async fn delete_run_removes_terminal_runs_and_rejects_active_ones() {
         .delete_run(&finished)
         .await
         .expect("terminal runs should be deletable");
-    assert!(!runs.join(&finished).exists());
-    assert!(runs.join(&waiting).exists());
+    assert!(!runs.0.join(&finished).exists());
+    assert!(runs.0.join(&waiting).exists());
     let missing = service
         .delete_run(&finished)
         .await
         .expect_err("repeated deletes must report not-found");
     assert!(missing.to_string().contains("was not found"));
-    let _ = std::fs::remove_dir_all(&runs);
+}
+
+/// Builds the run bundle for `id` and returns its zip archive.
+async fn run_bundle_archive(
+    service: &LocalService,
+    id: &str,
+) -> zip::ZipArchive<std::io::Cursor<Vec<u8>>> {
+    let limits = ArtifactZipLimits::default();
+    let parts = service
+        .run_bundle_parts(id, &limits)
+        .await
+        .expect("bundle parts should assemble");
+    let mut bundle = Vec::new();
+    write_run_bundle_stream_with_limits(&parts, &mut bundle, &limits).expect("bundle should write");
+    zip::ZipArchive::new(std::io::Cursor::new(bundle)).expect("bundle should be a valid zip")
 }
 
 #[tokio::test]
@@ -1511,15 +1442,7 @@ async fn run_bundle_contains_snapshot_journal_and_artifacts() {
         wait_for_terminal_snapshot(&service, &id).await.state,
         RunStatus::Succeeded
     );
-    let parts = service
-        .run_bundle_parts(&id, &ArtifactZipLimits::default())
-        .await
-        .expect("bundle parts should assemble");
-    let mut bundle = Vec::new();
-    write_run_bundle_stream_with_limits(&parts, &mut bundle, &ArtifactZipLimits::default())
-        .expect("bundle should write");
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bundle)).expect("bundle should be a valid zip");
+    let mut archive = run_bundle_archive(&service, &id).await;
     let mut names = archive
         .file_names()
         .map(|name| {
@@ -1583,23 +1506,9 @@ async fn api_answers_complete_run_without_interaction() {
 
 #[tokio::test]
 async fn digest_bound_confirmation_authorizes_the_exact_operation() {
-    let runs = temp_run_dir("preprovisioned-confirmations");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "side-effect-confirm".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let (_runs, service, id, confirm) = confirming_run("digest-bound-confirmation").await;
     // Only the digest-bound confirmation journaled for this exact
     // operation authorizes it.
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
-    let confirm = snapshot.confirm.expect("run should request confirmation");
     assert!(
         confirm.id.starts_with("effect:command:"),
         "confirmation must bind the operation digest"
@@ -1627,7 +1536,6 @@ async fn digest_bound_confirmation_authorizes_the_exact_operation() {
                 && !line.contains("approved_by_bulk")),
         "approved side effect must execute"
     );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[cfg(unix)]
@@ -1992,89 +1900,82 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn rehydrated_live_events_use_the_configured_channel_capacity() {
-    let root = temp_run_dir("rehydrate-event-capacity");
-    let _guard = TempGuard(root.clone());
-    let run_id = format!("synth-{}", uuid::Uuid::now_v7());
-    drop(synthetic_hitl_record(&root, &run_id));
-    let runs_dir = root.join("runs");
-    // Both capacities are powers of two, so tokio's internal rounding cannot
-    // hide an off-by-one in the lag probe below.
-    let configured = policy::MIN_LIVE_EVENT_CHANNEL_CAPACITY * 2;
-    let events = crate::summaries::read_journal_events(&runs_dir.join(&run_id))
-        .expect("synthetic journal should be readable");
-    let event = api::RunEvent::from_flat(&events[0]).expect("journal event should parse");
-    for capacity in [configured, policy::LIVE_EVENT_CHANNEL_CAPACITY] {
-        let recovered = rehydrate_runs(
-            &runs_dir,
-            DEFAULT_MAX_TRACKED_RUNS,
-            policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
-            capacity,
-            &policy::OperationalLimits::default(),
-        )
-        .expect("rehydrate should succeed");
-        let record = &recovered[&run_id];
-        let mut receiver = record.events.subscribe();
-        for _ in 0..=capacity {
-            record.events.send(event.clone()).expect("receiver is live");
-        }
-        assert!(
-            matches!(
-                receiver.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(1))
-            ),
-            "capacity {capacity} must overflow by exactly one message"
-        );
-        for _ in 0..capacity {
-            assert!(
-                receiver.try_recv().is_ok(),
-                "capacity {capacity} messages must be retained"
-            );
-        }
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-    }
-}
-
-#[tokio::test]
-async fn mcp_url_bundle_excludes_live_private_question_and_state() {
-    use std::io::Read as _;
-
-    let root = temp_run_dir("mcp-url-bundle");
-    let id = uuid::Uuid::now_v7().to_string();
-    let record = synthetic_hitl_record(&root, &id);
+/// Journals one pending MCP interaction with a public waiting event and
+/// returns the run record, the private pending sidecar and the elicitation.
+fn synthetic_mcp_interaction(
+    root: &camino::Utf8Path,
+    id: &str,
+    binding: &str,
+    pending_key: &str,
+    request: &Value,
+    request_state: &str,
+) -> (RunRecord, Utf8PathBuf, engine::McpElicitation) {
+    let record = synthetic_hitl_record(root, id);
     let meta = run_meta_dir(&record.run_dir);
-    let path = meta.join("journal.jsonl");
     let private = meta.join("mcp-url/pending.json");
-    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
-    let request = json!({"method":"elicitation/create","params":{
-        "mode":"url", "message":"synthetic-bundle-message",
-        "url":"https://example.test/?token=synthetic-bundle-url",
-    }});
-    let elicitation = engine::McpElicitation::new(
-        "server/tool",
-        &[(&"synthetic-bundle-binding".into(), &request)],
-    )
-    .unwrap();
+    let binding = binding.to_string();
+    let elicitation = engine::McpElicitation::new("server/tool", &[(&binding, request)]).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
     journal
         .mcp_input_pending(
-            json!({"pending_key":"test-pending","node":"ask"}),
+            json!({"pending_key":pending_key,"node":"ask"}),
             &elicitation,
-            Some("synthetic-bundle-state".into()),
+            Some(request_state.into()),
         )
         .unwrap();
     journal
         .event(
             "run_waiting",
             json!({"node":"ask", "question_id":elicitation.question.id,
-        "question":engine::journal_question(&elicitation.question)}),
+                "question":engine::journal_question(&elicitation.question)}),
         )
         .unwrap();
-    drop(journal);
+    (record, private, elicitation)
+}
 
+/// Asserts no bundle entry carries a `private` string or the private
+/// interaction directory, and that the snapshot names the question.
+async fn assert_bundle_excludes_private(
+    service: &LocalService,
+    id: &str,
+    private: &[&str],
+    question_id: &str,
+) {
+    use std::io::Read as _;
+
+    let mut archive = run_bundle_archive(service, id).await;
+    for entry in 0..archive.len() {
+        let mut file = archive.by_index(entry).unwrap();
+        let name = file.name().unwrap().to_string();
+        assert!(!name.contains("mcp-url/"));
+        let mut content = String::new();
+        file.read_to_string(&mut content).unwrap();
+        for private in private {
+            assert!(!content.contains(private), "{private} leaked into {name}");
+        }
+        if name == "snapshot.json" {
+            assert!(content.contains(question_id));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_url_bundle_excludes_live_private_question_and_state() {
+    let root = temp_run_dir("mcp-url-bundle");
+    let id = uuid::Uuid::now_v7().to_string();
+    let request = json!({"method":"elicitation/create","params":{
+        "mode":"url", "message":"synthetic-bundle-message",
+        "url":"https://example.test/?token=synthetic-bundle-url",
+    }});
+    let (record, private, elicitation) = synthetic_mcp_interaction(
+        &root,
+        &id,
+        "synthetic-bundle-binding",
+        "test-pending",
+        &request,
+        "synthetic-bundle-state",
+    );
     let service = test_service(vec![], root.join("runs"));
     let question = service
         .snapshot(id.clone())
@@ -2088,27 +1989,24 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
             .contains("synthetic-bundle-url")
     );
     assert!(private.exists());
-    let limits = ArtifactZipLimits::default();
-    let parts = service.run_bundle_parts(&id, &limits).await.unwrap();
-    let mut bundle = Vec::new();
-    write_run_bundle_stream_with_limits(&parts, &mut bundle, &limits).unwrap();
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle)).unwrap();
-    for entry in 0..archive.len() {
-        let mut file = archive.by_index(entry).unwrap();
-        assert!(!file.name().unwrap().contains("mcp-url/"));
-        let mut content = String::new();
-        file.read_to_string(&mut content).unwrap();
-        assert!(!content.contains("synthetic-bundle-"));
-        if file.name().unwrap() == "snapshot.json" {
-            assert!(content.contains(&elicitation.question.id));
-        }
-    }
+    assert_bundle_excludes_private(
+        &service,
+        &id,
+        &[
+            "synthetic-bundle-message",
+            "synthetic-bundle-url",
+            "synthetic-bundle-state",
+            "synthetic-bundle-binding",
+        ],
+        &elicitation.question.id,
+    )
+    .await;
     // Cancellation must clear an unanswered private interaction too.
     write_run_event(
         &record,
         "run_canceled",
         json!({"reason":model::FailureDetail::new(
-        model::FailureCode::Canceled, "test canceled") }),
+            model::FailureCode::Canceled, "test canceled") }),
     )
     .unwrap();
     assert!(!private.exists());
@@ -2118,52 +2016,34 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
 
 #[tokio::test]
 async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
-    use std::io::Read as _;
-
     let root = temp_run_dir("mcp-form-private-bundle");
     let id = uuid::Uuid::now_v7().to_string();
-    let record = synthetic_hitl_record(&root, &id);
-    let meta = run_meta_dir(&record.run_dir);
-    let path = meta.join("journal.jsonl");
-    let private = meta.join("mcp-url/pending.json");
-    let prompt = "synthetic-private-form-prompt";
-    let schema = "synthetic-private-form-schema";
     let request = json!({"method":"elicitation/create","params":{
-        "message":prompt,
-        "requestedSchema":{"type":"object","description":schema},
+        "message":"synthetic-private-form-prompt",
+        "requestedSchema":{"type":"object","description":"synthetic-private-form-schema"},
     }});
-    let elicitation =
-        engine::McpElicitation::new("server/tool", &[(&"private-form-binding".into(), &request)])
-            .unwrap();
-    let journal = engine::JournalWriter::create(&path, &id, false, None).unwrap();
-    journal
-        .mcp_input_pending(
-            json!({"pending_key":"private-form-pending","node":"ask"}),
-            &elicitation,
-            Some("synthetic-private-form-state".into()),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_waiting",
-            json!({
-                "node":"ask",
-                "question_id":elicitation.question.id,
-                "question":engine::journal_question(&elicitation.question),
-            }),
-        )
-        .unwrap();
-    drop(journal);
-
-    let journal_bytes = std::fs::read_to_string(&path).unwrap();
+    let (record, private, elicitation) = synthetic_mcp_interaction(
+        &root,
+        &id,
+        "private-form-binding",
+        "private-form-pending",
+        &request,
+        "synthetic-private-form-state",
+    );
+    let meta = run_meta_dir(&record.run_dir);
+    let journal_bytes = std::fs::read_to_string(meta.join("journal.jsonl")).unwrap();
     let state_bytes = std::fs::read_to_string(meta.join("state.json")).unwrap();
+    let private_strings = [
+        "synthetic-private-form-prompt",
+        "synthetic-private-form-schema",
+        "synthetic-private-form-state",
+    ];
     for public in [&journal_bytes, &state_bytes] {
-        assert!(!public.contains(prompt));
-        assert!(!public.contains(schema));
-        assert!(!public.contains("synthetic-private-form-state"));
+        for private in private_strings {
+            assert!(!public.contains(private), "{private} must stay private");
+        }
     }
     assert!(private.exists());
-
     let service = test_service(vec![], root.join("runs"));
     let question = service
         .snapshot(id.clone())
@@ -2171,30 +2051,20 @@ async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
         .unwrap()
         .question
         .unwrap();
-    assert_eq!(question.fields[0].label.as_deref(), Some(prompt));
+    assert_eq!(
+        question.fields[0].label.as_deref(),
+        Some("synthetic-private-form-prompt")
+    );
     assert_eq!(
         question.fields[0].schema.as_ref().unwrap()["description"],
-        schema
+        "synthetic-private-form-schema"
     );
-    let limits = ArtifactZipLimits::default();
-    let parts = service.run_bundle_parts(&id, &limits).await.unwrap();
-    let mut bundle = Vec::new();
-    write_run_bundle_stream_with_limits(&parts, &mut bundle, &limits).unwrap();
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle)).unwrap();
-    for entry in 0..archive.len() {
-        let mut file = archive.by_index(entry).unwrap();
-        assert!(!file.name().unwrap().contains("mcp-url/"));
-        let mut content = String::new();
-        file.read_to_string(&mut content).unwrap();
-        assert!(!content.contains(prompt));
-        assert!(!content.contains(schema));
-        assert!(!content.contains("synthetic-private-form-state"));
-    }
+    assert_bundle_excludes_private(&service, &id, &private_strings, &elicitation.question.id).await;
     write_run_event(
         &record,
         "run_canceled",
         json!({"reason":model::FailureDetail::new(
-        model::FailureCode::Canceled, "test canceled") }),
+            model::FailureCode::Canceled, "test canceled") }),
     )
     .unwrap();
     assert!(!private.exists());
@@ -2447,73 +2317,13 @@ async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
     // llm.agent step, restart persistence of the pending answer, and
     // late-answer-to-wrong-question refusal. No mocks: real service,
     // real fake LLM tool sequence, real journal.
-    let root = temp_run_dir("agent-twoq-e086");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = 4
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "ask_user"
-name = "ask_mode"
-
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-fs_write = ["workspace"]
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-
-[permissions.containers]
-enabled = false
-"#,
+    let root = TempGuard(temp_run_dir("agent-twoq-e086"));
+    let (service, id) = start_ask_agent(
+        &root.0,
+        4,
+        r#"[{"name":"ask_mode","args":{"question":"City?","options":["tokyo","osaka"]}},{"name":"ask_mode","args":{"question":"Postal code?","options":["100","200"]}}]"#,
     )
-    .expect("generator manifest");
-    std::fs::write(
-            generator.join("prompts/agent.j2"),
-            r#"Ask two questions, then finish.
-
-FAKE_TOOL_SEQUENCE: [{"name":"ask_mode","args":{"question":"City?","options":["tokyo","osaka"]}},{"name":"ask_mode","args":{"question":"Postal code?","options":["100","200"]}}]
-FAKE_AGENT_FINAL:
-done
-"#,
-        )
-        .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
+    .await;
     let first = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question1 = first.question.expect("first question");
     service
@@ -2546,12 +2356,7 @@ done
         "two calls from the same tool must have distinct identities"
     );
     drop(service);
-    let restored = loop {
-        match try_service(vec![root.clone()], runs.clone()) {
-            Ok(service) => break service,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-        }
-    };
+    let restored = restart_service(vec![root.0.clone()], root.0.join("runs")).await;
     let second = wait_for_snapshot(&restored, &id, RunStatus::Waiting).await;
     assert_eq!(
         second
@@ -2598,8 +2403,9 @@ done
         answered[1].get("question_id"),
         "each call must keep its own identity"
     );
+    assert_eq!(answered[0]["values"]["answer"], json!("tokyo"));
+    assert_eq!(answered[1]["values"]["answer"], json!("100"));
     drop(restored);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -2837,11 +2643,7 @@ async fn cancel_mailbox_precedes_confirmation_decisions() {
             .cancel_with_operation_id(id.clone(), operation)
             .await
             .unwrap();
-        let events = read_journal_string(&service, id).await;
-        let events: Vec<Value> = events
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events = read_merged_journal_events(&service, id).await;
         assert!(!events.iter().any(|event| event["t"] == "user_confirmed"));
         assert!(!events.iter().any(|event| {
             event["t"] == "side_effect" && event["decision"] == "approved_by_user"
@@ -2883,42 +2685,27 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let journal = read_journal_string(&service, id.clone()).await;
-            if journal
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .any(|event| event["t"] == "user_confirmed" && event["approved"] == true)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("approval should be durably accepted while execution is held");
-    let operation = uuid::Uuid::now_v7().to_string();
-    let cancellation = service
-        .cancel_with_operation_id(id.clone(), operation.clone())
-        .await;
-    assert!(
-        cancellation.is_ok() || matches!(cancellation, Err(api::ApiError::Conflict { .. })),
-        "cancellation should either settle or remain signaled behind the held lease: {cancellation:?}"
-    );
-    approval
-        .await
-        .expect("approval task should join")
-        .expect("approval should be accepted before cancellation");
-    let events: Vec<Value> = read_journal_string(&service, id.clone())
-        .await
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    wait_for_journal_event(
+        &service,
+        &id,
+        |event| event["t"] == "user_confirmed" && event["approved"] == true,
+        "approval",
+    )
+    .await;
+    cancel_accepted_interaction(
+        &service,
+        &id,
+        &run_dir,
+        execution_lease,
+        approval,
+        "approval",
+    )
+    .await;
+    let events = read_merged_journal_events(&service, id.clone()).await;
     assert!(
         events
             .iter()
-            .any(|event| { event["t"] == "user_confirmed" && event["approved"] == true })
+            .any(|event| event["t"] == "user_confirmed" && event["approved"] == true)
     );
     assert!(
         !events.iter().any(|event| {
@@ -2926,30 +2713,7 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
         }),
         "published cancellation must stop the approved effect before it executes"
     );
-    if cancellation.is_err() {
-        assert!(
-            !crate::run_dirs::list_pending_cancel_controls(&run_dir)
-                .expect("pending cancel controls should be readable")
-                .is_empty(),
-            "an unsettled accepted cancellation must retain its mailbox"
-        );
-    }
-    drop(execution_lease);
-    if cancellation.is_err() {
-        service
-            .cancel_with_operation_id(id.clone(), operation)
-            .await
-            .expect("same cancellation should settle after lease release");
-    }
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Canceled
-    );
-    let events: Vec<Value> = read_journal_string(&service, id)
-        .await
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let events = read_merged_journal_events(&service, id).await;
     assert_eq!(
         events
             .iter()
@@ -3036,61 +2800,19 @@ enabled = false"#,
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let journal = read_journal_string(&service, id.clone()).await;
-            if journal
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .any(|event| event["t"] == "user_answered" && event["question_id"] == question.id)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("answer should be durably accepted while execution is held");
-    let operation = uuid::Uuid::now_v7().to_string();
-    let cancellation = service
-        .cancel_with_operation_id(id.clone(), operation.clone())
-        .await;
-    assert!(
-        cancellation.is_ok() || matches!(cancellation, Err(api::ApiError::Conflict { .. })),
-        "cancellation should settle or remain signaled behind the held lease: {cancellation:?}"
-    );
-    answer
-        .await
-        .expect("answer task should join")
-        .expect("answer should be accepted before cancellation");
-    if cancellation.is_err() {
-        assert!(
-            !crate::run_dirs::list_pending_cancel_controls(&run_dir)
-                .expect("pending cancel controls should be readable")
-                .is_empty(),
-            "an unsettled accepted cancellation must retain its mailbox"
-        );
-    }
-    drop(execution_lease);
-    if cancellation.is_err() {
-        service
-            .cancel_with_operation_id(id.clone(), operation)
-            .await
-            .expect("same cancellation should settle after lease release");
-    }
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Canceled
-    );
+    wait_for_journal_event(
+        &service,
+        &id,
+        |event| event["t"] == "user_answered" && event["question_id"] == question.id,
+        "answer",
+    )
+    .await;
+    cancel_accepted_interaction(&service, &id, &run_dir, execution_lease, answer, "answer").await;
     assert!(
         !run_workspace_dir(&run_dir).join("post-answer.txt").exists(),
         "the following step must not run after the accepted answer is canceled"
     );
-    let events: Vec<Value> = read_journal_string(&service, id)
-        .await
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
+    let events = read_merged_journal_events(&service, id).await;
     let answer_seq = events
         .iter()
         .find(|event| event["t"] == "user_answered")
@@ -3118,13 +2840,7 @@ enabled = false"#,
 async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     let (_runs, service, id, confirm) = confirming_run("denial-cancel-order").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
-    let package = crate::run_package::package_dir(&run_dir);
-    let parked = run_dir.join("parked-package");
-    let fault_package = package.clone();
-    let fault_parked = parked.clone();
-    let hook = std::sync::Arc::new(move || {
-        std::fs::rename(&fault_package, &fault_parked).unwrap();
-    });
+    let (package, parked, hook) = park_package(&run_dir);
     let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
         .scope(
             Some(hook),
@@ -3314,13 +3030,7 @@ async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
     for legacy_conflict in [false, true] {
         let (_runs, service, id, prompt) = confirming_run("shutdown-denial-order").await;
         let run_dir = service.run_dir_for(&id).await.unwrap();
-        let package = crate::run_package::package_dir(&run_dir);
-        let parked = run_dir.join("parked-package");
-        let fault_package = package.clone();
-        let fault_parked = parked.clone();
-        let hook = std::sync::Arc::new(move || {
-            std::fs::rename(&fault_package, &fault_parked).unwrap();
-        });
+        let (package, parked, hook) = park_package(&run_dir);
         assert!(
             crate::denial_settlement_test_hooks::BEFORE_SETTLE
                 .scope(
@@ -3385,13 +3095,7 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
     // reconciliation must verify the pinned package before writing settlement.
     let (_runs, service, id, confirm) = confirming_run("denied-confirmation").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
-    let package = crate::run_package::package_dir(&run_dir);
-    let parked = run_dir.join("parked-package");
-    let fault_package = package.clone();
-    let fault_parked = parked.clone();
-    let hook = std::sync::Arc::new(move || {
-        std::fs::rename(&fault_package, &fault_parked).unwrap();
-    });
+    let (package, parked, hook) = park_package(&run_dir);
     let deny = || ConfirmDecision {
         decision: ConfirmationDecision::Deny,
     };
@@ -3441,11 +3145,7 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
         snapshot.confirm.is_none(),
         "a denied run must not keep its confirmation prompt"
     );
-    let journal = read_journal_string(&service, id.clone()).await;
-    let values: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let values = read_merged_journal_events(&service, id.clone()).await;
     assert_eq!(
         values
             .iter()

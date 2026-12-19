@@ -85,6 +85,26 @@ pub(crate) fn test_service(roots: Vec<Utf8PathBuf>, runs_dir: Utf8PathBuf) -> Lo
     try_service(roots, runs_dir).expect("service should initialize")
 }
 
+/// Reopens a service on the store its predecessor owned.
+///
+/// A dropped `LocalService` releases the exclusive store lock only after its
+/// in-flight run tasks settle, so admission is retried instead of raced.
+pub(crate) async fn restart_service(
+    roots: Vec<Utf8PathBuf>,
+    runs_dir: Utf8PathBuf,
+) -> LocalService {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match try_service(roots.clone(), runs_dir.clone()) {
+                Ok(service) => return service,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .expect("service should reopen after its predecessor releases the store")
+}
+
 /// Waits for the exclusive service lock to become available after dropping
 /// the last expected service owner. The terminal snapshot can be visible
 /// before its engine task has returned and released the service's lock.
@@ -146,6 +166,15 @@ pub(crate) async fn read_journal_string(service: &LocalService, id: String) -> S
         merged.push('\n');
     }
     merged
+}
+
+/// The merged durable/observation journal of `id`, decoded event by event.
+pub(crate) async fn read_merged_journal_events(service: &LocalService, id: String) -> Vec<Value> {
+    read_journal_string(service, id)
+        .await
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal line should be JSON"))
+        .collect()
 }
 
 pub(crate) fn write_generator_package(root: &Utf8Path, id: &str) {
