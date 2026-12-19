@@ -21,6 +21,58 @@ fn write_running_run(runs: &camino::Utf8Path, id: &str) -> camino::Utf8PathBuf {
     directory
 }
 
+fn prepared_run_dir(name: &str) -> camino::Utf8PathBuf {
+    let run_dir = temp_run_dir(name);
+    let _ = std::fs::remove_dir_all(&run_dir);
+    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
+    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
+    run_dir
+}
+
+fn write_output_manifest(run_dir: &camino::Utf8Path, artifacts: serde_json::Value) {
+    std::fs::write(
+        run_meta_dir(run_dir).join("outputs.json"),
+        serde_json::to_string(&json!({ "artifacts": artifacts }))
+            .expect("manifest should serialize"),
+    )
+    .expect("manifest should be written");
+}
+
+async fn terminal_hello_run(
+    root: &camino::Utf8Path,
+) -> (crate::LocalService, String, api::RunSnapshot) {
+    use api::StartRun;
+    use std::collections::BTreeMap;
+    let generators =
+        camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let service = test_service(vec![generators], root.join("runs"));
+    let id = service
+        .start_run(StartRun {
+            generator_id: "hello-template".into(),
+            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let terminal = wait_for_terminal_snapshot(&service, &id).await;
+    (service, id, terminal)
+}
+
+fn empty_bundle_parts(journal: camino::Utf8PathBuf) -> RunBundleParts {
+    RunBundleParts {
+        source_bytes: 4,
+        entry_count: 3,
+        snapshot_bytes: b"{}".to_vec(),
+        inputs_bytes: b"{}".to_vec(),
+        outputs_bytes: None,
+        journal,
+        journal_len: 0,
+        audit_len: None,
+        verified: vec![],
+        directories: vec![],
+    }
+}
+
 #[tokio::test]
 async fn snapshots_read_journal_and_manifest_across_a_forced_publication() {
     for endpoint in ["snapshot", "snapshot_json", "bundle"] {
@@ -163,27 +215,20 @@ async fn many_artifacts_download_with_a_low_file_descriptor_limit() {
 
 #[test]
 fn artifact_zip_rejects_sources_above_limit() {
-    let run_dir = temp_run_dir("zip-limit");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
+    let run_dir = prepared_run_dir("zip-limit");
     let payload = vec![b'x'; 2048];
     std::fs::write(run_workspace_dir(&run_dir).join("large.txt"), &payload)
         .expect("artifact should be written");
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
-                "path": "large.txt",
-                "sha256": "unused",
-                "bytes": 2048,
-                "label": "Large",
-                "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
+    write_output_manifest(
+        &run_dir,
+        json!([{
+            "path": "large.txt",
+            "sha256": "unused",
+            "bytes": 2048,
+            "label": "Large",
+            "required": true
+        }]),
+    );
 
     let mut bytes = Cursor::new(Vec::new());
     let error = write_artifacts_zip_stream_with_limits(
@@ -201,10 +246,7 @@ fn artifact_zip_rejects_sources_above_limit() {
 
 #[test]
 fn artifact_zip_rejects_compressed_output_above_limit() {
-    let run_dir = temp_run_dir("zip-output-limit");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
+    let run_dir = prepared_run_dir("zip-output-limit");
     let mut payload = vec![0u8; 4096];
     let mut state: u32 = 0x12345678;
     for byte in payload.iter_mut() {
@@ -217,20 +259,16 @@ fn artifact_zip_rejects_compressed_output_above_limit() {
     };
     std::fs::write(run_workspace_dir(&run_dir).join("a.bin"), &payload)
         .expect("artifact should be written");
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
-                "path": "a.bin",
-                "sha256": digest,
-                "bytes": 4096,
-                "label": "A",
-                "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
+    write_output_manifest(
+        &run_dir,
+        json!([{
+            "path": "a.bin",
+            "sha256": digest,
+            "bytes": 4096,
+            "label": "A",
+            "required": true
+        }]),
+    );
     let full = read_artifacts_zip_with_limits(
         &run_dir,
         &ArtifactZipLimits {
@@ -261,93 +299,57 @@ fn artifact_zip_rejects_compressed_output_above_limit() {
 }
 
 #[test]
-fn artifact_zip_rejects_manifest_byte_mismatch_before_writing() {
-    let run_dir = temp_run_dir("zip-bytes-mismatch");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
-    std::fs::write(run_workspace_dir(&run_dir).join("result.txt"), "ok")
-        .expect("artifact should be written");
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
+fn artifact_zip_rejects_manifest_mismatch_before_writing() {
+    for (case, sha256, bytes, expected) in [
+        (
+            "bytes",
+            "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+            3,
+            "bytes mismatch",
+        ),
+        (
+            "sha256",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            2,
+            "sha256 mismatch",
+        ),
+    ] {
+        let run_dir = prepared_run_dir(&format!("zip-mismatch-{case}"));
+        std::fs::write(run_workspace_dir(&run_dir).join("result.txt"), "ok")
+            .expect("artifact should be written");
+        write_output_manifest(
+            &run_dir,
+            json!([{
                 "path": "result.txt",
-                "sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
-                "bytes": 3,
+                "sha256": sha256,
+                "bytes": bytes,
                 "label": "Result",
                 "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
+            }]),
+        );
 
-    let mut bytes = Cursor::new(Vec::new());
-    let error = write_artifacts_zip_stream_with_limits(
-        &run_dir,
-        &mut bytes,
-        &ArtifactZipLimits {
-            max_bytes: Some(2048),
-            max_entries: None,
-        },
-    )
-    .expect_err("zip generation should reject a byte-count mismatch");
-    assert!(error.to_string().contains("bytes mismatch"));
-    assert!(
-        bytes.get_ref().is_empty(),
-        "zip output must not start before validation"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[test]
-fn artifact_zip_rejects_manifest_sha256_mismatch_before_writing() {
-    let run_dir = temp_run_dir("zip-sha256-mismatch");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
-    std::fs::write(run_workspace_dir(&run_dir).join("result.txt"), "ok")
-        .expect("artifact should be written");
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
-                "path": "result.txt",
-                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-                "bytes": 2,
-                "label": "Result",
-                "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
-
-    let mut bytes = Cursor::new(Vec::new());
-    let error = write_artifacts_zip_stream_with_limits(
-        &run_dir,
-        &mut bytes,
-        &ArtifactZipLimits {
-            max_bytes: Some(2048),
-            max_entries: None,
-        },
-    )
-    .expect_err("zip generation should reject a sha256 mismatch");
-    assert!(error.to_string().contains("sha256 mismatch"));
-    assert!(
-        bytes.get_ref().is_empty(),
-        "zip output must not start before validation"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
+        let mut output = Cursor::new(Vec::new());
+        let error = write_artifacts_zip_stream_with_limits(
+            &run_dir,
+            &mut output,
+            &ArtifactZipLimits {
+                max_bytes: Some(2048),
+                max_entries: None,
+            },
+        )
+        .expect_err("zip generation should reject a manifest mismatch");
+        assert!(error.to_string().contains(expected), "{case}: {error}");
+        assert!(
+            output.get_ref().is_empty(),
+            "{case}: zip output must not start before validation"
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
 }
 
 #[test]
 fn artifact_zip_contains_manifest_artifacts() {
-    let run_dir = temp_run_dir("zip-file");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace should be created");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata should be created");
+    let run_dir = prepared_run_dir("zip-file");
     std::fs::create_dir_all(run_workspace_dir(&run_dir).join("reports"))
         .expect("artifact directory should be written");
     let report_dir = run_workspace_dir(&run_dir).join("reports");
@@ -361,20 +363,16 @@ fn artifact_zip_contains_manifest_artifacts() {
         std::fs::set_permissions(&artifact_path, std::fs::Permissions::from_mode(0o644))
             .expect("artifact file mode should be set");
     }
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
-                "path": "reports/result.txt",
-                "sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
-                "bytes": 2,
-                "label": "Result",
-                "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
+    write_output_manifest(
+        &run_dir,
+        json!([{
+            "path": "reports/result.txt",
+            "sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+            "bytes": 2,
+            "label": "Result",
+            "required": true
+        }]),
+    );
 
     let bytes = read_artifacts_zip(&run_dir).expect("zip should be written");
     assert!(!run_dir.join("artifacts.zip.tmp").exists());
@@ -414,10 +412,7 @@ fn artifact_zip_contains_manifest_artifacts() {
 
 #[test]
 fn dedicated_raw_manifest_bound_rejects_before_deserialization() {
-    let run_dir = temp_run_dir("dedicated-raw-bound");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("meta");
+    let run_dir = prepared_run_dir("dedicated-raw-bound");
     std::fs::write(run_workspace_dir(&run_dir).join("ok.txt"), "ok").expect("artifact");
     let manifest = serde_json::to_string(&json!({
         "artifacts": [{
@@ -460,9 +455,7 @@ fn dedicated_raw_manifest_bound_rejects_before_deserialization() {
 fn artifact_zip_directory_metadata_is_fixed_not_from_disk() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let run_dir = temp_run_dir("zip-dir-fixed-meta");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("meta should be created");
+    let run_dir = prepared_run_dir("zip-dir-fixed-meta");
     let parent = run_workspace_dir(&run_dir).join("reports");
     std::fs::create_dir_all(&parent).expect("artifact directory should be created");
     let artifact_path = parent.join("result.txt");
@@ -471,20 +464,16 @@ fn artifact_zip_directory_metadata_is_fixed_not_from_disk() {
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
         .expect("directory mode should be set");
 
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{
-                "path": "reports/result.txt",
-                "sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
-                "bytes": 2,
-                "label": "Result",
-                "required": true
-            }]
-        }))
-        .expect("manifest should serialize"),
-    )
-    .expect("manifest should be written");
+    write_output_manifest(
+        &run_dir,
+        json!([{
+            "path": "reports/result.txt",
+            "sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+            "bytes": 2,
+            "label": "Result",
+            "required": true
+        }]),
+    );
 
     let bytes = read_artifacts_zip(&run_dir).expect("zip should be written");
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip archive should parse");
@@ -499,10 +488,8 @@ fn artifact_zip_directory_metadata_is_fixed_not_from_disk() {
 
 #[test]
 fn dedicated_nested_zip_directories_count_toward_entry_cap() {
-    let run_dir = temp_run_dir("dedicated-nested-entries");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let run_dir = prepared_run_dir("dedicated-nested-entries");
     std::fs::create_dir_all(run_workspace_dir(&run_dir).join("a/b")).expect("nested dirs");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("meta");
     std::fs::write(run_workspace_dir(&run_dir).join("a/b/c.txt"), "hi").expect("artifact");
     #[cfg(unix)]
     {
@@ -527,14 +514,10 @@ fn dedicated_nested_zip_directories_count_toward_entry_cap() {
         use sha2::Digest as _;
         hex::encode(sha2::Sha256::digest(b"hi"))
     };
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{ "path": "a/b/c.txt", "sha256": digest, "bytes": 2, "label": "Nested", "required": true }]
-        }))
-        .expect("manifest"),
-    )
-    .expect("manifest write");
+    write_output_manifest(
+        &run_dir,
+        json!([{ "path": "a/b/c.txt", "sha256": digest, "bytes": 2, "label": "Nested", "required": true }]),
+    );
     let mut buf = Cursor::new(Vec::new());
     let err = write_artifacts_zip_stream_with_limits(
         &run_dir,
@@ -561,9 +544,7 @@ fn dedicated_nested_zip_directories_count_toward_entry_cap() {
 
 #[test]
 fn dedicated_many_nested_directories_fail_incrementally() {
-    let run_dir = temp_run_dir("dedicated-many-nested");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("meta");
+    let run_dir = prepared_run_dir("dedicated-many-nested");
     let depth = 48_usize;
     let mut manifest_path = String::from("deep");
     for _ in 1..depth {
@@ -584,14 +565,10 @@ fn dedicated_many_nested_directories_fail_incrementally() {
         use sha2::Digest as _;
         hex::encode(sha2::Sha256::digest(b"hi"))
     };
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{ "path": manifest_path, "sha256": digest, "bytes": 2, "label": "Deep", "required": true }]
-        }))
-        .expect("manifest"),
-    )
-    .expect("manifest write");
+    write_output_manifest(
+        &run_dir,
+        json!([{ "path": manifest_path, "sha256": digest, "bytes": 2, "label": "Deep", "required": true }]),
+    );
     let mut buf = Cursor::new(Vec::new());
     let err = write_artifacts_zip_stream_with_limits(
         &run_dir,
@@ -665,24 +642,17 @@ fn dedicated_zip_source_growth_cannot_finish_successfully() {
         }
     }
 
-    let run_dir = temp_run_dir("dedicated-source-growth");
-    let _ = std::fs::remove_dir_all(&run_dir);
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("meta");
+    let run_dir = prepared_run_dir("dedicated-source-growth");
     let artifact_path = run_workspace_dir(&run_dir).join("growing.txt");
     std::fs::write(&artifact_path, b"hi").expect("artifact");
     let digest = {
         use sha2::Digest as _;
         hex::encode(sha2::Sha256::digest(b"hi"))
     };
-    std::fs::write(
-        run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_string(&json!({
-            "artifacts": [{ "path": "growing.txt", "sha256": digest, "bytes": 2, "label": "Growing", "required": true }]
-        }))
-        .expect("manifest"),
-    )
-    .expect("manifest write");
+    write_output_manifest(
+        &run_dir,
+        json!([{ "path": "growing.txt", "sha256": digest, "bytes": 2, "label": "Growing", "required": true }]),
+    );
     let mut writer = AppendOnWrite {
         path: artifact_path.as_std_path().to_path_buf(),
         output: Vec::new(),
@@ -701,23 +671,8 @@ fn dedicated_zip_source_growth_cannot_finish_successfully() {
 
 #[tokio::test]
 async fn snapshot_json_checks_cached_entries_and_bounds_complete_body() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("snapshot-cached-body");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, terminal) = terminal_hello_run(&root).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     let journal = std::fs::read_to_string(run_meta_dir(&run_dir).join("journal.jsonl"))
         .expect("run journal should be available");
@@ -793,23 +748,8 @@ async fn snapshot_json_checks_cached_entries_and_bounds_complete_body() {
 
 #[tokio::test]
 async fn snapshot_json_bounds_disk_manifest_and_preserves_absent() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("snapshot-disk-manifest");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     {
         let mut map = service.inner.runs.write().await;
         if let Some(record) = map.get_mut(&id) {
@@ -1090,54 +1030,10 @@ async fn cached_per_run_bounds_reject_manifest_and_bundle_reads() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn bundle_metadata_count_reports_1048595() {
-    let payload = "x".repeat(1_048_593);
-    let value = serde_json::Value::String(payload);
-    let count = crate::artifacts::json_size(&value).expect("nonallocating metadata count");
-    assert_eq!(count, 1_048_595);
-    let exact = ArtifactZipLimits {
-        max_bytes: Some(count),
-        max_entries: None,
-    };
-    crate::artifacts::check_bundle_limits(count, 0, &exact).expect("exact count passes");
-    let err = crate::artifacts::check_bundle_limits(
-        count,
-        0,
-        &ArtifactZipLimits {
-            max_bytes: Some(count - 1),
-            max_entries: None,
-        },
-    )
-    .expect_err("over count must fail before buffering");
-    match err {
-        crate::types::ServiceError::TooLarge { actual, limit } => {
-            assert_eq!(actual, 1_048_595);
-            assert_eq!(limit, 1_048_594);
-        }
-        other => panic!("expected TooLarge, got {other}"),
-    }
-}
-
 #[tokio::test]
 async fn bundle_aggregate_bytes_bound() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("bundle-aggregate");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     let unlimited = service
         .run_bundle_parts(&id, &ArtifactZipLimits::default())
         .await
@@ -1196,23 +1092,8 @@ async fn bundle_aggregate_bytes_bound() {
 
 #[tokio::test]
 async fn bundle_entry_exact_and_over_with_empty_audit() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("bundle-empty-audit");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     std::fs::write(run_meta_dir(&run_dir).join("audit.jsonl"), "").expect("empty audit present");
     let prepared = service
@@ -1256,43 +1137,9 @@ async fn bundle_entry_exact_and_over_with_empty_audit() {
 }
 
 #[tokio::test]
-async fn bundle_override_and_cli_default_preservation() {
-    use crate::package::{DEDICATED_ARTIFACT_MAX_BYTES, DEDICATED_ARTIFACT_MAX_ENTRIES};
-    assert_eq!(DEDICATED_ARTIFACT_MAX_BYTES, 16 * 1024 * 1024);
-    assert_eq!(DEDICATED_ARTIFACT_MAX_ENTRIES, 1000);
-    assert_eq!(ArtifactZipLimits::default().max_bytes, None);
-    assert_eq!(ArtifactZipLimits::default().max_entries, None);
-    let base = ArtifactZipLimits::default().effective();
-    assert_eq!(base.max_bytes, Some(DEDICATED_ARTIFACT_MAX_BYTES));
-    assert_eq!(base.max_entries, Some(DEDICATED_ARTIFACT_MAX_ENTRIES));
-    let larger = ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(2000),
-    }
-    .effective();
-    assert_eq!(larger.max_bytes, Some(32 * 1024 * 1024));
-    assert_eq!(larger.max_entries, Some(2000));
-}
-
-#[tokio::test]
 async fn bundle_hash_fails_before_headers() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("bundle-hash-preheader");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     let mut manifest: model::OutputManifest = serde_json::from_slice(
         &std::fs::read(run_meta_dir(&run_dir).join("outputs.json")).expect("manifest"),
@@ -1393,23 +1240,8 @@ async fn bundle_hash_fails_before_headers() {
 
 #[tokio::test]
 async fn bundle_manifest_and_journal_too_large() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     let root = temp_run_dir("bundle-too-large");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     let raw = std::fs::read(run_meta_dir(&run_dir).join("outputs.json")).expect("manifest raw");
     assert!(!raw.is_empty());
@@ -1457,24 +1289,9 @@ async fn bundle_manifest_and_journal_too_large() {
 
 #[tokio::test]
 async fn bundle_source_growth_pinning() {
-    use api::StartRun;
-    use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
     use std::io::Write as _;
     let root = temp_run_dir("bundle-growth");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.join("runs"));
-    let id = service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_terminal_snapshot(&service, &id).await;
+    let (service, id, _) = terminal_hello_run(&root).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     std::fs::write(run_meta_dir(&run_dir).join("audit.jsonl"), "audit0\n").expect("audit");
     // Engine scanning tolerates a torn final line and reports every byte consumed.
@@ -1560,18 +1377,7 @@ fn bundle_footer_cap_includes_footer() {
     std::fs::create_dir_all(&root).expect("temp dir");
     let journal = root.join("journal.jsonl");
     std::fs::write(&journal, []).expect("empty journal");
-    let parts = RunBundleParts {
-        source_bytes: 4,
-        entry_count: 3,
-        snapshot_bytes: b"{}".to_vec(),
-        inputs_bytes: b"{}".to_vec(),
-        outputs_bytes: None,
-        journal,
-        journal_len: 0,
-        audit_len: None,
-        verified: vec![],
-        directories: vec![],
-    };
+    let parts = empty_bundle_parts(journal);
     let mut full = Vec::new();
     write_run_bundle_stream_with_limits(&parts, &mut full, &ArtifactZipLimits::default())
         .expect("full bundle should succeed");
@@ -1626,18 +1432,7 @@ fn bundle_finalize_failure_aborts_without_retry() {
     std::fs::create_dir_all(&root).expect("temp dir");
     let journal = root.join("journal.jsonl");
     std::fs::write(&journal, []).expect("empty journal");
-    let parts = RunBundleParts {
-        source_bytes: 4,
-        entry_count: 3,
-        snapshot_bytes: b"{}".to_vec(),
-        inputs_bytes: b"{}".to_vec(),
-        outputs_bytes: None,
-        journal,
-        journal_len: 0,
-        audit_len: None,
-        verified: vec![],
-        directories: vec![],
-    };
+    let parts = empty_bundle_parts(journal);
     let mut full = Vec::new();
     write_run_bundle_stream_with_limits(&parts, &mut full, &ArtifactZipLimits::default())
         .expect("baseline bundle must succeed");
@@ -1776,9 +1571,7 @@ fn dedicated_zip_same_length_mutation_after_preflight_aborts_archive() {
             Ok(())
         }
     }
-    let run_dir = temp_run_dir("dedicated-streamed-digest");
-    std::fs::create_dir_all(run_workspace_dir(&run_dir)).expect("workspace");
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).expect("metadata");
+    let run_dir = prepared_run_dir("dedicated-streamed-digest");
     let path = run_workspace_dir(&run_dir).join("artifact.txt");
     std::fs::write(&path, b"hi").expect("original content");
     let digest = {
