@@ -21,12 +21,7 @@ impl Fixture {
         RunState::fold_journal(&self.path).unwrap()
     }
     fn restore_traces(&self) -> RunState {
-        let mut state = self.fold();
-        let events = read_journal_values(&self.path, JournalLimits::default())
-            .unwrap()
-            .events;
-        TraceJournal::restore(&mut state, &events, &self.path, JournalLimits::default());
-        state
+        restore_with(self, JournalLimits::default())
     }
     fn records(&self) -> Vec<Value> {
         read_journal_values(
@@ -57,6 +52,18 @@ impl Drop for Fixture {
     }
 }
 
+fn public_events(f: &Fixture) -> Vec<Value> {
+    read_journal_values(&f.path, JournalLimits::default())
+        .unwrap()
+        .events
+}
+
+fn restore_with(f: &Fixture, limits: JournalLimits) -> RunState {
+    let mut state = f.fold();
+    TraceJournal::restore(&mut state, &public_events(f), &f.path, limits);
+    state
+}
+
 fn reads(owner: &str) -> ReadRecorder {
     let recorder = ReadRecorder::new(policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES)
         .for_owner(ReadOwner::Node(owner.into()));
@@ -67,17 +74,57 @@ fn reads(owner: &str) -> ReadRecorder {
     );
     recorder
 }
+
+fn file_writer(
+    f: &Fixture,
+    kind: ReadKind,
+    path: &[&str],
+    identity: ReadIdentity,
+) -> JournalWriter {
+    let reads = ReadRecorder::default().for_owner(ReadOwner::Node("format".into()));
+    reads.record(
+        &path.iter().map(|part| part.to_string()).collect::<Vec<_>>(),
+        kind,
+        identity,
+    );
+    f.writer().with_read_recorder(reads).unwrap()
+}
+
 fn finish(writer: &JournalWriter, owner: &str, status: &str) {
     writer
         .event("step_finished", json!({"node": owner, "status": status}))
         .unwrap();
 }
+
 fn assert_success(state: &RunState, owner: &str) {
     assert!(matches!(
         state.nodes.get(&model::NodePath::root(owner)),
         Some(NodeOutcome::Success { .. })
     ));
 }
+
+fn assert_outcome(state: &RunState, owner: &str, success: bool) {
+    assert_eq!(
+        matches!(
+            state.nodes[&model::NodePath::root(owner)],
+            NodeOutcome::Success { .. }
+        ),
+        success
+    );
+}
+
+fn assert_ignored(state: &RunState, owner: &str, case: &str) {
+    assert_success(state, owner);
+    assert!(state.dependency_traces.owners.is_empty(), "{case}");
+}
+
+fn reject_record(f: &Fixture, original: &Value, pointer: &str, bad: Value, case: &str) {
+    let mut record = original.clone();
+    *record.pointer_mut(pointer).unwrap() = bad;
+    f.replace(&[record]);
+    assert_ignored(&f.fold(), "a", case);
+}
+
 fn assert_trace(state: &RunState, owner: &str, seq: u64) {
     let evidence = &state.dependency_traces.owners[owner];
     assert_eq!(evidence.seq, seq);
@@ -118,19 +165,11 @@ fn durable_restart_cache_and_public_output_are_separate() {
             assert!(!output.contains(private), "leaked {private}");
         }
     }
-    assert!(
-        !std::fs::read_to_string(f.path.with_file_name(FILE_NAME))
-            .unwrap()
-            .contains("never-store-this-value")
-    );
-    let event = read_journal_values(&f.path, JournalLimits::default())
-        .unwrap()
-        .events
-        .remove(0);
-    assert_eq!(
-        f.records()[0]["event_digest"],
-        json!(digest(&event).unwrap())
-    );
+    let private = std::fs::read_to_string(f.path.with_file_name(FILE_NAME)).unwrap();
+    assert!(!private.contains("never-store-this-value"));
+    let event = public_events(&f).remove(0);
+    let event_digest = digest(&event).unwrap();
+    assert_eq!(f.records()[0]["event_digest"], json!(event_digest));
     assert_trace(&f.fold(), "node", 1);
     assert_trace(&f.writer().state(), "node", 1);
     // Canonical event binding is independent of public object key order.
@@ -147,13 +186,8 @@ fn durable_restart_cache_and_public_output_are_separate() {
     // Plain cache deserialization and value-only folds cannot grant authority.
     let cached: RunState = serde_json::from_str(&cache).unwrap();
     assert!(cached.dependency_traces.owners.is_empty());
-    assert!(
-        RunState::fold_values(&[event])
-            .unwrap()
-            .dependency_traces
-            .owners
-            .is_empty()
-    );
+    let folded = RunState::fold_values(&[event]).unwrap();
+    assert!(folded.dependency_traces.owners.is_empty());
     // A present, up-to-date state cache must not hide a missing private stream.
     std::fs::remove_file(f.path.with_file_name(FILE_NAME)).unwrap();
     let mut forged_cache: Value = serde_json::from_str(&cache).unwrap();
@@ -164,8 +198,7 @@ fn durable_restart_cache_and_public_output_are_separate() {
     )
     .unwrap();
     let restarted = f.writer().state();
-    assert_success(&restarted, "node");
-    assert!(restarted.dependency_traces.owners.is_empty());
+    assert_ignored(&restarted, "node", "forged cache");
 }
 
 #[test]
@@ -174,41 +207,31 @@ fn exact_owner_seq_digest_version_and_supported_identity_are_required() {
     let writer = f.writer().with_read_recorder(reads("a")).unwrap();
     finish(&writer, "a", "success");
     let original = f.records();
-    for (field, bad) in [
-        ("owner", json!("a/child")),
-        ("seq", json!(2)),
-        ("event_digest", json!(vec![0_u8; 32])),
-        ("executor_attestation", json!(vec![1_u8; 32])),
-        ("version", json!(0)),
-        ("version", json!(VERSION + 1)),
-        ("complete", json!(false)),
+    for (pointer, bad, case) in [
+        ("/owner", json!("a/child"), "owner"),
+        ("/seq", json!(2), "seq"),
+        ("/event_digest", json!(vec![0_u8; 32]), "event digest"),
+        (
+            "/executor_attestation",
+            json!(vec![1_u8; 32]),
+            "executor attestation",
+        ),
+        ("/version", json!(0), "version 0"),
+        ("/version", json!(VERSION + 1), "version next"),
+        ("/complete", json!(false), "complete"),
+        ("/reads/0/path/1", json!("different-but-valid-path"), "path"),
+        ("/reads/0/identity", json!("unsupported"), "identity"),
     ] {
-        let mut records = original.clone();
-        records[0][field] = bad;
-        f.replace(&records);
-        let state = f.fold();
-        assert_success(&state, "a");
-        assert!(
-            state.dependency_traces.owners.is_empty(),
-            "accepted {field}"
-        );
+        reject_record(&f, &original[0], pointer, bad, case);
     }
-    let mut records = original.clone();
-    records[0]["reads"][0]["path"][1] = json!("different-but-valid-path");
-    f.replace(&records);
-    assert!(f.fold().dependency_traces.owners.is_empty());
-    let mut records = original.clone();
-    records[0]["reads"][0]["identity"] = json!("unsupported");
-    f.replace(&records);
-    assert!(f.fold().dependency_traces.owners.is_empty());
     f.replace(&[original[0].clone(), original[0].clone()]);
-    assert!(f.fold().dependency_traces.owners.is_empty());
+    assert!(
+        f.fold().dependency_traces.owners.is_empty(),
+        "accepted duplicate record"
+    );
     f.replace(&original);
     // Alter a durable event without altering seq or owner: old trace cannot bind.
-    let mut event = read_journal_values(&f.path, JournalLimits::default())
-        .unwrap()
-        .events
-        .remove(0);
+    let mut event = public_events(&f).remove(0);
     event["status"] = json!("failed");
     std::fs::write(&f.path, format!("{event}\n")).unwrap();
     let state = f.fold();
@@ -227,10 +250,8 @@ fn corruption_legacy_and_private_limits_never_break_ordinary_replay() {
     let original = f.records();
     for text in ["{bad}\n", "{\"version\":1", "{}\n", "{\"reads\":[]}\n"] {
         std::fs::write(f.path.with_file_name(FILE_NAME), text).unwrap();
-        let state = f.fold();
-        assert_success(&state, "a");
-        assert!(state.dependency_traces.owners.is_empty());
-        assert_success(&f.writer().state(), "a");
+        assert_ignored(&f.fold(), "a", text);
+        assert_ignored(&f.writer().state(), "a", text);
     }
     f.replace(&original);
     // Private lines are larger than the minimal public outcome. The same
@@ -240,6 +261,9 @@ fn corruption_legacy_and_private_limits_never_break_ordinary_replay() {
         .unwrap()
         .len() as usize;
     assert!(private_bytes > public_bytes);
+    let mut extra = original[0].clone();
+    extra["seq"] = json!(2);
+    f.replace(&[original[0].clone(), extra]);
     for limits in [
         JournalLimits {
             max_event_bytes: Some(public_bytes),
@@ -249,42 +273,54 @@ fn corruption_legacy_and_private_limits_never_break_ordinary_replay() {
             max_total_bytes: Some(public_bytes),
             ..JournalLimits::default()
         },
-    ] {
-        let state = RunState::fold_journal_with_limits(&f.path, limits).unwrap();
-        assert_success(&state, "a");
-        assert!(state.dependency_traces.owners.is_empty());
-    }
-    let mut extra = original[0].clone();
-    extra["seq"] = json!(2);
-    f.replace(&[original[0].clone(), extra]);
-    let state = RunState::fold_journal_with_limits(
-        &f.path,
         JournalLimits {
             max_event_count: Some(1),
             ..JournalLimits::default()
         },
-    )
-    .unwrap();
-    assert_success(&state, "a");
-    assert!(state.dependency_traces.owners.is_empty());
+    ] {
+        assert_ignored(
+            &RunState::fold_journal_with_limits(&f.path, limits).unwrap(),
+            "a",
+            "private limit",
+        );
+    }
     f.replace(&original);
-    let mut state = f.fold();
-    let events = read_journal_values(&f.path, JournalLimits::default())
-        .unwrap()
-        .events;
-    TraceJournal::restore(
-        &mut state,
-        &events,
+    assert_ignored(
+        &restore_with(
+            &f,
+            JournalLimits {
+                max_state_bytes: Some(1),
+                ..JournalLimits::default()
+            },
+        ),
+        "a",
+        "state bytes",
+    );
+    // Parsed dependencies are re-charged against the memory bound, so a record
+    // cannot claim completion merely because its wire form fits.
+    let mut record = original[0].clone();
+    record["reads"] = json!(
+        (0..40)
+            .map(|n| json!({"path":[n.to_string()],
+        "kind":"lookup", "identity":"missing"}))
+            .collect::<Vec<_>>()
+    );
+    let mut record: Record = serde_json::from_value(record).unwrap();
+    record.record_digest = record.calculate_digest().unwrap();
+    let record = serde_json::to_value(record).unwrap();
+    let wire_bytes = serde_json::to_vec(&record).unwrap().len();
+    f.replace(&[record]);
+    let state = RunState::fold_journal_with_limits(
         &f.path,
         JournalLimits {
-            max_state_bytes: Some(1),
+            max_event_bytes: Some(wire_bytes),
             ..JournalLimits::default()
         },
-    );
-    assert_success(&state, "a");
-    assert!(state.dependency_traces.owners.is_empty());
+    )
+    .unwrap();
+    assert_ignored(&state, "a", "recharged dependencies");
     f.replace(&[]);
-    assert!(f.fold().dependency_traces.owners.is_empty());
+    assert!(f.fold().dependency_traces.owners.is_empty(), "empty stream");
 }
 
 #[test]
@@ -321,60 +357,14 @@ fn capture_overflow_unsupported_and_io_failure_do_not_change_outcomes() {
             writer
         };
         finish(&writer, "a", status);
-        assert_eq!(
-            read_journal_values(&f.path, JournalLimits::default())
-                .unwrap()
-                .events
-                .len(),
-            1
-        );
-        assert_eq!(
-            matches!(
-                writer.state().nodes[&model::NodePath::root("a")],
-                NodeOutcome::Success { .. }
-            ),
-            status == "success"
-        );
-        assert!(writer.state().dependency_traces.owners.is_empty(), "{mode}");
+        assert_eq!(public_events(&f).len(), 1);
+        let live = writer.state();
+        assert_outcome(&live, "a", status == "success");
+        assert!(live.dependency_traces.owners.is_empty(), "{mode}");
         let state = f.fold();
-        assert_eq!(
-            matches!(
-                state.nodes[&model::NodePath::root("a")],
-                NodeOutcome::Success { .. }
-            ),
-            status == "success"
-        );
+        assert_outcome(&state, "a", status == "success");
         assert!(state.dependency_traces.owners.is_empty(), "{mode}");
     }
-}
-
-#[test]
-fn replay_recharges_dependencies_and_rejects_memory_overflow() {
-    let f = Fixture::new();
-    finish(
-        &f.writer().with_read_recorder(reads("a")).unwrap(),
-        "a",
-        "success",
-    );
-    let mut record = f.records().remove(0);
-    record["reads"] = json!(
-        (0..40)
-            .map(|n| json!({"path":[n.to_string()],
-        "kind":"lookup", "identity":"missing"}))
-            .collect::<Vec<_>>()
-    );
-    let wire_bytes = serde_json::to_vec(&record).unwrap().len();
-    f.replace(&[record]);
-    let state = RunState::fold_journal_with_limits(
-        &f.path,
-        JournalLimits {
-            max_event_bytes: Some(wire_bytes),
-            ..JournalLimits::default()
-        },
-    )
-    .unwrap();
-    assert_success(&state, "a");
-    assert!(state.dependency_traces.owners.is_empty());
 }
 
 #[test]
@@ -425,9 +415,7 @@ fn concurrent_owners_and_foreach_iteration_bindings_are_not_lost_or_duplicated()
     }
     let records = f.records();
     assert_eq!(records.len(), 4);
-    let events = read_journal_values(&f.path, JournalLimits::default())
-        .unwrap()
-        .events;
+    let events = public_events(&f);
     let restarted = f.writer().state();
     for record in records {
         let seq = record["seq"].as_u64().unwrap();
@@ -458,50 +446,35 @@ fn concurrent_owners_and_foreach_iteration_bindings_are_not_lost_or_duplicated()
         "after-loss",
         "success",
     );
-    assert_success(&stale.state(), "after-loss");
-    assert!(stale.state().dependency_traces.owners.is_empty());
+    assert_ignored(&stale.state(), "after-loss", "after evidence loss");
 }
 
 #[cfg(unix)]
 #[test]
-fn permissive_trace_files_are_ignored_without_changing_run_outcomes() {
+fn unsafe_private_trace_files_are_ignored_without_changing_run_outcomes() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let f = Fixture::new();
-    let writer = f.writer().with_read_recorder(reads("private")).unwrap();
-    finish(&writer, "private", "success");
-    drop(writer);
-
-    let trace = f.path.with_file_name(FILE_NAME);
-    let mut permissions = std::fs::metadata(&trace).unwrap().permissions();
-    permissions.set_mode(0o644);
-    std::fs::set_permissions(&trace, permissions).unwrap();
-
-    let state = f.fold();
-    assert_success(&state, "private");
-    assert!(state.dependency_traces.owners.is_empty());
-    assert!(f.writer().state().dependency_traces.owners.is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn private_evidence_cannot_alias_the_public_journal() {
-    for symlink in [true, false] {
+    for mode in ["permissive", "symlink", "hardlink"] {
         let f = Fixture::new();
         let writer = f.writer().with_read_recorder(reads("a")).unwrap();
         let trace = f.path.with_file_name(FILE_NAME);
-        if symlink {
-            std::os::unix::fs::symlink(&f.path, &trace).unwrap();
-        } else {
-            std::fs::hard_link(&f.path, &trace).unwrap();
+        match mode {
+            "permissive" => {}
+            "symlink" => std::os::unix::fs::symlink(&f.path, &trace).unwrap(),
+            _ => std::fs::hard_link(&f.path, &trace).unwrap(),
         }
         finish(&writer, "a", "success");
-        let scan = read_journal_values(&f.path, JournalLimits::default()).unwrap();
-        assert_eq!(scan.events.len(), 1);
-        assert_eq!(scan.events[0]["t"], "step_finished");
-        assert_success(&f.fold(), "a");
-        assert!(f.fold().dependency_traces.owners.is_empty());
-        assert!(f.writer().state().dependency_traces.owners.is_empty());
+        if mode == "permissive" {
+            drop(writer);
+            let mut permissions = std::fs::metadata(&trace).unwrap().permissions();
+            permissions.set_mode(0o644);
+            std::fs::set_permissions(&trace, permissions).unwrap();
+        }
+        let scan = public_events(&f);
+        assert_eq!(scan.len(), 1, "{mode}");
+        assert_eq!(scan[0]["t"], "step_finished", "{mode}");
+        assert_ignored(&f.fold(), "a", mode);
+        assert_ignored(&f.writer().state(), "a", mode);
     }
 }
 
@@ -557,32 +530,40 @@ fn retain_history(f: &Fixture, events: &[Value]) {
     crate::journal::writer::write_clean_shutdown_marker(&f.path).unwrap();
 }
 
+fn proven(events: &[Value]) -> bool {
+    history::proves_failed_history(events, &OutcomeTraces::default(), JournalLimits::default())
+        .is_some()
+}
+
+fn assert_failed_without_traces(state: &RunState) {
+    assert_eq!(state.terminal, Some(crate::TerminalState::Failed));
+    assert!(state.dependency_traces.owners.is_empty());
+}
+
 #[test]
 fn failed_restore_requires_history_without_changing_public_replay() {
-    for queued in [false, true] {
-        for run_error in [false, true] {
-            let f = Fixture::new();
-            let mut events = failed_history();
-            if queued {
-                let mut admission = events[0].clone();
-                admission["t"] = json!("run_queued");
-                admission
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("step_budget_baseline");
-                events.insert(0, admission);
-            }
-            if run_error {
-                *events.last_mut().unwrap() = json!({"t":"run_error", "error":"failed"});
-            }
-            number_history(&mut events);
-            retain_history(&f, &events);
-            let state = f.restore_traces();
-            assert_eq!(state.terminal, Some(crate::TerminalState::Failed));
-            assert_trace(&state, "a", 6 + u64::from(queued));
-            assert_trace(&state, "b", 9 + u64::from(queued));
-            assert_trace(&f.writer().state(), "b", 9 + u64::from(queued));
+    for (queued, run_error) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Fixture::new();
+        let mut events = failed_history();
+        if queued {
+            let mut admission = events[0].clone();
+            admission["t"] = json!("run_queued");
+            admission
+                .as_object_mut()
+                .unwrap()
+                .remove("step_budget_baseline");
+            events.insert(0, admission);
         }
+        if run_error {
+            *events.last_mut().unwrap() = json!({"t":"run_error", "error":"failed"});
+        }
+        number_history(&mut events);
+        retain_history(&f, &events);
+        let state = f.restore_traces();
+        assert_eq!(state.terminal, Some(crate::TerminalState::Failed));
+        assert_trace(&state, "a", 6 + u64::from(queued));
+        assert_trace(&state, "b", 9 + u64::from(queued));
+        assert_trace(&f.writer().state(), "b", 9 + u64::from(queued));
     }
     let f = Fixture::new();
     let mut events = failed_history();
@@ -604,8 +585,6 @@ fn failed_restore_requires_history_without_changing_public_replay() {
 
 #[test]
 fn failed_history_admits_only_source_local_memo_writes_and_refuses_skips() {
-    let limits = JournalLimits::default();
-    let traces = OutcomeTraces::default();
     let mut events = failed_history();
     // A fresh memo write belongs to the active provider call. Its sidecar is
     // source-local evidence; no parent journal is referenced.
@@ -614,12 +593,12 @@ fn failed_history_admits_only_source_local_memo_writes_and_refuses_skips() {
         json!({"t":"llm_memo", "node":"a", "request_digest":"req", "memo_ref":"memo"}),
     );
     number_history(&mut events);
-    assert!(history::proves_failed_history(&events, &traces, limits).is_some());
+    assert!(proven(&events), "fresh memo");
 
     // A memo served from another run is not proven by this source journal.
     let mut reused = events.clone();
     reused[5]["reused_from"] = json!({"run_id":"parent", "seq":7});
-    assert!(history::proves_failed_history(&reused, &traces, limits).is_none());
+    assert!(!proven(&reused), "reused memo");
 
     // Skipped nodes leave no settled outcome in the state projection, so a
     // run containing one is not continuable and its history proof stays shut.
@@ -627,55 +606,76 @@ fn failed_history_admits_only_source_local_memo_writes_and_refuses_skips() {
         json!({"t":"step_skipped", "node":node,
             "reason":{"code":"when_false", "message":"condition was false"}})
     };
-    let mut skipped = events.clone();
-    skipped.insert(10, skip("c"));
-    number_history(&mut skipped);
-    assert!(history::proves_failed_history(&skipped, &traces, limits).is_none());
-
-    let mut settled_skip = events.clone();
-    settled_skip.insert(10, skip("a"));
-    number_history(&mut settled_skip);
-    assert!(history::proves_failed_history(&settled_skip, &traces, limits).is_none());
+    for node in ["c", "a"] {
+        let mut skipped = events.clone();
+        skipped.insert(10, skip(node));
+        number_history(&mut skipped);
+        assert!(!proven(&skipped), "skip {node}");
+    }
 }
 
 #[test]
-fn failed_history_requires_clean_marker_and_newline_terminated_journal() {
+fn failed_history_restore_requires_sealing_and_exact_settlement_binding() {
     let f = Fixture::new();
     let events = failed_history();
     retain_history(&f, &events);
-    let restored = f.restore_traces();
-    assert_eq!(restored.dependency_traces.owners.len(), 2);
+    let traces = f.restore_traces().dependency_traces;
+    assert_eq!(traces.owners.len(), 2);
+    let limits = JournalLimits::default();
+    for change in ["seq", "digest", "owner", "incomplete"] {
+        let mut invalid = traces.clone();
+        match change {
+            "seq" => invalid.owners.get_mut("a").unwrap().seq += 1,
+            "digest" => invalid.owners.get_mut("a").unwrap().event_digest = [0; 32],
+            "owner" => {
+                let trace = invalid.owners.remove("a").unwrap();
+                invalid.owners.insert("unpaired".into(), trace);
+            }
+            _ => invalid.owners.get_mut("a").unwrap().trace = ReadRecorder::new(0).snapshot(),
+        }
+        assert!(
+            history::proves_failed_history(&events, &invalid, limits).is_none(),
+            "{change}"
+        );
+    }
+    assert!(
+        history::proves_failed_history(
+            &events,
+            &traces,
+            JournalLimits {
+                max_event_count: Some(events.len() - 1),
+                ..limits
+            }
+        )
+        .is_none()
+    );
 
     let mut bytes = std::fs::read(&f.path).unwrap();
     assert_eq!(bytes.pop(), Some(b'\n'));
     std::fs::write(&f.path, &bytes).unwrap();
-    let unterminated = f.restore_traces();
-    assert_eq!(unterminated.terminal, Some(crate::TerminalState::Failed));
-    assert!(unterminated.dependency_traces.owners.is_empty());
+    assert_failed_without_traces(&f.restore_traces());
     bytes.push(b'\n');
     std::fs::write(&f.path, bytes).unwrap();
 
     let marker = crate::journal::writer::clean_shutdown_marker_path(&f.path);
     std::fs::remove_file(&marker).unwrap();
-    let without_marker = f.restore_traces();
-    assert_eq!(without_marker.terminal, Some(crate::TerminalState::Failed));
-    assert!(without_marker.dependency_traces.owners.is_empty());
+    assert_failed_without_traces(&f.restore_traces());
 
     // Startup repair may complete valid JSON lacking its final newline. The
     // missing terminal marker still prevents that repair from granting trace evidence.
     let mut bytes = std::fs::read(&f.path).unwrap();
     assert_eq!(bytes.pop(), Some(b'\n'));
     std::fs::write(&f.path, bytes).unwrap();
-    let repaired = f.writer().state();
-    assert_eq!(repaired.terminal, Some(crate::TerminalState::Failed));
-    assert!(repaired.dependency_traces.owners.is_empty());
-}
+    assert_failed_without_traces(&f.writer().state());
 
-#[test]
-fn canceled_and_interrupted_runs_never_retain_continuation_traces() {
-    for (kind, code) in [
-        ("run_canceled", "canceled"),
-        ("run_interrupted", "interrupted"),
+    // Canceled and interrupted runs never retain continuation traces either.
+    for (kind, code, terminal) in [
+        ("run_canceled", "canceled", crate::TerminalState::Canceled),
+        (
+            "run_interrupted",
+            "interrupted",
+            crate::TerminalState::Interrupted,
+        ),
     ] {
         let f = Fixture::new();
         let mut events = failed_history();
@@ -686,11 +686,6 @@ fn canceled_and_interrupted_runs_never_retain_continuation_traces() {
         number_history(&mut events);
         retain_history(&f, &events);
         let state = f.restore_traces();
-        let terminal = if kind == "run_canceled" {
-            crate::TerminalState::Canceled
-        } else {
-            crate::TerminalState::Interrupted
-        };
         assert_eq!(state.terminal, Some(terminal));
         assert!(state.dependency_traces.owners.is_empty());
     }
@@ -698,9 +693,7 @@ fn canceled_and_interrupted_runs_never_retain_continuation_traces() {
 
 #[test]
 fn failed_history_is_a_positive_allowlist_with_serial_settlement() {
-    let limits = JournalLimits::default();
-    let traces = OutcomeTraces::default();
-    assert!(history::proves_failed_history(&failed_history(), &traces, limits).is_some());
+    assert!(proven(&failed_history()));
     // No special event vocabulary may silently become evidence. Some payloads
     // are intentionally opaque: unrecognized/malformed records also fail shut.
     for kind in [
@@ -735,10 +728,7 @@ fn failed_history_is_a_positive_allowlist_with_serial_settlement() {
         let mut events = failed_history();
         events.insert(7, json!({"t":kind, "node":"b"}));
         number_history(&mut events);
-        assert!(
-            history::proves_failed_history(&events, &traces, limits).is_none(),
-            "{kind}"
-        );
+        assert!(!proven(&events), "{kind}");
     }
     // This is a lifecycle proof, not executor authorization. A step type string
     // alone does not establish read-only behavior; continuation must separately
@@ -747,10 +737,7 @@ fn failed_history_is_a_positive_allowlist_with_serial_settlement() {
         let mut events = failed_history();
         events[3]["type"] = json!(step_type);
         number_history(&mut events);
-        assert!(
-            history::proves_failed_history(&events, &traces, limits).is_some(),
-            "executor classification is outside the lifecycle proof: {step_type}"
-        );
+        assert!(proven(&events), "{step_type}");
     }
     for (index, field, value) in [
         (0, "schema_version", json!(1)),
@@ -776,75 +763,30 @@ fn failed_history_is_a_positive_allowlist_with_serial_settlement() {
     ] {
         let mut events = failed_history();
         events[index][field] = value;
-        assert!(
-            history::proves_failed_history(&events, &traces, limits).is_none(),
-            "{index}/{field}"
-        );
+        assert!(!proven(&events), "{index}/{field}");
     }
     let mut extra_budget_field = failed_history();
     extra_budget_field[4]["external_effect"] = json!(true);
-    assert!(history::proves_failed_history(&extra_budget_field, &traces, limits).is_none());
+    assert!(!proven(&extra_budget_field), "extra budget field");
     let mut late_graph = failed_history();
     late_graph.insert(8, json!({"t":"graph_resolved", "nodes":["a", "b"]}));
     number_history(&mut late_graph);
-    assert!(history::proves_failed_history(&late_graph, &traces, limits).is_none());
+    assert!(!proven(&late_graph), "late graph");
     for remove in [0, 4, 6, 8, 10] {
         let mut events = failed_history();
         events.remove(remove);
-        assert!(
-            history::proves_failed_history(&events, &traces, limits).is_none(),
-            "missing {remove}"
-        );
+        assert!(!proven(&events), "missing {remove}");
     }
     for duplicate in [0, 3, 4, 5, 10] {
         let mut events = failed_history();
         events.insert(duplicate, events[duplicate].clone());
         number_history(&mut events);
-        assert!(
-            history::proves_failed_history(&events, &traces, limits).is_none(),
-            "duplicate {duplicate}"
-        );
+        assert!(!proven(&events), "duplicate {duplicate}");
     }
     let mut restarted = failed_history();
     restarted.extend(failed_history());
     number_history(&mut restarted);
-    assert!(history::proves_failed_history(&restarted, &traces, limits).is_none());
-}
-
-#[test]
-fn failed_history_binds_every_retained_trace_to_its_exact_settlement() {
-    let f = Fixture::new();
-    let events = failed_history();
-    retain_history(&f, &events);
-    let traces = f.restore_traces().dependency_traces;
-    let limits = JournalLimits::default();
-    for change in ["seq", "digest", "owner", "incomplete"] {
-        let mut invalid = traces.clone();
-        match change {
-            "seq" => invalid.owners.get_mut("a").unwrap().seq += 1,
-            "digest" => invalid.owners.get_mut("a").unwrap().event_digest = [0; 32],
-            "owner" => {
-                let trace = invalid.owners.remove("a").unwrap();
-                invalid.owners.insert("unpaired".into(), trace);
-            }
-            _ => invalid.owners.get_mut("a").unwrap().trace = ReadRecorder::new(0).snapshot(),
-        }
-        assert!(
-            history::proves_failed_history(&events, &invalid, limits).is_none(),
-            "{change}"
-        );
-    }
-    assert!(
-        history::proves_failed_history(
-            &events,
-            &traces,
-            JournalLimits {
-                max_event_count: Some(events.len() - 1),
-                ..limits
-            }
-        )
-        .is_none()
-    );
+    assert!(!proven(&restarted), "restarted history");
 }
 
 #[test]
@@ -852,14 +794,8 @@ fn file_evidence_is_private_and_bound_to_the_terminal_event() {
     for kind in [ReadKind::WorkspaceFile, ReadKind::PackageFile] {
         let f = Fixture::new();
         let owner = ReadOwner::Node("format".into());
-        let reads = ReadRecorder::default().for_owner(owner.clone());
         let identity = ReadIdentity::Digest(Sha256::digest(b"{ \"private-value\": 1 }").into());
-        reads.record(
-            &["private-dir".into(), "source.json".into()],
-            kind,
-            identity.clone(),
-        );
-        let writer = f.writer().with_read_recorder(reads).unwrap();
+        let writer = file_writer(&f, kind, &["private-dir", "source.json"], identity.clone());
         writer
             .event(
                 "step_started",
@@ -873,12 +809,7 @@ fn file_evidence_is_private_and_bound_to_the_terminal_event() {
             assert_eq!(evidence.seq, 2);
             assert_eq!(
                 evidence.event_digest,
-                digest(
-                    &read_journal_values(&f.path, JournalLimits::default())
-                        .unwrap()
-                        .events[1]
-                )
-                .unwrap()
+                digest(&public_events(&f)[1]).unwrap()
             );
             let read = evidence.trace.reads.iter().next().unwrap();
             assert_eq!(read.kind, kind);
@@ -907,9 +838,7 @@ fn file_evidence_is_private_and_bound_to_the_terminal_event() {
 fn restart_refuses_unsafe_or_missing_file_identity() {
     for kind in [ReadKind::WorkspaceFile, ReadKind::PackageFile] {
         let f = Fixture::new();
-        let reads = ReadRecorder::default().for_owner(ReadOwner::Node("format".into()));
-        reads.record(&["source.json".into()], kind, ReadIdentity::Digest([1; 32]));
-        let writer = f.writer().with_read_recorder(reads).unwrap();
+        let writer = file_writer(&f, kind, &["source.json"], ReadIdentity::Digest([1; 32]));
         finish(&writer, "format", "success");
         let original = f.records().remove(0);
         for (path, identity) in [
@@ -929,9 +858,7 @@ fn restart_refuses_unsafe_or_missing_file_identity() {
             // Exercise semantic validation, not just checksum rejection.
             record.record_digest = record.calculate_digest().unwrap();
             f.replace(&[serde_json::to_value(record).unwrap()]);
-            let state = f.restore_traces();
-            assert_success(&state, "format");
-            assert!(state.dependency_traces.owners.is_empty());
+            assert_ignored(&f.restore_traces(), "format", "unsafe identity");
         }
         // Old wire versions cannot claim current proof even with a recomputed
         // checksum and an injected attestation field.
@@ -942,7 +869,10 @@ fn restart_refuses_unsafe_or_missing_file_identity() {
             legacy.executor_attestation = Some([1; 32]);
             legacy.record_digest = legacy.calculate_digest().unwrap();
             f.replace(&[serde_json::to_value(legacy).unwrap()]);
-            assert!(f.restore_traces().dependency_traces.owners.is_empty());
+            assert!(
+                f.restore_traces().dependency_traces.owners.is_empty(),
+                "version {version}"
+            );
         }
         f.replace(&[]);
         assert!(f.restore_traces().dependency_traces.owners.is_empty());
