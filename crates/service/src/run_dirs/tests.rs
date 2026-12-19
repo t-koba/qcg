@@ -131,53 +131,89 @@ fn handoff_shards_are_bounded_independent_and_explicitly_released() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
 }
 
-#[tokio::test]
-async fn handoff_wait_is_shutdown_cancellable() {
-    let root = temp_root("handoff-shutdown");
-    let _temp = TempGuard(root.clone());
-    let run_dir = root.join("victim");
-    let _held = try_lock_run_handoff(&run_dir).unwrap().unwrap();
-    let shutdown = CancellationToken::new();
-    let wait = lock_run_handoff(&run_dir, &shutdown);
+/// A wait for a held coordination lock stays blocked until shutdown
+/// cancels it, and cancellation never transfers lock ownership.
+async fn assert_lock_wait_stops_on_shutdown<L, F>(shutdown: &CancellationToken, wait: F)
+where
+    F: std::future::Future<Output = Result<Option<L>, ServiceError>>,
+{
     tokio::pin!(wait);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(25), &mut wait)
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut wait)
             .await
-            .is_err()
+            .is_err(),
+        "the waiter must remain blocked while another owner holds the lock"
     );
     shutdown.cancel();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+        .await
+        .expect("shutdown must cancel the wait")
+        .expect("the waiter task should complete");
+    assert!(stopped.is_none());
+}
+
+#[tokio::test]
+async fn lock_waits_stop_on_shutdown() {
+    let root = temp_root("lock-wait-shutdown");
+    let _temp = TempGuard(root.clone());
+    let run_dir = root.join("victim");
+    let held_handoff = try_lock_run_handoff(&run_dir).unwrap().unwrap();
+    let shutdown = CancellationToken::new();
+    assert_lock_wait_stops_on_shutdown(&shutdown, lock_run_handoff(&run_dir, &shutdown)).await;
+    drop(held_handoff);
+
+    let held_execution = try_lock_run_execution(&root).unwrap().unwrap();
+    let shutdown = CancellationToken::new();
+    assert_lock_wait_stops_on_shutdown(&shutdown, lock_run_execution(&root, &shutdown)).await;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
+        try_lock_run_execution(&root).unwrap().is_none(),
+        "shutdown cannot release a lease that its holder still owns"
     );
+    drop(held_execution);
+    drop(try_lock_run_execution(&root).unwrap().unwrap());
+}
+
+#[cfg(unix)]
+fn assert_lease_release_does_not_wait_for_inherited_descriptors<L>(
+    name: &str,
+    acquire: fn(&Utf8Path) -> Result<Option<L>, ServiceError>,
+    inherited_descriptor: fn(&L) -> std::fs::File,
+) {
+    let root = temp_root(name);
+    let lease = acquire(&root).unwrap().unwrap();
+    // dup shares the open file description just as fork does before exec
+    // closes CLOEXEC descriptors in a concurrently spawning command.
+    let inherited = inherited_descriptor(&lease);
+    assert!(acquire(&root).unwrap().is_none());
+    drop(lease);
+    let next = acquire(&root).unwrap();
+    assert!(
+        next.is_some(),
+        "{name}: a finished owner must release its lease even while a fork/exec retains a descriptor"
+    );
+    drop(inherited);
+    assert!(
+        acquire(&root).unwrap().is_none(),
+        "{name}: closing an inherited descriptor must not release the next owner's lease"
+    );
+    drop(next);
+    assert!(acquire(&root).unwrap().is_some());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
-fn execution_lease_release_does_not_wait_for_inherited_descriptors() {
-    let root = temp_root("execution-lease-inheritance");
-    let lease = try_lock_run_execution(&root).unwrap().unwrap();
-    // dup shares the open file description just as fork does before exec
-    // closes CLOEXEC descriptors in a concurrently spawning command.
-    let inherited = lease.0.try_clone().unwrap();
-    assert!(try_lock_run_execution(&root).unwrap().is_none());
-    drop(lease);
-    let next = try_lock_run_execution(&root).unwrap();
-    assert!(
-        next.is_some(),
-        "a finished execution owner must release its lease even while a fork/exec retains a descriptor"
+fn leases_release_without_waiting_for_inherited_descriptors() {
+    assert_lease_release_does_not_wait_for_inherited_descriptors(
+        "execution-lease-inheritance",
+        try_lock_run_execution,
+        |lease| lease.0.try_clone().unwrap(),
     );
-    drop(inherited);
-    assert!(
-        try_lock_run_execution(&root).unwrap().is_none(),
-        "closing an inherited descriptor must not release the next owner's lease"
+    assert_lease_release_does_not_wait_for_inherited_descriptors(
+        "maintenance-lease-inheritance",
+        try_lock_store_maintenance,
+        |lease| lease.0.try_clone().unwrap(),
     );
-    drop(next);
-    assert!(try_lock_run_execution(&root).unwrap().is_some());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -223,61 +259,6 @@ async fn acquired_execution_lease_remains_held_after_shutdown() {
     );
     drop(lease);
     drop(try_lock_run_execution(&root).unwrap().unwrap());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn execution_lease_waiter_stops_on_shutdown() {
-    let root = temp_root("execution-lease-shutdown");
-    let held = try_lock_run_execution(&root).unwrap().unwrap();
-    let shutdown = CancellationToken::new();
-    let waiter_root = root.clone();
-    let waiter_shutdown = shutdown.clone();
-    let mut waiter = tokio::spawn(async move {
-        lock_run_execution(&waiter_root, &waiter_shutdown)
-            .await
-            .unwrap()
-    });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(30), &mut waiter)
-            .await
-            .is_err(),
-        "the waiter must remain blocked while another owner holds the lease"
-    );
-    shutdown.cancel();
-    let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
-        .await
-        .expect("shutdown must cancel the lease wait")
-        .expect("the waiter task should complete");
-    assert!(stopped.is_none());
-    assert!(try_lock_run_execution(&root).unwrap().is_none());
-    drop(held);
-    drop(try_lock_run_execution(&root).unwrap().unwrap());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn maintenance_lease_release_does_not_wait_for_inherited_descriptors() {
-    let root = temp_root("maintenance-lease-inheritance");
-    let lease = try_lock_store_maintenance(&root).unwrap().unwrap();
-    // dup shares the open file description just as fork does before exec
-    // closes CLOEXEC descriptors in a concurrently spawning command.
-    let inherited = lease.0.try_clone().unwrap();
-    assert!(try_lock_store_maintenance(&root).unwrap().is_none());
-    drop(lease);
-    let next = try_lock_store_maintenance(&root).unwrap();
-    assert!(
-        next.is_some(),
-        "a finished maintenance owner must release its lease while an inherited descriptor remains open"
-    );
-    drop(inherited);
-    assert!(
-        try_lock_store_maintenance(&root).unwrap().is_none(),
-        "closing an inherited descriptor must not release the next owner's lease"
-    );
-    drop(next);
-    assert!(try_lock_store_maintenance(&root).unwrap().is_some());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -525,29 +506,6 @@ fn stable_cancel_mailbox_reuses_exact_identity_and_refuses_damage() {
 }
 
 #[test]
-fn unconfirmed_cancel_temps_are_not_scanned_or_reaped() {
-    // E01: a publisher stopped before the rename leaves only a temp
-    // that the scanner must ignore instead of treating as corruption.
-    let root = temp_root("cancel-temp");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("run");
-    let dir = control_dir(&run_dir);
-    std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
-    let temporary = dir.join(".cancel-11111111-1111-7111-8111-111111111111.tmp");
-    std::fs::write(temporary.as_std_path(), b"{\"op\":\"cancel\"")
-        .expect("partial temp should be written");
-    let pending = list_pending_cancel_controls(&run_dir).expect("scan should succeed");
-    assert!(
-        pending.is_empty(),
-        "an unconfirmed temp must not become a pending request"
-    );
-    assert!(
-        temporary.exists(),
-        "a consumer must not delete another publisher's live temp"
-    );
-}
-
-#[test]
 fn misnamed_cancel_control_never_consumes_a_legit_request() {
     // E01: a `cancel-evil.json` carrying `operation_id=legit` is
     // planted damage. It must be removed without honoring or
@@ -771,108 +729,85 @@ fn remove_run_directory_failure_preserves_markers_for_retry() {
 }
 
 #[test]
-fn torn_write_crash_tmps_are_never_listed() {
-    // E01: a publisher crashed mid-write leaves a partial temp (fresh
-    // mtime, torn JSON). The drain must neither list it as a request
-    // nor mistake it for corruption: it is ignored while fresh and
-    // reaped only once stale and proven idle.
+fn cancel_publisher_temps_are_reaped_only_when_stale_and_idle() {
+    // E01: publisher temps never list as requests. A fresh temp stays for
+    // its publisher's TTL, a stale idle one is reaped, and a stale one
+    // still held under an exclusive lock survives as a live publisher
+    // under clock skew. Drives the PRODUCTION drain-inline path
+    // (`list_pending_cancel_controls`), never the test-only sweep.
     use std::time::{Duration, SystemTime};
-    let root = temp_root("cancel-torn");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("run");
-    let dir = control_dir(&run_dir);
-    std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
-    let torn = dir.join(".cancel-torn.tmp");
-    std::fs::write(torn.as_std_path(), b"{\"op\":\"cancel\",\"operation_id\":")
+
+    struct TempCase {
+        label: &'static str,
+        age_secs: Option<u64>,
+        locked: bool,
+        survives: bool,
+    }
+    let cases = [
+        TempCase {
+            label: "fresh torn write",
+            age_secs: None,
+            locked: false,
+            survives: true,
+        },
+        TempCase {
+            label: "stale torn write",
+            age_secs: Some(3600),
+            locked: false,
+            survives: false,
+        },
+        TempCase {
+            label: "stale locked",
+            age_secs: Some(3600),
+            locked: true,
+            survives: true,
+        },
+    ];
+    for case in cases {
+        let root = temp_root(&format!("cancel-temp-{}", case.label.replace(' ', "-")));
+        let _temp_guard = TempGuard(root.clone());
+        let run_dir = root.join("run");
+        let dir = control_dir(&run_dir);
+        std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
+        let temporary = dir.join(".cancel-00000000-0000-7000-8000-000000000000.tmp");
+        std::fs::write(
+            temporary.as_std_path(),
+            b"{\"op\":\"cancel\",\"operation_id\":",
+        )
         .expect("torn temp should be written");
-    let pending = list_pending_cancel_controls(&run_dir).expect("drain scan should succeed");
-    assert!(
-        pending.is_empty(),
-        "a torn temp must never become a pending request"
-    );
-    assert!(
-        torn.exists(),
-        "a fresh torn temp must survive the drain for its publisher's TTL"
-    );
-    let aged = SystemTime::now()
-        .checked_sub(Duration::from_secs(3600))
-        .expect("aged time should exist");
-    std::fs::File::options()
-        .write(true)
-        .open(torn.as_std_path())
-        .expect("torn temp should open")
-        .set_modified(aged)
-        .expect("torn temp should age");
-    let pending = list_pending_cancel_controls(&run_dir).expect("drain scan should succeed");
-    assert!(
-        pending.is_empty(),
-        "an aged torn temp must still never be listed"
-    );
-    assert!(
-        !torn.exists(),
-        "an aged torn temp must be reaped once proven idle"
-    );
-}
-
-#[test]
-fn stale_cancel_temps_reap_by_age_only() {
-    // E01: only abandoned (>60s) publisher temps are reaped; a fresh
-    // temp from a live publisher is never touched. Drives the
-    // PRODUCTION drain-inline path (`list_pending_cancel_controls`),
-    // never the test-only standalone sweep (E01).
-    use std::time::{Duration, SystemTime};
-    let root = temp_root("cancel-reap");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("run");
-    let dir = control_dir(&run_dir);
-    std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
-    let stale = dir.join(".cancel-stale.tmp");
-    let fresh = dir.join(".cancel-fresh.tmp");
-    std::fs::write(stale.as_std_path(), b"{}").expect("stale temp should be written");
-    std::fs::write(fresh.as_std_path(), b"{}").expect("fresh temp should be written");
-    let aged = SystemTime::now()
-        .checked_sub(Duration::from_secs(3600))
-        .expect("aged time should exist");
-    std::fs::File::options()
-        .write(true)
-        .open(stale.as_std_path())
-        .expect("stale temp should open")
-        .set_modified(aged)
-        .expect("stale temp should age");
-    let pending = list_pending_cancel_controls(&run_dir).expect("drain scan should succeed");
-    assert!(pending.is_empty(), "temps must never list as requests");
-    assert!(!stale.exists(), "an abandoned temp must be reaped");
-    assert!(fresh.exists(), "a fresh temp must survive the reap");
-}
-
-#[test]
-fn stale_locked_temp_survives_reap() {
-    // E01: a stale-by-age temp still held under an exclusive lock is a
-    // live publisher under clock skew and must survive the reap. Drives
-    // the PRODUCTION drain-inline path, never the test-only sweep.
-    use std::time::{Duration, SystemTime};
-    let root = temp_root("cancel-reap-locked");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("run");
-    let dir = control_dir(&run_dir);
-    std::fs::create_dir_all(dir.as_std_path()).expect("control dir should be created");
-    let locked = dir.join(".cancel-locked.tmp");
-    std::fs::write(locked.as_std_path(), b"{}").expect("locked temp should be written");
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(locked.as_std_path())
-        .expect("locked temp should open");
-    file.lock().expect("temp should lock");
-    let aged = SystemTime::now()
-        .checked_sub(Duration::from_secs(3600))
-        .expect("aged time should exist");
-    file.set_modified(aged).expect("locked temp should age");
-    let pending = list_pending_cancel_controls(&run_dir).expect("drain scan should succeed");
-    assert!(pending.is_empty(), "temps must never list as requests");
-    assert!(
-        locked.exists(),
-        "a lock-held temp must survive even when stale"
-    );
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(temporary.as_std_path())
+            .expect("temp should open");
+        if let Some(age_secs) = case.age_secs {
+            holder
+                .set_modified(
+                    SystemTime::now()
+                        .checked_sub(Duration::from_secs(age_secs))
+                        .expect("aged time should exist"),
+                )
+                .expect("temp should age");
+        }
+        let _locked = if case.locked {
+            holder.lock().expect("temp should lock");
+            Some(holder)
+        } else {
+            drop(holder);
+            None
+        };
+        let pending = list_pending_cancel_controls(&run_dir).expect("drain scan should succeed");
+        assert!(
+            pending.is_empty(),
+            "{}: temps must never list as requests",
+            case.label
+        );
+        assert_eq!(
+            temporary.exists(),
+            case.survives,
+            "{}: unexpected reap decision",
+            case.label
+        );
+    }
 }
 
 #[test]
@@ -1408,6 +1343,51 @@ fn effect_run_journal(root: &Utf8Path, terminal: bool) -> Utf8PathBuf {
     run_dir
 }
 
+/// One completed settlement writes the state-free diagnostic followed by
+/// the terminal failure, exactly once each.
+fn assert_unresolved_settlement(events: &[Value]) {
+    assert_eq!(events.len(), 4);
+    let diagnostic = &events[2];
+    assert_eq!(diagnostic["t"], "effect_unresolved");
+    assert_eq!(diagnostic["detail"], UNRESOLVED_EFFECT_DETAIL);
+    let terminal = &events[3];
+    assert_eq!(terminal["t"], "run_finished");
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(terminal["metrics"]["budget_charged"], 0);
+    assert_eq!(terminal["reason"]["code"], "execution_failed");
+    assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["t"] == "run_finished")
+            .count(),
+        1,
+        "exactly one terminal event"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["t"] == "effect_unresolved")
+            .count(),
+        1,
+        "exactly one diagnostic"
+    );
+}
+
+/// Re-settling an already-settled run is a true no-op: journal bytes and
+/// the event stream stay unchanged.
+fn assert_repeat_settle_is_noop(run_dir: &Utf8Path, journal: &Utf8Path, events: &[Value]) {
+    let before_bytes = std::fs::read(journal).unwrap();
+    settle_unresolved_effect(run_dir).unwrap();
+    let after = read_events_from_meta(&run_meta_dir(run_dir)).unwrap();
+    assert_eq!(after, events, "no terminal rewrite or second diagnostic");
+    assert_eq!(
+        std::fs::read(journal).unwrap(),
+        before_bytes,
+        "journal length unchanged on repeat settle"
+    );
+}
+
 #[test]
 fn unresolved_effect_settles_a_nonterminal_run_once() {
     let root = temp_root("unresolved-effect-nonterminal");
@@ -1420,16 +1400,7 @@ fn unresolved_effect_settles_a_nonterminal_run_once() {
     // the terminal outcome, in one locked batch, so every durable prefix
     // already exposes the derived `unresolved_effect` flag without a
     // rescan.
-    assert_eq!(events.len(), 4);
-    let diagnostic = &events[2];
-    assert_eq!(diagnostic["t"], "effect_unresolved");
-    assert_eq!(diagnostic["detail"], UNRESOLVED_EFFECT_DETAIL);
-    let terminal = &events[3];
-    assert_eq!(terminal["t"], "run_finished");
-    assert_eq!(terminal["status"], "failed");
-    assert_eq!(terminal["metrics"]["budget_charged"], 0);
-    assert_eq!(terminal["reason"]["code"], "execution_failed");
-    assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
+    assert_unresolved_settlement(&events);
     let folded = RunState::fold_journal(&journal).unwrap();
     assert!(
         folded.has_unresolved_effect_diagnostic(),
@@ -1441,31 +1412,7 @@ fn unresolved_effect_settles_a_nonterminal_run_once() {
     );
     // A retry observes the already-diagnosed terminal state and must be
     // a true no-op: journal bytes and length stay unchanged.
-    let before_bytes = std::fs::read(&journal).unwrap();
-    settle_unresolved_effect(&run_dir).unwrap();
-    let after = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
-    assert_eq!(after, events, "no terminal rewrite or second diagnostic");
-    assert_eq!(
-        std::fs::read(&journal).unwrap(),
-        before_bytes,
-        "journal length unchanged on repeat settle"
-    );
-    assert_eq!(
-        after
-            .iter()
-            .filter(|event| event["t"] == "run_finished")
-            .count(),
-        1,
-        "no second terminal event"
-    );
-    assert_eq!(
-        after
-            .iter()
-            .filter(|event| event["t"] == "effect_unresolved")
-            .count(),
-        1,
-        "no second diagnostic"
-    );
+    assert_repeat_settle_is_noop(&run_dir, &journal, &events);
 }
 
 #[test]
@@ -1507,41 +1454,10 @@ fn unresolved_effect_interrupted_prefix_appends_only_terminal() {
     // no second diagnostic.
     settle_unresolved_effect(&run_dir).unwrap();
     let events = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
-    assert_eq!(events.len(), 4);
     assert_eq!(&events[..3], prefix);
-    assert_eq!(events[2]["t"], "effect_unresolved");
-    let terminal = &events[3];
-    assert_eq!(terminal["t"], "run_finished");
-    assert_eq!(terminal["status"], "failed");
-    assert_eq!(terminal["metrics"]["budget_charged"], 0);
-    assert_eq!(terminal["reason"]["code"], "execution_failed");
-    assert_eq!(terminal["reason"]["message"], UNRESOLVED_EFFECT_DETAIL);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "run_finished")
-            .count(),
-        1,
-        "exactly one terminal event"
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "effect_unresolved")
-            .count(),
-        1,
-        "no second diagnostic on prefix recovery"
-    );
+    assert_unresolved_settlement(&events);
     // (c) a repeat settlement is a true no-op.
-    let before_bytes = std::fs::read(&journal).unwrap();
-    settle_unresolved_effect(&run_dir).unwrap();
-    let after = read_events_from_meta(&run_meta_dir(&run_dir)).unwrap();
-    assert_eq!(after, events, "no terminal rewrite or second diagnostic");
-    assert_eq!(
-        std::fs::read(&journal).unwrap(),
-        before_bytes,
-        "journal length unchanged on repeat settle"
-    );
+    assert_repeat_settle_is_noop(&run_dir, &journal, &events);
 }
 
 #[test]
