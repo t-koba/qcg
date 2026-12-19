@@ -145,6 +145,58 @@ async fn engine_step_started(events: &mut tokio::sync::broadcast::Receiver<api::
     }
 }
 
+const ASK_FLOW: &str = r#"[[flow]]
+id = "ask"
+type = "ask_user"
+needs = ["after"]
+[flow.params]
+content = "Continue?"
+options = ["yes"]
+"#;
+
+fn extend_manifest(root: &Utf8Path, id: &str, extra: &str) {
+    let path = root.join(id).join(contract::MANIFEST_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{text}\n{extra}")).unwrap();
+}
+
+fn set_elapsed_budget(root: &Utf8Path, id: &str) {
+    extend_manifest(
+        root,
+        id,
+        &format!("[budget]\nmax_elapsed_seconds = {ELAPSED_BUDGET_SECS}\n"),
+    );
+}
+
+fn parse_journal_events(journal: &str) -> Vec<serde_json::Value> {
+    journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn wait_for_preemption(service: &LocalService, id: &str, within: Duration) {
+    tokio::time::timeout(within, async {
+        while !service.inner.runs.read().await[id].preempted {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn preempt_boundary(
+    service: &LocalService,
+    within: Duration,
+) -> (String, tokio::task::JoinHandle<String>) {
+    let victim = start(service, "slow", 0).await;
+    operation_started(service, &victim).await;
+    let clone = service.clone();
+    let arriving = tokio::spawn(async move { start(&clone, "urgent", 5).await });
+    wait_for_preemption(service, &victim, within).await;
+    (victim, arriving)
+}
+
 async fn queue_head_wakes_successor(direct: bool) {
     use futures_util::FutureExt;
     let root = temp_run_dir("queue-head-advance-notifies");
@@ -252,13 +304,10 @@ command_timeout_seconds = 60
 }
 
 #[tokio::test]
-async fn api_advancing_queue_head_wakes_waiters_to_use_spare_slots() {
-    queue_head_wakes_successor(false).await;
-}
-
-#[tokio::test]
-async fn direct_advancing_queue_head_wakes_waiters_to_use_spare_slots() {
-    queue_head_wakes_successor(true).await;
+async fn api_and_direct_advancing_queue_head_wakes_waiters_to_use_spare_slots() {
+    for direct in [false, true] {
+        queue_head_wakes_successor(direct).await;
+    }
 }
 
 #[tokio::test]
@@ -299,13 +348,7 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
             let urgent = if mode == PreemptionMode::StepBoundary {
                 let clone = service.clone();
                 let arriving = tokio::spawn(async move { start(&clone, "urgent", 5).await });
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    while !service.inner.runs.read().await[&victim].preempted {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                })
-                .await
-                .unwrap();
+                wait_for_preemption(&service, &victim, Duration::from_secs(3)).await;
                 std::fs::write(
                     run_workspace_dir(&service.inner.runs_dir.join(&victim)).join("release"),
                     "go",
@@ -323,16 +366,13 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
                 "go",
             )
             .unwrap();
-            let journal = read_journal_string(&service, victim.clone()).await;
             if mode == PreemptionMode::StepBoundary {
-                assert!(journal.contains("run_yielded"));
-                assert!(journal.contains("operation_finished"));
-                assert!(!journal.contains("run_canceled"));
-                assert!(!journal.contains("run_error"));
-                let events: Vec<serde_json::Value> = journal
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let events =
+                    parse_journal_events(&read_journal_string(&service, victim.clone()).await);
+                assert!(events.iter().any(|e| e["t"] == "run_yielded"));
+                assert!(events.iter().any(|e| e["t"] == "operation_finished"));
+                assert!(!events.iter().any(|e| e["t"] == "run_canceled"));
+                assert!(!events.iter().any(|e| e["t"] == "run_error"));
                 let checkpoint = events
                     .iter()
                     .position(|e| e["t"] == "step_finished" && e["node"] == "first")
@@ -360,11 +400,8 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
             );
             if mode == PreemptionMode::StepBoundary {
                 assert_eq!(victim_state, RunStatus::Succeeded);
-                let events: Vec<serde_json::Value> = read_journal_string(&service, victim.clone())
-                    .await
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let events =
+                    parse_journal_events(&read_journal_string(&service, victim.clone()).await);
                 assert_eq!(
                     events
                         .iter()
@@ -393,11 +430,8 @@ async fn bounded_scheduler_comparison_boundary_safety_and_interrupt_latency() {
                 );
             } else {
                 assert_eq!(victim_state, RunStatus::Failed);
-                let journal = read_journal_string(&service, victim.clone()).await;
-                let events: Vec<serde_json::Value> = journal
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
+                let events =
+                    parse_journal_events(&read_journal_string(&service, victim.clone()).await);
                 let refusal = events
                     .iter()
                     .find(|event| event["t"] == "run_error")
@@ -495,17 +529,7 @@ async fn user_cancel_wins_while_boundary_preemption_drains() {
     generator(&root, "slow", "0.5");
     generator(&root, "urgent", "0.1");
     let service = service(&root, ServiceDeploymentPolicy::default());
-    let victim = start(&service, "slow", 0).await;
-    operation_started(&service, &victim).await;
-    let clone = service.clone();
-    let arriving = tokio::spawn(async move { start(&clone, "urgent", 5).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !service.inner.runs.read().await[&victim].preempted {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (victim, arriving) = preempt_boundary(&service, Duration::from_secs(2)).await;
     service.cancel(victim.clone()).await.unwrap();
     let urgent = arriving.await.unwrap();
     assert_eq!(
@@ -535,17 +559,7 @@ async fn boundary_drain_does_not_abort_after_five_seconds() {
     );
     generator(&root, "urgent", "0.1");
     let service = service(&root, ServiceDeploymentPolicy::default());
-    let victim = start(&service, "slow", 0).await;
-    operation_started(&service, &victim).await;
-    let clone = service.clone();
-    let arriving = tokio::spawn(async move { start(&clone, "urgent", 5).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !service.inner.runs.read().await[&victim].preempted {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let (victim, arriving) = preempt_boundary(&service, Duration::from_secs(2)).await;
     // The external command remains gated beyond the interrupt stop deadline.
     // Advance paused Tokio time instead of wall-sleeping: the live gated
     // command stays blocked on `release` while virtual time passes the
@@ -616,21 +630,8 @@ async fn preemption_fifo(deployment: ServiceDeploymentPolicy) {
             "echo after >> effects",
             "echo second > second; while [ ! -f release_second ]; do sleep 0.01; done; echo after >> effects",
         );
-    std::fs::write(
-        manifest,
-        format!(
-            r#"{contents}
-[[flow]]
-id = "ask"
-type = "ask_user"
-needs = ["after"]
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-"#
-        ),
-    )
-    .unwrap();
+    std::fs::write(&manifest, contents).unwrap();
+    extend_manifest(&root, "victim", ASK_FLOW);
     let service = service(&root, deployment);
     let victim = start(&service, "victim", 0).await;
     operation_started(&service, &victim).await;
@@ -807,19 +808,13 @@ async fn elapsed_modes_initial_queue_and_exhausted_admission_start_no_effects() 
         let _temp = TempGuard(root.clone());
         generator(&root, "blocker", "30");
         generator(&root, "victim", "0.01");
-        let path = root.join("victim").join(contract::MANIFEST_FILE);
-        let text = std::fs::read_to_string(&path).unwrap();
         // One named pair for both modes, so the difference between the
         // branches is attributable to the elapsed-budget mode alone. The
         // wall-clock branch needs the budget to expire while the victim is
         // still queued, and the shared pair satisfies that: the budget is
         // shorter than the dwell, and the blocker holds the execution slot
         // for 30 s.
-        std::fs::write(
-            path,
-            format!("{text}\n[budget]\nmax_elapsed_seconds = {ELAPSED_BUDGET_SECS}\n"),
-        )
-        .unwrap();
+        set_elapsed_budget(&root, "victim");
         let service = service(
             &root,
             ServiceDeploymentPolicy {
@@ -917,13 +912,7 @@ commands = [{ bin = "sh", args = ["-c", "echo effect > effect"], purpose = "prob
 enabled = false
 "#)
         .unwrap();
-        let manifest = dir.join(contract::MANIFEST_FILE);
-        let text = std::fs::read_to_string(&manifest).unwrap();
-        std::fs::write(
-            manifest,
-            format!("{text}\n[budget]\nmax_elapsed_seconds = {ELAPSED_BUDGET_SECS}\n"),
-        )
-        .unwrap();
+        set_elapsed_budget(&root, "hitl");
         let first = service(
             &root,
             ServiceDeploymentPolicy {
@@ -1069,25 +1058,11 @@ async fn active_open_prompt_crash_recovers_before_publishing_waiting() {
     let _temp = TempGuard(root.clone());
     let runs = root.join("runs");
     generator(&root, "victim", "0.01");
-    let manifest = root.join("victim").join(contract::MANIFEST_FILE);
-    let text = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(
-        manifest,
-        format!(
-            r#"{text}
-[budget]
-max_elapsed_seconds = 10
-[[flow]]
-id = "ask"
-type = "ask_user"
-needs = ["after"]
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-"#
-        ),
-    )
-    .unwrap();
+    extend_manifest(
+        &root,
+        "victim",
+        &format!("[budget]\nmax_elapsed_seconds = 10\n{ASK_FLOW}"),
+    );
     let first = service(
         &root,
         ServiceDeploymentPolicy {
@@ -1214,11 +1189,8 @@ async fn wall_clock_confirmation_dwell_counts_before_effects() {
     let text = std::fs::read_to_string(&manifest)
         .unwrap()
         .replace("side_effects = \"allowed\"", "side_effects = \"confirm\"");
-    std::fs::write(
-        manifest,
-        format!("{text}\n[budget]\nmax_elapsed_seconds = {ELAPSED_BUDGET_SECS}\n"),
-    )
-    .unwrap();
+    std::fs::write(&manifest, text).unwrap();
+    set_elapsed_budget(&root, "victim");
     let service = service(&root, ServiceDeploymentPolicy::default());
     let id = start(&service, "victim", 0).await;
     let confirm = wait_for_snapshot(&service, &id, RunStatus::Confirming)
