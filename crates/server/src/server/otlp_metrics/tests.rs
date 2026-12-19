@@ -70,6 +70,30 @@ fn counts(metrics: &Metrics) -> (u64, i64) {
     )
 }
 
+fn prepared_store() -> (Store, LocalService, MetricsLease) {
+    let store = Store::new();
+    let service = store.service();
+    let lease = store.lease();
+    (store, service, lease)
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+}
+
+fn interrupt(writer: &engine::JournalWriter) {
+    writer
+        .event(
+            "run_interrupted",
+            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
+        )
+        .unwrap();
+}
+
 #[test]
 fn maps_timed_durations_and_known_usage_to_genai_instruments() {
     let mut metrics = Metrics::new(time(FIRST), 32);
@@ -239,24 +263,52 @@ impl Store {
         self.runs().join(engine::metrics_index::DIRECTORY)
     }
 
+    fn meta(&self, run_id: &str) -> Utf8PathBuf {
+        self.runs().join(run_id).join("meta")
+    }
+
+    fn staged(&self, run_id: &str) -> Utf8PathBuf {
+        self.index().join(format!("{run_id}.staged"))
+    }
+
+    fn failed(&self, run_id: &str) -> Utf8PathBuf {
+        self.index().join(format!("{run_id}.failed"))
+    }
+
+    fn fallback(&self, run_id: &str) -> Utf8PathBuf {
+        self.meta(run_id).join(engine::metrics_index::FALLBACK)
+    }
+
+    fn recovery(&self) -> Utf8PathBuf {
+        self.runs().join(engine::metrics_index::RECOVERY)
+    }
+
+    fn recovery_retry(&self) -> Utf8PathBuf {
+        self.runs().join(engine::metrics_index::RECOVERY_RETRY)
+    }
+
+    fn service(&self) -> LocalService {
+        crate::tests::single_run_service(self.0.join("generators"), self.runs())
+    }
+
+    fn lease(&self) -> MetricsLease {
+        MetricsLease::acquire(&self.runs()).unwrap()
+    }
+
     fn marker(&self, run_id: &str) -> Utf8PathBuf {
         self.index().join(format!("{run_id}.pending"))
     }
 
     fn writer(&self, id: &str) -> engine::JournalWriter {
-        let writer = engine::JournalWriter::create(
-            &self.runs().join(id).join("meta/journal.jsonl"),
-            id,
-            false,
-            None,
-        )
-        .unwrap();
-        observation_identity(&self.runs().join(id).join("meta"));
+        let writer =
+            engine::JournalWriter::create(&self.meta(id).join("journal.jsonl"), id, false, None)
+                .unwrap();
+        observation_identity(&self.meta(id));
         writer
     }
 
     fn journal(&self, run_id: &str, events: &[Value]) -> Utf8PathBuf {
-        let meta = self.runs().join(run_id).join("meta");
+        let meta = self.meta(run_id);
         fs::create_dir_all(&meta).unwrap();
         fs::write(meta.join(".journal.lock"), []).unwrap();
         observation_identity(&meta);
@@ -333,9 +385,7 @@ async fn indexed_usage_survives_missing_or_invalid_route_timing() {
         }
         assert_eq!(api::RunEvent::from_flat(&event).is_ok(), strict_ok);
 
-        let store = Store::new();
-        let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-        let lease = MetricsLease::acquire(&store.runs()).unwrap();
+        let (store, service, lease) = prepared_store();
         store.journal("run-a", &[event]);
         fs::write(store.marker("run-a"), "3 3\n").unwrap();
         assert_eq!(
@@ -365,11 +415,8 @@ async fn indexed_usage_survives_missing_or_invalid_route_timing() {
 
 #[tokio::test]
 async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_replay() {
-    let store = Store::new();
-    let service =
-        crate::tests::single_run_service(store.0.join("generators"), store.0.join("runs"));
+    let (store, service, lease) = prepared_store();
     let mut events = genai_trace::records();
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
     let historical = events.remove(0);
     let mut current = events.remove(0);
     current["tokens"] = json!({"input": 19, "output": 0});
@@ -379,11 +426,7 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
     let mut metrics = Metrics::new(time(SECOND), 32);
     let mut trace_cursors = BTreeMap::new();
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
+    let client = http_client();
     for _ in 0..2 {
         let (endpoint, collector) = serve_collector_once(503, b"");
         let trace = OtlpConfig {
@@ -412,11 +455,7 @@ async fn per_run_cursors_filter_history_and_ignore_trace_retries_and_journal_rep
 
 #[tokio::test]
 async fn retries_disconnect_but_not_partial_success() {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
+    let client = http_client();
     let event = genai_trace::records().remove(2);
     let mut metrics = Metrics::new(time(FIRST), 32);
     metrics.observe(&event, time(THIRD)).unwrap();
@@ -463,11 +502,7 @@ async fn retries_disconnect_but_not_partial_success() {
 
 #[tokio::test]
 async fn permanent_http_rejection_drops_only_the_pending_metrics_snapshot() {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
+    let client = http_client();
     let mut event = genai_trace::records().remove(2);
     let mut metrics = Metrics::new(time(FIRST), 32);
     metrics.observe(&event, time(THIRD)).unwrap();
@@ -543,7 +578,7 @@ async fn journal_reads_scale_with_pending_runs_not_retained_runs() {
     }
     assert!(service.observable_run_ids().await.is_err());
 
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let lease = store.lease();
     let writer = store.writer("changed");
     writer.event("llm_call", route(2)).unwrap();
     let mut metrics = Metrics::new(lease.start, 32);
@@ -574,13 +609,13 @@ async fn journal_reads_scale_with_pending_runs_not_retained_runs() {
 #[tokio::test]
 async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_recount() {
     let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
+    let service = store.service();
     let id = "run.with-dots";
     let writer = store.writer(id);
     writer.event("llm_call", route(2)).unwrap();
     assert!(!store.index().exists(), "disabled exporter leaves no index");
     let peer = store.writer(id);
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let lease = store.lease();
     let mut metrics = Metrics::new(0, 32);
     writer.event("audit_degraded", json!({})).unwrap();
     assert!(!store.marker(id).exists());
@@ -610,12 +645,7 @@ async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_reco
 
     // Continuing after a terminal record must not replay the observed prefix.
     writer.event("llm_call", route(2)).unwrap();
-    writer
-        .event(
-            "run_interrupted",
-            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
-        )
-        .unwrap();
+    interrupt(&writer);
     assert_eq!(fs::read_to_string(store.marker(id)).unwrap(), "6 7\n");
     metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (3, 13));
@@ -624,12 +654,10 @@ async fn writers_index_only_relevant_appends_and_terminal_eviction_does_not_reco
 
 #[tokio::test]
 async fn failed_first_marker_holds_publish_and_recovers_through_terminal() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let writer = store.writer("run");
-    let staged = store.index().join("run.staged");
+    let staged = store.staged("run");
     fs::create_dir(&staged).unwrap();
     writer.event("llm_call", route(2)).unwrap();
     assert!(!store.marker("run").exists());
@@ -643,12 +671,7 @@ async fn failed_first_marker_holds_publish_and_recovers_through_terminal() {
     assert!(metrics.cursors.contains_key("run"));
 
     fs::create_dir(&staged).unwrap();
-    writer
-        .event(
-            "run_interrupted",
-            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
-        )
-        .unwrap();
+    interrupt(&writer);
     fs::remove_dir(staged).unwrap();
     // No later writer: discovery of the terminal alone evicts the cursor.
     metrics.read_store(&service, &lease).await.unwrap();
@@ -670,28 +693,18 @@ fn unrelated_page() -> Vec<Value> {
 
 #[tokio::test]
 async fn double_marker_failure_recovers_terminal_without_another_append() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(lease.start, 32);
     store.journal("run", &unrelated_page());
     let writer = store.writer("run");
     // Neither slot can be written, even as root. Remove both obstructions
     // before discovery so no entry in the index can hint at the run ID.
-    let slots = [
-        store.index().join("run.staged"),
-        store.index().join("run.failed"),
-    ];
+    let slots = [store.staged("run"), store.failed("run")];
     for slot in &slots {
         fs::create_dir(slot).unwrap();
     }
     writer.event("llm_call", route(2)).unwrap();
-    writer
-        .event(
-            "run_interrupted",
-            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
-        )
-        .unwrap();
+    interrupt(&writer);
     for slot in slots {
         fs::remove_dir(slot).unwrap();
     }
@@ -710,19 +723,14 @@ async fn double_marker_failure_recovers_terminal_without_another_append() {
 
 #[tokio::test]
 async fn legacy_fallback_without_signal_is_ingested_once() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(lease.start, 32);
     let writer = store.writer("run");
     writer.event("llm_call", route(2)).unwrap();
     fs::remove_file(store.marker("run")).unwrap();
-    let fallback = store
-        .runs()
-        .join("run/meta")
-        .join(engine::metrics_index::FALLBACK);
+    let fallback = store.fallback("run");
     fs::write(&fallback, format!("1 {}\n", u64::MAX)).unwrap();
-    let signal = store.runs().join(engine::metrics_index::RECOVERY);
+    let signal = store.recovery();
     assert!(!signal.exists());
     for _ in 0..4 {
         metrics.read_store(&service, &lease).await.unwrap();
@@ -735,28 +743,22 @@ async fn legacy_fallback_without_signal_is_ingested_once() {
 
 #[tokio::test]
 async fn transient_recovery_signal_failure_discovers_saved_fallback() {
-    let store = Store::new();
-    fs::create_dir_all(store.runs()).unwrap();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let writer = store.writer("run");
-    let staged = store.index().join("run.staged");
-    let failed = store.index().join("run.failed");
+    let staged = store.staged("run");
+    let failed = store.failed("run");
     fs::create_dir(&staged).unwrap();
     fs::create_dir(&failed).unwrap();
-    let signal = store.runs().join(engine::metrics_index::RECOVERY);
+    let signal = store.recovery();
     fs::write(&signal, []).unwrap();
 
     // The index and primary signal fail independently, but the journal append
     // and run-local fallback remain successful and do not depend on the reader.
     engine::metrics_index::test_probe::fail_next_recovery_raise();
     writer.event("llm_call", route(2)).unwrap();
-    let fallback = store
-        .runs()
-        .join("run/meta")
-        .join(engine::metrics_index::FALLBACK);
-    let retry = store.runs().join(engine::metrics_index::RECOVERY_RETRY);
+    let fallback = store.fallback("run");
+    let retry = store.recovery_retry();
     assert!(fallback.is_file());
     assert_eq!(fs::metadata(&signal).unwrap().len(), 0);
     assert_eq!(fs::metadata(&retry).unwrap().len(), 16);
@@ -770,11 +772,7 @@ async fn transient_recovery_signal_failure_discovers_saved_fallback() {
     assert_eq!(metrics.journal_reads, 1);
     assert!(!fallback.exists());
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap();
+    let client = http_client();
     let (endpoint, collector) = serve_collector_once(200, b"{}");
     metrics
         .export(&client, &endpoint, time(THIRD))
@@ -796,23 +794,16 @@ async fn transient_recovery_signal_failure_discovers_saved_fallback() {
 
 #[tokio::test]
 async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let writer = store.writer("run");
-    let staged = store.index().join("run.staged");
-    let failed = store.index().join("run.failed");
+    let staged = store.staged("run");
+    let failed = store.failed("run");
     for (torn, expected) in [("", (1, 1)), ("3 18446", (2, 2))] {
         fs::create_dir(&staged).unwrap();
         writer.event("llm_call", route(2)).unwrap();
         fs::write(&failed, torn).unwrap();
-        writer
-            .event(
-                "run_interrupted",
-                json!({"reason":{"code":"interrupted","message":"test interruption"}}),
-            )
-            .unwrap();
+        interrupt(&writer);
         assert!(!store.marker("run").exists());
         assert!(metrics.read_store(&service, &lease).await.is_err());
         fs::remove_dir(&staged).unwrap();
@@ -829,22 +820,10 @@ async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
     writer.event("llm_call", route(2)).unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
     assert!(metrics.cursors.contains_key("run"));
-    writer
-        .event(
-            "run_interrupted",
-            json!({"reason":{"code":"interrupted","message":"test interruption"}}),
-        )
-        .unwrap();
+    interrupt(&writer);
     fs::remove_file(store.marker("run")).unwrap();
-    fs::write(store.runs().join(engine::metrics_index::RECOVERY), [1]).unwrap();
-    fs::write(
-        store
-            .runs()
-            .join("run/meta")
-            .join(engine::metrics_index::FALLBACK),
-        "9 18446",
-    )
-    .unwrap();
+    fs::write(store.recovery(), [1]).unwrap();
+    fs::write(store.fallback("run"), "9 18446").unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
     assert!(metrics.cursors.is_empty());
     assert_eq!(counts(&metrics), (3, 3));
@@ -852,13 +831,11 @@ async fn torn_failure_drains_without_a_later_writer_or_terminal_recount() {
 
 #[tokio::test]
 async fn failed_marker_survives_ack_of_older_pending_range() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let writer = store.writer("run");
     writer.event("llm_call", route(2)).unwrap();
-    let staged = store.index().join("run.staged");
+    let staged = store.staged("run");
     fs::create_dir(&staged).unwrap();
     writer.event("llm_route_failed", route(0)).unwrap();
     // Simulate an old reader acknowledging only its previously observed seq.
@@ -876,9 +853,7 @@ async fn failed_marker_survives_ack_of_older_pending_range() {
 
 #[tokio::test]
 async fn bounded_index_and_event_batches_resume_without_early_ack() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     for i in 0..33 {
         fs::write(store.marker(&format!("marker-{i}")), "1 1\n").unwrap();
     }
@@ -924,7 +899,7 @@ async fn bounded_index_and_event_batches_resume_without_early_ack() {
         ("partial", "25".into(), 4),
     ] {
         store.journal(id, &events);
-        let failed = store.index().join(format!("{id}.failed"));
+        let failed = store.failed(id);
         fs::write(&failed, slot).unwrap();
         assert!(metrics.read_store(&service, &lease).await.is_err());
         assert!(metrics.unresolved.contains(id));
@@ -945,9 +920,7 @@ async fn metrics_run_read_logs_do_not_expose_store_paths() {
     ) {
         return;
     }
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let run_id = "run-1";
     store.journal(run_id, &[]);
@@ -1014,9 +987,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     ) {
         return;
     }
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
     let id = "broken";
     let journal = store.journal(id, &[]);
@@ -1052,7 +1023,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
         "{{\"seq\":2"
     )
     .unwrap();
-    fs::write(store.index().join(format!("{id}.staged")), "torn marker").unwrap();
+    fs::write(store.staged(id), "torn marker").unwrap();
     metrics.read_store(&service, &lease).await.unwrap();
     assert_eq!(counts(&metrics), (1, 1));
     assert_eq!(fs::read_dir(store.index()).unwrap().count(), 0);
@@ -1061,7 +1032,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
     let missing = fs::symlink_metadata(store.index()).unwrap_err();
     let writer = store.writer("degraded");
     writer.event("llm_call", route(2)).unwrap();
-    let event = fs::read(store.runs().join("degraded/meta/journal.jsonl")).unwrap();
+    let event = fs::read(store.meta("degraded").join("journal.jsonl")).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&event).unwrap()["t"],
         "llm_call"
@@ -1125,9 +1096,7 @@ async fn broken_index_and_journal_fail_closed_and_retry() {
 
 #[tokio::test]
 async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
 
     // A torn journal keeps a valid marker pending: the read fails while the
@@ -1136,17 +1105,16 @@ async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
     event["seq"] = json!(1);
     store.journal("a-broken", std::slice::from_ref(&event));
     fs::write(
-        store.runs().join("a-broken/meta/journal.jsonl"),
+        store.meta("a-broken").join("journal.jsonl"),
         "malformed event\n",
     )
     .unwrap();
     fs::write(store.marker("a-broken"), "1 1\n").unwrap();
     // No index entry: deletion must also release a discovered fallback
     // whose missing journal lock prevents consolidation.
-    let orphan = store.runs().join("no-lock/meta");
-    fs::create_dir_all(&orphan).unwrap();
-    fs::write(store.runs().join(engine::metrics_index::RECOVERY), [1]).unwrap();
-    fs::write(orphan.join(engine::metrics_index::FALLBACK), "").unwrap();
+    fs::create_dir_all(store.meta("no-lock")).unwrap();
+    fs::write(store.recovery(), [1]).unwrap();
+    fs::write(store.fallback("no-lock"), "").unwrap();
     store.journal("z-good", std::slice::from_ref(&event));
     fs::write(store.marker("z-good"), "1 1\n").unwrap();
 
@@ -1169,9 +1137,7 @@ async fn a_bad_run_does_not_starve_other_changed_runs_and_deletion_unblocks() {
 
 #[tokio::test]
 async fn unresolved_run_failures_hold_export_across_pages_until_recovery() {
-    let store = Store::new();
-    let service = crate::tests::single_run_service(store.0.join("generators"), store.runs());
-    let lease = MetricsLease::acquire(&store.runs()).unwrap();
+    let (store, service, lease) = prepared_store();
     let mut metrics = Metrics::new(0, 32);
 
     // Run A is unreadable (torn journal under a valid marker); run B is
@@ -1181,7 +1147,7 @@ async fn unresolved_run_failures_hold_export_across_pages_until_recovery() {
     event["seq"] = json!(1);
     store.journal("run-a", std::slice::from_ref(&event));
     fs::write(
-        store.runs().join("run-a/meta/journal.jsonl"),
+        store.meta("run-a").join("journal.jsonl"),
         "malformed event\n",
     )
     .unwrap();
