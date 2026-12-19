@@ -142,10 +142,10 @@ impl LlmProvider for TransportProvider {
     }
 }
 
-fn retry_sent_response() -> RetryPolicy {
+fn retry_sent(action: &str) -> RetryPolicy {
     serde_json::from_value(json!({"rules": [{
         "kind": "network", "phase": "response", "dispatch": "sent",
-        "action": "retry", "on_exhausted": "next_route"
+        "action": action, "on_exhausted": "next_route"
     }]}))
     .unwrap()
 }
@@ -160,11 +160,34 @@ fn router(
     Arc::new(router)
 }
 
+fn request_for(provider: &str, stream: bool) -> ChatRequest {
+    let mut request = test_request();
+    request.provider = provider.into();
+    request.stream = stream;
+    request
+}
+
 fn events(dir: &Utf8PathBuf) -> Vec<serde_json::Value> {
     persisted_text(dir)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn liability_positions(recorded: &[serde_json::Value]) -> (usize, usize) {
+    let liability = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_cost_unresolved")
+        .expect("fixture must journal llm_cost_unresolved");
+    let failed = recorded
+        .iter()
+        .position(|event| event["t"] == "llm_route_failed")
+        .expect("route failure must still be journaled");
+    assert!(
+        liability < failed,
+        "liability must precede the route-failure audit record"
+    );
+    (liability, failed)
 }
 
 #[tokio::test]
@@ -185,8 +208,7 @@ async fn gateway_distinguishes_internal_retries_from_declared_fallback_and_recor
             &secrets,
             &journal,
         );
-        let mut request = test_request();
-        request.provider = "primary".into();
+        let request = request_for("primary", false);
         let result = gateway
             .complete(
                 &test_node(),
@@ -252,9 +274,7 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
                 &secrets,
                 &journal,
             );
-            let mut request = test_request();
-            request.provider = "primary".into();
-            request.stream = stream;
+            let mut request = request_for("primary", stream);
             if effort {
                 request.reasoning_effort = Some(model::ReasoningEffort::High);
             } else {
@@ -324,7 +344,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
     ] {
         let attempts_count = attempts.len();
         let mut primary = TransportProvider::new("primary", attempts_count, "retry");
-        primary.policy = retry_sent_response();
+        primary.policy = retry_sent("retry");
         primary.stream_usage = attempts;
         let primary = Arc::new(primary);
         let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
@@ -346,9 +366,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
             },
             routes.clone(),
         );
-        let mut request = test_request();
-        request.provider = "primary".into();
-        request.stream = true;
+        let request = request_for("primary", true);
         let response = gateway
             .complete(&test_node(), request, &routes, |_| json!({}))
             .await
@@ -407,7 +425,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
 async fn failed_stream_route_settles_known_usage_exactly_once() {
     for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
         let mut primary = TransportProvider::new("primary", 3, "retry");
-        primary.policy = retry_sent_response();
+        primary.policy = retry_sent("retry");
         primary.stream_usage = vec![
             Some(TokenUsage {
                 input,
@@ -427,9 +445,7 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
         let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
         let secrets = SecretStore::default();
         let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
-        let mut request = test_request();
-        request.provider = "primary".into();
-        request.stream = true;
+        let request = request_for("primary", true);
         assert!(
             gateway
                 .complete(
@@ -484,7 +500,7 @@ async fn failed_route_then_success_settles_both_charges_exactly_once() {
     // its own `llm_call` charge. The sum lands in the budget once, with no
     // double-count against the success charge or `failed_retry_tokens`.
     let mut primary = TransportProvider::new("primary", 3, "retry");
-    primary.policy = retry_sent_response();
+    primary.policy = retry_sent("retry");
     primary.stream_usage = vec![
         Some(TokenUsage {
             input: 13,
@@ -520,9 +536,7 @@ async fn failed_route_then_success_settles_both_charges_exactly_once() {
         },
         routes.clone(),
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let request = request_for("primary", true);
     let response = gateway
         .complete(&test_node(), request, &routes, |_| json!({}))
         .await
@@ -582,9 +596,7 @@ async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
         &secrets,
         &journal,
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let request = request_for("primary", true);
     assert!(
         gateway
             .complete(
@@ -633,8 +645,7 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
             token.cancel();
         }
     });
-    let mut request = test_request();
-    request.provider = "primary".into();
+    let request = request_for("primary", false);
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         gateway.complete(
@@ -700,7 +711,7 @@ async fn failed_stream_retries_price_each_attempt_at_its_own_tier() {
         })
     };
     let mut primary = TransportProvider::new("primary", 3, "retry");
-    primary.policy = retry_sent_response();
+    primary.policy = retry_sent("retry");
     primary.stream_usage = vec![usage_60(60), usage_60(60), None];
     let primary = Arc::new(primary);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
@@ -729,9 +740,7 @@ async fn failed_stream_retries_price_each_attempt_at_its_own_tier() {
         },
         routes.clone(),
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let request = request_for("primary", true);
     assert!(
         gateway
             .complete(&test_node(), request, &routes, |_| json!({}))
@@ -763,13 +772,8 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
     // Defect 2 (seq905): after the primary settles 100 input tokens against
     // a 100-token limit, the fallback must not dispatch. The failed charge
     // stays settled exactly once.
-    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
-        "kind": "network", "phase": "response", "dispatch": "sent",
-        "action": "next_route", "on_exhausted": "next_route"
-    }]}))
-    .unwrap();
     let mut first = TransportProvider::new("primary", 10, "next_route");
-    first.policy = next_route_on_sent;
+    first.policy = retry_sent("next_route");
     first.stream_usage = vec![Some(TokenUsage {
         input: 100,
         ..Default::default()
@@ -792,9 +796,7 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
         },
         routes.clone(),
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let mut request = request_for("primary", true);
     // Admission estimates prompt bytes/4 plus max output: keep the estimate
     // at the 100-token limit so the primary dispatches but any further
     // spend exceeds it.
@@ -829,13 +831,8 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
     // Defect 2 (seq910): the segment-held estimate covers the fallback
     // instead of adding to it. Settled 20 + fallback 100 fits in 150, while
     // the old settled + held + fallback (20 + 100 + 100) would reject.
-    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
-        "kind": "network", "phase": "response", "dispatch": "sent",
-        "action": "next_route", "on_exhausted": "next_route"
-    }]}))
-    .unwrap();
     let mut first = TransportProvider::new("primary", 10, "next_route");
-    first.policy = next_route_on_sent;
+    first.policy = retry_sent("next_route");
     first.stream_usage = vec![Some(TokenUsage {
         input: 20,
         ..Default::default()
@@ -858,9 +855,7 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
         },
         routes.clone(),
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let mut request = request_for("primary", true);
     request.max_tokens = 1;
     // Serialized request is ~394 bytes: estimate is 100 tokens for both the
     // segment reservation and the fallback probe.
@@ -889,10 +884,8 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
     // No reservation leak: a second segment still admits (spent 23
     // + held 100 fits in 150; a leaked 100 would project 223 and reject).
     // Dispatch a success-only call on the fallback route directly.
-    let mut direct = test_request();
-    direct.provider = "fallback".into();
+    let mut direct = request_for("fallback", false);
     direct.model = "safe".into();
-    direct.stream = false;
     direct.max_tokens = 1;
     let direct_routes = test_routes(&[("fallback", "safe")]);
     let direct_gateway = LlmGateway::new(
@@ -936,13 +929,8 @@ async fn run_unrepresentable_failed_charge_with_search(
     dir_label: &str,
     unknown_search: bool,
 ) -> UnrepresentableFailedFixture {
-    let next_route_on_sent = serde_json::from_value(json!({"rules": [{
-        "kind": "network", "phase": "response", "dispatch": "sent",
-        "action": "next_route", "on_exhausted": "next_route"
-    }]}))
-    .unwrap();
     let mut first = TransportProvider::new("primary", 10, "next_route");
-    first.policy = next_route_on_sent;
+    first.policy = retry_sent("next_route");
     first.stream_usage = vec![Some(TokenUsage {
         input: 3_000_000_000,
         ..Default::default()
@@ -971,9 +959,7 @@ async fn run_unrepresentable_failed_charge_with_search(
         },
         routes.clone(),
     );
-    let mut request = test_request();
-    request.provider = "primary".into();
-    request.stream = true;
+    let mut request = request_for("primary", true);
     request.max_tokens = 1;
     let error = gateway
         .complete(&test_node(), request, &routes, |_| json!({}))
@@ -1011,12 +997,82 @@ async fn run_unrepresentable_failed_charge_with_search(
     }
 }
 
-fn journal_events(dir: &Utf8PathBuf) -> Vec<serde_json::Value> {
-    std::fs::read_to_string(dir.join("journal.jsonl"))
+/// Replays each durable prefix ending at `boundaries` (event indices) and
+/// asserts it reopens spend-refusing with the exact settled totals, then
+/// refuses admission through the real gateway path. `expect_search` also
+/// requires the unknown-search liability flag.
+async fn assert_prefixes_refuse_spend(
+    fixture: &UnrepresentableFailedFixture,
+    boundaries: [usize; 2],
+    prefix_label: &str,
+    expect_search: bool,
+) {
+    let lines: Vec<String> = std::fs::read_to_string(fixture.dir.join("journal.jsonl"))
         .expect("journal should be readable")
         .lines()
-        .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
-        .collect()
+        .map(str::to_owned)
+        .collect();
+    for (n, boundary) in boundaries.into_iter().enumerate() {
+        let prefix_dir = fixture.dir.join(format!("{prefix_label}-{n}"));
+        std::fs::create_dir_all(&prefix_dir).expect("prefix dir should be creatable");
+        std::fs::write(
+            prefix_dir.join("journal.jsonl"),
+            lines[..=boundary].join("\n") + "\n",
+        )
+        .expect("prefix journal should be writable");
+        let replay_journal = crate::JournalWriter::create(
+            &prefix_dir.join("journal.jsonl"),
+            &fixture.run_id,
+            false,
+            None,
+        )
+        .expect("truncated prefix should reopen");
+        // Every prefix containing any part of this liability's recording
+        // replays spend-refusing with exact token totals: the token-less
+        // audit record adds no budget state, so the full sequence settles
+        // tokens exactly once.
+        let budget = replay_journal.state().budget;
+        assert!(
+            budget.unresolved_llm_cost,
+            "prefix ending at event {boundary} must replay spend-refusing"
+        );
+        if expect_search {
+            assert!(
+                budget.unresolved_search_cost,
+                "prefix ending at event {boundary} must keep the search pricing signal"
+            );
+        }
+        assert_eq!(budget.tokens_input, 3_000_000_000);
+        assert_eq!(budget.tokens_output, 0);
+        assert_eq!(budget.cost_microusd, 0);
+        assert_eq!(budget.llm_calls, 1);
+        let replay = test_gateway(
+            router(fixture.primary.clone(), fixture.fallback.clone()),
+            &fixture.secrets,
+            &replay_journal,
+        );
+        let retry = request_for("fallback", false);
+        let refused = replay
+            .complete(
+                &test_node(),
+                retry,
+                &test_routes(&[("fallback", "safe")]),
+                |_| json!({}),
+            )
+            .await
+            .expect_err("truncated prefix must still refuse spend");
+        assert!(
+            refused
+                .to_string()
+                .contains("unresolved LLM cost liability"),
+            "prefix ending at event {boundary}: got {refused}"
+        );
+    }
+    assert_eq!(
+        fixture.fallback.calls.load(Ordering::SeqCst),
+        0,
+        "no {prefix_label} replay may dispatch the fallback"
+    );
 }
 
 #[tokio::test]
@@ -1041,19 +1097,8 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
         Some(true),
         "unresolved-cost gate must be active before the first durable write"
     );
-    let recorded: Vec<serde_json::Value> = journal_events(&dir);
-    let liability_idx = recorded
-        .iter()
-        .position(|event| event["t"] == "llm_cost_unresolved")
-        .expect("unrepresentable failed charge must journal llm_cost_unresolved");
-    let failed_idx = recorded
-        .iter()
-        .position(|event| event["t"] == "llm_route_failed")
-        .expect("route failure must still be journaled");
-    assert!(
-        liability_idx < failed_idx,
-        "liability must precede the route-failure audit record"
-    );
+    let recorded: Vec<serde_json::Value> = events(&dir);
+    let (liability_idx, failed_idx) = liability_positions(&recorded);
     assert!(
         recorded[failed_idx].get("tokens").is_none(),
         "audit record must not re-settle tokens already settled by the liability"
@@ -1085,9 +1130,7 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
         &secrets,
         &journal,
     );
-    let mut retry = test_request();
-    retry.provider = "fallback".into();
-    retry.stream = false;
+    let retry = request_for("fallback", false);
     let refused = replay
         .complete(
             &test_node(),
@@ -1113,89 +1156,16 @@ async fn unrepresentable_failed_write_prefixes_all_refuse_spend() {
     // writes ([liability], then [liability, route_failed]), reopen each
     // prefix as a crashed run, and assert the flag, exact token totals, and
     // admission refusal through the real gateway path.
-    let UnrepresentableFailedFixture {
-        dir,
-        run_id,
-        journal: _,
-        primary,
-        fallback,
-        secrets,
-    } = run_unrepresentable_failed_charge("failed-unrepresentable-prefix").await;
-    let lines: Vec<String> = std::fs::read_to_string(dir.join("journal.jsonl"))
+    let fixture = run_unrepresentable_failed_charge("failed-unrepresentable-prefix").await;
+    let parsed: Vec<serde_json::Value> = std::fs::read_to_string(fixture.dir.join("journal.jsonl"))
         .expect("journal should be readable")
         .lines()
-        .map(str::to_owned)
-        .collect();
-    let parsed: Vec<serde_json::Value> = lines
-        .iter()
         .map(|line| serde_json::from_str(line).expect("journal line should be valid JSON"))
         .collect();
-    let liability_idx = parsed
-        .iter()
-        .position(|event| event["t"] == "llm_cost_unresolved")
-        .expect("fixture must journal llm_cost_unresolved");
-    let failed_idx = parsed
-        .iter()
-        .position(|event| event["t"] == "llm_route_failed")
-        .expect("fixture must journal llm_route_failed");
-    assert!(
-        liability_idx < failed_idx,
-        "liability must precede the route-failure audit record"
-    );
-    for (n, boundary) in [liability_idx, failed_idx].into_iter().enumerate() {
-        let prefix_dir = dir.join(format!("prefix-{n}"));
-        std::fs::create_dir_all(&prefix_dir).expect("prefix dir should be creatable");
-        std::fs::write(
-            prefix_dir.join("journal.jsonl"),
-            lines[..=boundary].join("\n") + "\n",
-        )
-        .expect("prefix journal should be writable");
-        let replay_journal =
-            crate::JournalWriter::create(&prefix_dir.join("journal.jsonl"), &run_id, false, None)
-                .expect("truncated prefix should reopen");
-        // Every prefix containing any part of this liability's recording
-        // replays spend-refusing with exact token totals: the token-less
-        // audit record adds no budget state, so the full sequence settles
-        // tokens exactly once.
-        let budget = replay_journal.state().budget;
-        assert!(
-            budget.unresolved_llm_cost,
-            "prefix ending at event {boundary} must replay spend-refusing"
-        );
-        assert_eq!(budget.tokens_input, 3_000_000_000);
-        assert_eq!(budget.tokens_output, 0);
-        assert_eq!(budget.cost_microusd, 0);
-        assert_eq!(budget.llm_calls, 1);
-        let replay = test_gateway(
-            router(primary.clone(), fallback.clone()),
-            &secrets,
-            &replay_journal,
-        );
-        let mut retry = test_request();
-        retry.provider = "fallback".into();
-        retry.stream = false;
-        let refused = replay
-            .complete(
-                &test_node(),
-                retry,
-                &test_routes(&[("fallback", "safe")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("truncated prefix must still refuse spend");
-        assert!(
-            refused
-                .to_string()
-                .contains("unresolved LLM cost liability"),
-            "prefix ending at event {boundary}: got {refused}"
-        );
-    }
-    assert_eq!(
-        fallback.calls.load(Ordering::SeqCst),
-        0,
-        "no prefix replay may dispatch the fallback"
-    );
+    let (liability_idx, failed_idx) = liability_positions(&parsed);
+    assert_prefixes_refuse_spend(&fixture, [liability_idx, failed_idx], "prefix", false).await;
 }
+
 #[tokio::test]
 async fn combined_unrepresentable_and_unknown_search_first_prefix_carries_both_liabilities() {
     // seq916: when the failed stream reports unrepresentable usage AND
@@ -1206,27 +1176,10 @@ async fn combined_unrepresentable_and_unknown_search_first_prefix_carries_both_l
     // degraded on every durable prefix. The token-less audit record that
     // follows re-asserts only the idempotent search flag: tokens and calls
     // settle exactly once.
-    let UnrepresentableFailedFixture {
-        dir,
-        run_id,
-        journal,
-        primary,
-        fallback,
-        secrets,
-    } = run_unrepresentable_failed_charge_with_search("failed-combined-liabilities", true).await;
-    let recorded: Vec<serde_json::Value> = journal_events(&dir);
-    let liability_idx = recorded
-        .iter()
-        .position(|event| event["t"] == "llm_cost_unresolved")
-        .expect("combined failure must journal llm_cost_unresolved");
-    let failed_idx = recorded
-        .iter()
-        .position(|event| event["t"] == "llm_route_failed")
-        .expect("route failure must still be journaled");
-    assert!(
-        liability_idx < failed_idx,
-        "liability must precede the route-failure audit record"
-    );
+    let fixture =
+        run_unrepresentable_failed_charge_with_search("failed-combined-liabilities", true).await;
+    let recorded: Vec<serde_json::Value> = events(&fixture.dir);
+    let (liability_idx, failed_idx) = liability_positions(&recorded);
     let liability = &recorded[liability_idx];
     assert_eq!(liability["liability"], "actual_cost_unrepresentable");
     assert_eq!(liability["tokens"]["input"], 3_000_000_000_u64);
@@ -1251,7 +1204,7 @@ async fn combined_unrepresentable_and_unknown_search_first_prefix_carries_both_l
         serde_json::Value::Null
     );
     // Full journal: both flags set, tokens settled exactly once.
-    let budget = journal.state().budget;
+    let budget = fixture.journal.state().budget;
     assert!(budget.unresolved_llm_cost);
     assert!(
         budget.unresolved_search_cost,
@@ -1264,62 +1217,11 @@ async fn combined_unrepresentable_and_unknown_search_first_prefix_carries_both_l
     // Every durable prefix replays with both flags and exact totals; the
     // pricing-coverage signal degrades from the first record on, which is
     // what keeps `run_cost_metrics.priced` false for a crashed run.
-    let lines: Vec<String> = std::fs::read_to_string(dir.join("journal.jsonl"))
-        .expect("journal should be readable")
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    for (n, boundary) in [liability_idx, failed_idx].into_iter().enumerate() {
-        let prefix_dir = dir.join(format!("combined-prefix-{n}"));
-        std::fs::create_dir_all(&prefix_dir).expect("prefix dir should be creatable");
-        std::fs::write(
-            prefix_dir.join("journal.jsonl"),
-            lines[..=boundary].join("\n") + "\n",
-        )
-        .expect("prefix journal should be writable");
-        let replay_journal =
-            crate::JournalWriter::create(&prefix_dir.join("journal.jsonl"), &run_id, false, None)
-                .expect("truncated prefix should reopen");
-        let budget = replay_journal.state().budget;
-        assert!(
-            budget.unresolved_llm_cost,
-            "combined prefix ending at event {boundary} must replay spend-refusing"
-        );
-        assert!(
-            budget.unresolved_search_cost,
-            "combined first prefix ending at event {boundary} must keep the search pricing signal"
-        );
-        assert_eq!(budget.tokens_input, 3_000_000_000);
-        assert_eq!(budget.tokens_output, 0);
-        assert_eq!(budget.cost_microusd, 0);
-        assert_eq!(budget.llm_calls, 1);
-        let replay = test_gateway(
-            router(primary.clone(), fallback.clone()),
-            &secrets,
-            &replay_journal,
-        );
-        let mut retry = test_request();
-        retry.provider = "fallback".into();
-        retry.stream = false;
-        let refused = replay
-            .complete(
-                &test_node(),
-                retry,
-                &test_routes(&[("fallback", "safe")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("truncated combined prefix must still refuse spend");
-        assert!(
-            refused
-                .to_string()
-                .contains("unresolved LLM cost liability"),
-            "combined prefix ending at event {boundary}: got {refused}"
-        );
-    }
-    assert_eq!(
-        fallback.calls.load(Ordering::SeqCst),
-        0,
-        "no combined-prefix replay may dispatch the fallback"
-    );
+    assert_prefixes_refuse_spend(
+        &fixture,
+        [liability_idx, failed_idx],
+        "combined-prefix",
+        true,
+    )
+    .await;
 }
