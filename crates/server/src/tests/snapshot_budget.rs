@@ -5,6 +5,31 @@ use sha2::{Digest, Sha256};
 
 const CAP: u64 = 1024 * 1024;
 
+fn hold(state: &AppState, bytes: u64) -> crate::server::artifact_response::Reservation {
+    state.artifact_response_budget.reserve(bytes).unwrap()
+}
+
+fn assert_exhausted(state: &AppState) {
+    assert_eq!(
+        state
+            .artifact_response_budget
+            .reserve(1)
+            .unwrap_err()
+            .problem
+            .status,
+        503
+    );
+}
+
+fn set_budget(state: &mut Arc<AppState>, limit: u64) {
+    Arc::get_mut(state).unwrap().artifact_response_budget =
+        ArtifactResponseBudget::new(Some(limit)).unwrap();
+}
+
+fn set_artifact_max_bytes(state: &mut Arc<AppState>, limit: Option<u64>) {
+    Arc::get_mut(state).unwrap().artifact_limits.max_bytes = limit;
+}
+
 async fn open_state(generators: &Utf8PathBuf, runs: &Utf8PathBuf) -> Arc<AppState> {
     // Dropped service workers may briefly retain the exclusive store lock.
     tokio::time::timeout(TEST_LIVENESS_GUARD, async {
@@ -33,11 +58,8 @@ async fn open_state(generators: &Utf8PathBuf, runs: &Utf8PathBuf) -> Arc<AppStat
 }
 
 async fn setup() -> (IdempotencyTempGuard, Utf8PathBuf, Arc<AppState>, String) {
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("post-snapshot-budget-{}", uuid::Uuid::now_v7()));
+    let generators = workspace_root().join("fixtures/generators");
+    let runs = temp_root("post-snapshot-budget");
     let guard = IdempotencyTempGuard(runs.clone());
     let state = open_state(&generators, &runs).await;
     let source = state
@@ -113,19 +135,8 @@ async fn charged_bytes(
         .await
         .unwrap();
     assert_eq!(etag, body_etag(&bytes));
-    let rest = state
-        .artifact_response_budget
-        .reserve(CAP - bytes.len() as u64)
-        .unwrap();
-    assert_eq!(
-        state
-            .artifact_response_budget
-            .reserve(1)
-            .unwrap_err()
-            .problem
-            .status,
-        503
-    );
+    let rest = hold(state, CAP - bytes.len() as u64);
+    assert_exhausted(state);
     drop(rest);
     bytes
 }
@@ -139,7 +150,7 @@ async fn initial_post_snapshots_charge_and_keep_ready_after_exhaustion() {
         let id = run_id(&response.headers()[header::LOCATION]);
         let bytes = charged_bytes(&state, response, StatusCode::CREATED).await;
         drop(bytes);
-        drop(state.artifact_response_budget.reserve(CAP).unwrap());
+        drop(hold(&state, CAP));
         wait_for_terminal(&state.service, &id).await;
 
         let key = if fork {
@@ -148,7 +159,7 @@ async fn initial_post_snapshots_charge_and_keep_ready_after_exhaustion() {
             "initial-start"
         };
         let count = state.service.list_run_items().await.unwrap().len();
-        let full = state.artifact_response_budget.reserve(CAP).unwrap();
+        let full = hold(&state, CAP);
         let (status, location) = post(&state, &source, fork, Some(key)).await.unwrap_err();
         assert_eq!(status, 503);
         let location = location.expect("committed run location survives response failure");
@@ -176,7 +187,7 @@ async fn initial_post_snapshots_charge_and_keep_ready_after_exhaustion() {
                 .unwrap()
         );
         drop(bytes);
-        drop(state.artifact_response_budget.reserve(CAP).unwrap());
+        drop(hold(&state, CAP));
         assert_eq!(
             state.service.list_run_items().await.unwrap().len(),
             count + 1
@@ -228,8 +239,7 @@ async fn ready_post_snapshots_share_budget_across_routes_and_restart() {
             }
             _ => {}
         }
-        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(cap)).unwrap();
+        set_budget(&mut state, cap);
         let (start, fork, artifact) = tokio::join!(
             post(&state, &source, false, Some("start")),
             post(&state, &source, true, Some("fork")),
@@ -250,15 +260,7 @@ async fn ready_post_snapshots_share_budget_across_routes_and_restart() {
             assert_eq!(&response.headers()[header::LOCATION], location);
             assert_eq!(response.headers()[header::ETAG], body_etag(bytes));
         }
-        assert_eq!(
-            state
-                .artifact_response_budget
-                .reserve(1)
-                .unwrap_err()
-                .problem
-                .status,
-            503
-        );
+        assert_exhausted(&state);
         assert_eq!(
             post(&state, &source, false, Some("start"))
                 .await
@@ -302,46 +304,33 @@ async fn ready_post_snapshots_share_budget_across_routes_and_restart() {
             .await
             .unwrap();
         assert_eq!(&bytes[..], expected[1]);
-        let rest = state
-            .artifact_response_budget
-            .reserve(cap - bytes.len() as u64)
-            .unwrap();
-        assert_eq!(
-            state
-                .artifact_response_budget
-                .reserve(1)
-                .unwrap_err()
-                .problem
-                .status,
-            503
-        );
+        let rest = hold(&state, cap - bytes.len() as u64);
+        assert_exhausted(&state);
         drop(rest);
         drop(bytes);
-        drop(state.artifact_response_budget.reserve(cap).unwrap());
+        drop(hold(&state, cap));
 
         // Both aggregate and per-response rejection release all capacity and
         // leave Ready intact. Exact retry succeeds after restoring capacity.
         for fork in [false, true] {
             let key = if fork { "fork" } else { "start" };
             let size = expected[usize::from(fork)].len() as u64;
-            Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-                ArtifactResponseBudget::new(Some(size - 1)).unwrap();
+            set_budget(&mut state, size - 1);
             assert_eq!(
                 post(&state, &source, fork, Some(key)).await.unwrap_err().0,
                 413
             );
-            drop(state.artifact_response_budget.reserve(size - 1).unwrap());
-            Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-                ArtifactResponseBudget::new(Some(cap)).unwrap();
-            Arc::get_mut(&mut state).unwrap().artifact_limits.max_bytes = Some(size - 1);
+            drop(hold(&state, size - 1));
+            set_budget(&mut state, cap);
+            set_artifact_max_bytes(&mut state, Some(size - 1));
             assert_eq!(
                 post(&state, &source, fork, Some(key)).await.unwrap_err().0,
                 413
             );
-            Arc::get_mut(&mut state).unwrap().artifact_limits.max_bytes = None;
-            drop(state.artifact_response_budget.reserve(cap).unwrap());
+            set_artifact_max_bytes(&mut state, None);
+            drop(hold(&state, cap));
             drop(post(&state, &source, fork, Some(key)).await.unwrap());
-            drop(state.artifact_response_budget.reserve(cap).unwrap());
+            drop(hold(&state, cap));
         }
         assert_eq!(state.service.list_run_items().await.unwrap().len(), 3);
     }
@@ -356,8 +345,7 @@ async fn artifact_range_reserves_only_selected_bytes() {
     let length = (end - start + 1) as u64;
     assert!(size > length, "artifact must exceed the selected range");
     let cap = length;
-    Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-        ArtifactResponseBudget::new(Some(cap)).unwrap();
+    set_budget(&mut state, cap);
     let mut headers = HeaderMap::new();
     headers.insert(
         header::RANGE,
@@ -383,20 +371,12 @@ async fn artifact_range_reserves_only_selected_bytes() {
     assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
     let strong_etag = format!("\"{}\"", hex::encode(Sha256::digest(&full)));
     assert_eq!(response.headers()[header::ETAG], strong_etag.as_str());
-    assert_eq!(
-        state
-            .artifact_response_budget
-            .reserve(1)
-            .unwrap_err()
-            .problem
-            .status,
-        503
-    );
+    assert_exhausted(&state);
     let bytes = axum::body::to_bytes(response.into_body(), CAP as usize)
         .await
         .unwrap();
     assert_eq!(&bytes[..], &full[start..=end]);
-    drop(state.artifact_response_budget.reserve(cap).unwrap());
+    drop(hold(&state, cap));
     let full_response = read_artifact(
         State(state.clone()),
         Path((source, "README.md".into())),
@@ -405,7 +385,7 @@ async fn artifact_range_reserves_only_selected_bytes() {
     .await
     .expect_err("full response under the same cap must fail");
     assert_eq!(full_response.problem.status, 413);
-    drop(state.artifact_response_budget.reserve(cap).unwrap());
+    drop(hold(&state, cap));
 }
 
 #[test]
@@ -528,17 +508,15 @@ async fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
         let response = unkeyed.call(&state, false).await.unwrap();
         assert!(!response.headers().contains_key(header::LOCATION));
         drop(charged_bytes(&state, response, StatusCode::OK).await);
-        drop(state.artifact_response_budget.reserve(CAP).unwrap());
+        drop(hold(&state, CAP));
         wait_for_terminal(&state.service, &unkeyed.id).await;
 
         // Admission happens after execution and Ready commit. Neither temporary
         // exhaustion nor an individually oversized response may discard Ready.
         for status in [503, 413] {
             let mutation = Mutation::new(&state, route).await;
-            Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-                ArtifactResponseBudget::new(Some(if status == 413 { 1 } else { CAP })).unwrap();
-            let occupied =
-                (status == 503).then(|| state.artifact_response_budget.reserve(CAP).unwrap());
+            set_budget(&mut state, if status == 413 { 1 } else { CAP });
+            let occupied = (status == 503).then(|| hold(&state, CAP));
             let error = mutation.call(&state, true).await.unwrap_err();
             assert_eq!(error.0, status);
             assert!(error.1.is_none());
@@ -562,7 +540,7 @@ async fn initial_mutation_snapshots_charge_and_preserve_ready_on_rejection() {
                 "retry must not re-execute"
             );
             drop(bytes);
-            drop(state.artifact_response_budget.reserve(CAP).unwrap());
+            drop(hold(&state, CAP));
         }
     }
 }
@@ -593,23 +571,14 @@ async fn ready_mutation_snapshots_share_budget_across_routes_and_restart() {
             }
             _ => {}
         }
-        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(cap)).unwrap();
+        set_budget(&mut state, cap);
         let (answer, confirm, cancel) = tokio::join!(
             mutations[0].call(&state, true),
             mutations[1].call(&state, true),
             mutations[2].call(&state, true),
         );
         let held = [answer.unwrap(), confirm.unwrap(), cancel.unwrap()];
-        assert_eq!(
-            state
-                .artifact_response_budget
-                .reserve(1)
-                .unwrap_err()
-                .problem
-                .status,
-            503
-        );
+        assert_exhausted(&state);
         for mutation in &mutations {
             assert_eq!(mutation.call(&state, true).await.unwrap_err().0, 503);
         }
@@ -638,45 +607,27 @@ async fn ready_mutation_snapshots_share_budget_across_routes_and_restart() {
                     .await
                     .unwrap();
                 assert_eq!(&bytes[..], expected[i]);
-                assert_eq!(
-                    state
-                        .artifact_response_budget
-                        .reserve(1)
-                        .unwrap_err()
-                        .problem
-                        .status,
-                    503
-                );
+                assert_exhausted(&state);
                 drop(bytes);
             }
-            released.push(state.artifact_response_budget.reserve(size).unwrap());
-            assert_eq!(
-                state
-                    .artifact_response_budget
-                    .reserve(1)
-                    .unwrap_err()
-                    .problem
-                    .status,
-                503
-            );
+            released.push(hold(&state, size));
+            assert_exhausted(&state);
         }
         drop(released);
-        drop(state.artifact_response_budget.reserve(cap).unwrap());
+        drop(hold(&state, cap));
         for (i, mutation) in mutations.iter().enumerate() {
             // The aggregate ceiling and the per-response ceiling both fail 413
             // without leaking permits or changing the durable result.
             let size = expected[i].len() as u64;
-            Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-                ArtifactResponseBudget::new(Some(size - 1)).unwrap();
+            set_budget(&mut state, size - 1);
             assert_eq!(mutation.call(&state, true).await.unwrap_err().0, 413);
-            drop(state.artifact_response_budget.reserve(size - 1).unwrap());
-            Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-                ArtifactResponseBudget::new(Some(cap)).unwrap();
-            Arc::get_mut(&mut state).unwrap().artifact_limits.max_bytes = Some(size - 1);
+            drop(hold(&state, size - 1));
+            set_budget(&mut state, cap);
+            set_artifact_max_bytes(&mut state, Some(size - 1));
             assert_eq!(mutation.call(&state, true).await.unwrap_err().0, 413);
-            Arc::get_mut(&mut state).unwrap().artifact_limits.max_bytes = None;
+            set_artifact_max_bytes(&mut state, None);
             drop(mutation.call(&state, true).await.unwrap());
-            drop(state.artifact_response_budget.reserve(cap).unwrap());
+            drop(hold(&state, cap));
             assert_eq!(mutation.journal(&state), journals[i]);
         }
     }

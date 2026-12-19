@@ -12,6 +12,139 @@ use std::time::{Duration, Instant};
 
 use policy::{IDEMPOTENCY_HEADER, IDEMPOTENCY_MAX_ENTRIES};
 
+fn workspace_root() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root should exist")
+        .to_path_buf()
+}
+
+fn temp_root(prefix: &str) -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .expect("temporary directory path should be UTF-8")
+        .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
+}
+
+fn state_with(
+    service: LocalService,
+    runs_dir: &camino::Utf8Path,
+    api_token_digest: Option<[u8; 32]>,
+) -> Arc<AppState> {
+    Arc::new(test_state(
+        service,
+        runs_dir.to_path_buf(),
+        api_token_digest,
+        tokio_util::sync::CancellationToken::new(),
+    ))
+}
+
+fn fixture_state(generators_dir: &camino::Utf8Path, runs_dir: &camino::Utf8Path) -> Arc<AppState> {
+    state_with(
+        crate::test_service(generators_dir.to_path_buf(), runs_dir.to_path_buf(), None)
+            .expect("service should initialize"),
+        runs_dir,
+        None,
+    )
+}
+
+async fn reopen_state(
+    generators_dir: &camino::Utf8Path,
+    runs_dir: &camino::Utf8Path,
+) -> Arc<AppState> {
+    let mut last_error = None;
+    for _ in 0..100 {
+        match crate::test_service(generators_dir.to_path_buf(), runs_dir.to_path_buf(), None) {
+            Ok(service) => return state_with(service, runs_dir, None),
+            Err(error) => {
+                last_error = Some(error);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    panic!(
+        "restarted service should initialize: {}",
+        last_error.expect("a failed attempt should record its error")
+    );
+}
+
+fn server_config(generators_dir: &camino::Utf8Path, runs_dir: &camino::Utf8Path) -> ServerConfig {
+    ServerConfig {
+        generators_dir: generators_dir.to_path_buf(),
+        providers_path: None,
+        extra_generators_dirs: Vec::new(),
+        runs_dir: runs_dir.to_path_buf(),
+        max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
+        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
+        run_store_mode: RunStoreMode::Exclusive,
+        cors_origins: Vec::new(),
+        api_token: None,
+        max_request_bytes: None,
+        max_artifact_bytes: None,
+        max_artifact_response_bytes: None,
+        max_artifact_entries: None,
+        max_asset_bytes: None,
+        max_total_steps: None,
+    }
+}
+
+fn test_router(state: &Arc<AppState>, config: &ServerConfig) -> axum::Router {
+    let cors =
+        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
+    build_router(state, config, &cors, None).expect("router should build")
+}
+
+fn write_slow_generator(generators: &camino::Utf8Path, purpose: &str) {
+    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
+    std::fs::write(
+        generators.join("slow/qcg.toml"),
+        format!(
+            r#"
+[generator]
+id = "slow"
+name = "Slow"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+fs_write = []
+network = []
+side_effects_scope = "invocation"
+side_effects = "allowed"
+commands = [{{ bin = "sh", args = ["-c", "sleep 30"], purpose = "{purpose}", isolation = "trusted_host" }}]
+
+
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "sleep"
+type = "command"
+[flow.params]
+command = ["sh", "-c", "sleep 30"]"#
+        ),
+    )
+    .expect("slow manifest");
+}
+
+async fn conditional_get(
+    app: axum::Router,
+    uri: String,
+    etag: Option<String>,
+) -> axum::response::Response {
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::builder()
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .expect("request should build");
+    if let Some(etag) = etag {
+        request.headers_mut().insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
+        );
+    }
+    app.oneshot(request).await.expect("request should route")
+}
+
 /// Wall-clock deadlock guard for tests that poll the service for an async
 /// state transition (store lock, question/confirm interaction, terminal
 /// state). The wrapped work finishes in well under a second; this only fires
@@ -56,21 +189,9 @@ async fn add_package_identity_header(
 
 #[tokio::test]
 async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservation() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("package-preflight-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("package-preflight");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let detail = state
         .service
         .describe("hello-template")
@@ -225,39 +346,10 @@ async fn snapshot_etag_reflects_queue_position_changes() {
     // E16: this run's seq/state do not change when a run ahead of it
     // settles, but its queue_position does; the validator is the exact
     // body digest, so the client receives the updated body.
-    use tower::ServiceExt as _;
 
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("etag-queue-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("etag-queue");
     let generators = root.join("generators");
-    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
-    std::fs::write(
-            generators.join("slow/qcg.toml"),
-            r#"
-[generator]
-id = "slow"
-name = "Slow"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "queue test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest");
+    write_slow_generator(&generators, "queue test");
     std::fs::create_dir_all(generators.join("fast")).expect("fast generator dir");
     std::fs::write(
         generators.join("fast/qcg.toml"),
@@ -287,32 +379,16 @@ content = "done""#,
     )
     .expect("fast manifest");
     let runs = root.join("runs");
-    let state = Arc::new(test_state(
+    let state = state_with(
         single_run_service(generators.clone(), runs.clone()),
-        runs.clone(),
+        &runs,
         None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    );
     let config = ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
         max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
+        ..server_config(&generators, &runs)
     };
-    let validated_cors =
-        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    let app = test_router(&state, &config);
     let start = |generator: &str| StartRun {
         generator_id: generator.into(),
         inputs: BTreeMap::new(),
@@ -370,22 +446,11 @@ content = "done""#,
         "target must queue behind the front run"
     );
     let get = |etag: Option<&str>| {
-        let app = app.clone();
-        let target = target.clone();
-        let etag = etag.map(str::to_string);
-        async move {
-            let mut request = axum::http::Request::builder()
-                .uri(format!("/api/runs/{target}"))
-                .body(axum::body::Body::empty())
-                .expect("request should build");
-            if let Some(etag) = etag {
-                request.headers_mut().insert(
-                    header::IF_NONE_MATCH,
-                    HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
-                );
-            }
-            app.oneshot(request).await.expect("snapshot request")
-        }
+        conditional_get(
+            app.clone(),
+            format!("/api/runs/{target}"),
+            etag.map(str::to_string),
+        )
     };
     // Capture the etag and body atomically from one response: the
     // front run still holds position 1 ahead, so position 2 is stable
@@ -418,19 +483,7 @@ content = "done""#,
         .cancel(front.clone())
         .await
         .expect("front cancel");
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(front.clone())
-            .await
-            .expect("snapshot")
-            .state
-            .is_terminal()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_terminal(&state.service, &front).await;
     let mut moved = false;
     for _ in 0..400 {
         if state
@@ -474,19 +527,7 @@ content = "done""#,
     // run after the blocker is canceled so its terminal metrics are
     // stable.
     let _ = state.service.cancel(slow).await;
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(target.clone())
-            .await
-            .expect("snapshot")
-            .state
-            .is_terminal()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_terminal(&state.service, &target).await;
     let response = get(None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let terminal_etag = response
@@ -504,21 +545,7 @@ content = "done""#,
     // The artifacts endpoint uses the same exact-body validator: a
     // repeated conditional request is a 304, not a stale artifact list.
     let artifacts = |etag: Option<String>| {
-        let app = app.clone();
-        let target = target.clone();
-        async move {
-            let mut request = axum::http::Request::builder()
-                .uri(format!("/api/runs/{target}/artifacts"))
-                .body(axum::body::Body::empty())
-                .expect("request should build");
-            if let Some(etag) = etag {
-                request.headers_mut().insert(
-                    header::IF_NONE_MATCH,
-                    HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
-                );
-            }
-            app.oneshot(request).await.expect("artifacts request")
-        }
+        conditional_get(app.clone(), format!("/api/runs/{target}/artifacts"), etag)
     };
     let response = artifacts(None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -544,66 +571,21 @@ async fn snapshot_etag_tracks_live_metrics_across_seq() {
     // E16: live metrics advance without a journal move, so an unchanged
     // validator must never serve them as 304: the client always gets a
     // fresh body.
-    use tower::ServiceExt as _;
 
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("etag-live-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("etag-live");
     let generators = root.join("generators");
-    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
-    std::fs::write(
-            generators.join("slow/qcg.toml"),
-            r#"
-[generator]
-id = "slow"
-name = "Slow"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "metrics test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest");
+    write_slow_generator(&generators, "metrics test");
     let runs = root.join("runs");
-    let state = Arc::new(test_state(
+    let state = state_with(
         single_run_service(generators.clone(), runs.clone()),
-        runs.clone(),
+        &runs,
         None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    );
     let config = ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
         max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
+        ..server_config(&generators, &runs)
     };
-    let validated_cors =
-        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    let app = test_router(&state, &config);
     let id = state
         .service
         .start_run(StartRun {
@@ -614,22 +596,11 @@ command = ["sh", "-c", "sleep 30"]"#,
         .await
         .expect("slow run should start");
     let get = |etag: Option<&str>| {
-        let app = app.clone();
-        let id = id.clone();
-        let etag = etag.map(str::to_string);
-        async move {
-            let mut request = axum::http::Request::builder()
-                .uri(format!("/api/runs/{id}"))
-                .body(axum::body::Body::empty())
-                .expect("request should build");
-            if let Some(etag) = etag {
-                request.headers_mut().insert(
-                    header::IF_NONE_MATCH,
-                    HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
-                );
-            }
-            app.oneshot(request).await.expect("snapshot request")
-        }
+        conditional_get(
+            app.clone(),
+            format!("/api/runs/{id}"),
+            etag.map(str::to_string),
+        )
     };
     let response = get(None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -658,66 +629,21 @@ async fn artifacts_etag_changes_without_a_sequence_move() {
     // E16: the artifact manifest can change while the journal stays
     // put; the validator must follow the body and return 200 rather
     // than a stale 304.
-    use tower::ServiceExt as _;
 
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("etag-artifacts-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("etag-artifacts");
     let generators = root.join("generators");
-    std::fs::create_dir_all(generators.join("slow")).expect("slow generator dir");
-    std::fs::write(
-            generators.join("slow/qcg.toml"),
-            r#"
-[generator]
-id = "slow"
-name = "Slow"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-fs_write = []
-network = []
-side_effects_scope = "invocation"
-side_effects = "allowed"
-commands = [{ bin = "sh", args = ["-c", "sleep 30"], purpose = "artifacts test", isolation = "trusted_host" }]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "sleep"
-type = "command"
-[flow.params]
-command = ["sh", "-c", "sleep 30"]"#,
-        )
-        .expect("slow manifest");
+    write_slow_generator(&generators, "artifacts test");
     let runs = root.join("runs");
-    let state = Arc::new(test_state(
+    let state = state_with(
         single_run_service(generators.clone(), runs.clone()),
-        runs.clone(),
+        &runs,
         None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    );
     let config = ServerConfig {
-        generators_dir: generators.clone(),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
         max_active_runs: 1,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
+        ..server_config(&generators, &runs)
     };
-    let validated_cors =
-        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    let app = test_router(&state, &config);
     let id = state
         .service
         .start_run(StartRun {
@@ -747,22 +673,11 @@ command = ["sh", "-c", "sleep 30"]"#,
     let meta = service::run_meta_dir(&run_dir);
     std::fs::write(meta.join("outputs.json"), manifest("v1")).expect("manifest v1");
     let get = |etag: Option<&str>| {
-        let app = app.clone();
-        let id = id.clone();
-        let etag = etag.map(str::to_string);
-        async move {
-            let mut request = axum::http::Request::builder()
-                .uri(format!("/api/runs/{id}/artifacts"))
-                .body(axum::body::Body::empty())
-                .expect("request should build");
-            if let Some(etag) = etag {
-                request.headers_mut().insert(
-                    header::IF_NONE_MATCH,
-                    HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
-                );
-            }
-            app.oneshot(request).await.expect("artifacts request")
-        }
+        conditional_get(
+            app.clone(),
+            format!("/api/runs/{id}/artifacts"),
+            etag.map(str::to_string),
+        )
     };
     let response = get(None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -789,41 +704,11 @@ async fn shutdown_rejects_mutating_requests_and_closes_sse() {
     // refused and SSE streams end instead of holding the drain open.
     use tower::ServiceExt as _;
 
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("shutdown-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let config = ServerConfig {
-        generators_dir: workspace.join("fixtures/generators"),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
-        max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
-    };
-    let validated_cors =
-        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    let workspace = workspace_root();
+    let runs = temp_root("shutdown");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let config = server_config(&workspace.join("fixtures/generators"), &runs);
+    let app = test_router(&state, &config);
     let waiting = state
         .service
         .start_run(StartRun {
@@ -833,19 +718,7 @@ async fn shutdown_rejects_mutating_requests_and_closes_sse() {
         })
         .await
         .expect("interactive run should start");
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(waiting.clone())
-            .await
-            .expect("snapshot")
-            .state
-            == api::RunStatus::Waiting
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_waiting(&state.service, &waiting).await;
     state.shutdown.cancel();
     // The SSE stream ends even though the run is not terminal.
     let response = app
@@ -904,9 +777,7 @@ async fn invalid_policy_refuses_boot_before_recovery_runs() {
     // E04: deployment policy is resolved before any recovery task
     // starts, so an invalid budget refuses boot with zero recovered
     // side effects and releases the run-store lock.
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("boot-order-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("boot-order");
     let generators = root.join("generators");
     std::fs::create_dir_all(generators.join("recovered")).expect("generator dir");
     std::fs::write(
@@ -956,12 +827,7 @@ options = ["yes"]"#,
         })
         .await
         .expect("seeding run should start");
-    for _ in 0..400 {
-        if state_is_waiting(&service, &run_id).await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_waiting(&service, &run_id).await;
     let run_dir = runs.join(&run_id);
     let journal_path = run_dir.join("meta/journal.jsonl");
     let admission: String = std::fs::read_to_string(&journal_path)
@@ -979,21 +845,8 @@ options = ["yes"]"#,
         .expect("listener should bind");
     let error = serve_with_listener(
         ServerConfig {
-            generators_dir: generators.clone(),
-            providers_path: None,
-            extra_generators_dirs: Vec::new(),
-            runs_dir: runs.clone(),
-            max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
-            max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-            run_store_mode: RunStoreMode::Exclusive,
-            cors_origins: Vec::new(),
-            api_token: None,
-            max_request_bytes: None,
-            max_artifact_bytes: None,
-            max_artifact_response_bytes: None,
-            max_artifact_entries: None,
-            max_asset_bytes: None,
             max_total_steps: Some(0),
+            ..server_config(&generators, &runs)
         },
         listener,
     )
@@ -1014,53 +867,32 @@ options = ["yes"]"#,
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn state_is_waiting(service: &LocalService, id: &str) -> bool {
-    service
-        .snapshot(id.to_string())
-        .await
-        .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Waiting)
+async fn wait_for_waiting(service: &LocalService, run_id: &str) {
+    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
+        loop {
+            if service
+                .snapshot(run_id.to_string())
+                .await
+                .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Waiting)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("run should reach a waiting state");
 }
 
 #[tokio::test]
 async fn router_implements_every_documented_route() {
     use tower::ServiceExt as _;
 
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("router-routes-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let config = ServerConfig {
-        generators_dir: workspace.join("fixtures/generators"),
-        providers_path: None,
-        extra_generators_dirs: Vec::new(),
-        runs_dir: runs.clone(),
-        max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: Vec::new(),
-        api_token: None,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
-    };
-    let validated_cors =
-        super::server::parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = super::server::build_router(&state, &config, &validated_cors, None)
-        .expect("router should build");
+    let workspace = workspace_root();
+    let runs = temp_root("router-routes");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let config = server_config(&workspace.join("fixtures/generators"), &runs);
+    let app = test_router(&state, &config);
 
     // The OpenAPI table is the single canon: every entry must be well-formed
     // and unique so generated clients and docs cannot drift.
@@ -1122,9 +954,7 @@ fn oauth_accepts_only_loopback_aliases_on_the_bound_port() {
 
 #[tokio::test]
 async fn explicit_providers_path_is_authoritative() {
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory should be UTF-8")
-        .join(format!("server-providers-{}", std::process::id()));
+    let root = temp_root("server-providers");
     let _ = std::fs::remove_dir_all(&root);
     let Some(listener) = bind_loopback().await else {
         return;
@@ -1132,21 +962,8 @@ async fn explicit_providers_path_is_authoritative() {
     let missing = root.join("providers.toml");
     let error = super::serve_with_listener(
         ServerConfig {
-            generators_dir: root.join("generators"),
             providers_path: Some(missing.clone()),
-            extra_generators_dirs: Vec::new(),
-            runs_dir: root.join("runs"),
-            max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
-            max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-            run_store_mode: RunStoreMode::Exclusive,
-            cors_origins: Vec::new(),
-            api_token: None,
-            max_request_bytes: None,
-            max_artifact_bytes: None,
-            max_artifact_response_bytes: None,
-            max_artifact_entries: None,
-            max_asset_bytes: None,
-            max_total_steps: None,
+            ..server_config(&root.join("generators"), &root.join("runs"))
         },
         listener,
     )
@@ -1166,21 +983,9 @@ async fn explicit_providers_path_is_authoritative() {
 
 #[tokio::test]
 async fn concurrent_idempotent_start_creates_one_run() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let mut headers = HeaderMap::new();
     headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("same-run"));
     add_package_identity_header(&mut headers, &state.service, "hello-template").await;
@@ -1356,22 +1161,10 @@ async fn idempotent_conflict_starts_no_second_run() {
     // E02: reusing a key with different content must conflict before
     // any second execution starts — through the memory path and,
     // after clearing memory, through the durable path.
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-conflict-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency-conflict");
     let _temp_guard = IdempotencyTempGuard(runs.clone());
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let request_for = |name: &str| StartRun {
         generator_id: "hello-template".into(),
         inputs: BTreeMap::from([("name".into(), json!(name))]),
@@ -1429,18 +1222,9 @@ async fn idempotent_conflict_starts_no_second_run() {
 
 #[tokio::test]
 async fn idempotent_start_replays_after_package_changes_or_disappears() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
+    let workspace = workspace_root();
     for restart in [false, true] {
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!(
-                "idempotency-package-replay-{}",
-                uuid::Uuid::now_v7()
-            ));
+        let root = temp_root("idempotency-package-replay");
         let _temp_guard = IdempotencyTempGuard(root.clone());
         let generators = root.join("generators");
         let package = generators.join("hello-template");
@@ -1487,25 +1271,7 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
             .to_string();
         // Settle execution before removing its source; this test concerns replay,
         // not execution or recovery from a changed package.
-        let mut settled = false;
-        for _ in 0..400 {
-            if state
-                .service
-                .snapshot(run_id.clone())
-                .await
-                .expect("snapshot")
-                .state
-                .is_terminal()
-            {
-                settled = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            settled,
-            "fixture run must settle before changing its package"
-        );
+        wait_for_terminal(&state.service, &run_id).await;
 
         for removed in [false, true] {
             if removed {
@@ -1518,26 +1284,7 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
                 drop(state);
                 // A fresh service exercises both durable idempotency and snapshot
                 // reads without relying on the old service's cached run/package.
-                state = {
-                    let mut attempts = 0;
-                    loop {
-                        match crate::test_service(generators.clone(), runs.clone(), None) {
-                            Ok(service) => {
-                                break Arc::new(test_state(
-                                    service,
-                                    runs.clone(),
-                                    None,
-                                    tokio_util::sync::CancellationToken::new(),
-                                ));
-                            }
-                            Err(_) if attempts < 100 => {
-                                attempts += 1;
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                            Err(error) => panic!("restarted service should initialize: {error}"),
-                        }
-                    }
-                };
+                state = reopen_state(&generators, &runs).await;
             }
             let replay = start_run(
                 State(Arc::clone(&state)),
@@ -1586,17 +1333,8 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
 
 #[tokio::test]
 async fn matching_pending_start_waits_after_package_removal() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!(
-            "idempotency-pending-package-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let workspace = workspace_root();
+    let root = temp_root("idempotency-pending-package");
     let _temp_guard = IdempotencyTempGuard(root.clone());
     let generators = root.join("generators");
     let package = generators.join("hello-template");
@@ -1611,12 +1349,7 @@ async fn matching_pending_start_waits_after_package_removal() {
         .expect("copy fixture package");
     }
     let runs = root.join("runs");
-    let state = Arc::new(test_state(
-        crate::test_service(generators, runs, None).expect("service should initialize"),
-        root.join("runs"),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = fixture_state(&generators, &runs);
     let detail = state
         .service
         .describe("hello-template")
@@ -1633,25 +1366,7 @@ async fn matching_pending_start_waits_after_package_removal() {
         .start_run(request.clone())
         .await
         .expect("seed a completed run to replay");
-    let mut settled = false;
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(run_id.clone())
-            .await
-            .expect("snapshot")
-            .state
-            .is_terminal()
-        {
-            settled = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        settled,
-        "seed run must settle before its package is removed"
-    );
+    wait_for_terminal(&state.service, &run_id).await;
 
     let key = "matching-pending-package";
     let body = serde_json::to_vec(&request).expect("request serialization");
@@ -1760,14 +1475,8 @@ async fn matching_pending_start_waits_after_package_removal() {
 
 #[tokio::test]
 async fn idempotent_start_reuses_run_after_restart() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-restart-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency-restart");
     let make_state = || {
         Arc::new(test_state(
             crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
@@ -1802,27 +1511,7 @@ async fn idempotent_start_reuses_run_after_restart() {
     // Simulate a process restart: empty in-memory map, same runs dir.
     // The first service releases its directory lock once background
     // tasks settle; poll briefly for handoff.
-    let restarted = {
-        let mut attempts = 0;
-        loop {
-            match crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None) {
-                Ok(service) => {
-                    break Arc::new(test_state(
-                        service,
-                        runs.clone(),
-                        None,
-                        tokio_util::sync::CancellationToken::new(),
-                    ));
-                }
-                Err(error) if attempts < 100 => {
-                    attempts += 1;
-                    let _ = &error;
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                Err(error) => panic!("restarted service should initialize: {error}"),
-            }
-        }
-    };
+    let restarted = reopen_state(&workspace.join("fixtures/generators"), &runs).await;
     let marker = runs.join("idempotency/.expiry-complete");
     std::fs::remove_file(&marker).expect("new stores initialize the index");
     let error = start_run(
@@ -1866,19 +1555,7 @@ async fn idempotent_start_reuses_run_after_restart() {
         .next()
         .expect("location should end with the run id")
         .to_string();
-    for _ in 0..400 {
-        if restarted
-            .service
-            .snapshot(run_id.clone())
-            .await
-            .expect("snapshot")
-            .state
-            .is_terminal()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_terminal(&restarted.service, &run_id).await;
     let replay = start_run(State(Arc::clone(&restarted)), headers, Json(request))
         .await
         .expect("settled replay must converge");
@@ -1913,14 +1590,8 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
     // run: exactly one execution, identical locations, one run
     // directory. Separate memories force the durable protocol (no
     // in-memory short-circuit decides the race).
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-race-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency-race");
     let make_state = || {
         let service = service::LocalService::with_generator_roots_policy_and_store_mode(
             vec![workspace.join("fixtures/generators")],
@@ -1992,21 +1663,9 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
     // B12: newest-first pages with a real advancing cursor. Three runs
     // across two pages must cover every id exactly once in
     // non-increasing time order.
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("history-desc-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("history-desc");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     for _ in 0..3 {
         state
             .service
@@ -2077,21 +1736,9 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
 
 #[tokio::test]
 async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-fork-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency-fork");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let source_id = state
         .service
         .start_run(StartRun {
@@ -2173,21 +1820,9 @@ async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
 /// built from it, even when the caller supplies a path-shaped source id.
 #[tokio::test]
 async fn continue_run_refuses_unknown_source_without_leaking_paths() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("continue-refusal-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("continue-refusal");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let source = format!("{}/missing-source", runs);
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -2216,9 +1851,7 @@ async fn continue_run_refuses_unknown_source_without_leaking_paths() {
 #[tokio::test]
 #[cfg(unix)]
 async fn http_continuation_creates_a_child_from_a_failed_default_policy_run() {
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("continue-http-{}", uuid::Uuid::now_v7()));
+    let runs = temp_root("continue-http");
     let generators = runs
         .parent()
         .expect("temp directory")
@@ -2280,13 +1913,7 @@ enabled = false
 "#,
     )
     .expect("generator manifest");
-    let state = Arc::new(test_state(
-        crate::test_service(generators.clone(), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = fixture_state(&generators, &runs);
     let source_id = state
         .service
         .start_run(StartRun {
@@ -2373,21 +2000,9 @@ enabled = false
 
 #[tokio::test]
 async fn idempotent_answer_replays_identical_payload() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("idempotency-answer-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("idempotency-answer");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let run_id = state
         .service
         .start_run(StartRun {
@@ -2436,21 +2051,9 @@ async fn idempotent_answer_replays_identical_payload() {
 
 #[tokio::test]
 async fn cost_metrics_endpoint_reports_terminal_totals() {
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("cost-metrics-{}", uuid::Uuid::now_v7()));
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let workspace = workspace_root();
+    let runs = temp_root("cost-metrics");
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let run_id = state
         .service
         .start_run(StartRun {
@@ -2521,22 +2124,10 @@ async fn ready_persist_failure_then_retry_reuses_the_original_run() {
     // second run: the retry with the same key and digest adopts the
     // original run instead of starting another execution. Full chain
     // through the real idempotency handler and real service (no mocks).
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root should exist")
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .expect("temporary directory path should be UTF-8")
-        .join(format!("ready-fail-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("ready-fail");
     let _temp_guard = IdempotencyTempGuard(runs.clone());
-    let state = Arc::new(test_state(
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-            .expect("service should initialize"),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let request = StartRun {
         generator_id: "hello-template".into(),
         inputs: BTreeMap::from([("name".into(), json!("ready"))]),
@@ -2633,32 +2224,17 @@ fn invalidation_http_app(
     let api_token_digest: Option<[u8; 32]> = api_token
         .as_deref()
         .map(|token| sha2::Sha256::digest(token.as_bytes()).into());
-    let state = Arc::new(test_state(
+    let state = state_with(
         crate::test_service(root.join("generators"), runs.clone(), None).unwrap(),
-        runs.clone(),
+        runs,
         api_token_digest,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    );
     let config = ServerConfig {
-        generators_dir: root.join("generators"),
-        providers_path: None,
-        extra_generators_dirs: vec![],
-        runs_dir: runs.clone(),
-        max_active_runs: policy::DEFAULT_MAX_ACTIVE_RUNS,
-        max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-        run_store_mode: RunStoreMode::Exclusive,
-        cors_origins: vec![],
         api_token,
-        max_request_bytes: None,
-        max_artifact_bytes: None,
-        max_artifact_response_bytes: None,
-        max_artifact_entries: None,
-        max_asset_bytes: None,
-        max_total_steps: None,
+        ..server_config(&root.join("generators"), runs)
     };
-    let cors = super::server::parse_cors_origins(&config.cors_origins).unwrap();
     // Build only the router; ResidentTasks and retention GC are not started.
-    let app = super::server::build_router(&state, &config, &cors, None).unwrap();
+    let app = test_router(&state, &config);
     (state, app)
 }
 
@@ -2666,9 +2242,7 @@ fn invalidation_http_app(
 async fn invalidation_http_reports_busy_maintenance_as_retryable_conflict() {
     use tower::ServiceExt as _;
 
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("invalidation-http-busy-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("invalidation-http-busy");
     let runs = root.join("runs");
     std::fs::create_dir_all(&runs).unwrap();
     let (state, app) = invalidation_http_app(&root, &runs, None);
@@ -2706,9 +2280,7 @@ async fn invalidation_http_reports_busy_maintenance_as_retryable_conflict() {
 async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
     use tower::ServiceExt as _;
     for authenticated in [false, true] {
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("invalidation-http-{}", uuid::Uuid::now_v7()));
+        let root = temp_root("invalidation-http");
         let runs = root.join("runs");
         std::fs::create_dir_all(runs.join("success/meta")).unwrap();
         let common = json!({"run_id": "success", "trace_id": "ab".repeat(16), "span_id": "cd01", "ts": "2026-01-01T00:00:00Z"});
@@ -2856,15 +2428,8 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
 #[tokio::test]
 async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
     use axum::response::IntoResponse;
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("created-location-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("created-location");
     let service =
         crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None).unwrap();
     let mut state = test_state(
@@ -2916,23 +2481,7 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
     }
     assert_eq!(state.service.list_run_items().await.unwrap().len(), 2);
     let source = locations[0].strip_prefix("/api/runs/").unwrap().to_string();
-    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-        loop {
-            if state
-                .service
-                .snapshot(source.clone())
-                .await
-                .unwrap()
-                .state
-                .is_terminal()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("source should finish");
+    wait_for_terminal(&state.service, &source).await;
     for keyed in [false, true] {
         let mut h = HeaderMap::new();
         if keyed {
@@ -2970,23 +2519,7 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
     assert_eq!(state.service.list_run_items().await.unwrap().len(), 4);
     for location in &locations {
         let id = location.strip_prefix("/api/runs/").unwrap();
-        tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-            loop {
-                if state
-                    .service
-                    .snapshot(id.to_string())
-                    .await
-                    .unwrap()
-                    .state
-                    .is_terminal()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("created run should finish");
+        wait_for_terminal(&state.service, id).await;
     }
     let _ = std::fs::remove_dir_all(&runs);
 }
@@ -2994,15 +2527,8 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
 #[tokio::test]
 async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() {
     use axum::response::IntoResponse;
-    let workspace = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("created-entries-{}", uuid::Uuid::now_v7()));
+    let workspace = workspace_root();
+    let runs = temp_root("created-entries");
     let service =
         crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None).unwrap();
     let state = test_state(
@@ -3036,23 +2562,7 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
         .strip_prefix("/api/runs/")
         .unwrap()
         .to_string();
-    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-        loop {
-            if state
-                .service
-                .snapshot(source.clone())
-                .await
-                .unwrap()
-                .state
-                .is_terminal()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("source should finish");
+    wait_for_terminal(&state.service, &source).await;
     let mut fork_headers = HeaderMap::new();
     fork_headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("entry-fork"));
     let fork_body = ForkRun {
@@ -3076,23 +2586,7 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
         .strip_prefix("/api/runs/")
         .unwrap()
         .to_string();
-    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-        loop {
-            if state
-                .service
-                .snapshot(fork_id.clone())
-                .await
-                .unwrap()
-                .state
-                .is_terminal()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("fork should finish");
+    wait_for_terminal(&state.service, &fork_id).await;
     // A zero-entry test override makes both settled, cached manifests overflow.
     // A fresh state also exercises the durable Ready replay path.
     let mut limited = test_state(
