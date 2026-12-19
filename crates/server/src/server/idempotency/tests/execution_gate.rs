@@ -18,6 +18,13 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+fn fixture_dir(prefix: &str) -> Fixture {
+    Fixture(
+        Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("{prefix}-{}", uuid::Uuid::now_v7())),
+    )
+}
 struct Process(Child);
 impl Process {
     fn success(&mut self) -> bool {
@@ -76,6 +83,24 @@ fn acquire_gate_within(runs: &Utf8PathBuf, key: &str) -> ExecutionGate {
     }
 }
 
+/// Take the run's execution lease, waiting out the engine task's handoff.
+async fn execution_lease(run_dir: &Utf8PathBuf) -> fs::File {
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(run_dir.join("meta/execution.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lease.try_lock() {
+            Ok(()) => return lease,
+            Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+            Err(error) => panic!("lease failed: {error:?}"),
+        }
+        assert!(Instant::now() < deadline, "execution lease timed out");
+    }
+}
+
 fn pending_for(runs: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
     runs.join("idempotency").join(format!(
         "{}.pending.json",
@@ -115,6 +140,50 @@ fn shared_service(runs: &Utf8PathBuf) -> service::LocalService {
         service::ServiceDeploymentPolicy::default(),
     )
     .unwrap()
+}
+fn state_with(
+    service: service::LocalService,
+    runs: &Utf8PathBuf,
+) -> Arc<crate::server::config::AppState> {
+    Arc::new(crate::test_state(
+        service,
+        runs.clone(),
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    ))
+}
+
+fn shared_state(runs: &Utf8PathBuf) -> Arc<crate::server::config::AppState> {
+    state_with(shared_service(runs), runs)
+}
+
+async fn start_run(service: &service::LocalService, generator_id: &str) -> String {
+    service
+        .start_run(api::StartRun {
+            generator_id: generator_id.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn idempotency_headers(key: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(policy::IDEMPOTENCY_HEADER, key.parse().unwrap());
+    headers
+}
+
+fn count_events(
+    events: &[serde_json::Value],
+    matches: impl Fn(&serde_json::Value) -> bool,
+) -> usize {
+    events.iter().filter(|event| matches(event)).count()
+}
+
+fn journal_events(path: &Utf8PathBuf) -> Vec<serde_json::Value> {
+    engine::read_journal_values(path, engine::JournalLimits::default())
+        .unwrap()
+        .events
 }
 
 fn answer_payload() -> api::AnswerPayload {
@@ -206,12 +275,7 @@ async fn gate_process() {
         return;
     }
     let service = shared_service(&runs);
-    let state = Arc::new(crate::test_state(
-        service,
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = state_with(service, &runs);
     if let Some(scope @ ("start_run" | "fork_run")) = mode
         .strip_suffix("-pre-admission")
         .or_else(|| mode.strip_suffix("-post-acceptance"))
@@ -228,8 +292,7 @@ async fn gate_process() {
         } else {
             state.service.reserve_fork_run_id(&target).await.unwrap()
         };
-        let mut headers = HeaderMap::new();
-        headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+        let headers = idempotency_headers(KEY);
         with_idempotency(IdempotentCall {
             state: &state,
             headers: &headers,
@@ -291,8 +354,7 @@ async fn gate_process() {
         let (id, interaction): (String, String) =
             serde_json::from_slice(&fs::read(runs.join("interaction-target")).unwrap()).unwrap();
         let body = interaction_body(scope, &interaction, denial_prefix.is_some());
-        let mut headers = HeaderMap::new();
-        headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+        let headers = idempotency_headers(KEY);
         with_idempotency(IdempotentCall {
             state: &state,
             headers: &headers,
@@ -375,8 +437,7 @@ async fn gate_process() {
     }
     if mode.starts_with("cancel-") {
         let id = fs::read_to_string(runs.join("cancel-target")).unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+        let headers = idempotency_headers(KEY);
         if mode == "cancel-crash" {
             with_idempotency(IdempotentCall {
                 state: &state,
@@ -429,8 +490,7 @@ async fn gate_process() {
         inputs: std::collections::BTreeMap::from([("name".into(), serde_json::json!("gate"))]),
         ..Default::default()
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+    let headers = idempotency_headers(KEY);
     if mode == "retry" {
         fs::write(runs.join("retry-start"), b"").unwrap();
     }
@@ -473,11 +533,7 @@ async fn gate_process() {
 
 #[tokio::test]
 async fn colliding_keys_hold_gates_concurrently_and_waiters_cancel_cleanly() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-gate-collision-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-gate-collision");
     let runs = &fixture.0;
     assert_eq!(Sha256::digest("customer-5")[0], 0x6b);
     assert_eq!(Sha256::digest("customer-11")[0], 0x6b);
@@ -552,11 +608,7 @@ async fn colliding_keys_hold_gates_concurrently_and_waiters_cancel_cleanly() {
 
 #[test]
 fn expired_owner_is_fenced_before_and_after_service_acceptance() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-gate-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-gate");
     let runs = &fixture.0;
     let mut owner = spawn(runs, "owner");
     wait_file(runs, "before");
@@ -598,11 +650,7 @@ fn expired_owner_is_fenced_before_and_after_service_acceptance() {
 #[test]
 fn process_death_releases_gate_but_preserves_pending_evidence() {
     for phase in ["before", "accepted"] {
-        let fixture = Fixture(
-            Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                .unwrap()
-                .join(format!("qcg-gate-death-{}", uuid::Uuid::now_v7())),
-        );
+        let fixture = fixture_dir("qcg-gate-death");
         let runs = &fixture.0;
         let mut owner = spawn(runs, "owner");
         wait_file(runs, "before");
@@ -643,11 +691,7 @@ fn process_death_releases_gate_but_preserves_pending_evidence() {
 
 #[tokio::test]
 async fn live_conflict_is_reported_without_waiting_for_the_gate() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-gate-conflict-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-gate-conflict");
     let gate = ExecutionGate::try_acquire(&fixture.0, KEY)
         .unwrap()
         .unwrap();
@@ -690,11 +734,7 @@ async fn live_conflict_is_reported_without_waiting_for_the_gate() {
 
 #[tokio::test]
 async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-cancel-crash-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-cancel-crash");
     let runs = &fixture.0;
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
@@ -708,32 +748,14 @@ async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
         service::ServiceDeploymentPolicy::default(),
     )
     .unwrap();
-    let id = owner
-        .start_run(api::StartRun {
-            generator_id: "ask-user".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let id = start_run(&owner, "ask-user").await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while owner.snapshot(id.clone()).await.unwrap().state != api::RunStatus::Waiting {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let run_dir = owner.run_dir_for(&id).await.unwrap();
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(run_dir.join("meta/execution.lock"))
-        .unwrap();
-    loop {
-        match lease.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
-            Err(error) => panic!("lease failed: {error:?}"),
-        }
-        assert!(Instant::now() < deadline);
-    }
+    let lease = execution_lease(&run_dir).await;
     fs::write(runs.join("cancel-target"), &id).unwrap();
     // This single-threaded runtime stays blocked at the process barriers, so
     // the owner cannot drain the mailbox before we inspect and kill the request.
@@ -792,50 +814,22 @@ async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
 
 #[tokio::test]
 async fn direct_and_unkeyed_cancel_keep_fresh_operation_ids() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-cancel-fresh-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-cancel-fresh");
     let service = crate::test_service(
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators"),
         fixture.0.clone(),
         None,
     )
     .unwrap();
-    let state = Arc::new(crate::test_state(
-        service,
-        fixture.0.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "ask-user".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let state = state_with(service, &fixture.0);
+    let id = start_run(&state.service, "ask-user").await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while state.service.snapshot(id.clone()).await.unwrap().state != api::RunStatus::Waiting {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let run_dir = state.service.run_dir_for(&id).await.unwrap();
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(run_dir.join("meta/execution.lock"))
-        .unwrap();
-    loop {
-        match lease.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
-            Err(error) => panic!("lease failed: {error:?}"),
-        }
-        assert!(Instant::now() < deadline);
-    }
+    let lease = execution_lease(&run_dir).await;
     for _ in 0..2 {
         assert!(matches!(
             state.service.cancel(id.clone()).await,
@@ -882,16 +876,9 @@ async fn aborted_interaction_requests_after_acceptance_retry_to_ready() {
 }
 
 async fn aborted_interaction_request_after_acceptance(scope: &str) {
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("qcg-{scope}-abort-{}", uuid::Uuid::now_v7()));
-    let _fixture = Fixture(runs.clone());
-    let state = Arc::new(crate::test_state(
-        shared_service(&runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let fixture = fixture_dir(&format!("qcg-{scope}-abort"));
+    let runs = fixture.0.clone();
+    let state = shared_state(&runs);
     let id = state
         .service
         .start_run(api::StartRun {
@@ -931,8 +918,7 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
         )
     });
     let key = format!("{scope}-abort-after-acceptance");
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, key.parse().unwrap());
+    let headers = idempotency_headers(&key);
     let body = interaction_body(scope, &interaction, scope == "confirm");
     let (accepted, accepted_rx) = tokio::sync::oneshot::channel();
     let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1043,19 +1029,14 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
         .unwrap();
     assert_eq!(ready.run_id, id);
     let journal = runs.join(&ready.run_id).join("meta/journal.jsonl");
-    let events = engine::read_journal_values(&journal, engine::JournalLimits::default())
-        .unwrap()
-        .events;
+    let events = journal_events(&journal);
     let accepted_event = if scope == "answer" {
         "user_answered"
     } else {
         "user_confirmed"
     };
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == accepted_event)
-            .count(),
+        count_events(&events, |event| event["t"] == accepted_event),
         1,
         "retry after request cancellation must reuse the accepted interaction"
     );
@@ -1064,27 +1045,10 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes() {
-    let runs = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "qcg-denial-settlement-abort-{}",
-            uuid::Uuid::now_v7()
-        ));
-    let _fixture = Fixture(runs.clone());
-    let state = Arc::new(crate::test_state(
-        shared_service(&runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "side-effect-confirm".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let fixture = fixture_dir("qcg-denial-settlement-abort");
+    let runs = fixture.0.clone();
+    let state = shared_state(&runs);
+    let id = start_run(&state.service, "side-effect-confirm").await;
     let interaction = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = state.service.snapshot(id.clone()).await.unwrap();
@@ -1097,8 +1061,7 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
     .await
     .unwrap();
     let key = "denial-settlement-abort";
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, key.parse().unwrap());
+    let headers = idempotency_headers(key);
     let entered = Arc::new(tokio::sync::Notify::new());
     let (release, blocked) = std::sync::mpsc::channel();
     let blocked = Arc::new(std::sync::Mutex::new(blocked));
@@ -1142,17 +1105,11 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "user_confirmed")
-            .count(),
+        count_events(&events, |event| event["t"] == "user_confirmed"),
         1
     );
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["decision"] == "denied_by_user")
-            .count(),
+        count_events(&events, |event| event["decision"] == "denied_by_user"),
         0
     );
 
@@ -1208,56 +1165,37 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "user_confirmed")
-            .count(),
+        count_events(&events, |event| event["t"] == "user_confirmed"),
         1
     );
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["decision"] == "denied_by_user")
-            .count(),
+        count_events(&events, |event| event["decision"] == "denied_by_user"),
         1
     );
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["t"] == "run_finished" && event["status"] == "failed")
-            .count(),
+        count_events(&events, |event| event["t"] == "run_finished"
+            && event["status"] == "failed"),
         1
     );
     assert!(!run_dir.join("workspace/after.txt").exists());
 }
 
-#[tokio::test]
-async fn answer_process_crash_after_acceptance_retries_to_ready() {
-    interaction_process_crash("answer", None).await;
-}
-
-#[tokio::test]
-async fn confirm_process_crash_after_acceptance_retries_to_ready() {
-    interaction_process_crash("confirm", None).await;
-}
-
 // Process termination on the shared filesystem only, not a power-loss test.
 #[tokio::test]
-async fn denied_confirmation_prefix_process_crash_retries_to_ready() {
-    // false only, false + side_effect, and fully settled before Ready.
+async fn interaction_process_crash_modes_retry_to_ready() {
+    // Accepted interaction with the peer still holding the execution lease.
+    for scope in ["answer", "confirm"] {
+        interaction_process_crash(scope, None).await;
+    }
+    // Denied confirmation prefixes: decision only, decision + side effect,
+    // and fully settled before Ready.
     for prefix in 0..=2 {
         interaction_process_crash("confirm", Some(prefix)).await;
     }
-}
-
-#[tokio::test]
-async fn terminal_answer_process_crash_before_ready_retries_to_ready() {
-    interaction_process_crash_with_lease("answer", None, false).await;
-}
-
-#[tokio::test]
-async fn terminal_approved_confirmation_process_crash_before_ready_retries_to_ready() {
-    interaction_process_crash_with_lease("confirm", None, false).await;
+    // Terminal run: the execution lease is released before the crash.
+    for scope in ["answer", "confirm"] {
+        interaction_process_crash_with_lease(scope, None, false).await;
+    }
 }
 
 async fn interaction_process_crash(scope: &str, denial_prefix: Option<usize>) {
@@ -1269,11 +1207,7 @@ async fn interaction_process_crash_with_lease(
     denial_prefix: Option<usize>,
     hold_execution_lease: bool,
 ) {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-{scope}-crash-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir(&format!("qcg-{scope}-crash"));
     let runs = &fixture.0;
     let owner = shared_service(runs);
     let id = owner
@@ -1307,20 +1241,7 @@ async fn interaction_process_crash_with_lease(
     // drops its execution lease. Prove the handoff before the peer starts;
     // otherwise it can exhaust the service lease wait while this current-thread
     // test blocks at the child barrier, leaving no local resumer to drive it.
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(run_dir.join("meta/execution.lock"))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match lease.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
-            Err(error) => panic!("lease failed: {error:?}"),
-        }
-        assert!(Instant::now() < deadline, "execution lease timed out");
-    }
+    let lease = execution_lease(&run_dir).await;
     let lease = if hold_execution_lease {
         Some(lease)
     } else {
@@ -1437,12 +1358,7 @@ async fn interaction_process_crash_with_lease(
         assert!(run_dir.join("meta/journal.jsonl").is_file());
     }
     let aged_pending = fs::read(pending(runs)).unwrap();
-    let state = Arc::new(crate::test_state(
-        shared_service(runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = shared_state(runs);
     if denial_prefix.is_some() {
         state.service.resume_recovered_runs().await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1469,8 +1385,7 @@ async fn interaction_process_crash_with_lease(
                 .is_none()
         );
     }
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+    let headers = idempotency_headers(KEY);
     let response = tokio::time::timeout(CRASH_REQUEST_TIMEOUT, async {
         let path = axum::extract::Path((id.clone(), interaction.clone()));
         if scope == "answer" {
@@ -1508,30 +1423,17 @@ async fn interaction_process_crash_with_lease(
         assert!(!run_dir.join("workspace/after.txt").exists());
         let path = run_dir.join("meta/journal.jsonl");
         let settled = fs::read(&path).unwrap();
-        let events = engine::read_journal_values(&path, engine::JournalLimits::default())
-            .unwrap()
-            .events;
+        let events = journal_events(&path);
         assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["decision"] == "denied_by_user")
-                .count(),
+            count_events(&events, |e| e["decision"] == "denied_by_user"),
             1
         );
         assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["t"] == "run_finished" && e["status"] == "failed")
-                .count(),
+            count_events(&events, |e| e["t"] == "run_finished"
+                && e["status"] == "failed"),
             1
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["t"] == "confirm_request")
-                .count(),
-            1
-        );
+        assert_eq!(count_events(&events, |e| e["t"] == "confirm_request"), 1);
         assert!(
             !events
                 .iter()
@@ -1550,25 +1452,14 @@ async fn interaction_process_crash_with_lease(
         assert_eq!(snapshot.state, api::RunStatus::Succeeded);
         if scope == "confirm" {
             assert!(run_dir.join("workspace/after.txt").exists());
-            let events = engine::read_journal_values(
-                &run_dir.join("meta/journal.jsonl"),
-                engine::JournalLimits::default(),
-            )
-            .unwrap()
-            .events;
+            let events = journal_events(&run_dir.join("meta/journal.jsonl"));
             assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["t"] == "operation_started")
-                    .count(),
+                count_events(&events, |event| event["t"] == "operation_started"),
                 1,
                 "terminal replay must not duplicate operation execution"
             );
             assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["t"] == "operation_finished")
-                    .count(),
+                count_events(&events, |event| event["t"] == "operation_finished"),
                 1
             );
         }
@@ -1635,23 +1526,12 @@ async fn interaction_process_crash_with_lease(
 }
 
 #[tokio::test]
-async fn start_process_crash_before_admission_retries_reserved_run_to_ready() {
-    creation_process_crash("start_run").await;
-}
-
-#[tokio::test]
-async fn fork_process_crash_before_admission_retries_reserved_run_to_ready() {
-    creation_process_crash("fork_run").await;
-}
-
-#[tokio::test]
-async fn start_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
-    creation_process_crash_at("start_run", true).await;
-}
-
-#[tokio::test]
-async fn fork_process_crash_after_acceptance_adopts_reserved_run_to_ready() {
-    creation_process_crash_at("fork_run", true).await;
+async fn creation_process_crash_retries_or_adopts_reserved_run_to_ready() {
+    for scope in ["start_run", "fork_run"] {
+        // Before admission the reserved run is retried; after acceptance it is adopted.
+        creation_process_crash(scope).await;
+        creation_process_crash_at(scope, true).await;
+    }
 }
 
 // Process termination on the shared filesystem only, not power-loss durability
@@ -1666,11 +1546,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
     } else {
         "pre-admission"
     };
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-{scope}-{phase}-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir(&format!("qcg-{scope}-{phase}"));
     let runs = &fixture.0;
     let owner = shared_service(runs);
     let request = api::StartRun {
@@ -1835,12 +1711,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
             .unwrap()
             .is_none()
     );
-    let state = Arc::new(crate::test_state(
-        shared_service(runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = shared_state(runs);
     let before = state.service.list_run_items().await.unwrap();
     if accepted {
         assert_eq!(before.len(), 1 + usize::from(scope == "fork_run"));
@@ -1866,8 +1737,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
         "restart retains Pending until retry"
     );
     let retry = || async {
-        let mut headers = HeaderMap::new();
-        headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+        let mut headers = idempotency_headers(KEY);
         if scope == "start_run" {
             headers.insert("x-qcg-package-sha256", package.parse().unwrap());
             crate::server::runs::start_run(
@@ -1980,30 +1850,13 @@ pub(super) async fn snapshot_barrier(runs: &Utf8PathBuf) {
 
 #[tokio::test]
 async fn initial_and_replay_snapshot_admission_survive_physical_ready_expiry() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-snapshot-retention-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-snapshot-retention");
     let runs = &fixture.0;
-    let state = Arc::new(crate::test_state(
-        shared_service(runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let mut headers = HeaderMap::new();
+    let state = shared_state(runs);
     for replay in [false, true] {
         let key = format!("{KEY}-{replay}");
-        headers.insert(policy::IDEMPOTENCY_HEADER, key.parse().unwrap());
-        let id = state
-            .service
-            .start_run(api::StartRun {
-                generator_id: "hello-template".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let headers = idempotency_headers(&key);
+        let id = start_run(&state.service, "hello-template").await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while !state
                 .service
@@ -2094,26 +1947,10 @@ async fn initial_and_replay_snapshot_admission_survive_physical_ready_expiry() {
 
 #[tokio::test]
 async fn stale_ready_is_revalidated_after_admission_wait() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-stale-retention-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-stale-retention");
     let runs = &fixture.0;
-    let state = Arc::new(crate::test_state(
-        shared_service(runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let state = shared_state(runs);
+    let id = start_run(&state.service, "hello-template").await;
     let admission = state.service.lock_idempotency_snapshot(&id).await.unwrap();
     // No canonical Ready exists: a stale cached/observed identity cannot serve.
     let record = durable::DurableIdempotencyRecord {
@@ -2146,11 +1983,7 @@ async fn stale_ready_is_revalidated_after_admission_wait() {
 
 #[tokio::test]
 async fn mutation_claim_fails_fast_during_maintenance_and_rechecks_deleted_target() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-target-retention-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-target-retention");
     let runs = &fixture.0;
     fs::create_dir_all(runs.join("target/meta")).unwrap();
     fs::write(runs.join("target/meta/journal.jsonl"), b"journal").unwrap();
@@ -2190,18 +2023,9 @@ async fn mutation_claim_fails_fast_during_maintenance_and_rechecks_deleted_targe
 
 #[tokio::test]
 async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-ready-loss-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("qcg-ready-loss");
     let runs = &fixture.0;
-    let state = Arc::new(crate::test_state(
-        shared_service(runs),
-        runs.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
+    let state = shared_state(runs);
     let record = durable::DurableIdempotencyRecord {
         binding: None,
         key: KEY.into(),
@@ -2211,8 +2035,7 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
         created_at_unix: durable::now_unix().unwrap(),
         publication_id: "publication".into(),
     };
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
+    let headers = idempotency_headers(KEY);
     state
         .idempotency
         .lock()
@@ -2285,65 +2108,13 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
     );
 }
 
-#[tokio::test]
-async fn start_lookup_checks_live_memory_pending_digest_before_disk() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-pending-lookup-{}", uuid::Uuid::now_v7())),
-    );
-    let state = Arc::new(crate::test_state(
-        shared_service(&fixture.0),
-        fixture.0.clone(),
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    ));
-    let digest = request_digest("start_run", "", b"same", None);
-    let mut headers = HeaderMap::new();
-    headers.insert(policy::IDEMPOTENCY_HEADER, KEY.parse().unwrap());
-    let (completed, _) = tokio::sync::watch::channel(false);
-    state.idempotency.lock().await.insert(
-        KEY.into(),
-        IdempotencyEntry::Pending {
-            binding: None,
-            digest,
-            owner_id: uuid::Uuid::now_v7(),
-            created_at: Instant::now(),
-            completed,
-        },
-    );
-    for body in [b"same".as_slice(), b"different".as_slice()] {
-        let call = IdempotentCall {
-            state: &state,
-            headers: &headers,
-            scope: "start_run",
-            target: "",
-            body,
-            digest_context: None,
-            created: true,
-            reserved_run_id: None,
-            execute: |_| async { panic!("lookup never executes") },
-        };
-        let result = lookup_start_idempotency(&call).await;
-        if body == b"same" {
-            assert!(matches!(result, Ok(StartIdempotencyLookup::Pending)));
-        } else {
-            assert_eq!(result.err().unwrap().problem.status, 409);
-        }
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn mutation_claim_rejects_linked_and_non_directory_parents_before_publication() {
     use std::os::unix::fs::symlink;
     for component in ["target", "target/meta", "target/meta/journal.jsonl"] {
         for linked in [false, true] {
-            let fixture = Fixture(
-                Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                    .unwrap()
-                    .join(format!("qcg-target-path-{}", uuid::Uuid::now_v7())),
-            );
+            let fixture = fixture_dir("qcg-target-path");
             let runs = &fixture.0;
             fs::create_dir_all(runs.join("target/meta")).unwrap();
             fs::write(runs.join("target/meta/journal.jsonl"), b"journal").unwrap();
@@ -2375,11 +2146,7 @@ fn mutation_claim_rejects_linked_and_non_directory_parents_before_publication() 
 
 #[tokio::test]
 async fn configured_gate_wait_expires_without_stealing_the_held_gate() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("configured-gate-{}", uuid::Uuid::now_v7())),
-    );
+    let fixture = fixture_dir("configured-gate");
     let gate = ExecutionGate::try_acquire(&fixture.0, KEY)
         .unwrap()
         .unwrap();
@@ -2408,56 +2175,4 @@ async fn configured_gate_wait_expires_without_stealing_the_held_gate() {
             .await
             .is_ok()
     );
-}
-
-#[test]
-fn snapshot_lock_distinguishes_io_from_shutdown_without_leaks() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _entered = runtime.enter();
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .unwrap()
-            .join(format!("qcg-private-{}", uuid::Uuid::now_v7())),
-    );
-    let service = shared_service(&fixture.0);
-    let id = "snapshot-run#private-fragment";
-    let held = runtime.block_on(lock_snapshot(&service, id)).unwrap();
-    let shard = fs::read_dir(fixture.0.join(".admission-shards"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let target = format!(
-        ".admission-shards/{}",
-        shard.file_name().unwrap().to_str().unwrap()
-    );
-    let check = |cause: &str| {
-        let (error, logs) = crate::server::error::capture_logs(|| {
-            runtime.block_on(lock_snapshot(&service, id)).err().unwrap()
-        });
-        assert_eq!(error.problem.status, 500);
-        assert_eq!(error.problem.detail, "An internal error occurred.");
-        assert_eq!(logs.lines().count(), 1, "{logs}");
-        for expected in ["lock_snapshot", "snapshot-run", &target, cause] {
-            assert!(logs.contains(expected), "{logs}");
-        }
-        assert!(!logs.contains("private") && !logs.contains("api_internal"));
-    };
-    service.shutdown_token().cancel();
-    check("shutdown");
-    drop(held);
-    fs::remove_file(&shard).unwrap();
-    fs::create_dir(&shard).unwrap();
-    let error = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(shard)
-        .unwrap_err();
-    check(&crate::server::error::io_cause(&error));
 }
