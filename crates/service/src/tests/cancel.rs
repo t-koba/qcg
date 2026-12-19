@@ -3,13 +3,150 @@ use crate::*;
 use api::ConfirmDecision;
 use api::ConfirmationDecision;
 use api::{AnswerPayload, ApiError, ForkRun, RunStatus, StartRun};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use policy::DEFAULT_MAX_TRACKED_RUNS;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+/// A service in `mode` with the default policy every cancellation test uses.
+fn service_with_store_mode(
+    roots: Vec<Utf8PathBuf>,
+    runs: Utf8PathBuf,
+    mode: RunStoreMode,
+) -> LocalService {
+    LocalService::with_generator_roots_policy_and_store_mode(
+        roots,
+        runs,
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        DEFAULT_MAX_TRACKED_RUNS,
+        mode,
+        ServiceDeploymentPolicy::default(),
+    )
+    .expect("service should initialize")
+}
+
+/// Writes the minimal interactive generator shared by the mailbox tests.
+fn write_ask_user_generator(generator: &Utf8Path) {
+    std::fs::create_dir_all(generator).expect("generator directory should be created");
+    std::fs::write(
+        generator.join(contract::MANIFEST_FILE),
+        r#"
+[generator]
+id = "generator"
+name = "Cancel Fixture"
+version = "0.1.0"
+
+[[flow]]
+id = "ask"
+type = "ask_user"
+
+[flow.params]
+content = "Continue?"
+options = ["yes"]
+
+[permissions]
+fs_read = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+fs_write = ["workspace"]
+
+[permissions.containers]
+enabled = false"#,
+    )
+    .expect("generator manifest should be written");
+}
+
+/// Starts the interactive run and waits until it asks its question.
+async fn start_waiting_ask_user(service: &LocalService) -> (String, api::RunSnapshot) {
+    let id = service
+        .start_run(StartRun {
+            generator_id: "generator".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    let snapshot = wait_for_snapshot(service, &id, RunStatus::Waiting).await;
+    (id, snapshot)
+}
+
+/// Tracks a run whose executor never observes cancellation, as with a
+/// wedged container runtime client.
+async fn track_stuck_run(service: &LocalService, generator: &str, run_id: &str) {
+    let contract = service
+        .load_generator(generator)
+        .expect("fixture generator should load");
+    let run_dir = service.inner.runs_dir.join(run_id);
+    prepare_api_run_directory(&run_dir).expect("run directory should prepare");
+    let (events, _) = broadcast::channel(512);
+    let stuck = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+    let record = RunRecord {
+        contract: contract.clone(),
+        contract_sha256: contract.sha256.clone(),
+        package_sha256: None,
+        inputs: BTreeMap::new(),
+        answers: BTreeMap::new(),
+        confirmations: BTreeMap::new(),
+        priority: 0,
+        parent_run_id: None,
+        preempted: false,
+        state: RunStatus::Running,
+        run_dir: run_dir.clone(),
+        artifacts: None,
+        question: None,
+        confirm: None,
+        events,
+        cancellation: CancellationToken::new(),
+        scheduler_yield: CancellationToken::new(),
+        task: Arc::new(Mutex::new(Some(stuck))),
+        queued_at: None,
+        owner_id: String::new(),
+        ephemeral: false,
+        diagnostics: Vec::new(),
+    };
+    write_run_event(
+        &record,
+        "run_queued",
+        json!({
+            "run_id": run_id,
+            "generator": format!("{}@{}", contract.manifest.generator.id, contract.manifest.generator.version),
+            "generator_path": contract.root,
+            "contract_sha256": contract.sha256,
+            "inputs": {},
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+        }),
+    )
+    .expect("queued event should append");
+    service
+        .inner
+        .runs
+        .write()
+        .await
+        .insert(run_id.to_string(), record);
+}
+
+/// Owner and non-owning peer sharing one runs directory.
+async fn shared_ask_user_owner_and_peer(root: &Utf8Path) -> (LocalService, LocalService, String) {
+    write_ask_user_generator(&root.join("generator"));
+    let runs = root.join("runs");
+    let owner = service_with_store_mode(
+        vec![root.to_owned()],
+        runs.clone(),
+        RunStoreMode::SharedFilesystem,
+    );
+    let (id, _) = start_waiting_ask_user(&owner).await;
+    let peer = service_with_store_mode(vec![root.to_owned()], runs, RunStoreMode::SharedFilesystem);
+    (owner, peer, id)
+}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -139,18 +276,8 @@ command = ["sh", "-c", "sleep 30"]
     )
     .expect("generator manifest should be written");
     let service = test_service(vec![root], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let prompt = wait_for_snapshot(&service, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should wait for its answer");
+    let (id, waiting) = start_waiting_ask_user(&service).await;
+    let prompt = waiting.question.expect("run should wait for its answer");
     service
         .answer(
             id.clone(),
@@ -542,16 +669,8 @@ enabled = false"#,
         )
         .expect("generator manifest should be written");
     let service = test_service(vec![root], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    let question = snapshot
+    let (id, waiting) = start_waiting_ask_user(&service).await;
+    let question = waiting
         .question
         .expect("run should be waiting for an answer");
     let (cancel_result, answer_result) = tokio::join!(
@@ -613,62 +732,10 @@ async fn shutdown_converges_when_executor_ignores_cancellation() {
     let _ = std::fs::remove_dir_all(&root);
     write_generator_package(&root.join("generators"), "queue-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
-    let contract = service
-        .load_generator("queue-gen")
-        .expect("fixture generator should load");
     let run_id = "stuck-run";
-    let run_dir = root.join("runs").join(run_id);
-    prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-    let (events, _) = broadcast::channel(512);
     // An executor that never observes cancellation, as with a wedged
     // container runtime client.
-    let stuck = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    });
-    let record = RunRecord {
-        contract: contract.clone(),
-        contract_sha256: contract.sha256.clone(),
-        package_sha256: None,
-        inputs: BTreeMap::new(),
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        priority: 0,
-        parent_run_id: None,
-        preempted: false,
-        state: RunStatus::Running,
-        run_dir: run_dir.clone(),
-        artifacts: None,
-        question: None,
-        confirm: None,
-        events,
-        cancellation: CancellationToken::new(),
-        scheduler_yield: CancellationToken::new(),
-        task: Arc::new(Mutex::new(Some(stuck))),
-        queued_at: None,
-        owner_id: String::new(),
-        ephemeral: false,
-        diagnostics: Vec::new(),
-    };
-    write_run_event(
-        &record,
-        "run_queued",
-        json!({
-            "run_id": run_id,
-            "generator": "queue-gen@0.1.0",
-            "generator_path": contract.root,
-            "contract_sha256": contract.sha256,
-            "inputs": {},
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-        }),
-    )
-    .expect("queued event should append");
-    service
-        .inner
-        .runs
-        .write()
-        .await
-        .insert(run_id.to_string(), record);
+    track_stuck_run(&service, "queue-gen", run_id).await;
     let started = std::time::Instant::now();
     service
         .shutdown_active_runs()
@@ -772,70 +839,11 @@ async fn cancel_mailbox_reaches_disk_only_peer_owner() {
     // A02: a peer tracking no local record still delivers cancellation
     // through the durable mailbox.
     let root = temp_run_dir("cancel-mailbox");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Cancel Mailbox"
-version = "0.1.0"
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest should be written");
-    let owner = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("shared owner should initialize");
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
+    let _guard = TempGuard(root.clone());
+    let (owner, peer, id) = shared_ask_user_owner_and_peer(&root).await;
     // Simulate a peer process sharing the runs directory but tracking
     // nothing in memory: dropping its memory record must not drop the
     // durable cancel signal.
-    let peer = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("peer should initialize");
     peer.inner.runs.write().await.remove(&id);
     peer.cancel(id.clone())
         .await
@@ -848,77 +856,17 @@ enabled = false"#,
         crate::summaries::has_remote_cancel_request(&run_dir).expect("cancel check should succeed"),
         "mailbox cancel must be observable by the owner"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
-
 #[tokio::test]
-async fn cancel_acceptance_is_not_settlement_until_terminal_is_journaled() {
-    // A02: a mailbox cancel observed by a non-owning peer reports
-    // `CancelRequested`, never `Canceled`. Only a journaled terminal
-    // outcome settles the display.
+async fn cancel_acceptance_is_not_settlement_and_converges_to_terminal() {
+    // A02/B10: a mailbox cancel observed by a non-owning peer reports
+    // `CancelRequested`, never `Canceled`; only a journaled terminal
+    // outcome settles the display. Recovery then adopts the task-less
+    // accepted run and the common finalizer journals the terminal
+    // outcome. No second cancel is ever issued.
     let root = temp_run_dir("cancel-acceptance");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Cancel Acceptance"
-version = "0.1.0"
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest should be written");
-    let owner = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("shared owner should initialize");
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
-    // A non-owning peer shares the directory but tracks nothing.
-    let peer = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("peer should initialize");
+    let _guard = TempGuard(root.clone());
+    let (_owner, peer, id) = shared_ask_user_owner_and_peer(&root).await;
     let run_dir = peer.run_dir_for(&id).await.expect("run dir should resolve");
     crate::run_dirs::request_remote_cancel(
         &run_dir,
@@ -944,9 +892,37 @@ enabled = false"#,
         RunStatus::CancelRequested,
         "mailbox acceptance must display as requested, not canceled"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    // Recovery adopts the accepted run; the spawned task settles it.
+    peer.resume_recovered_runs().await;
+    let terminal = wait_for_terminal_snapshot(&peer, &id).await;
+    assert_eq!(
+        terminal.state,
+        RunStatus::Canceled,
+        "accepted cancel must converge to canceled"
+    );
+    // Exactly one terminal outcome is journaled: acceptance never
+    // counted as settlement, settlement never duplicated it.
+    let folded = crate::summaries::fold_run_state(&run_dir).expect("fold should succeed");
+    assert!(
+        folded.terminal.is_some(),
+        "convergence must journal a terminal outcome"
+    );
+    let events = crate::summaries::read_events_from_meta(&crate::run_meta_dir(&run_dir))
+        .expect("events should read");
+    let terminals = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.get("t").and_then(serde_json::Value::as_str),
+                Some("run_canceled")
+                    | Some("run_finished")
+                    | Some("run_error")
+                    | Some("run_interrupted")
+            )
+        })
+        .count();
+    assert_eq!(terminals, 1, "exactly one terminal event must exist");
 }
-
 #[tokio::test]
 async fn concurrent_cancel_drains_journal_each_request_once() {
     // E01: N published requests drained twice concurrently journal
@@ -956,56 +932,13 @@ async fn concurrent_cancel_drains_journal_each_request_once() {
     let root = temp_run_dir("cancel-drain-once");
     let _ = std::fs::remove_dir_all(&root);
     let _temp_guard = TempGuard(root.clone());
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Cancel Drain"
-version = "0.1.0"
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest should be written");
-    let owner = LocalService::with_generator_roots_policy_and_store_mode(
+    write_ask_user_generator(&root.join("generator"));
+    let owner = service_with_store_mode(
         vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
+        root.join("runs"),
         RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("owner should initialize");
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
+    );
+    let (id, _) = start_waiting_ask_user(&owner).await;
     let run_dir = owner
         .run_dir_for(&id)
         .await
@@ -1155,16 +1088,7 @@ async fn cancel_racing_shutdown_settles_interrupted() {
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs = root.join("runs");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    let service = service_with_store_mode(vec![generators], runs, RunStoreMode::Exclusive);
     let id = service
         .start_run(StartRun {
             generator_id: "ask-user".into(),
@@ -1223,16 +1147,11 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
         &policy::OperationalLimits::default(),
     )
     .expect("contract should load");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
+    let service = service_with_store_mode(
         vec![generators.clone()],
         runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
         RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    );
     // Never-tracked Queued orphan: a completed admission this process
     // never tracked (crash between journal write and registration).
     // Written directly to disk after construction so no memory record
@@ -1369,16 +1288,7 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
     // Next boot resumes the exception orphan via the disk scan.
     drop(service);
     wait_for_runs_store_release(&runs).await;
-    let rebooted = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("rebooted service should initialize");
+    let rebooted = service_with_store_mode(vec![generators], runs, RunStoreMode::Exclusive);
     rebooted.resume_recovered_runs().await;
     // The orphan is adopted into memory (Queued with no live task yet
     // spawns promptly; at minimum it is tracked again).
@@ -1387,125 +1297,6 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
         tracked,
         "the exception orphan must resume on the next boot via the disk scan"
     );
-}
-
-#[tokio::test]
-async fn accepted_cancel_converges_to_terminal_without_a_second_cancel() {
-    // B10: continuing the acceptance scenario, recovery adopts the
-    // task-less accepted run and the common finalizer journals the
-    // terminal outcome. No second cancel is ever issued.
-    let root = temp_run_dir("cancel-converge");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Cancel Converge"
-version = "0.1.0"
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest should be written");
-    let owner = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("shared owner should initialize");
-    let id = owner
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
-    let peer = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![root.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("peer should initialize");
-    let run_dir = peer.run_dir_for(&id).await.expect("run dir should resolve");
-    crate::run_dirs::request_remote_cancel(
-        &run_dir,
-        &id,
-        "peer-test",
-        engine::JournalLimits::default(),
-    )
-    .expect("mailbox write should succeed");
-    peer.refresh_shared_runs()
-        .await
-        .expect("refresh should succeed");
-    assert_eq!(
-        peer.snapshot(id.clone())
-            .await
-            .expect("snapshot should be available")
-            .state,
-        RunStatus::CancelRequested,
-        "acceptance must display before settlement"
-    );
-    // Recovery adopts the accepted run; the spawned task settles it.
-    peer.resume_recovered_runs().await;
-    let terminal = wait_for_terminal_snapshot(&peer, &id).await;
-    assert_eq!(
-        terminal.state,
-        RunStatus::Canceled,
-        "accepted cancel must converge to canceled"
-    );
-    // Exactly one terminal outcome is journaled: acceptance never
-    // counted as settlement, settlement never duplicated it.
-    let folded = crate::summaries::fold_run_state(&run_dir).expect("fold should succeed");
-    assert!(
-        folded.terminal.is_some(),
-        "convergence must journal a terminal outcome"
-    );
-    let events = crate::summaries::read_events_from_meta(&crate::run_meta_dir(&run_dir))
-        .expect("events should read");
-    let terminals = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.get("t").and_then(serde_json::Value::as_str),
-                Some("run_canceled")
-                    | Some("run_finished")
-                    | Some("run_error")
-                    | Some("run_interrupted")
-            )
-        })
-        .count();
-    assert_eq!(terminals, 1, "exactly one terminal event must exist");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -1861,63 +1652,10 @@ async fn g01_forced_cancel_settles_without_self_conflict() {
     let _guard = TempGuard(root.clone());
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let runs = root.join("runs");
-    let service = test_service(vec![generators], runs.clone());
-    let contract = service
-        .load_generator("ask-user")
-        .expect("fixture generator should load");
+    let service = test_service(vec![generators], root.join("runs"));
     let run_id = "g01-stuck-run";
-    let run_dir = runs.join(run_id);
-    prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-    let (events, _) = broadcast::channel(512);
     // An executor that never observes cancellation (wedged loop).
-    let stuck = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    });
-    let record = RunRecord {
-        contract: contract.clone(),
-        contract_sha256: contract.sha256.clone(),
-        package_sha256: None,
-        inputs: BTreeMap::new(),
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        priority: 0,
-        parent_run_id: None,
-        preempted: false,
-        state: RunStatus::Running,
-        run_dir: run_dir.clone(),
-        artifacts: None,
-        question: None,
-        confirm: None,
-        events,
-        cancellation: CancellationToken::new(),
-        scheduler_yield: CancellationToken::new(),
-        task: Arc::new(Mutex::new(Some(stuck))),
-        queued_at: None,
-        owner_id: String::new(),
-        ephemeral: false,
-        diagnostics: Vec::new(),
-    };
-    write_run_event(
-        &record,
-        "run_queued",
-        json!({
-            "run_id": run_id,
-            "generator": "ask-user@0.1.0",
-            "generator_path": contract.root,
-            "contract_sha256": contract.sha256,
-            "inputs": {},
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-        }),
-    )
-    .expect("queued event should append");
-    service
-        .inner
-        .runs
-        .write()
-        .await
-        .insert(run_id.to_string(), record);
+    track_stuck_run(&service, "ask-user", run_id).await;
     // The stuck task forces the 5 s abort path; the fix settles under the
     // already-held lease instead of conflicting with itself.
     service
