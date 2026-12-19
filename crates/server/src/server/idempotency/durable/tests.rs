@@ -108,11 +108,66 @@ impl Drop for TempGuard {
     }
 }
 
+/// Created temporary runs directory with its drop guard.
+fn test_dir(prefix: &str) -> (TempGuard, Utf8PathBuf) {
+    let path = temp_runs_dir_created(prefix);
+    (TempGuard(path.clone()), path)
+}
+
+/// A Durable Pending record with a fresh operation identity and no plan
+/// binding. Callers age or bind it explicitly when a scenario needs that.
+fn pending_record(
+    key: &str,
+    digest: &str,
+    run_id: Option<&str>,
+    owner: &str,
+    generation: u64,
+) -> DurablePendingRecord {
+    DurablePendingRecord {
+        binding: None,
+        operation_id: uuid::Uuid::now_v7().to_string(),
+        key: key.into(),
+        digest: digest.into(),
+        run_id: run_id.map(str::to_owned),
+        owner: owner.into(),
+        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
+        generation,
+    }
+}
+
+/// A committed Ready record with a fresh publication identity.
+fn ready_record(
+    key: &str,
+    digest: &str,
+    run_id: &str,
+    generation: u64,
+    created_at_unix: u64,
+) -> DurableIdempotencyRecord {
+    DurableIdempotencyRecord {
+        binding: None,
+        publication_id: uuid::Uuid::now_v7().to_string(),
+        key: key.into(),
+        digest: digest.into(),
+        run_id: run_id.into(),
+        created_at_unix,
+        generation,
+    }
+}
+
+/// The winning owner identity from a claim that must have owned.
+fn expect_owner(outcome: ClaimOutcome) -> (String, u64) {
+    match outcome {
+        ClaimOutcome::Owner {
+            owner, generation, ..
+        } => (owner, generation),
+        other => panic!("expected owner, got {}", outcome_name(&other)),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn idempotency_lock_unlocks_with_inherited_descriptor() {
-    let runs = temp_runs_dir_created("idempotency-test-metadata-lock-inherited");
-    let _temp = TempGuard(runs.clone());
+    let (_guard, runs) = test_dir("idempotency-test-metadata-lock-inherited");
     let lock = acquire_idempotency_lock(&runs).unwrap();
     // try_clone shares the open file description, just as a pre-exec fork
     // does, without forking a multithreaded test process.
@@ -130,8 +185,7 @@ fn idempotency_lock_unlocks_with_inherited_descriptor() {
 #[tokio::test]
 async fn configured_lease_controls_adoption_and_wait_without_retiring_evidence() {
     use std::time::Duration;
-    let runs = temp_runs_dir_created("idempotency-test-configured-lease");
-    let _temp = TempGuard(runs.clone());
+    let (_guard, runs) = test_dir("idempotency-test-configured-lease");
     let key = "configured-key";
     let gate = ExecutionGate::try_acquire(&runs, key).unwrap().unwrap();
     let ttl = policy::IDEMPOTENCY_TTL;
@@ -262,8 +316,7 @@ fn fifo_records_fail_closed_without_blocking() {
     // A regression may block inside openat while holding the claim lock.
     // Only the child performs those calls; the parent owns cleanup and
     // kills/reaps it on a short deadline, never stranding the test suite.
-    let runs_dir = temp_runs_dir_created("idempotency-test-fifo-records");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-fifo-records");
     // libtest names omit the crate-name prefix from module_path!().
     let name = concat!(
         module_path!(),
@@ -367,18 +420,9 @@ fn assert_cache_keeps_deadline(record: DurableIdempotencyRecord, created: u64) {
 
 #[test]
 fn fresh_cache_expires_at_the_persisted_ready_boundary() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-cache-deadline");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-cache-deadline");
     let created = 1_000_000;
-    let record = DurableIdempotencyRecord {
-        binding: None,
-        publication_id: uuid::Uuid::now_v7().to_string(),
-        key: "near-expired".into(),
-        digest: "digest".into(),
-        run_id: "run-A".into(),
-        created_at_unix: created,
-        generation: 7,
-    };
+    let record = ready_record("near-expired", "digest", "run-A", 7, created);
     std::fs::create_dir_all(idempotency_dir(&runs_dir)).expect("idempotency directory");
     let path = idempotency_path(&runs_dir, &record.key);
     let bytes = serde_json::to_vec(&record).expect("serialize Ready");
@@ -404,8 +448,7 @@ fn fresh_cache_expires_at_the_persisted_ready_boundary() {
 
 #[tokio::test]
 async fn waiter_claim_and_commit_winner_keep_the_ready_timestamp() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-protocol-deadline");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-protocol-deadline");
     let key = "key-ready-deadline";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
     let ttl = policy::IDEMPOTENCY_TTL;
@@ -488,8 +531,7 @@ async fn corrupt_ready_fails_fast_instead_of_waiting_out_the_deadline() {
     // E02: publishes are temp + rename, so a corrupt Ready record is
     // real damage, never a torn write. The waiter must fail fast
     // instead of hanging 30 s for the same 500.
-    let runs_dir = temp_runs_dir_created("idempotency-test-corrupt-wait");
-    let _temp_guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-corrupt-wait");
     let key = "key-1";
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
@@ -521,12 +563,13 @@ async fn corrupt_ready_fails_fast_instead_of_waiting_out_the_deadline() {
 }
 
 #[test]
-fn pending_owner_recheck_distinguishes_current_superseded_and_gone() {
+fn pending_owner_recheck_classifies_identity_and_fails_closed() {
     // E02: the pre-execution recheck must tell an intact claim from a
     // replaced or vanished one so a descheduled owner never executes a
-    // stale reservation.
-    let runs_dir = temp_runs_dir_created("idempotency-test-owner-recheck");
-    let _temp_guard = TempGuard(runs_dir.clone());
+    // stale reservation. It also verifies key equality through the shared
+    // classifier: a foreign-key or corrupt file fails closed instead of
+    // reading as owned or gone.
+    let (_guard, runs_dir) = test_dir("idempotency-test-owner-recheck");
     let key = "key-1";
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
@@ -535,21 +578,14 @@ fn pending_owner_recheck_distinguishes_current_superseded_and_gone() {
         check_pending_owner(&runs_dir, key, "nobody", 1, "d"),
         Ok(OwnerCheck::Absent)
     ));
-    let claim = |owner: &str, generation: u64| DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "d".into(),
-        run_id: None,
-        owner: owner.into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation,
+    let write = |record: &DurablePendingRecord| {
+        std::fs::write(
+            pending_path(&runs_dir, key).as_std_path(),
+            serde_json::to_vec(record).expect("claim should serialize"),
+        )
+        .expect("claim should be written");
     };
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&claim("A", 1)).expect("claim should serialize"),
-    )
-    .expect("claim A should be written");
+    write(&pending_record(key, "d", None, "A", 1));
     assert!(matches!(
         check_pending_owner(&runs_dir, key, "A", 1, "d"),
         Ok(OwnerCheck::Current)
@@ -566,11 +602,7 @@ fn pending_owner_recheck_distinguishes_current_superseded_and_gone() {
         Ok(OwnerCheck::Superseded)
     ));
     // Successor's claim: foreign to A.
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&claim("B", 2)).expect("claim should serialize"),
-    )
-    .expect("claim B should be written");
+    write(&pending_record(key, "d", None, "B", 2));
     assert!(matches!(
         check_pending_owner(&runs_dir, key, "A", 1, "d"),
         Ok(OwnerCheck::Superseded)
@@ -579,6 +611,44 @@ fn pending_owner_recheck_distinguishes_current_superseded_and_gone() {
         check_pending_owner(&runs_dir, key, "B", 2, "d"),
         Ok(OwnerCheck::Current)
     ));
+    // Foreign-key file: key field differs from the lookup key. It must
+    // fail closed and survive for the operator, never read as owned.
+    write(&pending_record("other", "d", None, "A", 1));
+    assert!(
+        check_pending_owner(&runs_dir, key, "A", 1, "d").is_err(),
+        "a foreign-key file must fail the recheck, never read as owned"
+    );
+    assert!(
+        pending_path(&runs_dir, key).as_std_path().exists(),
+        "a foreign-key file must survive the failed recheck for the operator"
+    );
+    // Expired claim with matching identity: still Current while its gate
+    // is held; mismatched identities are still superseded. Each call
+    // acquires the same key's gate, so the exact holder cannot have been
+    // replaced between aging and recheck.
+    let mut expired = pending_record(key, "d", Some("run-A"), "A", 1);
+    expired.created_at_unix = 0;
+    write(&expired);
+    assert!(
+        matches!(
+            check_pending_owner(&runs_dir, key, "A", 1, "d"),
+            Ok(OwnerCheck::Current)
+        ),
+        "an expired exact claim must remain current while its gate is held"
+    );
+    for (owner, generation, digest, mismatch) in [
+        ("B", 1, "d", "a foreign owner"),
+        ("A", 2, "d", "a superseded generation"),
+        ("A", 1, "other", "a different digest"),
+    ] {
+        assert!(
+            matches!(
+                check_pending_owner(&runs_dir, key, owner, generation, digest),
+                Ok(OwnerCheck::Superseded)
+            ),
+            "an expired claim with {mismatch} must read as superseded"
+        );
+    }
     // Corrupt content fails closed instead of reading as gone.
     std::fs::write(
         pending_path(&runs_dir, key).as_std_path(),
@@ -592,117 +662,28 @@ fn pending_owner_recheck_distinguishes_current_superseded_and_gone() {
 }
 
 #[test]
-fn pending_owner_recheck_verifies_key_and_expiry_fail_closed() {
-    // The gate-aware recheck verifies key equality through the shared
-    // classifier, not just owner+generation+digest. A foreign-key file
-    // fails closed (never Current/Superseded). An expired claim whose
-    // key/digest/owner/generation still match remains Current while its
-    // gate is held, because no gate-aware successor could have replaced
-    // it; mismatched expired identities are still superseded.
-    let runs_dir = temp_runs_dir_created("idempotency-test-owner-key-expiry");
-    let _temp_guard = TempGuard(runs_dir.clone());
-    let key = "key-1";
-    std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
-        .expect("idempotency dir should be created");
-    // Foreign-key file: key field differs from the lookup key.
-    let foreign = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: "other".into(),
-        digest: "d".into(),
-        run_id: None,
-        owner: "A".into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation: 1,
-    };
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&foreign).expect("claim should serialize"),
-    )
-    .expect("foreign claim should be written");
-    assert!(
-        check_pending_owner(&runs_dir, key, "A", 1, "d").is_err(),
-        "a foreign-key file must fail the recheck, never read as owned"
-    );
-    assert!(
-        pending_path(&runs_dir, key).as_std_path().exists(),
-        "a foreign-key file must survive the failed recheck for the operator"
-    );
-    // Expired claim with matching identity: still Current while its
-    // gate is held; mismatched identities are still superseded. Each
-    // `check_pending_owner` call acquires the same key's gate, so the
-    // exact holder cannot have been replaced between aging and recheck.
-    let expired = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "d".into(),
-        run_id: Some("run-A".into()),
-        owner: "A".into(),
-        created_at_unix: 0,
-        generation: 1,
-    };
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&expired).expect("claim should serialize"),
-    )
-    .expect("expired claim should be written");
-    assert!(
-        matches!(
-            check_pending_owner(&runs_dir, key, "A", 1, "d"),
-            Ok(OwnerCheck::Current)
-        ),
-        "an expired exact claim must remain current while its gate is held"
-    );
-    assert!(
-        matches!(
-            check_pending_owner(&runs_dir, key, "B", 1, "d"),
-            Ok(OwnerCheck::Superseded)
-        ),
-        "an expired claim with a foreign owner must read as superseded"
-    );
-    assert!(
-        matches!(
-            check_pending_owner(&runs_dir, key, "A", 2, "d"),
-            Ok(OwnerCheck::Superseded)
-        ),
-        "an expired claim with a superseded generation must read as superseded"
-    );
-    assert!(
-        matches!(
-            check_pending_owner(&runs_dir, key, "A", 1, "other"),
-            Ok(OwnerCheck::Superseded)
-        ),
-        "an expired claim with a different digest must read as superseded"
-    );
-}
-
-#[test]
-fn gate_held_expired_exact_claim_may_still_publish_ready() {
+fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
     // Gate-aware expiry: aging the exact claim while its gate is held
     // must not refuse the holder. The gate is acquired once and retained
     // across aging, recheck and commit, so no gate-aware successor could
     // have replaced the claim. Mismatched identities are still refused
     // and publish nothing.
-    let runs_dir = temp_runs_dir_created("idempotency-test-gate-held-expiry-commit");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-gate-held-expiry-commit");
     let ttl = policy::IDEMPOTENCY_TTL;
     let sweep = IdempotencySweep::default();
+    let claim_gated = |gate: &ExecutionGate, key: &str| {
+        expect_owner(
+            claim_durable_pending_gated(gate, key, "digest", Some("run-A".into()), ttl, &sweep)
+                .expect("claim should succeed"),
+        )
+    };
     // Exact holder: claim, age past the 60s timestamp while holding the
     // gate, then recheck Current and publish Ready.
     let key = "gate-expiry-exact";
     let gate = ExecutionGate::try_acquire(&runs_dir, key)
         .expect("gate should acquire")
         .expect("gate should be free");
-    let (owner, generation) =
-        match claim_durable_pending_gated(&gate, key, "digest", Some("run-A".into()), ttl, &sweep)
-            .expect("claim should succeed")
-        {
-            ClaimOutcome::Owner {
-                owner, generation, ..
-            } => (owner, generation),
-            other => panic!("expected owner, got {other:?}"),
-        };
+    let (owner, generation) = claim_gated(&gate, key);
     expire_pending_claim(&runs_dir, key);
     assert!(
         matches!(
@@ -716,22 +697,13 @@ fn gate_held_expired_exact_claim_may_still_publish_ready() {
             .expect("aged exact claim must publish Ready while its gate is held");
     assert_eq!(committed.run_id, "run-A");
     assert_eq!(committed.digest, "digest");
-    drop(gate);
     // Mismatched holder: same aging, but a foreign owner, generation,
     // digest or run id must still be refused and publish nothing.
     let key = "gate-expiry-mismatch";
     let gate = ExecutionGate::try_acquire(&runs_dir, key)
         .expect("gate should acquire")
         .expect("gate should be free");
-    let (owner, generation) =
-        match claim_durable_pending_gated(&gate, key, "digest", Some("run-A".into()), ttl, &sweep)
-            .expect("claim should succeed")
-        {
-            ClaimOutcome::Owner {
-                owner, generation, ..
-            } => (owner, generation),
-            other => panic!("expected owner, got {other:?}"),
-        };
+    let (owner, generation) = claim_gated(&gate, key);
     expire_pending_claim(&runs_dir, key);
     assert!(
         matches!(
@@ -760,6 +732,12 @@ fn gate_held_expired_exact_claim_may_still_publish_ready() {
             matches!(error, StoreReadyError::Storage(_)),
             "mismatch refusal must be storage-typed, got: {error}"
         );
+        if mismatched_run != "run-A" {
+            assert!(
+                error.to_string().contains("reserved run"),
+                "reserved-run mismatch must be named, got: {error}"
+            );
+        }
     }
     assert!(
         load_durable_ready_result(&runs_dir, key, ttl)
@@ -767,12 +745,45 @@ fn gate_held_expired_exact_claim_may_still_publish_ready() {
             .is_none(),
         "refused mismatched commits must publish no Ready"
     );
+    drop(gate);
+    // The non-gated entry point performs the same gate-aware decision:
+    // an aged exact claim commits even though each call reacquires the gate.
+    let key = "key-expired";
+    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
+    expire_pending_claim(&runs_dir, key);
+    assert_eq!(
+        store_ready(&runs_dir, key, "digest", "run-A", &owner, generation)
+            .expect("aged exact claim must commit"),
+        "run-A"
+    );
+    let key = "key-expired-mismatch";
+    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
+    expire_pending_claim(&runs_dir, key);
+    let error = store_ready(
+        &runs_dir,
+        key,
+        "digest",
+        "run-A",
+        "foreign-owner",
+        generation,
+    )
+    .expect_err("foreign aged commit must be refused");
+    assert!(
+        matches!(error, StoreReadyError::Storage(_)),
+        "mismatch refusal must be storage-typed, got: {error}"
+    );
+    assert!(
+        store_ready(&runs_dir, key, "digest", "run-other", &owner, generation)
+            .expect_err("mismatched run must be refused")
+            .to_string()
+            .contains("reserved run"),
+        "reserved-run mismatch must be named"
+    );
 }
 
 #[test]
 fn pending_digest_lookup_is_read_only_and_reports_live_claims() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-pending-digest-read");
-    let _temp_guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-pending-digest-read");
     let key = "pending-read";
     let digest = "reviewed-package-digest";
     let outcome = claim_pending(&runs_dir, key, digest, "run-pending-read")
@@ -865,35 +876,24 @@ fn pending_digest_failure_preserves_context_not_record_values() {
 }
 
 #[test]
-fn ready_publication_and_exact_convergence_retire_pending() {
-    let runs = temp_runs_dir_created("idempotency-test-ready-retirement");
-    let _guard = TempGuard(runs.clone());
+fn ready_publication_retires_only_matching_pending_evidence() {
+    let (_guard, runs) = test_dir("idempotency-test-ready-retirement");
     let (owner, generation) = claim_owner(&runs, "key", "digest", "run");
-    let pending = pending_path(&runs, "key");
-    let original = std::fs::read(&pending).unwrap();
+    let path = pending_path(&runs, "key");
+    let original_bytes = std::fs::read(&path).unwrap();
+    let original: DurablePendingRecord = serde_json::from_slice(&original_bytes).unwrap();
     store_ready(&runs, "key", "digest", "run", &owner, generation).unwrap();
-    assert!(!pending.exists());
+    assert!(!path.exists());
     let ready = std::fs::read(idempotency_path(&runs, "key")).unwrap();
     // Simulate interruption after Ready publication but before retirement.
-    std::fs::write(&pending, original).unwrap();
+    std::fs::write(&path, &original_bytes).unwrap();
     store_ready(&runs, "key", "digest", "run", &owner, generation).unwrap();
-    assert!(!pending.exists());
+    assert!(!path.exists());
     assert_eq!(
         std::fs::read(idempotency_path(&runs, "key")).unwrap(),
         ready
     );
-}
-
-#[test]
-fn ready_convergence_preserves_nonmatching_pending_evidence() {
-    let runs = temp_runs_dir_created("idempotency-test-ready-retirement-mismatch");
-    let _guard = TempGuard(runs.clone());
-    let (owner, generation) = claim_owner(&runs, "key", "digest", "run");
-    let path = pending_path(&runs, "key");
-    let original: DurablePendingRecord =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    store_ready(&runs, "key", "digest", "run", &owner, generation).unwrap();
-    let ready = std::fs::read(idempotency_path(&runs, "key")).unwrap();
+    // Non-matching Pending evidence is preserved, never retired.
     for field in ["key", "digest", "run_id", "owner", "generation", "corrupt"] {
         let mut pending = serde_json::to_value(&original).unwrap();
         pending[field] = if field == "generation" {
@@ -938,8 +938,7 @@ fn ready_present_unusable_pending_is_refused_not_converged() {
     // Unusable (positive evidence of damage) fails closed. This test
     // pins the rejection so a future refactor cannot silently converge
     // corrupt claims onto a mismatched run id.
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-unusable");
-    let _temp_guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-unusable");
     let key = "key-ready-unusable";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
     store_ready(&runs_dir, key, "digest", "run-A", &owner, generation)
@@ -970,21 +969,11 @@ fn release_never_deletes_a_foreign_key_file() {
     // E02: a foreign-key file (hash-path collision or planted damage)
     // must never be deleted by a mismatched release claim. The release
     // fails closed and the file survives for the operator.
-    let runs_dir = temp_runs_dir_created("idempotency-test-foreign-key-release");
-    let _temp_guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-foreign-key-release");
     let key = "key-1";
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
-    let foreign = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: "other".into(),
-        digest: "d".into(),
-        run_id: None,
-        owner: "o".into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation: 1,
-    };
+    let foreign = pending_record("other", "d", None, "o", 1);
     std::fs::write(
         pending_path(&runs_dir, key).as_std_path(),
         serde_json::to_vec(&foreign).expect("record should serialize"),
@@ -1000,61 +989,6 @@ fn release_never_deletes_a_foreign_key_file() {
         pending_path(&runs_dir, key).as_std_path().exists(),
         "a foreign-key file must survive a mismatched release"
     );
-}
-
-#[test]
-fn stale_release_never_removes_a_successor_claim() {
-    // C01: owner A reads its claim (owner=A, generation=1), stalls,
-    // and owner B adopts and publishes (owner=B, generation=2). A's
-    // late release must compare under the lock and leave B's claim.
-    // The same holds for a superseded generation under the live
-    // owner's own id.
-    let runs_dir = temp_runs_dir_created("idempotency-test-stale-release");
-    let key = "key-1";
-    std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
-        .expect("idempotency dir should be created");
-    let claim = |owner: &str, generation: u64| DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "d".into(),
-        run_id: None,
-        owner: owner.into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation,
-    };
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&claim("A", 1)).expect("claim should serialize"),
-    )
-    .expect("claim A should be written");
-    // Successor publishes after A's read.
-    std::fs::write(
-        pending_path(&runs_dir, key).as_std_path(),
-        serde_json::to_vec(&claim("B", 2)).expect("claim should serialize"),
-    )
-    .expect("claim B should be written");
-    release_durable_pending(&runs_dir, key, "A", 1).expect("release should not fail");
-    release_durable_pending(&runs_dir, key, "B", 3).expect("superseded generation should not fail");
-    release_durable_pending(&runs_dir, key, "someone-else", 2)
-        .expect("foreign owner should not fail");
-    let survivor: DurablePendingRecord = serde_json::from_slice(
-        &std::fs::read(pending_path(&runs_dir, key).as_std_path())
-            .expect("claim file should survive"),
-    )
-    .expect("claim should parse");
-    assert_eq!(
-        survivor.owner, "B",
-        "successor claim must survive a stale release"
-    );
-    assert_eq!(survivor.generation, 2);
-    // The matching owner+generation still releases.
-    release_durable_pending(&runs_dir, key, "B", 2).expect("release should not fail");
-    assert!(
-        !pending_path(&runs_dir, key).as_std_path().exists(),
-        "matching release must remove the claim"
-    );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -1137,20 +1071,11 @@ fn internal_logs_report_os_failure_without_custom_error_text() {
 
 #[test]
 fn ready_retirement_logs_categories_not_corrupt_pending_values() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-retirement-log-private-value");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-retirement-log-private-value");
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency directory should be created");
     let key = "ready-retirement-log-key";
-    let ready = DurableIdempotencyRecord {
-        binding: None,
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: "run".into(),
-        created_at_unix: 1,
-        generation: 1,
-        publication_id: uuid::Uuid::now_v7().to_string(),
-    };
+    let ready = ready_record(key, "digest", "run", 1, 1);
     let marker = "private-pending-value-sentinel";
     let corrupt = serde_json::to_vec(&serde_json::json!({
         "key": key,
@@ -1190,35 +1115,17 @@ fn ready_retirement_logs_categories_not_corrupt_pending_values() {
 
 #[test]
 fn ready_retirement_sync_failure_preserves_cause_and_restores_pending() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-retirement-sync-error");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-retirement-sync-error");
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency directory should be created");
     let key = "ready-retirement-sync-key";
-    let binding: ForkPlanBinding = serde_json::from_value(serde_json::json!({
-        "binding_version": 1,
-        "plan_digest": "a".repeat(64)
-    }))
-    .expect("test binding should be valid");
-    let ready = DurableIdempotencyRecord {
-        binding: Some(binding.clone()),
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: "run".into(),
-        created_at_unix: 1,
-        generation: 1,
-        publication_id: uuid::Uuid::now_v7().to_string(),
-    };
-    let pending = DurablePendingRecord {
-        binding: Some(binding),
-        operation_id: "operation".into(),
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: Some("run".into()),
-        owner: "owner".into(),
-        created_at_unix: 1,
-        generation: 1,
-    };
+    let binding = binding('a');
+    let mut ready = ready_record(key, "digest", "run", 1, 1);
+    ready.binding = Some(binding.clone());
+    let mut pending = pending_record(key, "digest", Some("run"), "owner", 1);
+    pending.binding = Some(binding);
+    pending.operation_id = "operation".into();
+    pending.created_at_unix = 1;
     let bytes = serde_json::to_vec(&pending).expect("pending should serialize");
     let path = pending_path(&runs_dir, key);
     std::fs::write(path.as_std_path(), &bytes).expect("pending should be written");
@@ -1237,8 +1144,7 @@ fn ready_retirement_sync_failure_preserves_cause_and_restores_pending() {
 
 #[test]
 fn ready_sync_failure_logs_only_static_diagnostics() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-sync-log-private-path");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-sync-log-private-path");
     let key = "ready-sync-log-key";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run");
     FAIL_READY_SYNC.with(|fail| fail.set(true));
@@ -1263,8 +1169,7 @@ fn ready_sync_failure_logs_only_static_diagnostics() {
 
 #[test]
 fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-orphan-log-private-path-sentinel");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-orphan-log-private-path-sentinel");
     let unreadable = runs_dir
         .join("run-oversized")
         .join("meta")
@@ -1328,7 +1233,7 @@ fn expired_orphan_sidecar_never_pins_the_key() {
     // E02: an orphan sidecar older than the TTL is skipped (and
     // reaped), so a key is never pinned to a permanently conflicting
     // digest. A corrupt sidecar is skipped as well: Ready is primary.
-    let runs_dir = temp_runs_dir_created("idempotency-test-orphan-ttl");
+    let (_guard, runs_dir) = test_dir("idempotency-test-orphan-ttl");
     let run_dir = runs_dir.join("run-old");
     std::fs::create_dir_all(run_dir.join("meta").as_std_path())
         .expect("meta dir should be created");
@@ -1356,54 +1261,81 @@ fn expired_orphan_sidecar_never_pins_the_key() {
     let found = find_orphan_run(&runs_dir, "key-ttl", std::time::Duration::from_secs(3600))
         .expect("expired and corrupt sidecars must be skipped, not fail the key");
     assert!(found.is_none(), "expired orphan must not pin the key");
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
-fn records_without_generation_are_corrupt_not_defaulted() {
-    // E02: no backward-compatibility shim. A record without a generation
-    // must fail deserialization instead of defaulting to 0 and aliasing
-    // a newer owner's claim.
-    let pending_without_generation = serde_json::json!({
-        "key": "k",
-        "digest": "d",
-        "run_id": "run-1",
-        "operation_id": uuid::Uuid::now_v7().to_string(),
-        "owner": "owner-1",
-        "created_at_unix": 1,
-    });
+fn records_missing_required_identity_are_corrupt_not_defaulted() {
+    // E02: no backward-compatibility shim. Records without a generation,
+    // operation identity or publication identity must fail closed instead
+    // of defaulting and aliasing a newer owner's claim.
+    for (pending, missing) in [
+        (
+            serde_json::json!({
+                "key": "k",
+                "digest": "d",
+                "run_id": "run-1",
+                "operation_id": uuid::Uuid::now_v7().to_string(),
+                "owner": "owner-1",
+                "created_at_unix": 1,
+            }),
+            "generation",
+        ),
+        (
+            serde_json::json!({
+                "key": "k",
+                "digest": "d",
+                "run_id": "run-1",
+                "owner": "owner-1",
+                "created_at_unix": 1,
+                "generation": 1,
+            }),
+            "operation identity",
+        ),
+    ] {
+        assert!(
+            serde_json::from_value::<DurablePendingRecord>(pending).is_err(),
+            "pending without {missing} must be corrupt"
+        );
+    }
     assert!(
-        serde_json::from_value::<DurablePendingRecord>(pending_without_generation).is_err(),
-        "pending without generation must be corrupt"
-    );
-    let pending_without_operation_id = serde_json::json!({
-        "key": "k",
-        "digest": "d",
-        "run_id": "run-1",
-        "owner": "owner-1",
-        "created_at_unix": 1,
-        "generation": 1,
-    });
-    assert!(
-        serde_json::from_value::<DurablePendingRecord>(pending_without_operation_id).is_err(),
-        "pending without operation identity must be corrupt"
-    );
-    let ready_without_generation = serde_json::json!({
-        "key": "k",
-        "digest": "d",
-        "run_id": "run-1",
-        "created_at_unix": 1,
-    });
-    assert!(
-        serde_json::from_value::<DurableIdempotencyRecord>(ready_without_generation).is_err(),
+        serde_json::from_value::<DurableIdempotencyRecord>(serde_json::json!({
+            "key": "k",
+            "digest": "d",
+            "run_id": "run-1",
+            "created_at_unix": 1,
+        }))
+        .is_err(),
         "ready without generation must be corrupt"
     );
+    let (_guard, runs_dir) = test_dir("idempotency-test-record-identity");
+    let key = "legacy-key";
+    let path = idempotency_path(&runs_dir, key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for record in [
+        serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": 1,
+            "generation": 1
+        }),
+        serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": 1,
+            "generation": 1,
+            "publication_id": ""
+        }),
+    ] {
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(read_ready(&runs_dir, key).is_err());
+    }
 }
 
 #[test]
 fn request_expiry_retires_crash_left_exact_pending_before_new_claim() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-reap-pending");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-reap-pending");
     let key = "key-expired-pending";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-1");
     let pending = pending_path(&runs_dir, key);
@@ -1450,20 +1382,13 @@ fn ready_reap_keeps_a_fresh_record() {
     // C01: expiry reaping runs under the lock and only removes expired
     // records. A fresh Ready published after an old observation (real
     // or simulated) must survive the reap.
-    let runs_dir = temp_runs_dir_created("idempotency-test-ready-reap");
+    let (_guard, runs_dir) = test_dir("idempotency-test-ready-reap");
     let key = "key-1";
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
-    let ready = |age_secs: u64| DurableIdempotencyRecord {
-        binding: None,
-        publication_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "d".into(),
-        run_id: "run-1".into(),
-        created_at_unix: now_unix()
-            .expect("test clock should be after the Unix epoch")
-            .saturating_sub(age_secs),
-        generation: 1,
+    let ready = |age_secs: u64| {
+        let now = now_unix().expect("test clock should be after the Unix epoch");
+        ready_record(key, "d", "run-1", 1, now.saturating_sub(age_secs))
     };
     let expired_age = policy::IDEMPOTENCY_TTL.as_secs().saturating_add(60);
     std::fs::write(
@@ -1495,7 +1420,6 @@ fn ready_reap_keeps_a_fresh_record() {
         !idempotency_path(&runs_dir, key).as_std_path().exists(),
         "expired Ready must be reaped"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -1503,7 +1427,7 @@ fn live_claim_with_different_digest_conflicts_immediately() {
     // E02: a live claim for another digest conflicts at claim time
     // instead of delegating to a waiter round-trip. The waiter would
     // conflict after one iteration for the same decision.
-    let runs_dir = temp_runs_dir_created("idempotency-test-peer-digest");
+    let (_guard, runs_dir) = test_dir("idempotency-test-peer-digest");
     let key = "key-peer";
     claim_owner(&runs_dir, key, "digest-a", "run-A");
     match claim_pending(&runs_dir, key, "digest-b", "run-B").expect("claim should not error") {
@@ -1513,14 +1437,13 @@ fn live_claim_with_different_digest_conflicts_immediately() {
             outcome_name(&other)
         ),
     }
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
 fn expired_claim_with_different_digest_conflicts_without_overwrite() {
     // Age does not resolve an accepted Pending operation: a different
     // request must not replace its run, digest, owner, or operation ID.
-    let runs_dir = temp_runs_dir_created("idempotency-test-expired-foreign-digest");
+    let (_guard, runs_dir) = test_dir("idempotency-test-expired-foreign-digest");
     let key = "key-expired-peer";
     claim_owner(&runs_dir, key, "digest-a", "run-A");
     let path = pending_path(&runs_dir, key);
@@ -1546,14 +1469,13 @@ fn expired_claim_with_different_digest_conflicts_without_overwrite() {
         aged,
         "different-digest retry must preserve exact Pending evidence"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
 fn concurrent_claims_converge_on_one_owner() {
     // E02: parallel claimants serialize on the claim lock: exactly one
     // becomes Owner and the rest observe Peer.
-    let runs_dir = temp_runs_dir_created("idempotency-test-parallel-claim");
+    let (_guard, runs_dir) = test_dir("idempotency-test-parallel-claim");
     let key = "key-parallel";
     let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut handles = Vec::new();
@@ -1582,61 +1504,6 @@ fn concurrent_claims_converge_on_one_owner() {
         outcomes.iter().all(|o| *o == "Owner" || *o == "Peer"),
         "parallel claimants must be owner or peer, got {outcomes:?}"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
-}
-
-#[test]
-fn expired_own_claim_without_successor_may_commit_while_gate_held() {
-    // Gate-aware expiry: an aged exact claim may still commit while its
-    // gate is held, because no gate-aware successor could have replaced
-    // it. Each `store_ready` call acquires the same key's gate, so the
-    // holder cannot have been superseded between aging and commit.
-    // Mismatched identities are still refused.
-    let runs_dir = temp_runs_dir_created("idempotency-test-expired-commit");
-    let key = "key-expired";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
-    // Age the claim past the pending TTL without replacing it.
-    let path = pending_path(&runs_dir, key);
-    let mut record: DurablePendingRecord =
-        serde_json::from_slice(&std::fs::read(path.as_std_path()).expect("claim should exist"))
-            .expect("claim should parse");
-    record.created_at_unix = record.created_at_unix.saturating_sub(3600);
-    std::fs::write(
-        path.as_std_path(),
-        serde_json::to_vec(&record).expect("record should serialize"),
-    )
-    .expect("aged claim should be written");
-    let committed = store_ready(&runs_dir, key, "digest", "run-A", &owner, generation)
-        .expect("aged exact claim must commit while its gate is held");
-    assert_eq!(committed, "run-A");
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
-    // Mismatched aged claims are still refused: a foreign owner cannot
-    // commit even with no successor.
-    let runs_dir = temp_runs_dir_created("idempotency-test-expired-commit-mismatch");
-    let key = "key-expired-mismatch";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
-    expire_pending_claim(&runs_dir, key);
-    let error = store_ready(
-        &runs_dir,
-        key,
-        "digest",
-        "run-A",
-        "foreign-owner",
-        generation,
-    )
-    .expect_err("foreign aged commit must be refused");
-    assert!(
-        matches!(error, StoreReadyError::Storage(_)),
-        "mismatch refusal must be storage-typed, got: {error}"
-    );
-    assert!(
-        store_ready(&runs_dir, key, "digest", "run-other", &owner, generation)
-            .expect_err("mismatched run must be refused")
-            .to_string()
-            .contains("reserved run"),
-        "reserved-run mismatch must be named"
-    );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[tokio::test]
@@ -1645,7 +1512,7 @@ async fn live_claim_held_past_deadline_reports_unavailable() {
     // reports 503 instead of executing a duplicate. The production
     // deadline is 30 s; the injected short deadline exercises the same
     // branch in milliseconds.
-    let runs_dir = temp_runs_dir_created("idempotency-test-waiter-deadline");
+    let (_guard, runs_dir) = test_dir("idempotency-test-waiter-deadline");
     let key = "key-wait";
     claim_owner(&runs_dir, key, "digest", "run-A");
     let error = wait_for_peer_ready(
@@ -1664,7 +1531,6 @@ async fn live_claim_held_past_deadline_reports_unavailable() {
         error.to_string().contains("still in progress"),
         "deadline exhaustion must report 503, got: {error}"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -1674,7 +1540,7 @@ fn same_digest_converges_to_the_committed_run_id() {
     // mismatched reserved run id fails closed instead of converging:
     // convergence with a reservation present requires proving current
     // ownership with the matching reserved run.
-    let runs_dir = temp_runs_dir_created("idempotency-test-converge-value");
+    let (_guard, runs_dir) = test_dir("idempotency-test-converge-value");
     let key = "key-converge";
     let owner = claim_owner(&runs_dir, key, "digest", "run-A");
     let reservation = std::fs::read(pending_path(&runs_dir, key)).unwrap();
@@ -1704,41 +1570,42 @@ fn same_digest_converges_to_the_committed_run_id() {
         error.to_string().contains("reserved run"),
         "reserved-run mismatch must be named, got: {error}"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 /// Claims the key and returns `(owner, generation)` for the winning
 /// owner, adopting `run_id` as the reserved run.
 fn claim_owner(runs_dir: &Utf8PathBuf, key: &str, digest: &str, run_id: &str) -> (String, u64) {
-    match claim_pending(runs_dir, key, digest, run_id).expect("claim should not error") {
-        ClaimOutcome::Owner {
-            owner, generation, ..
-        } => (owner, generation),
-        other => panic!("expected owner, got {}", outcome_name(&other)),
-    }
+    expect_owner(claim_pending(runs_dir, key, digest, run_id).expect("claim should not error"))
 }
 
 #[test]
-fn foreign_release_is_an_idempotent_noop() {
-    // E02: releasing a claim owned by someone else must succeed
-    // without touching the file; only an owner+generation match
-    // deletes.
-    let runs_dir = temp_runs_dir_created("idempotency-test-foreign-release");
+fn release_removes_only_the_exact_owner_generation() {
+    // E02/C01: a release by a foreign owner or a superseded generation is an
+    // idempotent no-op; only an owner+generation match deletes the claim.
+    // Owner A's late release must not remove successor B's claim.
+    let (_guard, runs_dir) = test_dir("idempotency-test-release-match");
     let key = "key-1";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-1");
-    release_durable_pending(&runs_dir, key, "someone-else", generation)
-        .expect("foreign release should succeed");
+    std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
+        .expect("idempotency dir should be created");
+    let bytes = serde_json::to_vec(&pending_record(key, "d", None, "B", 2))
+        .expect("claim should serialize");
+    std::fs::write(pending_path(&runs_dir, key).as_std_path(), &bytes)
+        .expect("successor claim should be written");
+    for (owner, generation) in [("A", 1), ("B", 3), ("someone-else", 2)] {
+        release_durable_pending(&runs_dir, key, owner, generation)
+            .expect("non-matching release should succeed as a no-op");
+        assert_eq!(
+            std::fs::read(pending_path(&runs_dir, key).as_std_path())
+                .expect("claim file should survive"),
+            bytes,
+            "a non-matching release must not touch {owner}/{generation}"
+        );
+    }
+    release_durable_pending(&runs_dir, key, "B", 2).expect("matching release should succeed");
     assert!(
-        pending_path(&runs_dir, key).exists(),
-        "a foreign release must not delete the live claim"
-    );
-    release_durable_pending(&runs_dir, key, &owner, generation)
-        .expect("own release should succeed");
-    assert!(
-        !pending_path(&runs_dir, key).exists(),
+        !pending_path(&runs_dir, key).as_std_path().exists(),
         "a matching release must delete the claim"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 fn outcome_name(outcome: &ClaimOutcome) -> &'static str {
@@ -1756,7 +1623,7 @@ fn expired_pre_operation_id_or_invalid_operation_identity_is_retained_not_adopte
     // (missing or null) fails closed at parse with a named diagnostic;
     // an invalid identity fails closed at validation. Neither is adopted
     // nor deleted, regardless of age.
-    let runs_dir = temp_runs_dir_created("idempotency-test-pre-operation-id");
+    let (_guard, runs_dir) = test_dir("idempotency-test-pre-operation-id");
     let key = "pre-operation-id";
     claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
     expire_pending_claim(&runs_dir, key);
@@ -1793,14 +1660,13 @@ fn expired_pre_operation_id_or_invalid_operation_identity_is_retained_not_adopte
             "ambiguous ownership must be retained, never adopted or deleted"
         );
     }
-    std::fs::remove_dir_all(&runs_dir).unwrap();
 }
 
 #[test]
 fn generations_increase_across_expiry_chains() {
     // B02: adoption of an expired claim advances the generation, so a
     // superseded owner can never present a current one.
-    let runs_dir = temp_runs_dir_created("idempotency-test-generations");
+    let (_guard, runs_dir) = test_dir("idempotency-test-generations");
     let key = "key-1";
     let first = claim_pending(&runs_dir, key, "digest", "run-1").expect("first claim should win");
     let gen1 = match first {
@@ -1837,7 +1703,6 @@ fn generations_increase_across_expiry_chains() {
         }
         other => panic!("expected adopting owner, got {}", outcome_name(&other)),
     }
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -1884,36 +1749,19 @@ fn staged_adoption_leaves_the_predecessor_until_replacement() {
     // the atomic replacement changes the mapping. This simulates a
     // crash between stage and replace and works under root, where the
     // read-only-directory injection below cannot fire.
-    let runs_dir = temp_runs_dir_created("idempotency-test-adopt-stage");
+    let (_guard, runs_dir) = test_dir("idempotency-test-adopt-stage");
     let key = "key-1";
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
-    let predecessor = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: Some("run-A".into()),
-        owner: "dead-owner".into(),
-        created_at_unix: 0,
-        generation: 1,
-    };
+    let mut predecessor = pending_record(key, "digest", Some("run-A"), "dead-owner", 1);
+    predecessor.created_at_unix = 0;
     let pending = pending_path(&runs_dir, key);
     std::fs::write(
         pending.as_std_path(),
         serde_json::to_vec(&predecessor).expect("record should serialize"),
     )
     .expect("predecessor claim should be written");
-    let successor = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: Some("run-A".into()),
-        owner: "adopting-owner".into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation: 2,
-    };
+    let successor = pending_record(key, "digest", Some("run-A"), "adopting-owner", 2);
     let tmp = pending.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
     stage_pending(
         &tmp,
@@ -1940,7 +1788,6 @@ fn staged_adoption_leaves_the_predecessor_until_replacement() {
         !tmp.as_std_path().exists(),
         "the replacement must consume the staged file"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -1950,7 +1797,7 @@ fn superseded_commit_converges_or_fails_without_overwriting() {
     // Ready exists it fails; after the successor commits it converges
     // without Pending, but any leftover reservation still requires current
     // ownership (fail-closed).
-    let runs_dir = temp_runs_dir_created("idempotency-test-superseded-commit");
+    let (_guard, runs_dir) = test_dir("idempotency-test-superseded-commit");
     let key = "key-1";
     let (stale_owner, gen1) = claim_owner(&runs_dir, key, "digest", "run-1");
     // Age the first claim past its TTL so the next claim adopts it.
@@ -1991,14 +1838,13 @@ fn superseded_commit_converges_or_fails_without_overwriting() {
         matches!(error, StoreReadyError::Storage(_)),
         "stale commit must type as storage failure, got: {error}"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
 fn digest_conflict_is_typed_and_never_overwrites() {
     // E02: the same key committed for a different request digest is a
     // typed conflict, never an overwrite of the committed record.
-    let runs_dir = temp_runs_dir_created("idempotency-test-digest-conflict");
+    let (_guard, runs_dir) = test_dir("idempotency-test-digest-conflict");
     let key = "key-1";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest-a", "run-1");
     let committed = store_ready(&runs_dir, key, "digest-a", "run-1", &owner, generation)
@@ -2010,7 +1856,6 @@ fn digest_conflict_is_typed_and_never_overwrites() {
         matches!(error, StoreReadyError::DigestConflict),
         "digest mismatch must type as a conflict, got: {error}"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[test]
@@ -2018,7 +1863,7 @@ fn commit_requires_a_live_matching_claim() {
     // E02: Absent/Unusable/Expired/None-reservation claims and a
     // mismatched reserved run id are refused instead of publishing a new
     // Ready record.
-    let runs_dir = temp_runs_dir_created("idempotency-test-commit-requires-claim");
+    let (_guard, runs_dir) = test_dir("idempotency-test-commit-requires-claim");
     let key = "key-1";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
     // A different run id than the claim reserved is refused.
@@ -2056,16 +1901,7 @@ fn commit_requires_a_live_matching_claim() {
     // arbitrary run without a reservation must fail closed (E02).
     std::fs::create_dir_all(idempotency_dir(&runs_dir).as_std_path())
         .expect("idempotency dir should be created");
-    let reservationless = DurablePendingRecord {
-        binding: None,
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        key: key.into(),
-        digest: "digest".into(),
-        run_id: None,
-        owner: "owner-none".into(),
-        created_at_unix: now_unix().expect("test clock should be after the Unix epoch"),
-        generation: 1,
-    };
+    let reservationless = pending_record(key, "digest", None, "owner-none", 1);
     std::fs::write(
         pending_path(&runs_dir, key).as_std_path(),
         serde_json::to_vec(&reservationless).expect("record should serialize"),
@@ -2083,14 +1919,12 @@ fn commit_requires_a_live_matching_claim() {
             .is_none(),
         "refused None-reservation commit must leave no Ready"
     );
-    let _ = std::fs::remove_dir_all(runs_dir.as_std_path());
 }
 
 #[cfg(unix)]
 #[test]
 fn publication_and_cleanup_require_original_parent_and_leaf() {
-    let runs_dir = temp_runs_dir_created("idempotency-test-rename-race");
-    let _guard = TempGuard(runs_dir.clone());
+    let (_guard, runs_dir) = test_dir("idempotency-test-rename-race");
     drop(acquire_idempotency_lock(&runs_dir).unwrap());
     let staged_dir = expiry::temp_dir(&runs_dir).unwrap();
     let staged = staged_dir.join(format!("{}.tmp-{}", "a".repeat(64), uuid::Uuid::now_v7()));
@@ -2136,8 +1970,7 @@ fn publication_and_cleanup_require_original_parent_and_leaf() {
 #[cfg(any(unix, windows))]
 #[test]
 fn verified_rename_replaces_an_existing_destination() {
-    let root = temp_runs_dir_created("idempotency-test-rename-replace");
-    let _guard = TempGuard(root.clone());
+    let (_guard, root) = test_dir("idempotency-test-rename-replace");
     let source_dir = root.join("staging");
     let dest_dir = root.join("destination");
     std::fs::create_dir(&source_dir).unwrap();
@@ -2154,8 +1987,7 @@ fn verified_rename_replaces_an_existing_destination() {
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_destination_open_does_not_leak_source_parent() {
-    let root = temp_runs_dir_created("idempotency-test-rename-fd-error");
-    let _guard = TempGuard(root.clone());
+    let (_guard, root) = test_dir("idempotency-test-rename-fd-error");
     let source = root.join("source");
     std::fs::write(&source, b"preserved").unwrap();
     for _ in 0..16 {
@@ -2192,8 +2024,7 @@ mod windows {
 
     #[test]
     fn narrow_parent_anchor_supports_relative_leaf_access_and_replacement() {
-        let root = temp_runs_dir_created("idempotency-test-windows-parent-rights");
-        let _guard = TempGuard(root.clone());
+        let (_guard, root) = test_dir("idempotency-test-windows-parent-rights");
         // FILE_RENAME_INFORMATION RootDirectory guidance permits FILE_TRAVERSE | FILE_READ_ATTRIBUTES.
         // Its internal target open requests FILE_WRITE_DATA | SYNCHRONIZE; that is not a parent
         // HANDLE requirement. Filesystem ACL checks still apply. Retain SYNCHRONIZE for this
@@ -2221,8 +2052,7 @@ mod windows {
 
     #[test]
     fn reparse_leaf_and_destination_parent_are_refused_without_mutation() {
-        let root = temp_runs_dir_created("idempotency-test-windows-reparse");
-        let _guard = TempGuard(root.clone());
+        let (_guard, root) = test_dir("idempotency-test-windows-reparse");
         let outside = root.join("outside");
         std::fs::create_dir(&outside).unwrap();
         let target = outside.join("target");
@@ -2250,8 +2080,7 @@ mod windows {
 
     #[test]
     fn pinned_open_and_rename_ignore_parent_and_source_leaf_swaps() {
-        let root = temp_runs_dir_created("idempotency-test-windows-pinned-swap");
-        let _guard = TempGuard(root.clone());
+        let (_guard, root) = test_dir("idempotency-test-windows-pinned-swap");
         let source_dir = root.join("source");
         let dest_dir = root.join("destination");
         let outside = root.join("outside");
@@ -2311,29 +2140,19 @@ mod windows {
     }
 }
 
+fn binding(byte: char) -> ForkPlanBinding {
+    serde_json::from_value(
+        serde_json::json!({"binding_version": 1, "plan_digest": byte.to_string().repeat(64)}),
+    )
+    .unwrap()
+}
+
 mod plan_binding_tests {
     use super::*;
-    fn binding(byte: char) -> ForkPlanBinding {
-        serde_json::from_value(
-            serde_json::json!({"binding_version": 1, "plan_digest": byte.to_string().repeat(64)}),
-        )
-        .unwrap()
+    fn test_fixture() -> TempGuard {
+        TempGuard(temp_runs_dir_created("idempotency-test-binding"))
     }
-    struct Fixture(Utf8PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            Self(
-                Utf8PathBuf::from_path_buf(std::env::temp_dir())
-                    .unwrap()
-                    .join(format!("qcg-binding-{}", uuid::Uuid::now_v7())),
-            )
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+
     fn claim(gate: &ExecutionGate, binding: Option<&ForkPlanBinding>) -> (String, u64) {
         match claim_pending_bound(
             gate,
@@ -2356,13 +2175,14 @@ mod plan_binding_tests {
                 assert_eq!(run_id.as_deref(), Some("child"));
                 (owner, generation)
             }
-            _ => panic!("expected owner"),
+            other => panic!("expected owner, got {}", outcome_name(&other)),
         }
     }
+
     #[test]
     fn failed_metadata_open_survives_binding_commit_owner_and_release() {
         use std::sync::Arc;
-        let fixture = Fixture::new();
+        let fixture = test_fixture();
         let key = "PRIVATE_REQUEST_KEY";
         let gate = Arc::new(test_gate(&fixture.0, key).unwrap());
         let lock = idempotency_dir(&fixture.0).join(".idempotency.lock");
@@ -2414,7 +2234,7 @@ mod plan_binding_tests {
 
     #[test]
     fn bound_cas_reclaim_release_and_ready_identity() {
-        let fixture = Fixture::new();
+        let fixture = test_fixture();
         let gate = test_gate(&fixture.0, "key").unwrap();
         let (owner, generation) = claim(&gate, Some(&binding('a')));
         let path = pending_path(&fixture.0, "key");
@@ -2587,36 +2407,8 @@ mod plan_binding_tests {
         assert!(find_orphan_run(&fixture.0, "key", policy::IDEMPOTENCY_TTL).is_err());
     }
     #[test]
-    fn ready_reader_rejects_unconverted_or_empty_publication_identity() {
-        let fixture = Fixture::new();
-        let key = "legacy-key";
-        let path = idempotency_path(&fixture.0, key);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let old_record = serde_json::json!({
-            "key": key,
-            "digest": "digest",
-            "run_id": "run",
-            "created_at_unix": 1,
-            "generation": 1
-        });
-        let empty_id_record = serde_json::json!({
-            "key": key,
-            "digest": "digest",
-            "run_id": "run",
-            "created_at_unix": 1,
-            "generation": 1,
-            "publication_id": ""
-        });
-
-        for record in [old_record, empty_id_record] {
-            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-            assert!(read_ready(&fixture.0, key).is_err());
-        }
-    }
-
-    #[test]
     fn bound_records_and_pairs_fail_closed_on_damage() {
-        let fixture = Fixture::new();
+        let fixture = test_fixture();
         let gate = test_gate(&fixture.0, "key").unwrap();
         let (owner, generation) = claim(&gate, Some(&binding('a')));
         bind_pending_gated(
@@ -2669,7 +2461,7 @@ mod plan_binding_tests {
 
     #[test]
     fn bound_ready_sync_failure_retains_pending_until_exact_sync_retry() {
-        let fixture = Fixture::new();
+        let fixture = test_fixture();
         let gate = test_gate(&fixture.0, "key").unwrap();
         let (owner, generation) = claim(&gate, Some(&binding('a')));
         bind_pending_gated(
@@ -2740,7 +2532,7 @@ mod plan_binding_tests {
             std::fs::read(idempotency_path(&fixture.0, "key")).unwrap(),
             ready_bytes
         );
-        let ordinary = Fixture::new();
+        let ordinary = test_fixture();
         let gate = test_gate(&ordinary.0, "key").unwrap();
         let (owner, generation) = claim(&gate, None);
         FAIL_READY_SYNC.with(|flag| flag.set(true));
