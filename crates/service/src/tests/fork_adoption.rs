@@ -6,8 +6,6 @@ use policy::DEFAULT_MAX_TRACKED_RUNS;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
-use tokio_util::sync::CancellationToken;
 
 fn write_history(meta: &Utf8Path, events: &[Value]) {
     let lines = events
@@ -17,12 +15,115 @@ fn write_history(meta: &Utf8Path, events: &[Value]) {
     write_fixture_journal(meta, &lines);
 }
 
+fn fixture_generators() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
+}
+
+/// Writes the workspace-only generator manifest these fixtures share,
+/// followed by `body` (budget, resources, inputs and flows).
+fn write_workspace_generator(dir: &Utf8Path, id: &str, name: &str, body: &str) {
+    std::fs::create_dir_all(dir).expect("generator directory should be created");
+    std::fs::write(
+        dir.join(contract::MANIFEST_FILE),
+        format!(
+            r#"[generator]
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+fs_write = ["workspace"]
+
+[permissions.containers]
+enabled = false
+{body}"#
+        ),
+    )
+    .expect("generator manifest should be written");
+}
+
+/// One adopted snapshot for the seed derivations under test.
+fn adopt_snapshot(run_dir: &Utf8Path) -> crate::run_dirs::AdoptSnapshot {
+    let events = crate::summaries::read_journal_events(run_dir).expect("journal should read");
+    let state = engine::RunState::fold_values(&events).expect("journal should fold");
+    crate::run_dirs::AdoptSnapshot {
+        adopted: true,
+        events,
+        state: Some(state),
+        cleanup: Vec::new(),
+    }
+}
+
+/// The admission record every handcrafted journal starts with.
+fn queued_event(
+    run_id: &str,
+    generator: &str,
+    generator_path: &str,
+    contract_sha256: &str,
+    parent: Option<&str>,
+) -> Value {
+    json!({
+        "t": "run_queued",
+        "ts": "2026-01-01T00:00:00Z",
+        "seq": 1,
+        "run_id": run_id,
+        "trace_id": api::trace_id_for_run(run_id),
+        "span_id": api::span_id_for_seq(1),
+        "generator": generator,
+        "generator_path": generator_path,
+        "contract_sha256": contract_sha256,
+        "inputs": {},
+        "answers": {},
+        "confirmations": {},
+        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+        "retention_days": 0,
+        "priority": 0,
+        "parent_run_id": parent,
+        "effective_max_total_steps": 64,
+        "effective_policy_origin": "unit-test",
+    })
+}
+
+fn rehydrate(runs: &Utf8Path) -> BTreeMap<String, RunRecord> {
+    crate::summaries::rehydrate_runs(
+        runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .expect("recovery should succeed")
+}
+
+fn prepare_fork_checkpoint(
+    source_dir: &Utf8Path,
+    source_id: &str,
+    fork_dir: &Utf8Path,
+    fork_id: &str,
+    at_seq: u64,
+) {
+    crate::run_dirs::prepare_checkpoint_fork(
+        source_dir,
+        source_id,
+        fork_dir,
+        fork_id,
+        at_seq,
+        &ForkStatePatch::default(),
+    )
+    .expect("checkpoint fork should succeed");
+}
+
 #[tokio::test]
 async fn failed_engine_terminal_is_reconciled_before_fork() {
     let root = temp_run_dir("failed-run-fork-without-restart");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let service = test_service(vec![generators], runs.clone());
     let source_id = service
@@ -36,34 +137,6 @@ async fn failed_engine_terminal_is_reconciled_before_fork() {
     assert_eq!(
         wait_for_terminal_snapshot(&service, &source_id).await.state,
         RunStatus::Failed
-    );
-    // The source is already terminal, so temporarily take and join its task.
-    // Restore the finished handle so fork adoption still exercises the
-    // service's completed-handle liveness check instead of an empty slot.
-    let task_slot = {
-        let runs = service.inner.runs.read().await;
-        Arc::clone(
-            &runs
-                .get(&source_id)
-                .expect("failed source record should remain available")
-                .task,
-        )
-    };
-    let mut task = task_slot
-        .lock()
-        .expect("source task slot should not be poisoned")
-        .take()
-        .expect("failed source task handle should remain in its slot");
-    (&mut task)
-        .await
-        .expect("failed source task should exit normally");
-    assert!(
-        task_slot
-            .lock()
-            .expect("source task slot should not be poisoned")
-            .replace(task)
-            .is_none(),
-        "no task should replace the joined source task"
     );
     let events = crate::summaries::read_journal_events(&runs.join(&source_id))
         .expect("source journal should be readable");
@@ -110,28 +183,14 @@ async fn fork_inherits_exact_step_charges_and_enforces_remaining_limit() {
     let _guard = TempGuard(root.clone());
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_workspace_generator(
+        &generator,
+        "generator",
+        "generator",
         r#"
-[generator]
-id = "generator"
-name = "generator"
-version = "0.1.0"
 
 [budget]
 max_steps = 5
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false
 
 [[flow]]
 id = "first"
@@ -172,8 +231,7 @@ type = "write"
 output_file = "fourth.txt"
 content = "fourth"
 "#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = test_service(vec![root], runs.clone());
     let source = service
         .start_run(StartRun {
@@ -262,8 +320,7 @@ async fn terminal_fork_checks_current_source_operations_before_copy() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
         let root = temp_run_dir("fork-terminal-inflight");
         let _guard = TempGuard(root.clone());
-        let generators =
-            Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+        let generators = fixture_generators();
         let runs = root.join("runs");
         let service = LocalService::with_generator_roots_policy_and_store_mode(
             vec![generators],
@@ -285,7 +342,7 @@ async fn terminal_fork_checks_current_source_operations_before_copy() {
                 .unwrap();
             wait_for_snapshot(&service, &source, RunStatus::Waiting).await;
             let source_dir = runs.join(&source);
-            wait_for_free_execution_lease(&source_dir).await;
+            wait_for_run_execution_lease(&source_dir).await;
             let at_seq = latest_event_seq(&source_dir, "run_waiting");
             // Simulate a later external operation followed by failure, leaving
             // the service's preloaded source record stale at Waiting.
@@ -356,29 +413,13 @@ async fn journal_order_wins_restart_and_fork_continue_v2() {
     // forking must all continue with v2: journal order decides, never
     // node-name order.
     let root = temp_run_dir("e06-v2-chain");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_workspace_generator(
+        &generator,
+        "e06-chain",
+        "E06 Chain",
         r#"
-[generator]
-id = "e06-chain"
-name = "E06 Chain"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
 [[flow]]
 id = "z_first"
 type = "write"
@@ -398,9 +439,9 @@ type = "ask_user"
 needs = ["a_second"]
 [flow.params]
 content = "Continue?"
-options = ["yes"]"#,
-    )
-    .expect("generator manifest should be written");
+options = ["yes"]
+"#,
+    );
     let service = test_service(vec![root.clone()], runs.clone());
     let id = service
         .start_run(StartRun {
@@ -519,8 +560,7 @@ async fn a_late_spawn_for_a_nonqueued_run_releases_its_lease_and_store() {
         let root = temp_run_dir("late-spawn-release");
         let _guard = TempGuard(root.clone());
         let runs = root.join("runs");
-        let generators =
-            Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+        let generators = fixture_generators();
         let service = test_service(vec![generators], runs.clone());
         let id = service
             .start_run(StartRun {
@@ -596,37 +636,21 @@ async fn adopting_an_orphaned_run_restores_its_pending_question() {
     // E03: a disk adopt must fold the journal so accepted answers and
     // the pending prompt survive instead of being reset to Queued.
     let root = temp_run_dir("adopt-pending-question");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_workspace_generator(
+        &generator,
+        "adopt-pending",
+        "Adopt Pending",
         r#"
-[generator]
-id = "adopt-pending"
-name = "Adopt Pending"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
 [[flow]]
 id = "ask"
 type = "ask_user"
 [flow.params]
 content = "Continue?"
-options = ["yes"]"#,
-    )
-    .expect("generator manifest should be written");
+options = ["yes"]
+"#,
+    );
     let service = test_service(vec![root], runs.clone());
     let request = || StartRun {
         generator_id: "generator".into(),
@@ -646,6 +670,18 @@ options = ["yes"]"#,
     // original driver.
     wait_for_run_execution_lease(&runs.join(&id)).await;
     service.inner.runs.write().await.remove(&id);
+    // A run evicted from memory must still display its durable pending
+    // question instead of an empty queued snapshot.
+    let disk_only = service
+        .snapshot(id.clone())
+        .await
+        .expect("disk-only snapshot should exist");
+    assert_eq!(disk_only.state, RunStatus::Waiting);
+    assert_eq!(
+        disk_only.question.as_ref().map(|item| &item.id),
+        Some(&question.id),
+        "the durable pending question must survive without an in-memory record"
+    );
     let adopted = service
         .start_run_with_id(request(), Some(reserved))
         .await
@@ -678,42 +714,6 @@ options = ["yes"]"#,
     assert_eq!(terminal.state, RunStatus::Succeeded);
 }
 
-#[tokio::test]
-async fn snapshot_displays_a_disk_only_waiting_run() {
-    // E03: a run this process has not rehydrated (peer-owned, or removed
-    // from memory before adoption) must still display its durable
-    // pending question instead of an empty queued snapshot.
-    let runs = temp_run_dir("disk-only-waiting");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let question = wait_for_snapshot(&service, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should have a pending question");
-    service.inner.runs.write().await.remove(&id);
-    let snapshot = service
-        .snapshot(id.clone())
-        .await
-        .expect("disk-only snapshot should exist");
-    assert_eq!(snapshot.state, RunStatus::Waiting);
-    assert_eq!(
-        snapshot.question.as_ref().map(|item| &item.id),
-        Some(&question.id),
-        "the durable pending question must survive without an in-memory record"
-    );
-    drop(service);
-}
-
 #[test]
 fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
     // E03: start/fork adoption performs exactly ONE journal read on the
@@ -728,7 +728,7 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
     let root = temp_run_dir("adopt-single-read");
     let _guard = TempGuard(root.clone());
     let contract = contract::Contract::load_with_operational_limits(
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators/ask-user"),
+        fixture_generators().join("ask-user"),
         &policy::OperationalLimits::default(),
     )
     .expect("fixture contract should load");
@@ -737,49 +737,17 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
     std::fs::create_dir_all(&runs_dir).expect("runs directory should prepare");
     let run_dir = runs_dir.join(run_id);
     prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-    let (events, _) = broadcast::channel(8);
-    let record = RunRecord {
-        contract: contract.clone(),
-        contract_sha256: contract.sha256.clone(),
-        package_sha256: None,
-        inputs: BTreeMap::new(),
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        priority: 0,
-        parent_run_id: None,
-        preempted: false,
-        state: RunStatus::Queued,
-        run_dir: run_dir.clone(),
-        artifacts: None,
-        question: None,
-        confirm: None,
-        events,
-        cancellation: CancellationToken::new(),
-        scheduler_yield: CancellationToken::new(),
-        task: Arc::new(Mutex::new(None)),
-        queued_at: None,
-        owner_id: String::new(),
-        ephemeral: false,
-        diagnostics: Vec::new(),
-    };
-    write_run_event(
-        &record,
-        "run_queued",
-        json!({
-            "run_id": run_id,
-            "generator": "ask-user@0.1.0",
-            "generator_path": contract.root,
-            "contract_sha256": contract.sha256,
-            "inputs": {},
-            "answers": {},
-            "confirmations": {},
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "priority": 0,
-            "parent_run_id": Value::Null,
-        }),
-    )
-    .expect("queued event should append");
+    let event = queued_event(
+        run_id,
+        "ask-user@0.1.0",
+        contract.root.as_str(),
+        &contract.sha256,
+        None,
+    );
+    write_fixture_journal(
+        &crate::summaries::run_meta_dir(&run_dir),
+        &format!("{event}\n"),
+    );
     // The single journal read on the normal path.
     let snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(&run_dir, run_id)
         .expect("adopt check should succeed");
@@ -840,7 +808,6 @@ async fn adoption_refuses_mismatched_inputs() {
     // E03: adoption resumes the admitted identity only; different inputs
     // for the same reserved run id are refused.
     let root = temp_run_dir("adopt-inputs-mismatch");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -921,7 +888,6 @@ async fn adoption_refuses_a_changed_contract_or_priority() {
     // E03: a different contract or priority for the same reserved run
     // id is a different admission and must not adopt the journal.
     let root = temp_run_dir("adopt-identity-mismatch");
-    let _ = std::fs::remove_dir_all(&root);
     let write_manifest = |dir: &Utf8Path, id: &str, content: &str| {
         std::fs::create_dir_all(dir).expect("generator directory should be created");
         std::fs::write(
@@ -1008,9 +974,7 @@ async fn fork_adoption_requires_the_same_source() {
     // E03: re-admitting an adopted fork converges on the fork made from
     // the recorded source; a different source is refused.
     let runs = temp_run_dir("fork-adopt-source");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let service = test_service(vec![generators.clone()], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
     let terminal = wait_for_terminal_snapshot(&service, &source).await;
@@ -1065,42 +1029,18 @@ async fn fork_adoption_requires_the_same_source() {
     let fork_dir = runs.join("unit-fork");
     let fork_meta = crate::summaries::run_meta_dir(&fork_dir);
     std::fs::create_dir_all(&fork_meta).expect("fork meta");
-    let event = json!({
-        "t": "run_queued",
-        "ts": "2026-01-01T00:00:00Z",
-        "seq": 1,
-        "run_id": "unit-fork",
-        "trace_id": api::trace_id_for_run("unit-fork"),
-        "span_id": api::span_id_for_seq(1),
-        "generator": "ask-user@0.1.0",
-        "generator_path": generators.join("ask-user").as_str(),
-        "contract_sha256": contract.sha256,
-        "inputs": {},
-        "answers": {},
-        "confirmations": {},
-
-        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-        "retention_days": 0,
-        "priority": 0,
-        "parent_run_id": source,
-        "effective_max_total_steps": 64,
-        "effective_policy_origin": "unit-test",
-    });
+    let event = queued_event(
+        "unit-fork",
+        "ask-user@0.1.0",
+        generators.join("ask-user").as_str(),
+        &contract.sha256,
+        Some(&source),
+    );
     write_fixture_journal(&fork_meta, &format!("{event}\n"));
     let empty = BTreeMap::new();
     // Single-read proof: materialize one snapshot, then seed purely
     // from it (no second journal read).
-    let snapshot_events =
-        crate::summaries::read_journal_events(&fork_dir).expect("fork journal should read");
-    let snapshot_state =
-        engine::RunState::fold_values(&snapshot_events).expect("fork journal should fold");
-    let snapshot = crate::run_dirs::AdoptSnapshot {
-        adopted: true,
-        events: snapshot_events,
-        state: Some(snapshot_state),
-        cleanup: Vec::new(),
-    };
+    let snapshot = adopt_snapshot(&fork_dir);
     let seed =
         |inputs: &BTreeMap<String, Value>, sha: &str, priority: i32, parent: Option<&str>| {
             crate::runs_api::seed_adopted_run_from_snapshot(
@@ -1164,52 +1104,26 @@ async fn plain_start_cannot_adopt_a_fork_journal() {
     // E03: a reserved id admitted as a plain start must not adopt a
     // directory whose journal records a fork parent, even when every
     // other field agrees.
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let contract = contract::Contract::load_with_operational_limits(
         generators.join("ask-user"),
         &policy::OperationalLimits::default(),
     )
     .expect("contract loads");
     let runs = temp_run_dir("start-adopt-fork");
-    let _ = std::fs::remove_dir_all(&runs);
     let fork_dir = runs.join("plain-adopt-1");
     let fork_meta = crate::summaries::run_meta_dir(&fork_dir);
     std::fs::create_dir_all(&fork_meta).expect("fork meta");
-    let event = json!({
-        "t": "run_queued",
-        "ts": "2026-01-01T00:00:00Z",
-        "seq": 1,
-        "run_id": "plain-adopt-1",
-        "trace_id": api::trace_id_for_run("plain-adopt-1"),
-        "span_id": api::span_id_for_seq(1),
-        "generator": "ask-user@0.1.0",
-        "generator_path": generators.join("ask-user").as_str(),
-        "contract_sha256": contract.sha256,
-        "inputs": {},
-        "answers": {},
-        "confirmations": {},
-
-        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-        "retention_days": 0,
-        "priority": 0,
-        "parent_run_id": "some-source",
-        "effective_max_total_steps": 64,
-        "effective_policy_origin": "unit-test",
-    });
+    let event = queued_event(
+        "plain-adopt-1",
+        "ask-user@0.1.0",
+        generators.join("ask-user").as_str(),
+        &contract.sha256,
+        Some("some-source"),
+    );
     write_fixture_journal(&fork_meta, &format!("{event}\n"));
     let empty = BTreeMap::new();
-    let snapshot_events =
-        crate::summaries::read_journal_events(&fork_dir).expect("fork journal should read");
-    let snapshot_state =
-        engine::RunState::fold_values(&snapshot_events).expect("fork journal should fold");
-    let snapshot = crate::run_dirs::AdoptSnapshot {
-        adopted: true,
-        events: snapshot_events,
-        state: Some(snapshot_state),
-        cleanup: Vec::new(),
-    };
+    let snapshot = adopt_snapshot(&fork_dir);
     let error = crate::runs_api::seed_adopted_run_from_snapshot(
         &snapshot,
         &crate::runs_api::AdoptedRunIdentity {
@@ -1235,40 +1149,23 @@ async fn adopted_seed_keeps_later_user_answers() {
     // E03: a retry replays the original request, so answers accepted
     // after admission must not turn the legitimate resume into a
     // conflict; the seed still carries them for the resumed engine.
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let contract = contract::Contract::load_with_operational_limits(
         generators.join("ask-user"),
         &policy::OperationalLimits::default(),
     )
     .expect("contract loads");
     let runs = temp_run_dir("adopt-later-answers");
-    let _ = std::fs::remove_dir_all(&runs);
     let run_dir = runs.join("resume-1");
     let meta = crate::summaries::run_meta_dir(&run_dir);
     std::fs::create_dir_all(&meta).expect("meta");
-    let queued = json!({
-        "t": "run_queued",
-        "ts": "2026-01-01T00:00:00Z",
-        "seq": 1,
-        "run_id": "resume-1",
-        "trace_id": api::trace_id_for_run("resume-1"),
-        "span_id": api::span_id_for_seq(1),
-        "generator": "ask-user@0.1.0",
-        "generator_path": generators.join("ask-user").as_str(),
-        "contract_sha256": contract.sha256,
-        "inputs": {},
-        "answers": {},
-        "confirmations": {},
-
-        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-        "retention_days": 0,
-        "priority": 0,
-        "parent_run_id": null,
-        "effective_max_total_steps": 64,
-        "effective_policy_origin": "unit-test",
-    });
+    let queued = queued_event(
+        "resume-1",
+        "ask-user@0.1.0",
+        generators.join("ask-user").as_str(),
+        &contract.sha256,
+        None,
+    );
     let answered = json!({
         "t": "user_answered",
         "ts": "2026-01-01T00:00:01Z",
@@ -1281,16 +1178,7 @@ async fn adopted_seed_keeps_later_user_answers() {
     });
     write_fixture_journal(&meta, &format!("{queued}\n{answered}\n"));
     let empty = BTreeMap::new();
-    let snapshot_events =
-        crate::summaries::read_journal_events(&run_dir).expect("journal should read");
-    let snapshot_state =
-        engine::RunState::fold_values(&snapshot_events).expect("journal should fold");
-    let snapshot = crate::run_dirs::AdoptSnapshot {
-        adopted: true,
-        events: snapshot_events,
-        state: Some(snapshot_state),
-        cleanup: Vec::new(),
-    };
+    let snapshot = adopt_snapshot(&run_dir);
     let seed = crate::runs_api::seed_adopted_run_from_snapshot(
         &snapshot,
         &crate::runs_api::AdoptedRunIdentity {
@@ -1318,38 +1206,22 @@ async fn adopting_a_settled_run_converges_without_reexecution() {
     // E03: adopting a terminal run must not erase its result or start a
     // second execution.
     let root = temp_run_dir("adopt-terminal-run");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_workspace_generator(
+        &generator,
+        "adopt-terminal",
+        "Adopt Terminal",
         r#"
-[generator]
-id = "adopt-terminal"
-name = "Adopt Terminal"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
 [[flow]]
 id = "write"
 type = "write"
 artifact = { label = "Result", required = true }
 [flow.params]
 output_file = "result.txt"
-content = "done""#,
-    )
-    .expect("generator manifest should be written");
+content = "done"
+"#,
+    );
     let service = test_service(vec![root], runs);
     let request = || StartRun {
         generator_id: "generator".into(),
@@ -1387,9 +1259,7 @@ content = "done""#,
 #[tokio::test]
 async fn fork_snapshot_carries_parent_link() {
     let runs = temp_run_dir("fork-parent");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let service = test_service(vec![generators], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
@@ -1443,7 +1313,6 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     // the fork's blob store, so resume can verify the historical pin.
     use sha2::{Digest as _, Sha256};
     let runs = temp_run_dir("fork-all-revisions");
-    let _ = std::fs::remove_dir_all(&runs);
     let source_dir = runs.join("source");
     let source_meta = run_meta_dir(&source_dir);
     std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
@@ -1461,26 +1330,13 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     .expect("failed blob");
     std::fs::write(run_workspace_dir(&source_dir).join("out.txt"), v2).expect("workspace v2");
     let events = [
-        json!({
-            "t": "run_queued",
-            "ts": "2026-01-01T00:00:00Z",
-            "seq": 1,
-            "run_id": "source",
-            "generator": "g@1.0.0",
-            "generator_path": crate::DIRECT_FIXTURE.root,
-            "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "answers": {},
-            "confirmations": {},
-
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "retention_days": 0,
-            "priority": 0,
-            "parent_run_id": null,
-            "effective_max_total_steps": 64,
-            "effective_policy_origin": "unit-test",
-        }),
+        queued_event(
+            "source",
+            "g@1.0.0",
+            crate::DIRECT_FIXTURE.root.as_str(),
+            &crate::DIRECT_FIXTURE.sha256,
+            None,
+        ),
         json!({
             "t": "step_finished",
             "ts": "2026-01-01T00:00:01Z",
@@ -1519,15 +1375,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     .unwrap();
     let fork_id = "g-fork-1".to_string();
     let fork_dir = runs.join(&fork_id);
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source_dir,
-        "source",
-        &fork_dir,
-        &fork_id,
-        4,
-        &ForkStatePatch::default(),
-    )
-    .expect("checkpoint copy should succeed");
+    prepare_fork_checkpoint(&source_dir, "source", &fork_dir, &fork_id, 4);
     assert!(!engine::host_cgroup::binding_path(&run_meta_dir(&fork_dir)).exists());
     assert!(engine::host_cgroup::binding_path(&source_meta).exists());
     let fork_blobs = run_meta_dir(&fork_dir).join("checkpoint-blobs");
@@ -1581,7 +1429,6 @@ async fn fork_reverse_name_order_projects_journal_later_revision() {
     // journal-later v2 with identical workspace bytes.
     use sha2::{Digest as _, Sha256};
     let runs = temp_run_dir("fork-reverse-order");
-    let _ = std::fs::remove_dir_all(&runs);
     let _temp_guard = TempGuard(runs.clone());
     let source_dir = runs.join("source");
     let source_meta = run_meta_dir(&source_dir);
@@ -1594,26 +1441,13 @@ async fn fork_reverse_name_order_projects_journal_later_revision() {
     std::fs::write(source_meta.join("checkpoint-blobs").join(sha(v2)), v2).expect("v2 blob");
     std::fs::write(run_workspace_dir(&source_dir).join("out.txt"), v2).expect("workspace v2");
     let events = [
-        json!({
-            "t": "run_queued",
-            "ts": "2026-01-01T00:00:00Z",
-            "seq": 1,
-            "run_id": "source",
-            "generator": "g@1.0.0",
-            "generator_path": crate::DIRECT_FIXTURE.root,
-            "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "answers": {},
-            "confirmations": {},
-
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "retention_days": 0,
-            "priority": 0,
-            "parent_run_id": null,
-            "effective_max_total_steps": 64,
-            "effective_policy_origin": "unit-test",
-        }),
+        queued_event(
+            "source",
+            "g@1.0.0",
+            crate::DIRECT_FIXTURE.root.as_str(),
+            &crate::DIRECT_FIXTURE.sha256,
+            None,
+        ),
         json!({
             "t": "step_finished",
             "ts": "2026-01-01T00:00:01Z",
@@ -1636,15 +1470,7 @@ async fn fork_reverse_name_order_projects_journal_later_revision() {
     write_history(&source_meta, &events);
     let fork_id = "g-fork-rev-1".to_string();
     let fork_dir = runs.join(&fork_id);
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source_dir,
-        "source",
-        &fork_dir,
-        &fork_id,
-        3,
-        &ForkStatePatch::default(),
-    )
-    .expect("checkpoint copy should succeed");
+    prepare_fork_checkpoint(&source_dir, "source", &fork_dir, &fork_id, 3);
     assert_eq!(
         std::fs::read(run_workspace_dir(&fork_dir).join("out.txt")).expect("fork workspace"),
         v2,
@@ -1689,15 +1515,7 @@ fn checkpoint_fork_does_not_restore_a_file_removed_after_its_success_pin() {
     write_history(&source_meta, &events);
 
     let fork_dir = root.join("fork");
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source_dir,
-        "source",
-        &fork_dir,
-        "fork",
-        3,
-        &ForkStatePatch::default(),
-    )
-    .expect("checkpoint fork should succeed");
+    prepare_fork_checkpoint(&source_dir, "source", &fork_dir, "fork", 3);
 
     assert!(
         !run_workspace_dir(&fork_dir).join("out.txt").exists(),
@@ -1714,7 +1532,6 @@ fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
     use sha2::{Digest as _, Sha256};
 
     let runs = temp_run_dir("fork-confirmation-file-pin");
-    let _ = std::fs::remove_dir_all(&runs);
     let source_dir = runs.join("source");
     let source_meta = run_meta_dir(&source_dir);
     std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
@@ -1730,25 +1547,13 @@ fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
     )
     .expect("question blob");
     let events = [
-        json!({
-            "t": "run_queued",
-            "ts": "2026-01-01T00:00:00Z",
-            "seq": 1,
-            "run_id": "source",
-            "generator": "g@1.0.0",
-            "generator_path": crate::DIRECT_FIXTURE.root,
-            "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "answers": {},
-            "confirmations": {},
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "retention_days": 0,
-            "priority": 0,
-            "parent_run_id": null,
-            "effective_max_total_steps": 64,
-            "effective_policy_origin": "unit-test",
-        }),
+        queued_event(
+            "source",
+            "g@1.0.0",
+            crate::DIRECT_FIXTURE.root.as_str(),
+            &crate::DIRECT_FIXTURE.sha256,
+            None,
+        ),
         json!({
             "t": "step_finished",
             "ts": "2026-01-01T00:00:01Z",
@@ -1780,15 +1585,7 @@ fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
 
     let fork_id = "fork-confirmation";
     let fork_dir = runs.join(fork_id);
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source_dir,
-        "source",
-        &fork_dir,
-        fork_id,
-        3,
-        &ForkStatePatch::default(),
-    )
-    .expect("fork should project the suspended file revision");
+    prepare_fork_checkpoint(&source_dir, "source", &fork_dir, fork_id, 3);
     assert_eq!(
         std::fs::read(run_workspace_dir(&fork_dir).join("artifact.txt"))
             .expect("fork workspace file"),
@@ -1844,14 +1641,7 @@ fn ordinary_crash_recovery_does_not_require_a_queue_marker() {
         format!("{started}\n"),
     )
     .unwrap();
-    let recovered = crate::summaries::rehydrate_runs(
-        &root.join("runs"),
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let recovered = rehydrate(&root.join("runs"));
     assert_eq!(recovered["ordinary"].state, RunStatus::Queued);
     assert_eq!(read_journal_events(&record.run_dir).unwrap(), vec![started]);
 }
@@ -1871,15 +1661,7 @@ fn stage_recovery_fork(source: &RunRecord, child: &RunRecord) -> crate::run_dirs
     let admission = crate::run_dirs::try_lock_run_admission(&child.run_dir)
         .unwrap()
         .unwrap();
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source.run_dir,
-        "source",
-        &child.run_dir,
-        "child",
-        1,
-        &ForkStatePatch::default(),
-    )
-    .unwrap();
+    prepare_fork_checkpoint(&source.run_dir, "source", &child.run_dir, "child", 1);
     crate::run_package::copy(
         &crate::run_package::package_dir(&source.run_dir),
         &child.run_dir,
@@ -1910,15 +1692,7 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     .unwrap();
     assert_eq!(prefix.last().unwrap()["t"], "run_forked");
     assert!(
-        !crate::summaries::rehydrate_runs(
-            &runs,
-            8,
-            8,
-            policy::LIVE_EVENT_CHANNEL_CAPACITY,
-            &policy::OperationalLimits::default()
-        )
-        .unwrap()
-        .contains_key("child"),
+        !rehydrate(&runs).contains_key("child"),
         "recovery must skip a busy admission, even with a complete package"
     );
     assert_eq!(read_journal_events(&child.run_dir).unwrap(), prefix);
@@ -1960,14 +1734,7 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
         engine::JournalLimits::default(),
     )
     .unwrap();
-    let recovered = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let recovered = rehydrate(&runs);
     assert!(!recovered.contains_key("child"));
     assert_eq!(recovered["source"].state, RunStatus::Queued);
     assert!(!run_meta_dir(&child.run_dir).join("journal.jsonl").exists());
@@ -1994,14 +1761,7 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     )
     .unwrap();
     drop(admission);
-    let recovered = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let recovered = rehydrate(&runs);
     assert_eq!(recovered["child"].state, RunStatus::Queued);
     assert_eq!(recovered["child"].priority, 7);
     assert_eq!(recovered["child"].parent_run_id.as_deref(), Some("source"));
@@ -2198,15 +1958,7 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
     let admission = crate::run_dirs::try_lock_run_admission(&child_dir)
         .unwrap()
         .unwrap();
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source.run_dir,
-        "source",
-        &child_dir,
-        "child",
-        1,
-        &ForkStatePatch::default(),
-    )
-    .unwrap();
+    prepare_fork_checkpoint(&source.run_dir, "source", &child_dir, "child", 1);
     crate::run_package::copy(
         &crate::run_package::package_dir(&source.run_dir),
         &child_dir,
@@ -2284,9 +2036,7 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
     // `run_queued` predates `run_forked`. Adoption must wipe it for a
     // deterministic redo instead of resuming the partial fork.
     let runs = temp_run_dir("fork-partial-adopt");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let service = test_service(vec![generators], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
@@ -2311,15 +2061,7 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
     let fork_dir = runs.join(&fork_id);
     // Simulate the crash window: checkpoint copy done, own `run_queued`
     // never appended.
-    crate::run_dirs::prepare_checkpoint_fork(
-        &source_dir,
-        &source,
-        &fork_dir,
-        &fork_id,
-        checkpoint,
-        &ForkStatePatch::default(),
-    )
-    .expect("checkpoint copy should succeed");
+    prepare_fork_checkpoint(&source_dir, &source, &fork_dir, &fork_id, checkpoint);
     assert!(
         !crate::run_dirs::try_adopt_run_dir_with_snapshot(&fork_dir, &fork_id)
             .expect("adoption check should succeed")
@@ -2353,34 +2095,18 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
 async fn checkpoint_fork_restores_files_and_resumes_with_an_explicit_state_patch() {
     let root = temp_run_dir("checkpoint-fork-generators");
     let runs = temp_run_dir("checkpoint-fork-runs");
-    let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&runs);
     let generator = root.join("generator");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_workspace_generator(
+        &generator,
+        "generator",
+        "generator",
         r#"
-[generator]
-id = "generator"
-name = "generator"
-version = "0.1.0"
 
 [runtime]
 output_file_limit_bytes = 2048
 output_total_limit_bytes = 4096
 output_artifact_limit = 8
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
 [resources.docs]
 type = "dir"
 path = "docs"
@@ -2409,9 +2135,9 @@ needs = ["before"]
 artifact = { label = "After", required = true }
 [flow.params]
 output_file = "after.txt"
-content = "{{ inputs.marker }}""#,
-    )
-    .expect("generator manifest should be written");
+content = "{{ inputs.marker }}"
+"#,
+    );
     std::fs::create_dir_all(generator.join("docs/nested"))
         .expect("directory resource should be created");
     std::fs::write(generator.join("docs/guide.md"), "guide")
@@ -2537,7 +2263,6 @@ fn fork_adoption_ignores_source_admission_without_a_marker() {
     // judge the fork: seeding with the fork's own values succeeds even
     // though the source was admitted differently.
     let root = temp_run_dir("fork-no-marker");
-    let _ = std::fs::remove_dir_all(&root);
     let _temp_guard = TempGuard(root.clone());
     let run_dir = root.join("g-fork-1");
     let meta = run_meta_dir(&run_dir);
@@ -2574,16 +2299,7 @@ fn fork_adoption_ignores_source_admission_without_a_marker() {
     ];
     write_history(&meta, &journal);
     // Single-read: one snapshot serves both seed derivations below.
-    let snapshot_events =
-        crate::summaries::read_journal_events(&run_dir).expect("journal should read");
-    let snapshot_state =
-        engine::RunState::fold_values(&snapshot_events).expect("journal should fold");
-    let snapshot = crate::run_dirs::AdoptSnapshot {
-        adopted: true,
-        events: snapshot_events,
-        state: Some(snapshot_state),
-        cleanup: Vec::new(),
-    };
+    let snapshot = adopt_snapshot(&run_dir);
     let seed_with = |answers: &BTreeMap<String, Value>| {
         let inputs = BTreeMap::new();
         let confirmations = BTreeMap::new();
@@ -2659,8 +2375,7 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
     // no further I/O.
     let root = temp_run_dir("fork-single-read");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let probe = super::support::SpawnJournalProbe::new(runs.clone());
     let service = LocalService::with_generator_roots_policy_and_store_mode(
@@ -2765,10 +2480,13 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
 
 #[tokio::test]
 async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
-    let runs = temp_run_dir("waiting-rehydrate");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    // E05: GC must keep a waiting run, and shutdown must leave durable
+    // state that a fresh process on the same runs directory can rebuild
+    // and continue.
+    let root = temp_run_dir("waiting-rehydrate");
+    let _guard = TempGuard(root.clone());
+    let generators = fixture_generators();
+    let runs = root.join("runs");
     let service = test_service(vec![generators.clone()], runs.clone());
     let id = service
         .start_run(StartRun {
@@ -2796,6 +2514,15 @@ async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
     );
     assert!(runs.join(&id).is_dir());
     service.mark_shutting_down();
+    assert_eq!(
+        service
+            .snapshot(id.clone())
+            .await
+            .expect("settled snapshot")
+            .state,
+        RunStatus::Waiting,
+        "shutdown must not rewrite a still-durable waiting run"
+    );
     drop(service);
 
     let restored = test_service(vec![generators], runs);
@@ -2822,66 +2549,6 @@ async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
     assert_eq!(snapshot.state, RunStatus::Succeeded);
 }
 
-#[tokio::test]
-async fn a_rebuilt_service_rehydrates_a_waiting_run_after_shutdown() {
-    // E05: shutdown must leave durable state that a fresh process on the
-    // same runs directory can rebuild and continue.
-    let root = temp_run_dir("shutdown-rebuild");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let runs = root.join("runs");
-    let service = test_service(vec![generators.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("interactive run should start");
-    let question = wait_for_snapshot(&service, &id, RunStatus::Waiting)
-        .await
-        .question
-        .expect("run should have a pending question");
-    service.mark_shutting_down();
-    assert_eq!(
-        service
-            .snapshot(id.clone())
-            .await
-            .expect("settled snapshot")
-            .state,
-        RunStatus::Waiting,
-        "shutdown must not rewrite a still-durable waiting run"
-    );
-    drop(service);
-
-    let rebuilt = test_service(vec![generators], runs);
-    let snapshot = rebuilt
-        .snapshot(id.clone())
-        .await
-        .expect("rebuilt snapshot should exist");
-    assert_eq!(snapshot.state, RunStatus::Waiting);
-    assert_eq!(
-        snapshot.question.as_ref().map(|item| &item.id),
-        Some(&question.id)
-    );
-    rebuilt
-        .answer(
-            id.clone(),
-            question.id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
-        )
-        .await
-        .expect("rebuilt run should accept its answer");
-    let snapshot = wait_for_terminal_snapshot(&rebuilt, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
-    drop(rebuilt);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 fn shared_fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf) -> LocalService {
     LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators],
@@ -2893,21 +2560,6 @@ fn shared_fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf) -> LocalServi
         ServiceDeploymentPolicy::default(),
     )
     .expect("shared service should initialize")
-}
-
-async fn wait_for_free_execution_lease(run_dir: &Utf8Path) {
-    for _ in 0..2000 {
-        match crate::run_dirs::try_lock_run_execution(run_dir)
-            .expect("execution lease probe should succeed")
-        {
-            Some(lease) => {
-                drop(lease);
-                return;
-            }
-            None => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
-        }
-    }
-    panic!("execution lease for `{run_dir}` did not become free");
 }
 
 fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
@@ -2924,8 +2576,7 @@ fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
 async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cache() {
     let root = temp_run_dir("fork-shared-terminal-authority");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let owner = shared_fork_service(generators.clone(), runs.clone());
     let source = owner
@@ -2938,7 +2589,7 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
         .expect("source should start");
     let waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
     let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_free_execution_lease(&source_dir).await;
+    wait_for_run_execution_lease(&source_dir).await;
 
     // This peer sees the source while it is waiting, then its cache remains
     // stale at Running as the owner durably settles the source.
@@ -3016,8 +2667,7 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
 async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_identity() {
     let root = temp_run_dir("fork-shared-busy-source");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let owner = shared_fork_service(generators.clone(), runs.clone());
     let source = owner
@@ -3030,7 +2680,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
         .expect("source should start");
     wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
     let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_free_execution_lease(&source_dir).await;
+    wait_for_run_execution_lease(&source_dir).await;
     let peer = shared_fork_service(generators, runs.clone());
     // Deliberately stale terminal cache: durable nonterminal state plus a
     // busy lease must still reject rather than trusting peer memory.
@@ -3112,8 +2762,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
 async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free() {
     let root = temp_run_dir("fork-shared-waiting-source");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let owner = shared_fork_service(generators.clone(), runs.clone());
     let source = owner
@@ -3126,7 +2775,7 @@ async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free(
         .expect("source should start");
     wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
     let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_free_execution_lease(&source_dir).await;
+    wait_for_run_execution_lease(&source_dir).await;
     let peer = shared_fork_service(generators, runs);
     let fork = peer
         .fork_run(
@@ -3150,8 +2799,7 @@ async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free(
 async fn shared_fork_adoption_converges_after_source_settles() {
     let root = temp_run_dir("fork-shared-adopt-after-source-settles");
     let _guard = TempGuard(root.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let owner = shared_fork_service(generators.clone(), runs.clone());
     let source = owner
@@ -3164,7 +2812,7 @@ async fn shared_fork_adoption_converges_after_source_settles() {
         .expect("source should start");
     let source_waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
     let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_free_execution_lease(&source_dir).await;
+    wait_for_run_execution_lease(&source_dir).await;
     let peer = shared_fork_service(generators, runs.clone());
     let fork_id = "ask-user-fork-adopt-after-source-settles";
     let request = ForkRun {
@@ -3179,7 +2827,7 @@ async fn shared_fork_adoption_converges_after_source_settles() {
     );
     wait_for_snapshot(&peer, fork_id, RunStatus::Waiting).await;
     let child_dir = peer.run_dir_for(fork_id).await.expect("fork directory");
-    wait_for_free_execution_lease(&child_dir).await;
+    wait_for_run_execution_lease(&child_dir).await;
 
     // Make the peer's source cache stale and settle the source in its owner.
     peer.inner
@@ -3374,9 +3022,7 @@ async fn fork_does_not_inherit_source_audit_raise_after_recovery() {
 #[tokio::test]
 async fn reuse_fork_restarts_from_the_initial_state_and_records_the_continuation() {
     let runs = temp_run_dir("fork-reuse");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let service = test_service(vec![generators], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
