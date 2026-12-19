@@ -255,16 +255,7 @@ type ModelErrors = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 fn deserialize_model_errors<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ModelErrors, D::Error> {
-    let mut providers = ModelErrors::deserialize(deserializer)?;
-    for warning in providers
-        .values_mut()
-        .flat_map(|models| models.values_mut())
-        .flatten()
-    {
-        // Registry or contract tiers may price requests instead of flat rates.
-        warning.truncate(warning.trim_end_matches(", so its flat rates apply").len());
-    }
-    Ok(providers)
+    ModelErrors::deserialize(deserializer)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1166,12 +1157,16 @@ fn load_cached_external(config: &CatalogConfig) -> (ExternalCatalog, Option<Stri
     match serde_json::from_slice::<ExternalCatalog>(&bytes) {
         Ok(cached) => {
             // Fingerprint gate (F09-02): a cache written under different
-            // sources is not verified data for the current pins.
+            // sources or an older cache format is not verified data for the
+            // current pins.
             let expected = config_fingerprint(config);
             if cached.fingerprint.as_deref() != Some(expected.as_str()) {
                 return (
                     ExternalCatalog::default(),
-                    Some("catalog cache is from different sources; ignoring".to_string()),
+                    Some(
+                        "catalog cache is from different sources or an older format; ignoring"
+                            .to_string(),
+                    ),
                 );
             }
             (cached, None)
@@ -1183,11 +1178,18 @@ fn load_cached_external(config: &CatalogConfig) -> (ExternalCatalog, Option<Stri
     }
 }
 
-/// Fingerprint of the source configuration (F09-02): kind plus location
-/// plus pin, so a URL/file/hash change invalidates the old cache.
+/// Version of the on-disk catalog cache format. A change that makes older
+/// cached data unusable bumps this, so the fingerprint no longer matches and
+/// the cache is refetched rather than read.
+const CACHE_FORMAT_VERSION: u8 = 1;
+
+/// Fingerprint of the source configuration and cache format (F09-02):
+/// version plus kind plus location plus pin, so a URL/file/hash change or a
+/// format change invalidates the old cache.
 fn config_fingerprint(config: &CatalogConfig) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
+    hasher.update([CACHE_FORMAT_VERSION]);
     hasher.update([config.source.len() as u8]);
     for source in &config.source {
         hasher.update(source.kind_name().as_bytes());

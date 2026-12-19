@@ -808,14 +808,14 @@ fn cached_external_catalog_refines_capabilities_and_pricing() {
     ));
     std::fs::create_dir_all(&dir).expect("cache dir");
     let cache = dir.join("catalog.json");
-    // Fingerprint for a sourceless config (F09-02): sha256 of [0x00].
+    // Fingerprint for a sourceless config (F09-02).
     // The cache is only trusted when it names the current sources.
     std::fs::write(
         &cache,
         format!(
             r#"{{
   "fetched_at": "{}",
-  "fingerprint": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+  "fingerprint": "{}",
   "providers": {{
     "openai": {{
       "gpt-from-cache": {{
@@ -829,7 +829,8 @@ fn cached_external_catalog_refines_capabilities_and_pricing() {
     }}
   }}
 }}"#,
-            chrono::Utc::now().to_rfc3339()
+            chrono::Utc::now().to_rfc3339(),
+            config_fingerprint(&CatalogConfig::default())
         ),
     )
     .expect("cache write");
@@ -1271,7 +1272,6 @@ async fn advisory_cache_survives_an_unavailable_source() {
     let mut config = file_source_config(&cache, &dir.join("unavailable.json"));
     let warning =
         "model `cached`: its context tier schedule could not be used (a tier qcg cannot read)";
-    let stored_warning = format!("{warning}, so its flat rates apply");
     let cache_content = serde_json::json!({
         "fetched_at": (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
         "fingerprint": config_fingerprint(&config),
@@ -1282,7 +1282,7 @@ async fn advisory_cache_survives_an_unavailable_source() {
             "cache_read_input_cost_per_million_usd": 0.0,
             "cache_creation_input_cost_per_million_usd": 4.0
         }}},
-        "model_errors": {"openai": {"cached": [stored_warning]}}
+        "model_errors": {"openai": {"cached": [warning]}}
     });
     std::fs::write(&cache, serde_json::to_vec(&cache_content).unwrap()).unwrap();
     let file = ProvidersFile::parse(
@@ -1355,15 +1355,12 @@ fn advisory_cache_shapes_preserve_messages_and_reject_corruption() {
     let first = "model `one`: first advisory";
     let second = "model `two`: second advisory";
     let third = "model `one`: another advisory";
-    let obsolete = format!("{first}, so its flat rates apply");
-    let similar = "model `one`: unchanged, so its flat rates apply here";
-    let errors =
-        serde_json::json!({"p": {"one": [obsolete, third, similar], "two": [second]}, "empty": {}});
+    let errors = serde_json::json!({"p": {"one": [first, third], "two": [second]}, "empty": {}});
     let loaded: ExternalCatalog = serde_json::from_value(serde_json::json!({
         "model_errors": errors
     }))
     .unwrap();
-    assert_eq!(loaded.model_errors["p"]["one"], [first, third, similar]);
+    assert_eq!(loaded.model_errors["p"]["one"], [first, third]);
     assert_eq!(loaded.model_errors["p"]["two"], [second]);
     assert!(loaded.model_errors["empty"].is_empty());
     for value in [
