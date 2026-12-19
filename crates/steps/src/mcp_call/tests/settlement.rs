@@ -345,11 +345,7 @@ impl Drop for MockMcp {
 
 impl MockMcp {
     async fn start() -> Self {
-        Self::start_with_echo(NO_STATE_URL).await
-    }
-
-    async fn start_with_echo(expected_echo: &'static str) -> Self {
-        Self::start_with_timeout(expected_echo, 3).await
+        Self::start_with_timeout(NO_STATE_URL, 3).await
     }
 
     async fn start_with_timeout(expected_echo: &'static str, timeout_seconds: u64) -> Self {
@@ -476,6 +472,48 @@ tool = "echo"
     }
 }
 
+fn audit_text(harness: &Harness) -> String {
+    std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap()
+}
+
+fn tool_call_record(audit: &str) -> Value {
+    audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["t"] == "tool_call")
+        .unwrap()
+}
+
+fn context<'a>(
+    harness: &'a Harness,
+    journal: &'a JournalWriter,
+    vars: &'a mut ValueBag,
+) -> StepContext<'a> {
+    StepContext {
+        run: &harness.run,
+        journal,
+        vars,
+        llm: None,
+    }
+}
+
+async fn connect(mock: &MockMcp, ctx: &StepContext<'_>) -> mcp::McpSession {
+    mock.runtime
+        .connect(
+            "mock",
+            &mcp::McpAccess {
+                network_hosts: ["127.0.0.1".to_owned()].into(),
+                commands: Vec::new(),
+                workspace: ctx.run.workspace.as_std_path().to_owned(),
+                host_cgroup: None,
+                effects: None,
+            },
+            ctx.run.cancellation.clone(),
+        )
+        .await
+        .unwrap()
+}
+
 fn authorization_harness(optional: bool, action: Option<&str>) -> Harness {
     let action = action
         .map(|action| format!("on_authorization_required = \"{action}\"\n"))
@@ -508,17 +546,19 @@ optional = {optional}
     ))
 }
 
-fn authorization_step() -> McpCallStep {
-    let spec = serde_json::from_value(json!({
+fn authorization_step(auth: &str, timeout_seconds: u64) -> McpCallStep {
+    let mut spec = json!({
         "id": "oauth",
         "transport": "streamable_http",
         "url": "http://127.0.0.1:1/mcp",
-        "auth": "oauth",
-        "oauth_store": "memory",
+        "auth": auth,
         "allowed_hosts": ["127.0.0.1"],
-        "timeout_seconds": 3
-    }))
-    .unwrap();
+        "timeout_seconds": timeout_seconds
+    });
+    if auth == "oauth" {
+        spec["oauth_store"] = json!("memory");
+    }
+    let spec = serde_json::from_value(spec).unwrap();
     McpCallStep {
         runtime: Arc::new(mcp::McpRuntime::from_specs(vec![spec]).unwrap()),
     }
@@ -530,28 +570,8 @@ async fn execute_authorization_step(
     journal: &JournalWriter,
 ) -> Result<StepOutcome, StepError> {
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = StepContext {
-        run: &harness.run,
-        journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let mut ctx = context(harness, journal, &mut vars);
     step.execute(&mut ctx, &harness.node).await
-}
-
-fn transport_error_step() -> McpCallStep {
-    let spec = serde_json::from_value(json!({
-        "id": "oauth",
-        "transport": "streamable_http",
-        "url": "http://127.0.0.1:1/mcp",
-        "auth": "none",
-        "allowed_hosts": ["127.0.0.1"],
-        "timeout_seconds": 1
-    }))
-    .unwrap();
-    McpCallStep {
-        runtime: Arc::new(mcp::McpRuntime::from_specs(vec![spec]).unwrap()),
-    }
 }
 
 fn params(policy: Option<McpCleanupPolicy>, optional: bool) -> McpCallParams {
@@ -588,33 +608,7 @@ async fn execute(
     node: &NodeDef,
     ask: impl Into<Value>,
 ) -> Result<DirectMcpCallOutcome, StepError> {
-    let session = mock
-        .runtime
-        .connect(
-            "mock",
-            &mcp::McpAccess {
-                network_hosts: ["127.0.0.1".to_owned()].into(),
-                commands: Vec::new(),
-                workspace: ctx.run.workspace.as_std_path().to_owned(),
-                host_cgroup: None,
-                effects: None,
-            },
-            ctx.run.cancellation.clone(),
-        )
-        .await
-        .unwrap();
-    let result = execute_direct_mcp_call(
-        &session,
-        "echo",
-        json!({"ask": ask.into()}),
-        ctx,
-        node,
-        3,
-        1024 * 1024,
-    )
-    .await;
-    session.close().await.unwrap();
-    result
+    execute_with_arguments(mock, ctx, node, json!({ "ask": ask.into() })).await
 }
 
 async fn execute_large(
@@ -631,64 +625,61 @@ async fn execute_with_arguments(
     node: &NodeDef,
     arguments: Value,
 ) -> Result<DirectMcpCallOutcome, StepError> {
-    let session = mock
-        .runtime
-        .connect(
-            "mock",
-            &mcp::McpAccess {
-                network_hosts: ["127.0.0.1".to_owned()].into(),
-                commands: Vec::new(),
-                workspace: ctx.run.workspace.as_std_path().to_owned(),
-                host_cgroup: None,
-                effects: None,
-            },
-            ctx.run.cancellation.clone(),
-        )
-        .await
-        .unwrap();
+    let session = connect(mock, ctx).await;
     let result =
         execute_direct_mcp_call(&session, "echo", arguments, ctx, node, 3, 1024 * 1024).await;
     session.close().await.unwrap();
     result
 }
 
+const AUTHORIZATION_POLICY_CASES: [(bool, Option<&str>, &str, &str); 5] = [
+    (false, None, "fail", "default"),
+    (true, None, "degrade", "default"),
+    (false, Some("wait"), "wait", "node_parameter"),
+    (false, Some("degrade"), "degrade", "node_parameter"),
+    (true, Some("fail"), "fail", "node_parameter"),
+];
+
+fn assert_authorization_outcome(result: &Result<StepOutcome, StepError>, expected: &str) {
+    match expected {
+        "fail" => assert!(matches!(
+            result,
+            Err(StepError::McpAuthorizationRequired { server, .. }) if server == "oauth"
+        )),
+        "wait" => assert!(matches!(
+            result,
+            Ok(StepOutcome::NeedsUser { question, .. })
+                if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
+        )),
+        "degrade" => assert!(matches!(
+            result,
+            Ok(StepOutcome::Success { output: None, .. })
+        )),
+        _ => unreachable!(),
+    }
+}
+
+fn assert_authorization_prerequisite(harness: &Harness, expected: &str, source: &str) {
+    let event = harness.records("mcp_authorization_required");
+    assert_eq!(event.len(), 1, "{event:?}");
+    assert_eq!(event[0]["node"], "call");
+    assert_eq!(event[0]["server"], "oauth");
+    assert_eq!(event[0]["phase"], "connect");
+    assert_eq!(event[0]["action"], expected);
+    assert_eq!(event[0]["source"], source);
+    assert!(harness.records("operation_started").is_empty());
+    assert!(harness.records("tool_call").is_empty());
+}
+
 #[tokio::test]
 async fn typed_oauth_prerequisite_obeys_action_defaults_and_provenance() {
-    for (optional, configured, expected, source) in [
-        (false, None, "fail", "default"),
-        (true, None, "degrade", "default"),
-        (false, Some("wait"), "wait", "node_parameter"),
-        (false, Some("degrade"), "degrade", "node_parameter"),
-        (true, Some("fail"), "fail", "node_parameter"),
-    ] {
+    for (optional, configured, expected, source) in AUTHORIZATION_POLICY_CASES {
         let harness = authorization_harness(optional, configured);
         let journal = harness.journal();
-        let result = execute_authorization_step(&authorization_step(), &harness, &journal).await;
-        match expected {
-            "fail" => assert!(matches!(
-                result,
-                Err(StepError::McpAuthorizationRequired { server, .. }) if server == "oauth"
-            )),
-            "wait" => assert!(matches!(
-                result,
-                Ok(StepOutcome::NeedsUser { question, .. })
-                    if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
-            )),
-            "degrade" => assert!(matches!(
-                result,
-                Ok(StepOutcome::Success { output: None, .. })
-            )),
-            _ => unreachable!(),
-        }
-        let event = harness.records("mcp_authorization_required");
-        assert_eq!(event.len(), 1);
-        assert_eq!(event[0]["node"], "call");
-        assert_eq!(event[0]["server"], "oauth");
-        assert_eq!(event[0]["phase"], "connect");
-        assert_eq!(event[0]["action"], expected);
-        assert_eq!(event[0]["source"], source);
-        assert!(harness.records("operation_started").is_empty());
-        assert!(harness.records("tool_call").is_empty());
+        let result =
+            execute_authorization_step(&authorization_step("oauth", 3), &harness, &journal).await;
+        assert_authorization_outcome(&result, expected);
+        assert_authorization_prerequisite(&harness, expected, source);
     }
 }
 
@@ -709,7 +700,8 @@ async fn authorization_degrade_refuses_to_hide_a_prior_external_operation() {
         )
         .unwrap();
 
-    let result = execute_authorization_step(&authorization_step(), &harness, &journal).await;
+    let result =
+        execute_authorization_step(&authorization_step("oauth", 3), &harness, &journal).await;
     assert!(matches!(
         result,
         Err(StepError::Refused { message, .. })
@@ -727,7 +719,7 @@ async fn authorization_degrade_refuses_to_hide_a_prior_external_operation() {
 async fn unrelated_transport_failures_are_not_authorization_prerequisites() {
     let harness = authorization_harness(false, None);
     let journal = harness.journal();
-    let error = execute_authorization_step(&transport_error_step(), &harness, &journal)
+    let error = execute_authorization_step(&authorization_step("none", 1), &harness, &journal)
         .await
         .expect_err("an unavailable unauthenticated MCP server must fail");
     assert!(!matches!(error, StepError::McpAuthorizationRequired { .. }));
@@ -739,7 +731,7 @@ async fn unrelated_transport_failures_are_not_authorization_prerequisites() {
 async fn empty_authorization_form_answer_rechecks_and_never_dispatches() {
     let mut harness = authorization_harness(false, Some("wait"));
     let journal = harness.journal();
-    let step = authorization_step();
+    let step = authorization_step("oauth", 3);
     let first = execute_authorization_step(&step, &harness, &journal)
         .await
         .unwrap();
@@ -773,12 +765,7 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
         let harness = Harness::new();
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let execution = execute(&mock, &ctx, &harness.node, false).await;
         let Ok(DirectMcpCallOutcome::Complete { value: ref raw, .. }) = execution else {
             panic!("{execution:?}")
@@ -799,12 +786,7 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
         assert_eq!(fact["status"], "succeeded");
         assert_eq!(fact["result"]["value"], raw);
         assert_policy(fact, policy);
-        let audit = std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap();
-        let call: Value = audit
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|record| record["t"] == "tool_call")
-            .unwrap();
+        let call = tool_call_record(&audit_text(&harness));
         assert_eq!(call["result"]["value"], raw);
         assert_eq!(call["status"], "succeeded");
         assert!(call["error"].is_null());
@@ -813,12 +795,7 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
         // Reopen from disk: the external-operation guard returns the cached
         // completed result, rather than sending a second tools/call.
         let journal = harness.journal();
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let replay = execute(&mock, &ctx, &harness.node, false).await.unwrap();
         assert!(matches!(replay, DirectMcpCallOutcome::Complete { value, .. } if value == raw));
         assert_eq!(mock.hits.lock().unwrap().len(), before);
@@ -832,12 +809,7 @@ async fn pending_continuation_survives_every_cleanup_disposition() {
         let mut harness = Harness::new();
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let execution = execute(&mock, &ctx, &harness.node, true).await;
         let Ok(DirectMcpCallOutcome::NeedsUser(ref question)) = execution else {
             panic!("{execution:?}")
@@ -868,12 +840,7 @@ async fn pending_continuation_survives_every_cleanup_disposition() {
                 .run
                 .answers
                 .insert(question_id, json!({"response_0": {"name": "Ada"}}));
-            let ctx = StepContext {
-                run: &harness.run,
-                journal: &journal,
-                vars: &mut vars,
-                llm: None,
-            };
+            let ctx = context(&harness, &journal, &mut vars);
             let resumed = execute(&mock, &ctx, &harness.node, true).await.unwrap();
             assert!(matches!(resumed, DirectMcpCallOutcome::Complete { .. }));
             assert_eq!(mock.hits.lock().unwrap().len(), before + 1);
@@ -891,12 +858,7 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
     let mut harness = Harness::new();
     let journal = harness.journal();
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = context(&harness, &journal, &mut vars);
     let unsafe_url = format!("http://{addr}/unsafe");
     let error = execute(&mock, &ctx, &harness.node, unsafe_url.clone())
         .await
@@ -927,12 +889,7 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
     harness = Harness::new();
     let mut journal = harness.journal();
     for round in 0..3 {
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let result = execute(&mock, &ctx, &harness.node, url.clone())
             .await
             .unwrap();
@@ -973,12 +930,7 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
                 .run
                 .answers
                 .insert(question.id.clone(), values.clone());
-            let ctx = StepContext {
-                run: &harness.run,
-                journal: &journal,
-                vars: &mut vars,
-                llm: None,
-            };
+            let ctx = context(&harness, &journal, &mut vars);
             assert!(
                 execute(&mock, &ctx, &harness.node, url.clone())
                     .await
@@ -1012,12 +964,7 @@ async fn direct_mcp_url_server_error_after_consent_is_sanitized() {
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
     let url = "reject".to_string();
     let question = {
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let DirectMcpCallOutcome::NeedsUser(question) =
             execute(&mock, &ctx, &harness.node, url.clone())
                 .await
@@ -1040,12 +987,7 @@ async fn direct_mcp_url_server_error_after_consent_is_sanitized() {
         )
         .unwrap();
     let error = {
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         execute(&mock, &ctx, &harness.node, url.clone())
             .await
             .unwrap_err()
@@ -1079,7 +1021,7 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
         (NO_STATE_URL, true, false),
         ("[redacted]", false, false),
     ] {
-        let mock = MockMcp::start_with_echo(expected_echo).await;
+        let mock = MockMcp::start_with_timeout(expected_echo, 3).await;
         let mut harness = Harness::new();
         let args = json!({"ask":"no-state","invalid":invalid});
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
@@ -1093,12 +1035,7 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
         ] {
             let journal = harness.journal();
             let outcome = {
-                let ctx = StepContext {
-                    run: &harness.run,
-                    journal: &journal,
-                    vars: &mut vars,
-                    llm: None,
-                };
+                let ctx = context(&harness, &journal, &mut vars);
                 execute_with_arguments(&mock, &ctx, &harness.node, args.clone())
                     .await
                     .unwrap()
@@ -1132,12 +1069,7 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
             harness.run.answers.insert(question.id, projection);
         }
         let journal = harness.journal();
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let execution = execute_with_arguments(&mock, &ctx, &harness.node, args.clone()).await;
         let settled = settle_direct_mcp(
             &ctx,
@@ -1154,12 +1086,8 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
             .values()
             .find(|record| !record.digest.is_empty())
             .unwrap();
-        let audit = std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap();
-        let event = audit
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|record| record["t"] == "tool_call")
-            .unwrap();
+        let audit = audit_text(&harness);
+        let event = tool_call_record(&audit);
         assert!(!audit.contains("synthetic-direct-no-state"));
         if !succeeds {
             assert_eq!(
@@ -1243,12 +1171,7 @@ fn execution_errors_keep_their_own_handling_including_optional_degradation() {
             let harness = Harness::new();
             let journal = harness.journal();
             let mut vars = ValueBag::with_inputs(BTreeMap::new());
-            let ctx = StepContext {
-                run: &harness.run,
-                journal: &journal,
-                vars: &mut vars,
-                llm: None,
-            };
+            let ctx = context(&harness, &journal, &mut vars);
             let settled = settle(
                 &ctx,
                 &harness.node,
@@ -1273,12 +1196,7 @@ fn execution_errors_keep_their_own_handling_including_optional_degradation() {
                 fact["cleanup_settlement"].is_null(),
                 "execution errors never select a cleanup policy"
             );
-            let audit = std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap();
-            let call: Value = audit
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .find(|record| record["t"] == "tool_call")
-                .unwrap();
+            let call = tool_call_record(&audit_text(&harness));
             assert_eq!(call["status"], if optional { "degraded" } else { "failed" });
             assert_eq!(call["error"]["code"], "execution_failed");
             assert!(
@@ -1316,12 +1234,7 @@ fn cleanup_success_does_not_select_cleanup_policy() {
         let harness = Harness::new();
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let outcome = settle_direct_mcp(
             &ctx,
             &harness.node,
@@ -1339,12 +1252,7 @@ fn cleanup_success_does_not_select_cleanup_policy() {
             matches!(outcome, StepOutcome::Success { output: Some(value), .. } if value["result"]["ok"] == true)
         );
         assert!(harness.records("mcp_cleanup_settled").is_empty());
-        let audit = std::fs::read_to_string(harness.run.metadata.join("audit.jsonl")).unwrap();
-        let call: Value = audit
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|record| record["t"] == "tool_call")
-            .unwrap();
+        let call = tool_call_record(&audit_text(&harness));
         assert!(call["cleanup_error"].is_null());
         assert!(call["cleanup_settlement"].is_null());
     }
@@ -1373,12 +1281,7 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
     )
     .unwrap();
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = context(&harness, &journal, &mut vars);
     let execution = execute_large(&mock, &ctx, &harness.node).await;
     let Ok(DirectMcpCallOutcome::Complete { value: ref raw, .. }) = execution else {
         panic!("{execution:?}");
@@ -1400,12 +1303,7 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
     assert!(!harness.run.metadata.join("audit.jsonl").exists());
     drop(journal);
     let journal = harness.journal();
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = context(&harness, &journal, &mut vars);
     let replay = execute_large(&mock, &ctx, &harness.node).await.unwrap();
     assert!(matches!(replay, DirectMcpCallOutcome::Complete { value, .. } if value == raw));
     assert_eq!(mock.hits.lock().unwrap().len(), before);
@@ -1433,12 +1331,7 @@ tool = "echo"
         ));
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let mock = MockMcp::start().await;
         // Between the shared 32 KiB ceiling and the direct path's 64 KiB
         // shipped default: only a configured override may truncate it.
@@ -1511,12 +1404,7 @@ max_tool_value_bytes = 98304
     );
     let journal = harness.journal();
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = context(&harness, &journal, &mut vars);
     let mock = MockMcp::start().await;
     // `size` is doubled in the journaled result (`content` plus
     // `structuredContent`), so 35 KiB of text separates the 64 KiB shipped
@@ -1568,12 +1456,7 @@ fn cleanup_policy_never_hides_invalid_completed_output_even_when_optional() {
             let harness = Harness::new();
             let journal = harness.journal();
             let mut vars = ValueBag::with_inputs(BTreeMap::new());
-            let ctx = StepContext {
-                run: &harness.run,
-                journal: &journal,
-                vars: &mut vars,
-                llm: None,
-            };
+            let ctx = context(&harness, &journal, &mut vars);
             let mut params = params(policy, optional);
             params.output_schema = Some(json!({"type": "string"}));
             let cleanup_error = StepError::failed("call", "injected close failure");
@@ -1755,12 +1638,7 @@ async fn direct_mcp_task_restores_form_and_updates_after_restart() {
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
     let answers = {
         let journal = harness.journal();
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = context(&harness, &journal, &mut vars);
         let DirectMcpCallOutcome::NeedsUser(question) =
             execute_with_arguments(&mock, &ctx, &harness.node, args.clone())
                 .await
@@ -1804,12 +1682,7 @@ async fn direct_mcp_task_restores_form_and_updates_after_restart() {
         .state()
         .ensure_resumable_operations(&harness.run.metadata)
         .unwrap();
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = context(&harness, &journal, &mut vars);
     let DirectMcpCallOutcome::Complete {
         value,
         private_url: false,
@@ -1859,27 +1732,8 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
     };
     let mut vars = ValueBag::with_inputs(BTreeMap::new());
     let journal = harness.journal();
-    let ctx = StepContext {
-        run: &harness.run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
-    let session = mock
-        .runtime
-        .connect(
-            "mock",
-            &mcp::McpAccess {
-                network_hosts: ["127.0.0.1".to_owned()].into(),
-                commands: Vec::new(),
-                workspace: ctx.run.workspace.as_std_path().to_owned(),
-                host_cgroup: None,
-                effects: None,
-            },
-            ctx.run.cancellation.clone(),
-        )
-        .await
-        .unwrap();
+    let ctx = context(&harness, &journal, &mut vars);
+    let session = connect(&mock, &ctx).await;
     // The test-only runtime probe models OAuth/stdio's session-bound handles
     // while preserving the direct step and deterministic server boundary.
     assert!(!session.supports_task_resume_after_session_close());
@@ -1940,38 +1794,6 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
 // the shared `mcp::test_support` issuer plus 401 MCP fixture.
 use mcp::test_support::{OAuthFixture, OAuthRefresh};
 
-fn real_oauth_harness(optional: bool, action: Option<&str>) -> Harness {
-    let action = action
-        .map(|action| format!("on_authorization_required = \"{action}\"\n"))
-        .unwrap_or_default();
-    Harness::with_manifest(&format!(
-        r#"
-[generator]
-id = "cleanup-test"
-name = "Authorization test"
-version = "0.1.0"
-[permissions]
-fs_read = []
-fs_write = ["workspace"]
-network = ["127.0.0.1"]
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "call"
-type = "mcp.call"
-[flow.params]
-server = "oauth"
-tool = "echo"
-arguments = {{}}
-side_effects = false
-optional = {optional}
-{action}"#
-    ))
-}
-
 fn assert_no_oauth_disclosure(message: &str, debug: &str) {
     for rendered in [message, debug] {
         assert!(!rendered.contains("private-"), "{rendered}");
@@ -1985,82 +1807,39 @@ fn assert_no_oauth_disclosure(message: &str, debug: &str) {
 
 #[tokio::test]
 async fn oauth_expired_refresh_rejection_flows_through_contract_policy() {
-    use std::sync::atomic::Ordering;
-    for (optional, configured, expected, source) in [
-        (false, None, "fail", "default"),
-        (true, None, "degrade", "default"),
-        (false, Some("wait"), "wait", "node_parameter"),
-        (false, Some("degrade"), "degrade", "node_parameter"),
-        (true, Some("fail"), "fail", "node_parameter"),
-    ] {
-        let fixture = OAuthFixture::start("oauth", 0, OAuthRefresh::InvalidGrant).await;
-        fixture.login().await;
-        let harness = real_oauth_harness(optional, configured);
-        let journal = harness.journal();
-        let step = McpCallStep {
-            runtime: Arc::new(fixture.mcp.clone()),
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            execute_authorization_step(&step, &harness, &journal),
-        )
-        .await
-        .expect("expired OAuth session open must finish before the watchdog");
-        match expected {
-            "fail" => assert!(
-                matches!(
-                    result,
-                    Err(StepError::McpAuthorizationRequired { ref server, .. })
-                        if server == "oauth"
-                ),
-                "{result:?}"
-            ),
-            "wait" => assert!(
-                matches!(
-                    result,
-                    Ok(StepOutcome::NeedsUser { ref question, .. })
-                        if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
-                ),
-                "{result:?}"
-            ),
-            "degrade" => assert!(
-                matches!(result, Ok(StepOutcome::Success { output: None, .. })),
-                "{result:?}"
-            ),
-            _ => unreachable!(),
-        }
-        // An expired credential must fail before any MCP request or tool
-        // dispatch, so the contract keeps its fail/wait/degrade provenance.
-        let event = harness.records("mcp_authorization_required");
-        assert_eq!(event.len(), 1, "{event:?}");
-        assert_eq!(event[0]["node"], "call");
-        assert_eq!(event[0]["server"], "oauth");
-        assert_eq!(event[0]["phase"], "connect");
-        assert_eq!(event[0]["action"], expected);
-        assert_eq!(event[0]["source"], source);
-        assert!(harness.records("operation_started").is_empty());
-        assert!(harness.records("tool_call").is_empty());
-        assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
-        if let Err(error) = &result {
-            assert_no_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
-        }
-    }
+    // An expired credential must fail before any MCP request or tool
+    // dispatch, so the contract keeps its fail/wait/degrade provenance.
+    exercise_oauth_policy_flow(
+        0,
+        "expired OAuth session open must finish before the watchdog",
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn oauth_reactive_401_invalid_grant_flows_through_contract_policy() {
+    // A locally fresh token the server rejects exercises the reactive 401
+    // challenge plus the silent `invalid_grant` refresh behind it.
+    exercise_oauth_policy_flow(
+        3600,
+        "reactive OAuth session open must finish before the watchdog",
+        true,
+    )
+    .await;
+}
+
+async fn exercise_oauth_policy_flow(
+    expiry_seconds: u64,
+    watchdog: &str,
+    mcp_request_observed: bool,
+) {
     use std::sync::atomic::Ordering;
-    for (optional, configured, expected, source) in [
-        (false, None, "fail", "default"),
-        (true, None, "degrade", "default"),
-        (false, Some("wait"), "wait", "node_parameter"),
-        (false, Some("degrade"), "degrade", "node_parameter"),
-        (true, Some("fail"), "fail", "node_parameter"),
-    ] {
-        let fixture = OAuthFixture::start("oauth", 3600, OAuthRefresh::InvalidGrant).await;
+    for (optional, configured, expected, source) in AUTHORIZATION_POLICY_CASES {
+        let fixture =
+            OAuthFixture::start("oauth", expiry_seconds, OAuthRefresh::InvalidGrant).await;
         fixture.login().await;
-        let harness = real_oauth_harness(optional, configured);
+        let harness = authorization_harness(optional, configured);
         let journal = harness.journal();
         let step = McpCallStep {
             runtime: Arc::new(fixture.mcp.clone()),
@@ -2070,42 +1849,14 @@ async fn oauth_reactive_401_invalid_grant_flows_through_contract_policy() {
             execute_authorization_step(&step, &harness, &journal),
         )
         .await
-        .expect("reactive OAuth session open must finish before the watchdog");
-        match expected {
-            "fail" => assert!(
-                matches!(
-                    result,
-                    Err(StepError::McpAuthorizationRequired { ref server, .. })
-                        if server == "oauth"
-                ),
-                "{result:?}"
-            ),
-            "wait" => assert!(
-                matches!(
-                    result,
-                    Ok(StepOutcome::NeedsUser { ref question, .. })
-                        if question.id.starts_with("mcp-auth:") && question.fields.is_empty()
-                ),
-                "{result:?}"
-            ),
-            "degrade" => assert!(
-                matches!(result, Ok(StepOutcome::Success { output: None, .. })),
-                "{result:?}"
-            ),
-            _ => unreachable!(),
+        .expect(watchdog);
+        assert_authorization_outcome(&result, expected);
+        assert_authorization_prerequisite(&harness, expected, source);
+        if mcp_request_observed {
+            assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+        } else {
+            assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
         }
-        // A locally fresh token the server rejects exercises the reactive
-        // 401 challenge plus the silent `invalid_grant` refresh behind it.
-        let event = harness.records("mcp_authorization_required");
-        assert_eq!(event.len(), 1, "{event:?}");
-        assert_eq!(event[0]["node"], "call");
-        assert_eq!(event[0]["server"], "oauth");
-        assert_eq!(event[0]["phase"], "connect");
-        assert_eq!(event[0]["action"], expected);
-        assert_eq!(event[0]["source"], source);
-        assert!(harness.records("operation_started").is_empty());
-        assert!(harness.records("tool_call").is_empty());
-        assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
         assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
         if let Err(error) = &result {
             let message = error.to_string();
@@ -2123,7 +1874,7 @@ async fn oauth_transient_refresh_failure_stays_generic_without_dispatch() {
     use std::sync::atomic::Ordering;
     let fixture = OAuthFixture::start("oauth", 0, OAuthRefresh::Transient).await;
     fixture.login().await;
-    let harness = real_oauth_harness(false, None);
+    let harness = authorization_harness(false, None);
     let journal = harness.journal();
     let step = McpCallStep {
         runtime: Arc::new(fixture.mcp.clone()),
