@@ -77,6 +77,16 @@ fn hosted_search_is_off_by_default() {
         payload.get("max_tool_calls").is_none(),
         "no call bound without the opt-in: {payload}"
     );
+    let response = parse_responses_response(
+        searched_response(),
+        false,
+        WebSearchBilling::OpenaiSearchActions,
+    )
+    .expect("the response should parse");
+    assert!(
+        response.web_search.is_none(),
+        "a request without the opt-in reports no hosted search"
+    );
 }
 
 #[test]
@@ -180,20 +190,6 @@ fn hosted_search_count_distinguishes_zero_from_unknown() {
 }
 
 #[test]
-fn hosted_search_is_absent_when_the_request_did_not_ask_for_it() {
-    let response = parse_responses_response(
-        searched_response(),
-        false,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the response should parse");
-    assert!(
-        response.web_search.is_none(),
-        "a request without the opt-in reports no hosted search"
-    );
-}
-
-#[test]
 fn hosted_search_carries_provider_state_for_the_replay() {
     let response = parse_responses_response(
         searched_response(),
@@ -223,77 +219,6 @@ fn hosted_search_carries_provider_state_for_the_replay() {
         plain.provider_state.is_none(),
         "a response without a hosted call replays no provider state"
     );
-}
-
-#[tokio::test]
-async fn hosted_search_stream_outcome_matches_the_direct_parse() {
-    let (events, _receiver) = mpsc::channel(8);
-    let mut accumulator = HttpStreamAccumulator::new(
-        ApiFlavor::Responses,
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the Responses accumulator should build");
-    let streamed = accumulator
-        .ingest(
-            json!({ "type": "response.completed", "response": searched_response() }),
-            &events,
-        )
-        .await
-        .expect("the stream should ingest")
-        .expect("the stream should end with a response");
-    let direct = parse_responses_response(
-        searched_response(),
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the searched response should parse");
-    assert_eq!(streamed.web_search, direct.web_search);
-}
-
-#[tokio::test]
-async fn openai_search_stream_falls_back_to_observed_search_actions() {
-    let (events, _receiver) = mpsc::channel(8);
-    let mut accumulator = HttpStreamAccumulator::new(
-        ApiFlavor::Responses,
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .expect("the Responses accumulator should build");
-    accumulator
-        .ingest(
-            json!({
-                "type": "response.output_item.done",
-                "item": {
-                    "id": "ws_1",
-                    "type": "web_search_call",
-                    "action": { "type": "search", "query": "qcg" }
-                }
-            }),
-            &events,
-        )
-        .await
-        .expect("the stream should ingest");
-    let streamed = accumulator
-        .ingest(
-            json!({
-                "type": "response.completed",
-                "response": {
-                    "status": "completed",
-                    "output_text": "answer",
-                    "usage": { "input_tokens": 4, "output_tokens": 1 }
-                }
-            }),
-            &events,
-        )
-        .await
-        .expect("the stream should ingest")
-        .expect("the stream should end with a response");
-    let outcome = streamed
-        .web_search
-        .expect("the hosted search outcome should be reported");
-    assert_eq!(outcome.calls, Some(1));
-    assert_eq!(outcome.events.len(), 1);
 }
 
 #[tokio::test]
@@ -512,6 +437,25 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
             assert_eq!(outcome.citations.len(), expected_citations);
         }
     }
+    // Observed stream actions fill the count when the terminal omits output.
+    let outcome = stream_search_response(
+        json!({
+            "status": "completed",
+            "output_text": "answer",
+            "usage": { "input_tokens": 4, "output_tokens": 1 }
+        }),
+        OpenaiSearchActions,
+        vec![json!({
+            "id": "ws_1",
+            "type": "web_search_call",
+            "action": { "type": "search", "query": "qcg" }
+        })],
+    )
+    .await
+    .web_search
+    .expect("the hosted search outcome should be reported");
+    assert_eq!(outcome.calls, Some(1));
+    assert_eq!(outcome.events.len(), 1);
 }
 
 #[test]
@@ -622,6 +566,25 @@ async fn openai_search_count_uses_normalized_actions() {
     assert_eq!(streamed.web_search.unwrap(), direct);
 }
 
+fn anthropic_request() -> ChatRequest {
+    let mut request = search_request();
+    request.provider = "claude".into();
+    request
+}
+
+fn anthropic_reply(content: Value, stop: &str) -> ChatResponse {
+    crate::anthropic::parse_response(
+        json!({
+            "content": content,
+            "stop_reason": stop,
+            "usage": {"input_tokens": 10, "output_tokens": 8}
+        }),
+        true,
+        WebSearchBilling::Unknown,
+    )
+    .expect("the Anthropic reply should parse")
+}
+
 #[tokio::test]
 async fn anthropic_web_search_requires_registry_capability_and_rejects_options() {
     let registry = test_provider_row(
@@ -632,8 +595,7 @@ async fn anthropic_web_search_requires_registry_capability_and_rejects_options()
     );
     let router = LlmRouter::parse_text(&registry).unwrap();
     let provider = &router.providers["claude"];
-    let mut request = search_request();
-    request.provider = "claude".into();
+    let mut request = anthropic_request();
     request.model = "without-search".into();
     request.temperature = None;
     request.seed = None;
@@ -685,8 +647,7 @@ async fn anthropic_web_search_requires_registry_capability_and_rejects_options()
 #[tokio::test]
 async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citations() {
     use crate::anthropic::{parse_response, seal_response};
-    let mut request = search_request();
-    request.provider = "claude".into();
+    let request = anthropic_request();
     let citation = json!({"type":"web_search_result_location", "url":"https://example.com/a", "title":"A", "cited_text":"quote", "encrypted_index":"opaque-index"});
     let blocks = json!([
         {"type":"thinking", "thinking":"thought", "signature":"signed"},
@@ -818,8 +779,7 @@ fn anthropic_search_error_codes_are_bounded_and_safe() {
 fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_user() {
     use crate::anthropic::{parse_response, remaining_uses, seal_response};
 
-    let mut request = search_request();
-    request.provider = "claude".into();
+    let mut request = anthropic_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 2;
     let malformed = parse_response(
         json!({
@@ -832,19 +792,13 @@ fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_u
     )
     .unwrap_err();
     assert!(malformed.message.contains("requires a client tool call"));
-    let response = parse_response(
-        json!({
-            "content": [
-                {"type":"server_tool_use", "id":"search_1", "name":"web_search", "input":{"query":"rust"}},
-                {"type":"tool_use", "id":"client_1", "name":"lookup", "input":{}}
-            ],
-            "stop_reason":"tool_use",
-            "usage":{"input_tokens":10, "output_tokens":8}
-        }),
-        true,
-        WebSearchBilling::Unknown,
-    )
-    .unwrap();
+    let response = anthropic_reply(
+        json!([
+            {"type":"server_tool_use", "id":"search_1", "name":"web_search", "input":{"query":"rust"}},
+            {"type":"tool_use", "id":"client_1", "name":"lookup", "input":{}}
+        ]),
+        "tool_use",
+    );
     let response = seal_response(&request, response).unwrap();
     let state = response.provider_state.unwrap().as_array().unwrap().clone();
     request.messages.push(ChatMessage::provider_state(state));
@@ -871,16 +825,7 @@ fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_u
             .message
             .contains("requires provider web search opt-in")
     );
-    let missing_result = parse_response(
-        json!({
-            "content": [{"type":"text", "text":"answer"}],
-            "stop_reason":"end_turn",
-            "usage":{"input_tokens":10, "output_tokens":8}
-        }),
-        true,
-        WebSearchBilling::Unknown,
-    )
-    .unwrap();
+    let missing_result = anthropic_reply(json!([{"type":"text", "text":"answer"}]), "end_turn");
     assert!(
         seal_response(&request, missing_result)
             .unwrap_err()
@@ -900,27 +845,14 @@ fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_u
 
 #[test]
 fn anthropic_search_result_can_follow_its_use_in_a_later_pause_segment() {
-    use crate::anthropic::{parse_response, remaining_uses, seal_response, tool_max_uses};
+    use crate::anthropic::{remaining_uses, seal_response, tool_max_uses};
 
-    let mut request = search_request();
-    request.provider = "claude".into();
+    let mut request = anthropic_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 1;
-    let reply = |content, stop| {
-        parse_response(
-            json!({
-                "content": content,
-                "stop_reason": stop,
-                "usage": {"input_tokens": 10, "output_tokens": 8}
-            }),
-            true,
-            WebSearchBilling::Unknown,
-        )
-        .unwrap()
-    };
 
     let started = seal_response(
         &request,
-        reply(
+        anthropic_reply(
             json!([{
                 "type": "server_tool_use",
                 "id": "search_1",
@@ -937,7 +869,7 @@ fn anthropic_search_result_can_follow_its_use_in_a_later_pause_segment() {
 
     let settled = seal_response(
         &request,
-        reply(
+        anthropic_reply(
             json!([{
                 "type": "web_search_tool_result",
                 "tool_use_id": "search_1",
@@ -963,16 +895,16 @@ fn anthropic_search_result_can_follow_its_use_in_a_later_pause_segment() {
 
 #[test]
 fn anthropic_paused_search_rejects_repeated_uses_excess_uses_and_stalls() {
-    use crate::anthropic::{parse_response, seal_response};
+    use crate::anthropic::seal_response;
     let mut request = search_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 1;
     let invocation =
         |id| json!({"type":"server_tool_use","name":"web_search","id":id,"input":{"query":"q"}});
-    let reply = |content, stop| {
-        parse_response(json!({"content":content,"stop_reason":stop,"usage":{"input_tokens":10,"output_tokens":8}}), true, WebSearchBilling::Unknown).unwrap()
-    };
-    let initial =
-        seal_response(&request, reply(json!([invocation("first")]), "pause_turn")).unwrap();
+    let initial = seal_response(
+        &request,
+        anthropic_reply(json!([invocation("first")]), "pause_turn"),
+    )
+    .unwrap();
     request.messages.push(ChatMessage::provider_state(
         initial.provider_state.unwrap().as_array().cloned().unwrap(),
     ));
@@ -985,7 +917,7 @@ fn anthropic_paused_search_rejects_repeated_uses_excess_uses_and_stalls() {
         ),
     ] {
         assert!(
-            seal_response(&request, reply(blocks, "pause_turn"))
+            seal_response(&request, anthropic_reply(blocks, "pause_turn"))
                 .unwrap_err()
                 .message
                 .contains(message)
@@ -993,7 +925,7 @@ fn anthropic_paused_search_rejects_repeated_uses_excess_uses_and_stalls() {
     }
     let settled = seal_response(
         &request,
-        reply(
+        anthropic_reply(
             json!([{"type":"web_search_tool_result","tool_use_id":"first","content":[]}]),
             "pause_turn",
         ),
