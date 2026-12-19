@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use engine::{Engine, JournalLimits, Progress, ReuseSource, RunOptions, RunState, test_support};
+use engine::{Engine, JournalLimits, Progress, ReuseSource, RunState, test_support};
 use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage,
 };
@@ -43,20 +43,15 @@ impl LlmProvider for Echo {
 }
 
 fn echo(down: bool) -> Arc<Echo> {
-    Arc::new(Echo {
-        calls: AtomicUsize::new(0),
-        down: AtomicBool::new(down),
-        usage: TokenUsage::default(),
-    })
+    echo_with_usage(down, TokenUsage::default())
 }
 
 /// Distinct metered usage makes inherited and newly charged counters
 /// distinguishable in the reset-child journal.
 fn metered_echo(down: bool) -> Arc<Echo> {
-    Arc::new(Echo {
-        calls: AtomicUsize::new(0),
-        down: AtomicBool::new(down),
-        usage: TokenUsage {
+    echo_with_usage(
+        down,
+        TokenUsage {
             input: 7,
             output: 3,
             reasoning: 0,
@@ -64,14 +59,15 @@ fn metered_echo(down: bool) -> Arc<Echo> {
             cache_creation_input: 1,
             ..Default::default()
         },
-    })
+    )
 }
 
-struct Dir(Utf8PathBuf);
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn echo_with_usage(down: bool, usage: TokenUsage) -> Arc<Echo> {
+    Arc::new(Echo {
+        calls: AtomicUsize::new(0),
+        down: AtomicBool::new(down),
+        usage,
+    })
 }
 
 const HEADER: &str = r#"
@@ -111,14 +107,8 @@ required = false
 
 /// A generator whose steps are `(id, extra node keys, prompt)`; each step
 /// needs its predecessor and writes `<id>.out`.
-fn generator(name: &str, steps: &[(&str, &str, &str)]) -> Dir {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "qcg-reuse-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    )))
-    .unwrap();
-    std::fs::create_dir_all(&root).unwrap();
+fn generator(name: &str, steps: &[(&str, &str, &str)]) -> TempRoot {
+    let root = TempRoot::new(&format!("qcg-reuse-{name}"));
     let mut manifest = HEADER.to_string();
     for (index, (id, extra, prompt)) in steps.iter().enumerate() {
         let needs = if index == 0 {
@@ -132,10 +122,10 @@ fn generator(name: &str, steps: &[(&str, &str, &str)]) -> Dir {
         std::fs::write(root.join(format!("{id}.txt")), prompt).unwrap();
     }
     std::fs::write(root.join(contract::MANIFEST_FILE), manifest).unwrap();
-    Dir(root)
+    root
 }
 
-fn chain() -> Dir {
+fn chain() -> TempRoot {
     generator(
         "chain",
         &[
@@ -150,7 +140,7 @@ fn chain() -> Dir {
 
 /// Stage the generator package where the continuation planner expects it.
 /// The source journal's contract digest is bound to these exact package bytes.
-fn stage_package(dir: &Dir, tag: &str) {
+fn stage_package(dir: &TempRoot, tag: &str) {
     let package = dir.0.join(tag).join("generator-package");
     std::fs::create_dir_all(&package).unwrap();
     for entry in std::fs::read_dir(&dir.0).unwrap() {
@@ -165,17 +155,8 @@ fn stage_package(dir: &Dir, tag: &str) {
 /// Two independent `llm.generate` nodes, neither producing output files:
 /// `a` settles successfully, `c` fails. This is the shape the service
 /// continuation planner accepts for preserving the successful paid call.
-fn paid_chain() -> Dir {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "qcg-paid-reuse-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )))
-    .unwrap();
-    std::fs::create_dir_all(&root).unwrap();
+fn paid_chain() -> TempRoot {
+    let root = TempRoot::new("qcg-paid-reuse");
     let mut manifest = HEADER.to_string();
     for id in ["a", "c"] {
         manifest.push_str(&format!(
@@ -185,7 +166,7 @@ fn paid_chain() -> Dir {
     std::fs::write(root.join("a.txt"), "STEP-A x").unwrap();
     std::fs::write(root.join("c.txt"), "STEP-C x").unwrap();
     std::fs::write(root.join(contract::MANIFEST_FILE), manifest).unwrap();
-    Dir(root)
+    root
 }
 
 fn inputs(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
@@ -196,7 +177,7 @@ fn inputs(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
 }
 
 async fn run(
-    dir: &Dir,
+    dir: &TempRoot,
     tag: &str,
     inputs: BTreeMap<String, Value>,
     provider: &Arc<Echo>,
@@ -205,28 +186,7 @@ async fn run(
     let mut registry = StepRegistry::new();
     crate::register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
     let run_dir = dir.0.join(tag);
-    let options = RunOptions {
-        elapsed_budget_mode: Default::default(),
-        output_dir: run_dir.join("workspace"),
-        json_events: false,
-        event_sender: None,
-        interactive: false,
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        max_total_steps: 100,
-        max_parallel_steps: 1,
-        parallel_compatibility: Default::default(),
-        llm_provider: Some(provider.clone()),
-        llm_seed_override: None,
-        run_refs: BTreeMap::new(),
-        reuse,
-        cancellation: Default::default(),
-        shutdown: None,
-        operation_completion_record_failed: std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ),
-        scheduler_yield: Default::default(),
-    };
+    let options = run_options(run_dir.join("workspace"), provider.clone(), reuse);
     Engine::new(registry)
         .advance_with_id(
             tag.into(),
@@ -242,7 +202,7 @@ async fn run(
         .await
 }
 
-fn events(dir: &Dir, tag: &str) -> Vec<Value> {
+fn events(dir: &TempRoot, tag: &str) -> Vec<Value> {
     std::fs::read_to_string(dir.0.join(tag).join("meta/journal.jsonl"))
         .unwrap()
         .lines()
@@ -250,11 +210,11 @@ fn events(dir: &Dir, tag: &str) -> Vec<Value> {
         .collect()
 }
 
-fn source(dir: &Dir, tag: &str) -> Arc<ReuseSource> {
+fn source(dir: &TempRoot, tag: &str) -> Arc<ReuseSource> {
     source_from(dir, tag, &events(dir, tag))
 }
 
-fn source_from(dir: &Dir, tag: &str, events: &[Value]) -> Arc<ReuseSource> {
+fn source_from(dir: &TempRoot, tag: &str, events: &[Value]) -> Arc<ReuseSource> {
     Arc::new(ReuseSource::from_events(
         tag,
         &dir.0.join(tag).join("meta"),
@@ -262,7 +222,7 @@ fn source_from(dir: &Dir, tag: &str, events: &[Value]) -> Arc<ReuseSource> {
     ))
 }
 
-fn outputs(dir: &Dir, tag: &str, steps: &[&str]) -> Vec<String> {
+fn outputs(dir: &TempRoot, tag: &str, steps: &[&str]) -> Vec<String> {
     steps
         .iter()
         .map(|id| {
@@ -271,7 +231,7 @@ fn outputs(dir: &Dir, tag: &str, steps: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn reused(dir: &Dir, tag: &str) -> Vec<String> {
+fn reused(dir: &TempRoot, tag: &str) -> Vec<String> {
     events(dir, tag)
         .iter()
         .filter(|event| event["t"] == "llm_memo" && event["reused_from"].is_object())

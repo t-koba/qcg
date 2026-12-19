@@ -1,3 +1,4 @@
+use super::TempRoot;
 use crate::catalog_step::LlmCatalogStep;
 use engine::{StepContext, StepExecutor, StepOutcome};
 use std::collections::BTreeMap;
@@ -5,16 +6,8 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn model_tier_warning_is_emitted_in_catalog_model_output() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-catalog-warning-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
+    let root = TempRoot::new("llm-catalog-warning");
     let source = root.join("models.json");
-    std::fs::create_dir_all(&root).expect("test directory");
     std::fs::write(
             &source,
             r#"{"openai":{"models":{"tiered-model":{"cost":{"input":1.0,"output":2.0,"tiers":[{"tier":{"type":"context"},"input":3.0}]}}}}}"#,
@@ -22,8 +15,8 @@ async fn model_tier_warning_is_emitted_in_catalog_model_output() {
         .expect("catalog fixture");
     let registry = format!(
         "[[provider]]\nid = \"openai\"\napi = \"chat_completions\"\nbase_url = \"https://example.test/v1\"\n\n[catalog]\ncache = {:?}\n\n[[catalog.source]]\nkind = \"models_dev\"\nfile = {:?}\n",
-        root.join("cache.json").to_string_lossy(),
-        source.to_string_lossy()
+        root.join("cache.json"),
+        source
     );
     let runtime = llm::LlmRouter::parse_text(&registry)
         .expect("provider registry")
@@ -45,28 +38,20 @@ async fn model_tier_warning_is_emitted_in_catalog_model_output() {
             "[generator]\nid = \"catalog-test\"\nname = \"Catalog Test\"\nversion = \"0.1.0\"\n\n[[flow]]\nid = \"catalog\"\ntype = \"llm.catalog\"\n\n[flow.params]\nselect = \"models\"\nprovider = \"openai\"\n",
         )
         .expect("manifest");
-    let contract = contract::Contract::load(
-        camino::Utf8PathBuf::from_path_buf(generator).expect("UTF-8 path"),
-    )
-    .expect("contract");
+    let contract = contract::Contract::load(generator).expect("contract");
     let node = contract.manifest.flow[0].clone();
     let run_id = format!("catalog-warning-{}", std::process::id());
     let run = engine::RunContext::for_tests(
         run_id.clone(),
-        camino::Utf8PathBuf::from_path_buf(workspace).expect("UTF-8 path"),
-        camino::Utf8PathBuf::from_path_buf(meta).expect("UTF-8 path"),
+        workspace,
+        meta,
         contract,
         BTreeMap::new(),
         BTreeMap::new(),
     )
     .expect("run context");
-    let journal = engine::JournalWriter::create(
-        &camino::Utf8PathBuf::from_path_buf(root.join("journal.jsonl")).expect("UTF-8 path"),
-        &run_id,
-        false,
-        None,
-    )
-    .expect("journal");
+    let journal = engine::JournalWriter::create(&root.join("journal.jsonl"), &run_id, false, None)
+        .expect("journal");
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = StepContext {
         run: &run,
@@ -97,5 +82,4 @@ async fn model_tier_warning_is_emitted_in_catalog_model_output() {
         "{warning}"
     );
     assert_eq!(output["entries"][0]["metadata"]["warning"], warning);
-    let _ = std::fs::remove_dir_all(root);
 }

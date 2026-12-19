@@ -170,12 +170,8 @@ fn validate_generate_node(contract: &Contract, registry: &StepRegistry) -> Resul
 
 #[test]
 fn response_schema_is_limited_to_structured_llm_steps() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-response-schema-scope-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("llm-response-schema-scope");
+    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     std::fs::write(root.join("schema.json"), r#"{"type":"object"}"#)
         .expect("schema should be written");
     let mut registry = StepRegistry::new();
@@ -236,18 +232,12 @@ fn response_schema_is_limited_to_structured_llm_steps() {
             "{kind} should advertise its supported response schema"
         );
     }
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn request_policy_layers_global_node_and_specialist_settings() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-request-policy-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("llm-request-policy");
+    let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let llm = contract
         .manifest
         .llm
@@ -313,18 +303,12 @@ fn request_policy_layers_global_node_and_specialist_settings() {
     assert_eq!(cleared_policy.reasoning_effort, None);
     assert_eq!(cleared_policy.temperature, None);
     assert_eq!(cleared_policy.top_p, None);
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-request-policy-invalid-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("llm-request-policy-invalid");
+    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let llm = contract
         .manifest
         .llm
@@ -369,71 +353,45 @@ fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
     let error = validate_generate_node(&contract, &registry)
         .expect_err("a fallback may not repeat the primary route");
     assert!(error.to_string().contains("duplicate route"));
-
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn dynamic_model_still_validates_media_constraints() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-dynamic-media-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "fake");
-    contract.manifest.flow[0].params = serde_json::from_value(json!({
-        "prompt": "prompt.j2",
-        "model": { "provider": "{{ inputs.provider }}", "model": "fake" },
-        "media": [{ "kind": "image", "path": "image.png", "media_type": "image/png" }],
-    }))
-    .expect("dynamic model params should parse");
+fn dynamic_models_still_validate_media_and_fallback_providers() {
+    let root = TempRoot::new("llm-steps-dynamic");
+    let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let mut registry = StepRegistry::new();
     register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
 
-    let error = validate_generate_node(&contract, &registry)
-        .expect_err("dynamic models must not bypass media validation");
-    assert!(error.to_string().contains("max_media_bytes"), "{error}");
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn dynamic_model_still_validates_fallback_providers() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-dynamic-fallback-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "fake");
-    contract.manifest.flow[0].params = serde_json::from_value(json!({
-        "prompt": "prompt.j2",
-        "model": { "provider": "{{ inputs.provider }}", "model": "fake" },
-        "fallback_models": [{ "provider": "missing", "model": "safe" }],
-    }))
-    .expect("dynamic fallback params should parse");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
-
-    let error = validate_generate_node(&contract, &registry)
-        .expect_err("dynamic models must not bypass fallback validation");
-    assert!(
-        error
-            .to_string()
-            .contains("fallback LLM provider `missing` is not registered"),
-        "{error}"
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
+    for (extra, expected) in [
+        (
+            json!({ "media": [{ "kind": "image", "path": "image.png", "media_type": "image/png" }] }),
+            "max_media_bytes",
+        ),
+        (
+            json!({ "fallback_models": [{ "provider": "missing", "model": "safe" }] }),
+            "fallback LLM provider `missing` is not registered",
+        ),
+    ] {
+        let mut params = json!({
+            "prompt": "prompt.j2",
+            "model": { "provider": "{{ inputs.provider }}", "model": "fake" },
+        });
+        params
+            .as_object_mut()
+            .expect("params object")
+            .extend(extra.as_object().expect("extra object").clone());
+        contract.manifest.flow[0].params =
+            serde_json::from_value(params).expect("dynamic model params should parse");
+        let error = validate_generate_node(&contract, &registry)
+            .expect_err("dynamic models must not bypass validation");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]
 fn llm_response_schema_is_compiled_during_step_validation() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-invalid-schema-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("llm-steps-invalid-schema");
+    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     std::fs::write(
         root.join("response.schema.json"),
         r#"{"type":"object","required":"answer"}"#,
@@ -459,17 +417,12 @@ fn llm_response_schema_is_compiled_during_step_validation() {
         .expect_err("invalid response schema must fail before provider transport");
     assert!(error.to_string().contains("response schema"), "{error}");
     assert!(error.to_string().contains("invalid"), "{error}");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn llm_registration_reserves_provider_credential_environment_names() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-reserved-secret-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "secure");
+    let root = TempRoot::new("llm-steps-reserved-secret");
+    let mut contract = contract_with_llm_generate(root.as_std_path(), "secure");
     contract.manifest.secrets.insert(
         "provider_key".into(),
         SecretRef {
@@ -499,73 +452,46 @@ api_key_env = "SECURE_API_KEY"
         "{message}"
     );
     assert!(message.contains("SECURE_API_KEY"), "{message}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn missing_registry_guides_setup_for_other_providers() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-missing-hint-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let contract = contract_with_llm_generate(&root, "openai");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
-
-    let error = validate_generate_node(&contract, &registry)
-        .expect_err("unregistered provider must fail validation");
-    let message = error.to_string();
-    assert!(message.contains("`openai` is not registered"), "{message}");
-    assert!(
-        message.contains("no providers registry was found"),
-        "{message}"
-    );
-    assert!(message.contains("--providers"), "{message}");
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn present_registry_points_at_enabling_the_row() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-steps-present-hint-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let contract = contract_with_llm_generate(&root, "openai");
-    let runtime = LlmRuntime {
-        provider: Arc::new(llm::FakeLlmProvider),
-        default_model: None,
-        search: SearchRuntime::unavailable(),
-        mcp: mcp::McpRuntime::unavailable(),
-        catalog: Arc::new(llm::CatalogService::empty()),
-        operational_limits: Default::default(),
-        registry_present: true,
-    };
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(runtime));
-
-    let error = validate_generate_node(&contract, &registry)
-        .expect_err("unregistered provider must fail validation");
-    let message = error.to_string();
-    assert!(
-        message.contains("enable its row in your providers.toml registry"),
-        "{message}"
-    );
-
-    let _ = std::fs::remove_dir_all(&root);
+fn unregistered_provider_hint_follows_registry_presence() {
+    let root = TempRoot::new("llm-steps-registry-hint");
+    let contract = contract_with_llm_generate(root.as_std_path(), "openai");
+    for (registry_present, expected) in [
+        (
+            false,
+            vec![
+                "`openai` is not registered",
+                "no providers registry was found",
+                "--providers",
+            ],
+        ),
+        (true, vec!["enable its row in your providers.toml registry"]),
+    ] {
+        let runtime = LlmRuntime {
+            provider: Arc::new(llm::FakeLlmProvider),
+            default_model: None,
+            search: SearchRuntime::unavailable(),
+            mcp: mcp::McpRuntime::unavailable(),
+            catalog: Arc::new(llm::CatalogService::empty()),
+            operational_limits: Default::default(),
+            registry_present,
+        };
+        let mut registry = StepRegistry::new();
+        register_llm_steps(&mut registry, Arc::new(runtime));
+        let error = validate_generate_node(&contract, &registry)
+            .expect_err("unregistered provider must fail validation");
+        let message = error.to_string();
+        for expected in expected {
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 }
 
 #[test]
 fn model_specific_effort_lists_reject_unsupported_values() {
-    let root = std::env::temp_dir().join(format!(
-        "llm-model-effort-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    std::fs::create_dir_all(&root).expect("fixture dir should be created");
+    let root = TempRoot::new("llm-model-effort");
     std::fs::write(
         root.join(contract::MANIFEST_FILE),
         r#"
@@ -590,9 +516,7 @@ prompt = "prompt.j2"
     .expect("manifest should be written");
     std::fs::write(root.join("prompt.j2"), "Generate a bounded result.")
         .expect("prompt should be written");
-    let contract =
-        Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).expect("utf-8 dir"))
-            .expect("contract should load");
+    let contract = Contract::load(root.0.clone()).expect("contract should load");
     let router = llm::LlmRouter::parse_text(
         r#"
 [[provider]]
@@ -618,8 +542,6 @@ reasoning_effort = ["low"]
         message.contains("does not support reasoning_effort `high`"),
         "{message}"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn uuid_suffix() -> u128 {
@@ -636,6 +558,34 @@ fn uuid_suffix() -> u128 {
         .expect("clock after epoch")
         .as_nanos();
     nanos * 1_000_000 + sequence
+}
+
+/// A unique temporary fixture directory, removed when the test ends. It is the
+/// single owner of every test root, so no test has to clean up by hand and a
+/// panicking test leaves nothing behind.
+struct TempRoot(Utf8PathBuf);
+
+impl TempRoot {
+    fn new(prefix: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), uuid_suffix()));
+        std::fs::create_dir_all(&path).expect("fixture directory should be created");
+        Self(Utf8PathBuf::from_path_buf(path).expect("fixture path should be UTF-8"))
+    }
+}
+
+impl std::ops::Deref for TempRoot {
+    type Target = Utf8PathBuf;
+
+    fn deref(&self) -> &Utf8PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -887,8 +837,8 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
         "form input leaked: {error}"
     );
 
-    let root = std::env::temp_dir().join(format!("qcg-agent-output-schema-{}", uuid_suffix()));
-    let contract = contract_with_llm_generate(&root, "local");
+    let root = TempRoot::new("qcg-agent-output-schema");
+    let contract = contract_with_llm_generate(root.as_std_path(), "local");
     let sentinel_path = "SENTINEL_SCHEMA_PATH_SECRET";
     let error = crate::agent_tools::load_agent_output_schema(
         &contract,
@@ -903,7 +853,7 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
         !error.contains(sentinel_path),
         "schema path leaked: {error}"
     );
-    let root_display = root.display().to_string();
+    let root_display = root.as_std_path().display().to_string();
     assert!(
         !error.contains(&root_display),
         "package root leaked: {error}"
@@ -943,7 +893,6 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
         !bad_schema_error.contains("SENTINEL_INVALID_PATTERN"),
         "schema detail leaked: {bad_schema_error}"
     );
-    std::fs::remove_dir_all(&root).expect("fixture should be removed");
 }
 
 #[test]
@@ -983,8 +932,8 @@ fn reasoning_effort_template_errors_do_not_echo_template_source() {
 
 #[test]
 fn agent_http_tool_validation_does_not_echo_untrusted_host_urls() {
-    let root = std::env::temp_dir().join(format!("qcg-agent-http-tool-{}", uuid_suffix()));
-    let contract = contract_with_llm_generate(&root, "local");
+    let root = TempRoot::new("qcg-agent-http-tool");
+    let contract = contract_with_llm_generate(root.as_std_path(), "local");
     let host = "https://SENTINEL_USER:SENTINEL_TOKEN@example.test/private";
     let tool = ToolDecl::Http {
         name: "fetch".into(),
@@ -1008,71 +957,6 @@ fn agent_http_tool_validation_does_not_echo_untrusted_host_urls() {
         "host secret leaked: {error}"
     );
     assert!(!error.contains("https://"), "raw URL leaked: {error}");
-    std::fs::remove_dir_all(&root).expect("fixture should be removed");
-}
-
-#[test]
-fn agent_tool_budgets_apply_total_and_per_tool_limits() {
-    let tools = vec![ToolDecl::Mcp {
-        name: "parallel_search".into(),
-        description: None,
-        server: "parallel-public".into(),
-        tool: "web_search".into(),
-        max_calls: 1,
-        side_effects: false,
-        destinations: None,
-    }];
-    let mut total = 0;
-    let mut counts = BTreeMap::new();
-    let first_call = charge_agent_tool_call(
-        "research",
-        "specialist `parallel`",
-        &tools,
-        "parallel_search",
-        &mut total,
-        2,
-        &mut counts,
-    )
-    .expect("first call should fit both budgets");
-    assert_eq!(first_call, 1);
-    let error = charge_agent_tool_call(
-        "research",
-        "specialist `parallel`",
-        &tools,
-        "parallel_search",
-        &mut total,
-        2,
-        &mut counts,
-    )
-    .expect_err("second call must exceed the per-tool budget");
-    assert!(error.to_string().contains("parallel_search"));
-    assert_eq!(counts["parallel_search"], 2);
-
-    let mut total = 0;
-    let mut counts = BTreeMap::new();
-    let first_call = charge_agent_tool_call(
-        "research",
-        "specialist `parallel`",
-        &[],
-        "one",
-        &mut total,
-        1,
-        &mut counts,
-    )
-    .expect("first total call should pass");
-    assert_eq!(first_call, 1);
-    let error = charge_agent_tool_call(
-        "research",
-        "specialist `parallel`",
-        &[],
-        "two",
-        &mut total,
-        1,
-        &mut counts,
-    )
-    .expect_err("second total call must fail");
-    assert!(error.to_string().contains("2 > 1"));
-    assert_eq!(counts["two"], 1);
 }
 
 #[test]
@@ -1853,12 +1737,8 @@ fn web_search_requires_credential_and_network_permission() {
     if env_process::isolated() {
         return;
     }
-    let root = std::env::temp_dir().join(format!(
-        "web-search-permission-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("web-search-permission");
+    let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let credential_env = format!("TEST_SEARCH_PERMISSION_KEY_{}", std::process::id());
     let runtime = llm::LlmRouter::parse_text(&format!(
         r#"
@@ -1898,17 +1778,12 @@ auth_header = "X-API-Key"
     validate_web_search_tool(&node, &contract, &runtime, &tool)
         .expect("credential and network permission should validate");
     unsafe { std::env::remove_var(&credential_env) };
-    std::fs::remove_dir_all(root).expect("fixture directory should be removed");
 }
 
 #[test]
 fn search_provider_credentials_are_reserved_from_generator_secrets() {
-    let root = std::env::temp_dir().join(format!(
-        "web-search-reserved-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    ));
-    let mut contract = contract_with_llm_generate(&root, "fake");
+    let root = TempRoot::new("web-search-reserved");
+    let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     contract.manifest.secrets.insert(
         "search_key".into(),
         SecretRef {
@@ -1935,7 +1810,6 @@ auth_header = "X-API-Key"
         .expect_err("search provider credential must remain reserved");
     assert!(error.to_string().contains("reserved provider credential"));
     assert!(error.to_string().contains("SEARCH_RESERVED_TEST_KEY"));
-    std::fs::remove_dir_all(root).expect("fixture directory should be removed");
 }
 
 #[test]
@@ -2634,12 +2508,41 @@ fn with_test_context<R>(
     operation(&ctx)
 }
 
+/// The `RunOptions` every engine-driving test shares; `provider` is the
+/// substituted LLM and `reuse` the optional continuation source.
+fn run_options(
+    output_dir: Utf8PathBuf,
+    provider: Arc<dyn llm::LlmProvider>,
+    reuse: Option<Arc<engine::ReuseSource>>,
+) -> engine::RunOptions {
+    engine::RunOptions {
+        elapsed_budget_mode: Default::default(),
+        output_dir,
+        json_events: false,
+        event_sender: None,
+        interactive: false,
+        answers: BTreeMap::new(),
+        confirmations: BTreeMap::new(),
+        max_total_steps: 100,
+        max_parallel_steps: 1,
+        parallel_compatibility: Default::default(),
+        llm_provider: Some(provider),
+        llm_seed_override: None,
+        run_refs: BTreeMap::new(),
+        reuse,
+        cancellation: Default::default(),
+        shutdown: None,
+        operation_completion_record_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        scheduler_yield: Default::default(),
+    }
+}
+
 #[test]
 fn first_attempt_prompt_has_no_retry_marker() {
-    let root = std::env::temp_dir().join(format!("first-attempt-no-marker-{0}", uuid_suffix()));
-    let contract = contract_with_provider_web_search(&root, "responses");
+    let root = TempRoot::new("first-attempt-no-marker");
+    let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
     let node = &contract.manifest.flow[0];
-    with_test_context(&contract, &root, |ctx| {
+    with_test_context(&contract, root.as_std_path(), |ctx| {
         let first = crate::context::retry_prompt(ctx, node, "base", 0, None).unwrap();
         assert_eq!(first, "base");
         assert!(
@@ -2652,15 +2555,14 @@ fn first_attempt_prompt_has_no_retry_marker() {
             "retry attempts keep today's marker value"
         );
     });
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn retry_local_prompt_records_its_owner_dependencies() {
-    let root = std::env::temp_dir().join(format!("retry-read-trace-{}", uuid_suffix()));
-    let contract = contract_with_provider_web_search(&root, "responses");
+    let root = TempRoot::new("retry-read-trace");
+    let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
     let node = &contract.manifest.flow[0];
-    with_test_context(&contract, &root, |ctx| {
+    with_test_context(&contract, root.as_std_path(), |ctx| {
         let other = contract::ReadOwner::Node("other".into());
         ctx.vars.read_recorder().for_owner(other.clone());
         let prompt = crate::context::retry_prompt(ctx, node, "base", 2, Some("invalid")).unwrap();
@@ -2685,7 +2587,6 @@ fn retry_local_prompt_records_its_owner_dependencies() {
                 && read.identity == ReadIdentity::of(Some(&json!("invalid")))
         }));
     });
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Load a contract with additional `[llm]` settings so instruction overrides
@@ -2755,12 +2656,12 @@ fn instruction_requests(
 
 #[test]
 fn shipped_model_instructions_are_byte_identical_without_overrides() {
-    let root = std::env::temp_dir().join(format!("default-instructions-{}", uuid_suffix()));
-    let contract = try_contract_with_instruction_settings(&root, "")
+    let root = TempRoot::new("default-instructions");
+    let contract = try_contract_with_instruction_settings(root.as_std_path(), "")
         .expect("a contract without overrides should load");
     let node = &contract.manifest.flow[0];
     let runtime = provider_web_search_runtime();
-    let (fill, agent) = instruction_requests(&contract, node, &runtime, &root);
+    let (fill, agent) = instruction_requests(&contract, node, &runtime, root.as_std_path());
 
     assert_eq!(
         fill.system.as_deref(),
@@ -2786,7 +2687,7 @@ fn shipped_model_instructions_are_byte_identical_without_overrides() {
     assert!(contract::MAX_MODEL_INSTRUCTION_BYTES > shipped_agent_system_guardrail().len());
     assert!(contract::MAX_MODEL_INSTRUCTION_BYTES > shipped_retry_prompt().len());
 
-    with_test_context(&contract, &root, |ctx| {
+    with_test_context(&contract, root.as_std_path(), |ctx| {
         let prompt = crate::context::retry_prompt(ctx, node, "base", 2, Some("invalid"))
             .expect("the default retry prompt should render");
         let rendered_default = shipped_retry_prompt()
@@ -2805,14 +2706,13 @@ fn shipped_model_instructions_are_byte_identical_without_overrides() {
             "the shipped retry wording must not change"
         );
     });
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn contract_overrides_replace_all_three_model_instructions() {
-    let root = std::env::temp_dir().join(format!("override-instructions-{}", uuid_suffix()));
+    let root = TempRoot::new("override-instructions");
     let contract = try_contract_with_instruction_settings(
-        &root,
+        root.as_std_path(),
         r#"
 fill_system_guardrail = "CONTRACT FILL RULE"
 agent_system_guardrail = "CONTRACT AGENT RULE"
@@ -2822,7 +2722,7 @@ retry_prompt = "CONTRACT RETRY {{ error }} attempt {{ attempt }}"
     .expect("bounded instruction overrides should load");
     let node = &contract.manifest.flow[0];
     let runtime = provider_web_search_runtime();
-    let (fill, agent) = instruction_requests(&contract, node, &runtime, &root);
+    let (fill, agent) = instruction_requests(&contract, node, &runtime, root.as_std_path());
 
     assert_eq!(fill.system.as_deref(), Some("CONTRACT FILL RULE"));
     assert_eq!(agent.system.as_deref(), Some("CONTRACT AGENT RULE"));
@@ -2847,7 +2747,7 @@ retry_prompt = "CONTRACT RETRY {{ error }} attempt {{ attempt }}"
             .is_some_and(|text| text.contains("You are a generator"))
     );
 
-    with_test_context(&contract, &root, |ctx| {
+    with_test_context(&contract, root.as_std_path(), |ctx| {
         let prompt = crate::context::retry_prompt(ctx, node, "base", 3, Some("invalid"))
             .expect("the overridden retry prompt should render");
         assert_eq!(
@@ -2865,7 +2765,6 @@ retry_prompt = "CONTRACT RETRY {{ error }} attempt {{ attempt }}"
             "the contract override must win over the shipped default"
         );
     });
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -2876,19 +2775,20 @@ fn oversized_and_unknown_contract_instructions_are_refused() {
         "agent_system_guardrail",
         "retry_prompt",
     ] {
-        let root = std::env::temp_dir().join(format!("oversized-{field}-{}", uuid_suffix()));
+        let root = TempRoot::new("oversized");
         let settings = format!("{field} = {oversized:?}");
-        let error = try_contract_with_instruction_settings(&root, &settings)
+        let error = try_contract_with_instruction_settings(root.as_std_path(), &settings)
             .expect_err("an oversized instruction override must be refused");
         assert!(error.to_string().contains("exceeds"), "{error}");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
-    let root = std::env::temp_dir().join(format!("unknown-instruction-{}", uuid_suffix()));
-    let error = try_contract_with_instruction_settings(&root, "unknown_instruction = \"nope\"")
-        .expect_err("an unknown [llm] key must be refused");
+    let root = TempRoot::new("unknown-instruction");
+    let error = try_contract_with_instruction_settings(
+        root.as_std_path(),
+        "unknown_instruction = \"nope\"",
+    )
+    .expect_err("an unknown [llm] key must be refused");
     assert!(error.to_string().contains("unknown field"), "{error}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The request a node builds, with the context the step executor would use.
@@ -2925,8 +2825,8 @@ fn provider_web_search_schema_states_the_hosted_only_call_cap() {
 
 #[test]
 fn the_provider_web_search_opt_in_reaches_the_request() {
-    let root = std::env::temp_dir().join(format!("provider-web-search-{}", std::process::id()));
-    let contract = contract_with_provider_web_search(&root, "responses");
+    let root = TempRoot::new("provider-web-search");
+    let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
     let node = contract
         .manifest
         .flow
@@ -2934,7 +2834,8 @@ fn the_provider_web_search_opt_in_reaches_the_request() {
         .cloned()
         .expect("flow should contain a node");
     let runtime = provider_web_search_runtime();
-    let request = request_for(&contract, &node, &runtime, &root).expect("the request should build");
+    let request = request_for(&contract, &node, &runtime, root.as_std_path())
+        .expect("the request should build");
     let search = request
         .provider_web_search
         .as_ref()
@@ -2944,14 +2845,12 @@ fn the_provider_web_search_opt_in_reaches_the_request() {
         search.search_context_size,
         Some(model::SearchContextSize::Medium)
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn contract_hosted_search_price_reaches_the_invocation_route() {
-    let root =
-        std::env::temp_dir().join(format!("provider-web-search-priced-{}", std::process::id()));
-    let contract = contract_with_provider_web_search(&root, "responses");
+    let root = TempRoot::new("provider-web-search-priced");
+    let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
     let node = contract
         .manifest
         .flow
@@ -2962,19 +2861,19 @@ fn contract_hosted_search_price_reaches_the_invocation_route() {
         &contract,
         &node,
         &provider_web_search_runtime(),
-        &root.join("request"),
+        root.join("request").as_std_path(),
     )
     .expect("the request should build");
-    let routes = invocation_routes_for(&contract, &node, &request, &root.join("route"))
-        .expect("the invocation route should resolve");
+    let routes =
+        invocation_routes_for(&contract, &node, &request, root.join("route").as_std_path())
+            .expect("the invocation route should resolve");
     assert_eq!(routes[0].web_search_call_cost_usd, Some(0.01));
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn a_node_without_the_opt_in_asks_for_no_provider_search() {
-    let root = std::env::temp_dir().join(format!("provider-web-search-off-{}", std::process::id()));
-    let contract = contract_with_llm_generate(&root, "responses");
+    let root = TempRoot::new("provider-web-search-off");
+    let contract = contract_with_llm_generate(root.as_std_path(), "responses");
     let node = contract
         .manifest
         .flow
@@ -2982,21 +2881,18 @@ fn a_node_without_the_opt_in_asks_for_no_provider_search() {
         .cloned()
         .expect("flow should contain a node");
     let runtime = provider_web_search_runtime();
-    let request = request_for(&contract, &node, &runtime, &root).expect("the request should build");
+    let request = request_for(&contract, &node, &runtime, root.as_std_path())
+        .expect("the request should build");
     assert!(
         request.provider_web_search.is_none(),
         "a node that does not opt in must not ask the provider to search"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_model_without_the_capability_is_refused_before_the_request() {
-    let root = std::env::temp_dir().join(format!(
-        "provider-web-search-unsupported-{}",
-        std::process::id()
-    ));
-    let contract = contract_with_provider_web_search(&root, "fake");
+    let root = TempRoot::new("provider-web-search-unsupported");
+    let contract = contract_with_provider_web_search(root.as_std_path(), "fake");
     let node = contract
         .manifest
         .flow
@@ -3004,14 +2900,63 @@ fn a_model_without_the_capability_is_refused_before_the_request() {
         .cloned()
         .expect("flow should contain a node");
     let runtime = LlmRuntime::builtins();
-    let error = request_for(&contract, &node, &runtime, &root)
+    let error = request_for(&contract, &node, &runtime, root.as_std_path())
         .expect_err("a model without the hosted search must be refused");
     let message = error.to_string();
     assert!(
         message.contains("web_search"),
         "the refusal must name the capability: {message}"
     );
-    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A run and journal for the agent-failure tests: the smallest bounded
+/// `llm.agent` generator manifest, loaded from a unique `tag` root.
+fn agent_run(
+    tag: &str,
+) -> (
+    TempRoot,
+    engine::RunContext,
+    Utf8PathBuf,
+    engine::JournalWriter,
+) {
+    let root = TempRoot::new(tag);
+    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
+    std::fs::create_dir_all(root.join("meta")).expect("meta");
+    std::fs::write(
+        root.join(contract::MANIFEST_FILE),
+        "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n",
+    )
+    .expect("manifest");
+    let contract = Contract::load(root.0.clone()).expect("contract");
+    let run_id = format!("{tag}-{}", std::process::id());
+    let run = engine::RunContext::for_tests(
+        run_id.clone(),
+        root.join("workspace"),
+        root.join("meta"),
+        contract,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .expect("run");
+    let journal_path = root.join("journal.jsonl");
+    let journal =
+        engine::JournalWriter::create(&journal_path, &run_id, false, None).expect("journal");
+    (root, run, journal_path, journal)
+}
+
+/// The audit text beside `journal_path`.
+fn audit_text(journal_path: &Utf8PathBuf) -> String {
+    std::fs::read_to_string(journal_path.with_file_name("audit.jsonl").as_std_path())
+        .expect("audit text")
+}
+
+/// The audit rows of `kind` from the audit file beside `journal_path`.
+fn audit_rows(journal_path: &Utf8PathBuf, kind: &str) -> Vec<Value> {
+    audit_text(journal_path)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|v: &Value| v.get("t").and_then(Value::as_str) == Some(kind))
+        .collect()
 }
 
 #[test]
@@ -3020,28 +2965,8 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
     // payload, a generic failure carries none, and a top-level exhaustion
     // truthfully omits the tool id. Counts come from the durable journal.
     use crate::agent_runtime::record_agent_failure_event;
-    let root = std::env::temp_dir().join(format!("qcg-agent-failed-count-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
-    std::fs::create_dir_all(root.join("meta")).expect("meta");
-    std::fs::write(root.join(contract::MANIFEST_FILE), "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n").expect("manifest");
-    let contract = Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).expect("utf8"))
-        .expect("contract");
+    let (_root, run, journal_path, journal) = agent_run("qcg-agent-failed-count");
     let node = agent_node();
-    let run_id = format!("agent-failed-{}", std::process::id());
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        camino::Utf8PathBuf::from_path_buf(root.join("workspace")).expect("utf8"),
-        camino::Utf8PathBuf::from_path_buf(root.join("meta")).expect("utf8"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("run");
-    let journal_path =
-        camino::Utf8PathBuf::from_path_buf(root.join("journal.jsonl")).expect("utf8");
-    let journal =
-        engine::JournalWriter::create(&journal_path, &run_id, false, None).expect("journal");
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = engine::StepContext {
         run: &run,
@@ -3091,14 +3016,9 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
         &exhausted,
     )
     .expect("top-level");
-    let audit_path = journal_path.with_file_name("audit.jsonl");
     drop(journal);
-    let text = std::fs::read_to_string(audit_path.as_std_path()).expect("audit text");
-    let failed: Vec<Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(|v: &Value| v.get("t").and_then(Value::as_str) == Some("agent_failed"))
-        .collect();
+    let text = audit_text(&journal_path);
+    let failed = audit_rows(&journal_path, "agent_failed");
     assert_eq!(
         failed.len(),
         3,
@@ -3151,7 +3071,6 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
             other => panic!("expected typed agent_failed, got {other:?}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -3343,7 +3262,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     }];
     let mut total_count = 0;
     let mut counts = BTreeMap::new();
-    charge_agent_tool_call(
+    let call = charge_agent_tool_call(
         "agent",
         "llm.agent",
         &tools,
@@ -3353,6 +3272,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
         &mut counts,
     )
     .expect("at-cap call passes");
+    assert_eq!(call, 1, "the first call is numbered one");
     let error = charge_agent_tool_call(
         "agent",
         "llm.agent",
@@ -3387,7 +3307,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     assert_eq!(counts["read"], 2);
     let mut total_count = 0;
     let mut counts = BTreeMap::new();
-    charge_agent_tool_call(
+    let call = charge_agent_tool_call(
         "agent",
         "llm.agent",
         &tools,
@@ -3397,6 +3317,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
         &mut counts,
     )
     .expect("per-tool at-cap call passes");
+    assert_eq!(call, 1, "the per-tool counter starts its own numbering");
     let error = charge_agent_tool_call(
         "agent",
         "llm.agent",
@@ -3445,34 +3366,14 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
 async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_calls() {
     use crate::agent_runtime::AgentToolCallFailure;
     use crate::agent_runtime::recover_agent_tool_call_failure;
-    let root = std::env::temp_dir().join(format!("qcg-agent-resource-once-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace");
-    std::fs::create_dir_all(root.join("meta")).expect("meta");
-    std::fs::write(root.join(contract::MANIFEST_FILE), "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n").expect("manifest");
-    let contract = Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).expect("utf8"))
-        .expect("contract");
+    let (root, run, journal_path, journal) = agent_run("qcg-agent-resource-once");
     std::fs::write(root.join("prompt.txt"), "123456789").expect("prompt");
     let mut node = agent_node();
     node.params = serde_json::from_value(json!({
         "prompt": "prompt.txt", "max_iterations": 1, "max_tokens_total": 8
     }))
     .expect("params");
-    let run_id = format!("agent-resource-once-{}", std::process::id());
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        camino::Utf8PathBuf::from_path_buf(root.join("workspace")).expect("utf8"),
-        camino::Utf8PathBuf::from_path_buf(root.join("meta")).expect("utf8"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("run");
-    let journal_path =
-        camino::Utf8PathBuf::from_path_buf(root.join("journal.jsonl")).expect("utf8");
-    let journal =
-        engine::JournalWriter::create(&journal_path, &run_id, false, None).expect("journal");
-    let gateway = exhaustion_test_gateway(&run, &journal);
+    let gateway = test_gateway(&run, &journal, Arc::new(llm::FakeLlmProvider), None);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = engine::StepContext {
         run: &run,
@@ -3554,15 +3455,9 @@ async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_
     )
     .expect("recover without policy");
     assert!(recovered.is_none(), "no policy means no recovery message");
-    let audit_path = journal_path.with_file_name("audit.jsonl");
     drop(ctx);
     drop(journal);
-    let text = std::fs::read_to_string(audit_path.as_std_path()).expect("audit text");
-    let failed: Vec<Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(|v: &Value| v.get("t").and_then(Value::as_str) == Some("agent_failed"))
-        .collect();
+    let failed = audit_rows(&journal_path, "agent_failed");
     assert_eq!(failed.len(), 2, "top-level plus one unresolved: {failed:?}");
     assert!(!failed[0].as_object().unwrap().contains_key("tool_call_id"));
     assert_eq!(failed[0]["code"], "token_budget_exceeded");
@@ -3580,11 +3475,7 @@ async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_
     );
     assert_eq!(failed[1]["resource_exhaustion"]["used"], 2);
     assert_eq!(failed[1]["resource_exhaustion"]["allowed"], 1);
-    let tool_events: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|row: &Value| row["t"] == "tool_call")
-        .collect();
+    let tool_events = audit_rows(&journal_path, "tool_call");
     assert_eq!(tool_events.len(), 1, "one failed unresolved tool call");
     assert_eq!(tool_events[0]["status"], "failed");
     assert_eq!(tool_events[0]["error"]["code"], "budget_exceeded");
@@ -3598,7 +3489,6 @@ async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_
             other => panic!("expected typed agent_failed, got {other:?}"),
         }
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -3609,37 +3499,9 @@ fn agent_resource_exhaustion_keeps_configured_action_exactly_once() {
         (AgentFailureAction::ReturnError, "return_error"),
         (AgentFailureAction::Fail, "fail"),
     ] {
-        let root = std::env::temp_dir().join(format!(
-            "qcg-agent-resource-policy-{}-{}",
-            expect_action,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("workspace")).expect("workspace");
-        std::fs::create_dir_all(root.join("meta")).expect("meta");
-        std::fs::write(root.join(contract::MANIFEST_FILE), "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n").expect("manifest");
-        let contract =
-            Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).expect("utf8"))
-                .expect("contract");
+        let (_root, run, journal_path, journal) = agent_run("qcg-agent-resource-policy");
         let node = agent_node();
-        let run_id = format!(
-            "agent-resource-policy-{expect_action}-{}",
-            std::process::id()
-        );
-        let run = engine::RunContext::for_tests(
-            run_id.clone(),
-            camino::Utf8PathBuf::from_path_buf(root.join("workspace")).expect("utf8"),
-            camino::Utf8PathBuf::from_path_buf(root.join("meta")).expect("utf8"),
-            contract,
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .expect("run");
-        let journal_path =
-            camino::Utf8PathBuf::from_path_buf(root.join("journal.jsonl")).expect("utf8");
-        let journal =
-            engine::JournalWriter::create(&journal_path, &run_id, false, None).expect("journal");
-        let gateway = exhaustion_test_gateway(&run, &journal);
+        let gateway = test_gateway(&run, &journal, Arc::new(llm::FakeLlmProvider), None);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let ctx = engine::StepContext {
             run: &run,
@@ -3718,15 +3580,9 @@ fn agent_resource_exhaustion_keeps_configured_action_exactly_once() {
                 assert_eq!(value["error"]["retryable"], false);
             }
         }
-        let audit_path = journal_path.with_file_name("audit.jsonl");
         drop(ctx);
         drop(journal);
-        let text = std::fs::read_to_string(audit_path.as_std_path()).expect("audit text");
-        let failed: Vec<Value> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .filter(|v: &Value| v.get("t").and_then(Value::as_str) == Some("agent_failed"))
-            .collect();
+        let failed = audit_rows(&journal_path, "agent_failed");
         assert_eq!(
             failed.len(),
             1,
@@ -3741,33 +3597,31 @@ fn agent_resource_exhaustion_keeps_configured_action_exactly_once() {
                 "resource": "tool_calls_total", "used": 2, "allowed": 1
             })
         );
-        let tool_events: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|row: &Value| row["t"] == "tool_call")
-            .collect();
+        let tool_events = audit_rows(&journal_path, "tool_call");
         assert_eq!(
             tool_events.len(),
             1,
             "exactly one tool event for {expect_action}"
         );
         assert_eq!(tool_events[0]["status"], "failed");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
-fn exhaustion_test_gateway<'a>(
+/// A gateway over a substituted provider with the run's real secrets and
+/// cancellation: the shared shape of every gateway-level test.
+fn test_gateway<'a>(
     run: &'a engine::RunContext,
     journal: &'a engine::JournalWriter,
+    provider: Arc<dyn llm::LlmProvider>,
+    max_tokens: Option<u64>,
 ) -> engine::LlmGateway<'a> {
     engine::LlmGateway::new(
-        Arc::new(llm::FakeLlmProvider),
+        provider,
         &run.secrets,
         journal,
         run.cancellation.clone(),
         policy::LlmCostBudget {
-            max_tokens: None,
+            max_tokens,
             max_cost_microusd: None,
             require_pricing: false,
         },

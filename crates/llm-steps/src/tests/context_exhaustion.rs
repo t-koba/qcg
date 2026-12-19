@@ -68,30 +68,23 @@ async fn provider_context_exhaustion_never_completes_outputs_dispatches_tools_or
         "delegated",
     ] {
         for stream in [false, true] {
-            let root = std::env::temp_dir().join(format!(
-                "qcg-provider-context-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let root = TempRoot::new("qcg-provider-context");
             std::fs::create_dir_all(root.join("workspace")).unwrap();
             std::fs::create_dir_all(root.join("meta")).unwrap();
             std::fs::write(root.join(contract::MANIFEST_FILE), "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n[[flow]]\nid = \"agent\"\ntype = \"llm.generate\"\n[flow.params]\nprompt = \"prompt.txt\"\n").unwrap();
             std::fs::write(root.join("prompt.txt"), "request").unwrap();
-            let contract =
-                Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).unwrap()).unwrap();
+            let contract = Contract::load(root.0.clone()).unwrap();
             let run = engine::RunContext::for_tests(
                 "context-test".into(),
-                camino::Utf8PathBuf::from_path_buf(root.join("workspace")).unwrap(),
-                camino::Utf8PathBuf::from_path_buf(root.join("meta")).unwrap(),
+                root.join("workspace"),
+                root.join("meta"),
                 contract,
                 BTreeMap::new(),
                 BTreeMap::new(),
             )
             .unwrap();
             let journal = engine::JournalWriter::create(
-                &camino::Utf8PathBuf::from_path_buf(root.join("journal.jsonl")).unwrap(),
+                &root.join("journal.jsonl"),
                 "context-test",
                 false,
                 None,
@@ -172,7 +165,6 @@ async fn provider_context_exhaustion_never_completes_outputs_dispatches_tools_or
                 }),
                 "partial tool must not dispatch"
             );
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }

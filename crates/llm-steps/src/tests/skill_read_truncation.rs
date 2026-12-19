@@ -1,27 +1,15 @@
 use super::*;
 use std::collections::BTreeMap;
 
-/// Renders the skill fixture under the given context policy and returns the
-/// final prompt plus every journaled `skill_read` event. `prompt_text`
-/// becomes `prompt.j2` and `context` becomes the node's `context` param.
-/// The manifest carries no byte bound in the control case; tight cases cap
-/// the prompt so compaction must cut into the declared context.
-///
-/// The helper mirrors production dispatch: it renders the prompt, then
-/// journals the pending reads as `build_request` success would. A locally
-/// refused request never reaches the emit step, so it leaves no trace.
-fn render_skill_prompt_generic(
-    limit_toml: &str,
+/// The skill fixture every test in this module shares: a `llm.generate` node
+/// reading `demo` skill instructions, with `llm_toml` appended to `[llm]`.
+/// `prompt_text` becomes `prompt.j2` and `context` the node's context param.
+fn skill_fixture(
+    root: &camino::Utf8Path,
+    llm_toml: &str,
     prompt_text: &str,
     context: Value,
-) -> (String, Vec<Value>) {
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-truncation-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
+) -> (Contract, NodeDef) {
     std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
     std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
     std::fs::write(
@@ -36,7 +24,7 @@ version = "0.1.0"
 [llm]
 model = {{ provider = "fake", model = "fake" }}
 max_tokens = 2048
-{limit_toml}
+{llm_toml}
 
 [[flow]]
 id = "gen"
@@ -61,22 +49,23 @@ llm_visible = true
         "---\nname: demo-skill\ndescription: Demo skill for truncation tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
     )
     .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
+    let contract = Contract::load(root.to_path_buf()).expect("contract should load");
     let node: NodeDef = serde_json::from_value(json!({
         "id": "gen",
         "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": context
-        }
+        "params": { "prompt": "prompt.j2", "context": context }
     }))
     .expect("node should deserialize");
-    let run_id = format!(
-        "skill-read-truncation-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let journal_path = root.join("meta/journal.jsonl");
+    (contract, node)
+}
+
+/// A run context and its journal under `root`, with a unique run id.
+fn run_and_journal(
+    root: &camino::Utf8Path,
+    contract: Contract,
+    tag: &str,
+) -> (engine::RunContext, Utf8PathBuf, engine::JournalWriter) {
+    let run_id = format!("{tag}-{}-{}", std::process::id(), uuid_suffix());
     let run = engine::RunContext::for_tests(
         run_id.clone(),
         root.join("workspace"),
@@ -85,33 +74,48 @@ llm_visible = true
         BTreeMap::new(),
         BTreeMap::new(),
     )
-    .expect("test context should build");
+    .expect("run context should build");
+    let journal_path = root.join("meta/journal.jsonl");
     let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
         .expect("journal should open");
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let ctx = engine::StepContext {
-        run: &run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
+    (run, journal_path, journal)
+}
+
+/// Renders the skill fixture under the given context policy and returns the
+/// final prompt plus every journaled `skill_read` event. `prompt_text`
+/// becomes `prompt.j2` and `context` becomes the node's `context` param.
+/// The manifest carries no byte bound in the control case; tight cases cap
+/// the prompt so compaction must cut into the declared context.
+///
+/// The helper mirrors production dispatch: it renders the prompt, then
+/// journals the pending reads as `build_request` success would. A locally
+/// refused request never reaches the emit step, so it leaves no trace.
+fn render_skill_prompt_generic(
+    limit_toml: &str,
+    prompt_text: &str,
+    context: Value,
+) -> (String, Vec<Value>) {
+    let root = TempRoot::new("llm-skill-read-truncation");
+    let (contract, node) = skill_fixture(&root, limit_toml, prompt_text, context);
+    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-truncation");
+    let prompt = {
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: None,
+        };
+        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        // Production emits only after the request-level context check inside
+        // `complete_llm` succeeds; the disposition tests simulate that success
+        // here by emitting directly after a successful render.
+        crate::prompting::emit_pending_skill_reads(&ctx, &node, rendered.pending)
+            .expect("skill_read emission should succeed");
+        rendered.text
     };
-    let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-    // Production emits only after the request-level context check inside
-    // `complete_llm` succeeds; the disposition tests simulate that success
-    // here by emitting directly after a successful render.
-    crate::prompting::emit_pending_skill_reads(&ctx, &node, rendered.pending)
-        .expect("skill_read emission should succeed");
-    let prompt = rendered.text;
-    drop(ctx);
     drop(journal);
-    let events: Vec<Value> = std::fs::read_to_string(&journal_path)
-        .expect("journal should be readable")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
-        .collect();
-    let _ = std::fs::remove_dir_all(&root);
-    (prompt, events)
+    (prompt, read_skill_read_events(&journal_path))
 }
 
 /// Renders one skill instructions select under the given context policy and
@@ -331,79 +335,21 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
     // context is readable) but `build_request` fails in local media
     // preparation before dispatch. Deferred emission must leave no
     // `skill_read` trace for the refused request.
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-refused-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
-    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "skill-read-refused"
-name = "Skill Read Refused"
-version = "0.1.0"
-
-[llm]
-model = { provider = "fake", model = "fake" }
-max_tokens = 2048
-max_media_bytes = 1048576
-
-[[flow]]
-id = "gen"
-type = "llm.generate"
-
-[flow.params]
-prompt = "prompt.j2"
-
-[resources.demo]
-type = "skill"
-path = "demo"
-llm_visible = true
-"#,
-    )
-    .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
-    let skill_dir = root.join("demo");
-    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for refusal tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
-    )
-    .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
-    let node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }],
-            "media": [{ "kind": "file", "path": "missing-media.bin", "media_type": "application/octet-stream" }]
-        }
-    }))
-    .expect("node should deserialize");
-    let run_id = format!(
-        "skill-read-refused-{}-{}",
-        std::process::id(),
-        uuid_suffix()
+    let root = TempRoot::new("llm-skill-read-refused");
+    let (contract, mut node) = skill_fixture(
+        &root,
+        "max_media_bytes = 1048576",
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
     );
-    let journal_path = root.join("meta/journal.jsonl");
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    node.params.insert(
+        "media".into(),
+        serde_json::from_value(json!([
+            { "kind": "file", "path": "missing-media.bin", "media_type": "application/octet-stream" }
+        ]))
+        .expect("media params should parse"),
+    );
+    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-refused");
     let runtime = llm::LlmRuntime::builtins();
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
@@ -431,12 +377,7 @@ llm_visible = true
         drop(rendered.pending);
     }
     drop(journal);
-    let events: Vec<Value> = std::fs::read_to_string(&journal_path)
-        .expect("journal should be readable")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
-        .collect();
+    let events = read_skill_read_events(&journal_path);
     assert!(
         events.is_empty(),
         "a locally refused request must emit no prompt skill_read: {events:?}"
@@ -464,7 +405,7 @@ llm_visible = true
         control_run_id.clone(),
         root.join("workspace"),
         root.join("meta"),
-        Contract::load(root.clone()).expect("contract should reload"),
+        Contract::load(root.to_path_buf()).expect("contract should reload"),
         BTreeMap::new(),
         BTreeMap::new(),
     )
@@ -515,7 +456,6 @@ llm_visible = true
         !journal_text.contains("Follow the demo skill instructions"),
         "the journal must carry identity only, never instruction bytes"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Capturing provider for the request-level emission tests: it records the
@@ -525,6 +465,15 @@ llm_visible = true
 struct CaptureProvider {
     calls: std::sync::atomic::AtomicUsize,
     captured: std::sync::Mutex<Option<llm::ChatRequest>>,
+}
+
+impl CaptureProvider {
+    fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            captured: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -558,76 +507,14 @@ impl llm::LlmProvider for CaptureProvider {
 /// request-level tests use these sizes to pick a byte limit that the
 /// render-time check passes but the serialized request exceeds.
 fn probe_skill_sizes(limit_toml: &str) -> (usize, usize, usize, usize) {
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-probe-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
-    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        format!(
-            r#"
-[generator]
-id = "skill-read-probe"
-name = "Skill Read Probe"
-version = "0.1.0"
-
-[llm]
-model = {{ provider = "fake", model = "fake" }}
-max_tokens = 2048
-{limit_toml}
-
-[[flow]]
-id = "gen"
-type = "llm.generate"
-
-[flow.params]
-prompt = "prompt.j2"
-
-[resources.demo]
-type = "skill"
-path = "demo"
-llm_visible = true
-"#
-        ),
-    )
-    .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
-    let skill_dir = root.join("demo");
-    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for truncation tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
-    )
-    .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
-    let node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
-        }
-    }))
-    .expect("node should deserialize");
-    let run_id = format!("skill-read-probe-{}-{}", std::process::id(), uuid_suffix());
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let root = TempRoot::new("llm-skill-read-probe");
+    let (contract, node) = skill_fixture(
+        &root,
+        limit_toml,
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
+    );
+    let (run, _journal_path, journal) = run_and_journal(&root, contract, "skill-read-probe");
     let runtime = llm::LlmRuntime::builtins();
     let sizes = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
@@ -653,7 +540,6 @@ llm_visible = true
         (prompt_len, occurrence.0, occurrence.1, request_len)
     };
     drop(journal);
-    let _ = std::fs::remove_dir_all(&root);
     sizes
 }
 
@@ -684,98 +570,18 @@ async fn request_overflow_rejection_emits_no_skill_read() {
         "the limit must pass render but fail the request check: prompt={prompt_len} limit={limit} request={request_len}"
     );
 
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-request-refused-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
-    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        format!(
-            r#"
-[generator]
-id = "skill-read-request-refused"
-name = "Skill Read Request Refused"
-version = "0.1.0"
-
-[llm]
-model = {{ provider = "fake", model = "fake" }}
-max_tokens = 2048
-max_context_bytes = {limit}
-context_overflow = "error"
-
-[[flow]]
-id = "gen"
-type = "llm.generate"
-
-[flow.params]
-prompt = "prompt.j2"
-
-[resources.demo]
-type = "skill"
-path = "demo"
-llm_visible = true
-"#
-        ),
-    )
-    .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
-    let skill_dir = root.join("demo");
-    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for refusal tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
-    )
-    .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
-    let node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
-        }
-    }))
-    .expect("node should deserialize");
-    let run_id = format!(
-        "skill-read-request-refused-{}-{}",
-        std::process::id(),
-        uuid_suffix()
+    let root = TempRoot::new("llm-skill-read-request-refused");
+    let (contract, node) = skill_fixture(
+        &root,
+        &format!("max_context_bytes = {limit}\ncontext_overflow = \"error\""),
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
     );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-request-refused");
     let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(CaptureProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        captured: std::sync::Mutex::new(None),
-    });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let provider = Arc::new(CaptureProvider::new());
+    let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -828,7 +634,6 @@ llm_visible = true
         events.is_empty(),
         "a request rejected at the request limit must journal no skill_read: {events:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Derives the expected `skill_read` exposure for a tail-truncated final
@@ -886,98 +691,18 @@ async fn request_compaction_remaps_exposure_against_final_message() {
         "the render-time check must pass so only the request level compacts: prompt={prompt_len} limit={limit} request={request_len}"
     );
 
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-request-compacted-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
-    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        format!(
-            r#"
-[generator]
-id = "skill-read-request-compacted"
-name = "Skill Read Request Compacted"
-version = "0.1.0"
-
-[llm]
-model = {{ provider = "fake", model = "fake" }}
-max_tokens = 2048
-max_context_bytes = {limit}
-context_overflow = "truncate_tail"
-
-[[flow]]
-id = "gen"
-type = "llm.generate"
-
-[flow.params]
-prompt = "prompt.j2"
-
-[resources.demo]
-type = "skill"
-path = "demo"
-llm_visible = true
-"#
-        ),
-    )
-    .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
-    let skill_dir = root.join("demo");
-    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for truncation tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment dwarfs the tight byte limit. ".repeat(8),
-    )
-    .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
-    let node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
-        }
-    }))
-    .expect("node should deserialize");
-    let run_id = format!(
-        "skill-read-request-compacted-{}-{}",
-        std::process::id(),
-        uuid_suffix()
+    let root = TempRoot::new("llm-skill-read-request-compacted");
+    let (contract, node) = skill_fixture(
+        &root,
+        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
     );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-request-compacted");
     let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(CaptureProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        captured: std::sync::Mutex::new(None),
-    });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let provider = Arc::new(CaptureProvider::new());
+    let gateway = test_gateway(&run, &journal, provider.clone(), None);
     let prompt_text = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1046,67 +771,19 @@ llm_visible = true
         events[0]["exposure"], expected,
         "the journaled disposition must match the captured final content"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Builds the identical skill fixture the three gateway-boundary tests
 /// share: prompt `Use the demo skill.` plus one skill-instructions select,
 /// with no context bound so only the gateway outcome differs between them.
-fn skill_boundary_fixture(tag: &str) -> (camino::Utf8PathBuf, Contract, NodeDef) {
-    let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-skill-read-gateway-{tag}-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("fixture path should be UTF-8");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
-    std::fs::create_dir_all(root.join("meta")).expect("meta should be created");
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "skill-read-gateway"
-name = "Skill Read Gateway"
-version = "0.1.0"
-
-[llm]
-model = { provider = "fake", model = "fake" }
-max_tokens = 2048
-
-[[flow]]
-id = "gen"
-type = "llm.generate"
-
-[flow.params]
-prompt = "prompt.j2"
-
-[resources.demo]
-type = "skill"
-path = "demo"
-llm_visible = true
-"#,
-    )
-    .expect("manifest should be written");
-    std::fs::write(root.join("prompt.j2"), "Use the demo skill.")
-        .expect("prompt should be written");
-    let skill_dir = root.join("demo");
-    std::fs::create_dir_all(&skill_dir).expect("skill directory should be created");
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo skill for gateway tracing.\n---\n\nFollow the demo skill instructions. This body is deliberately long so the formatted context segment is stable across the three boundary runs. ".repeat(8),
-    )
-    .expect("skill should be written");
-    let contract = Contract::load(root.clone()).expect("contract should load");
-    let node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
-        }
-    }))
-    .expect("node should deserialize");
+fn skill_boundary_fixture(tag: &str) -> (TempRoot, Contract, NodeDef) {
+    let root = TempRoot::new(&format!("llm-skill-read-gateway-{tag}"));
+    let (contract, node) = skill_fixture(
+        &root,
+        "",
+        "Use the demo skill.",
+        json!([{ "resource": "demo", "select": "instructions" }]),
+    );
     (root, contract, node)
 }
 
@@ -1116,40 +793,10 @@ llm_visible = true
 async fn gateway_fresh_success_emits_one_complete_skill_read() {
     use std::sync::atomic::Ordering;
     let (root, contract, node) = skill_boundary_fixture("fresh");
-    let run_id = format!(
-        "skill-read-gateway-fresh-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-gateway-fresh");
     let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(CaptureProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        captured: std::sync::Mutex::new(None),
-    });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let provider = Arc::new(CaptureProvider::new());
+    let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1192,7 +839,6 @@ async fn gateway_fresh_success_emits_one_complete_skill_read() {
     assert_eq!(events[0]["exposure"], "complete");
     assert_eq!(events[0]["resource"], "demo");
     assert_eq!(events[0]["skill"], "demo-skill");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A gateway admission refusal happens after the request-level context
@@ -1203,40 +849,11 @@ async fn gateway_fresh_success_emits_one_complete_skill_read() {
 async fn gateway_admission_refusal_emits_no_skill_read() {
     use std::sync::atomic::Ordering;
     let (root, contract, node) = skill_boundary_fixture("refused");
-    let run_id = format!(
-        "skill-read-gateway-refused-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-gateway-refused");
     let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(CaptureProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        captured: std::sync::Mutex::new(None),
-    });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: Some(1),
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let provider = Arc::new(CaptureProvider::new());
+    let gateway = test_gateway(&run, &journal, provider.clone(), Some(1));
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1281,7 +898,6 @@ async fn gateway_admission_refusal_emits_no_skill_read() {
         events.is_empty(),
         "a gateway admission refusal must journal no skill_read: {events:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A memo hit replays an already-recorded exposure without dispatching the
@@ -1291,43 +907,16 @@ async fn gateway_admission_refusal_emits_no_skill_read() {
 async fn gateway_memo_reuse_emits_no_second_skill_read() {
     use std::sync::atomic::Ordering;
     let (root, contract, node) = skill_boundary_fixture("memo");
-    let run_id = format!(
-        "skill-read-gateway-memo-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-gateway-memo");
     let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(CaptureProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        captured: std::sync::Mutex::new(None),
-    });
+    let provider = Arc::new(CaptureProvider::new());
     // First completion records the memo; the replay gateway below serves
     // the identical request from it.
-    let recording = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    )
-    .with_reuse(true, None, &root.join("meta"));
+    let recording = test_gateway(&run, &journal, provider.clone(), None).with_reuse(
+        true,
+        None,
+        &root.join("meta"),
+    );
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1375,23 +964,15 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
     );
     source_events.push(json!({"t": "step_finished", "node": "gen", "status": "success"}));
     let source = std::sync::Arc::new(engine::ReuseSource::from_events(
-        &run_id,
+        &run.run_id,
         &root.join("meta"),
         &source_events,
     ));
-    let replay = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    )
-    .with_reuse(true, Some(source), &root.join("meta"));
+    let replay = test_gateway(&run, &journal, provider.clone(), None).with_reuse(
+        true,
+        Some(source),
+        &root.join("meta"),
+    );
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1432,7 +1013,6 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
         1,
         "the memo hit must journal no second skill_read: {events:?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A provider that completes one fresh hosted-search segment and then
@@ -1500,38 +1080,12 @@ impl llm::LlmProvider for PauseThenFailProvider {
 async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
     use std::sync::atomic::Ordering;
     let (root, contract, node) = skill_boundary_fixture("pause-fail");
-    let run_id = format!(
-        "skill-read-gateway-pause-fail-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-gateway-pause-fail");
     let provider = std::sync::Arc::new(PauseThenFailProvider {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let ctx = engine::StepContext {
@@ -1601,7 +1155,6 @@ async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
     assert_eq!(events[0]["exposure"], "complete");
     assert_eq!(events[0]["resource"], "demo");
     assert_eq!(events[0]["skill"], "demo-skill");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A provider that reports billable usage far above the run token budget:
@@ -1646,41 +1199,15 @@ impl llm::LlmProvider for OverBudgetProvider {
 async fn gateway_single_segment_settlement_failure_still_emits_skill_read() {
     use std::sync::atomic::Ordering;
     let (root, contract, node) = skill_boundary_fixture("settle-fail");
-    let run_id = format!(
-        "skill-read-gateway-settle-fail-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-gateway-settle-fail");
     let runtime = llm::LlmRuntime::builtins();
     let provider = std::sync::Arc::new(OverBudgetProvider {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
     // Admission estimate (~serialized request/4 + 2048) stays well below
     // 10_000, while the reported 1M input fails post-usage enforcement.
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: Some(10_000),
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let gateway = test_gateway(&run, &journal, provider.clone(), Some(10_000));
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1729,7 +1256,6 @@ async fn gateway_single_segment_settlement_failure_still_emits_skill_read() {
     assert_eq!(events[0]["exposure"], "complete");
     assert_eq!(events[0]["resource"], "demo");
     assert_eq!(events[0]["skill"], "demo-skill");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 struct TransportFailProvider {
@@ -1800,40 +1326,14 @@ async fn failed_transport_reads(stream: bool, send_delta: bool) -> Vec<Value> {
         "request".into(),
         serde_json::from_value(json!({"stream": stream})).unwrap(),
     );
-    let run_id = format!(
-        "skill-read-gateway-undelivered-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-gateway-undelivered");
     let runtime = llm::LlmRuntime::builtins();
     let provider = std::sync::Arc::new(TransportFailProvider {
         send_delta,
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let gateway = engine::LlmGateway::new(
-        provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1867,9 +1367,7 @@ async fn failed_transport_reads(stream: bool, send_delta: bool) -> Vec<Value> {
         1,
         "the attempt must reach the provider exactly once"
     );
-    let events = read_skill_read_events(&journal_path);
-    let _ = std::fs::remove_dir_all(&root);
-    events
+    read_skill_read_events(&journal_path)
 }
 
 /// HTTP decoder regression for the gateway usage-exposure rule: a streaming
@@ -1923,35 +1421,9 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
         "model".into(),
         serde_json::from_value(json!({"provider": "loopback", "model": "loopback-model"})).unwrap(),
     );
-    let run_id = format!(
-        "skill-read-http-usage-disconnect-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    );
-    let run = engine::RunContext::for_tests(
-        run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        contract,
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("test context should build");
-    let journal_path = root.join("meta/journal.jsonl");
-    let journal = engine::JournalWriter::create(&journal_path, &run_id, false, None)
-        .expect("journal should open");
-    let gateway = engine::LlmGateway::new(
-        runtime.provider.clone(),
-        &run.secrets,
-        &journal,
-        run.cancellation.clone(),
-        policy::LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: false,
-        },
-        vec![],
-    );
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, "skill-read-http-usage-disconnect");
+    let gateway = test_gateway(&run, &journal, runtime.provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = engine::StepContext {
@@ -1995,5 +1467,4 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
     assert_eq!(events[0]["exposure"], "complete");
     assert_eq!(events[0]["resource"], "demo");
     assert_eq!(events[0]["skill"], "demo-skill");
-    let _ = std::fs::remove_dir_all(&root);
 }

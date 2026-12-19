@@ -1,20 +1,12 @@
 use super::*;
 use async_trait::async_trait;
 use contract::ContextOverflowPolicy;
-use engine::{Engine, NodeOutcome, Progress, RunOptions, RunState};
+use engine::{Engine, NodeOutcome, Progress, RunState};
 use llm::{Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider};
 use model::{BudgetExhaustion, FailureCode, NodePath};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct UnusedProvider(AtomicUsize);
-
-struct TempRoot(std::path::PathBuf);
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[async_trait]
 impl LlmProvider for UnusedProvider {
@@ -90,21 +82,15 @@ async fn local_prompt_context_limits_reach_terminal_failures_without_dispatch() 
                 .unwrap()
                 .len()
         });
-        let root = std::env::temp_dir().join(format!(
-            "qcg-context-limits-{}-{}",
-            std::process::id(),
-            uuid_suffix()
-        ));
-        let _temp_root = TempRoot(root.clone());
-        let _ = contract_with_llm_generate(&root, "fake");
+        let root = TempRoot::new("qcg-context-limits");
+        contract_with_llm_generate(root.as_std_path(), "fake");
         let manifest_path = root.join(contract::MANIFEST_FILE);
         let manifest = std::fs::read_to_string(&manifest_path).unwrap().replace(
             "[[flow]]",
             "[[inputs.stages]]\nid = \"basic\"\n[[inputs.stages.fields]]\nid = \"x\"\ntype = \"string\"\nrequired = true\n[[flow]]",
         );
         std::fs::write(manifest_path, manifest).unwrap();
-        let mut contract =
-            Contract::load(camino::Utf8PathBuf::from_path_buf(root.clone()).unwrap()).unwrap();
+        let mut contract = Contract::load(root.0.clone()).unwrap();
         let llm = contract.manifest.llm.as_mut().unwrap();
         llm.max_context_bytes = Some(byte_limit);
         llm.max_context_tokens = token_limit;
@@ -113,34 +99,13 @@ async fn local_prompt_context_limits_reach_terminal_failures_without_dispatch() 
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
         let provider = Arc::new(UnusedProvider(AtomicUsize::new(0)));
-        let options = RunOptions {
-            elapsed_budget_mode: Default::default(),
-            output_dir: camino::Utf8PathBuf::from_path_buf(workspace).unwrap(),
-            json_events: false,
-            event_sender: None,
-            interactive: false,
-            answers: BTreeMap::new(),
-            confirmations: BTreeMap::new(),
-            max_total_steps: 100,
-            max_parallel_steps: 1,
-            parallel_compatibility: Default::default(),
-            llm_provider: Some(provider.clone()),
-            llm_seed_override: None,
-            run_refs: BTreeMap::new(),
-            reuse: None,
-            cancellation: Default::default(),
-            shutdown: None,
-            operation_completion_record_failed: std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            ),
-            scheduler_yield: Default::default(),
-        };
+        let options = run_options(workspace, provider.clone(), None);
         let mut registry = StepRegistry::new();
         register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
         let progress = Engine::new(registry)
             .advance_with_id(
                 "context-limit-test".into(),
-                camino::Utf8PathBuf::from_path_buf(root.join("meta")).unwrap(),
+                root.join("meta"),
                 contract,
                 BTreeMap::from([("x".into(), Value::String(input.into()))]),
                 options,
@@ -166,7 +131,7 @@ async fn local_prompt_context_limits_reach_terminal_failures_without_dispatch() 
             "{unit}"
         );
         assert_eq!(provider.0.load(Ordering::SeqCst), 0);
-        let journal = camino::Utf8PathBuf::from_path_buf(root.join("meta/journal.jsonl")).unwrap();
+        let journal = root.join("meta/journal.jsonl");
         let state = RunState::fold_journal(&journal).unwrap();
         assert_eq!(state.budget.llm_calls, 0);
         let NodeOutcome::Failed { reason } = &state.nodes[&NodePath::root("gen")] else {

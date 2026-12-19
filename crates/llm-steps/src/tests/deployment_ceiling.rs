@@ -4,7 +4,7 @@
 
 use super::*;
 use async_trait::async_trait;
-use engine::{Engine, Progress, RunOptions, RunState};
+use engine::{Engine, Progress, RunState};
 use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage,
 };
@@ -27,25 +27,12 @@ fn raised_operational_limits() -> policy::OperationalLimits {
     }
 }
 
-struct Fixture(Utf8PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Contract with one bounded agent tool at 11 calls. The tool delegates no
 /// further tools: the specialist path is in-process, network-free and writes
 /// nothing, so eleven dispatches are harmless in the fixture workspace.
-fn fixture(operational_limits: &policy::OperationalLimits) -> (Fixture, Contract) {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-        "llm-steps-raised-ceiling-{}-{}",
-        std::process::id(),
-        uuid_suffix()
-    )))
-    .expect("utf8 temp path");
-    let fixture = Fixture(root.clone());
+fn fixture(operational_limits: &policy::OperationalLimits) -> (TempRoot, Contract) {
+    let fixture = TempRoot::new("llm-steps-raised-ceiling");
+    let root = &fixture.0;
     std::fs::create_dir_all(root.join("workspace")).expect("workspace");
     std::fs::write(root.join("prompt.txt"), "Delegate eleven benign tasks.").expect("prompt");
     std::fs::write(
@@ -190,28 +177,8 @@ async fn eleventh_agent_tool_call_dispatches_under_raised_deployment_ceiling() {
     let mut runtime = LlmRuntime::builtins();
     runtime.operational_limits = raised;
     crate::register_llm_steps(&mut registry, Arc::new(runtime));
-    let options = RunOptions {
-        elapsed_budget_mode: Default::default(),
-        output_dir: root.join("workspace"),
-        json_events: false,
-        event_sender: None,
-        interactive: false,
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        max_total_steps: 10,
-        max_parallel_steps: 1,
-        parallel_compatibility: Default::default(),
-        llm_provider: Some(provider.clone()),
-        llm_seed_override: None,
-        run_refs: BTreeMap::new(),
-        reuse: None,
-        cancellation: Default::default(),
-        shutdown: None,
-        operation_completion_record_failed: std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ),
-        scheduler_yield: Default::default(),
-    };
+    let mut options = run_options(root.join("workspace"), provider.clone(), None);
+    options.max_total_steps = 10;
     let progress = Engine::new(registry)
         .advance_with_id(
             "raised-ceiling".into(),

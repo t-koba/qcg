@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use engine::{Engine, NodeOutcome, Progress, ReuseSource, RunOptions, RunState};
+use engine::{Engine, NodeOutcome, Progress, ReuseSource, RunState};
 use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmErrorKind, LlmProvider,
     TokenUsage,
@@ -79,31 +79,13 @@ impl LlmProvider for SchemaRetryProvider {
     }
 }
 
-struct Fixture(Utf8PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn fill_local_resource_exhaustion_retains_exact_terminal_facts() {
     for (cap, retries, expected_calls, max_iterations) in
         [(5, 1, 2, 3), (5, 2, 4, 3), (10, 1, 2, 3), (100, 1, 1, 1)]
     {
-        let fixture = Fixture(
-            Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-                "qcg-fill-exhaustion-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )))
-            .unwrap(),
-        );
+        let fixture = TempRoot::new("qcg-fill-exhaustion");
         let root = &fixture.0;
-        std::fs::create_dir_all(root).unwrap();
         std::fs::create_dir_all(root.join("workspace")).unwrap();
         std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
         std::fs::write(
@@ -149,28 +131,7 @@ output_file = "out.json"
         let mut registry = StepRegistry::new();
         registry.register(crate::generate::LlmFillStep { runtime });
         let provider = Arc::new(FillProvider(AtomicUsize::new(0)));
-        let options = RunOptions {
-            elapsed_budget_mode: Default::default(),
-            output_dir: root.join("workspace"),
-            json_events: false,
-            event_sender: None,
-            interactive: false,
-            answers: BTreeMap::new(),
-            confirmations: BTreeMap::new(),
-            max_total_steps: 100,
-            max_parallel_steps: 1,
-            parallel_compatibility: Default::default(),
-            llm_provider: Some(provider.clone()),
-            llm_seed_override: None,
-            run_refs: BTreeMap::new(),
-            reuse: None,
-            cancellation: Default::default(),
-            shutdown: None,
-            operation_completion_record_failed: std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            ),
-            scheduler_yield: Default::default(),
-        };
+        let options = run_options(root.join("workspace"), provider.clone(), None);
         let progress = Engine::new(registry)
             .advance_with_id(
                 "fill-test".into(),
@@ -285,17 +246,7 @@ output_file = "out.json"
 
 #[tokio::test]
 async fn fill_schema_retry_feedback_is_actionable_and_redacted() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-fill-schema-retry-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )))
-        .unwrap(),
-    );
+    let fixture = TempRoot::new("qcg-fill-schema-retry");
     let root = &fixture.0;
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
@@ -349,28 +300,7 @@ output_file = "out.json"
         calls: AtomicUsize::new(0),
         requests: Mutex::new(Vec::new()),
     });
-    let options = RunOptions {
-        elapsed_budget_mode: Default::default(),
-        output_dir: root.join("workspace"),
-        json_events: false,
-        event_sender: None,
-        interactive: false,
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        max_total_steps: 100,
-        max_parallel_steps: 1,
-        parallel_compatibility: Default::default(),
-        llm_provider: Some(provider.clone()),
-        llm_seed_override: None,
-        run_refs: BTreeMap::new(),
-        reuse: None,
-        cancellation: Default::default(),
-        shutdown: None,
-        operation_completion_record_failed: std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ),
-        scheduler_yield: Default::default(),
-    };
+    let options = run_options(root.join("workspace"), provider.clone(), None);
     let progress = Engine::new(registry)
         .advance_with_id(
             "fill-schema-retry".into(),
@@ -451,19 +381,8 @@ async fn fill_token_ceiling_counts_gateway_settled_fallback_usage() {
     // the local `max_tokens_total` ceiling is the only guard. The fallback
     // success reports 10 tokens, but the provider billed 95 + 10 = 105; the
     // local ceiling must fail the node instead of accepting the choice.
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-fill-fallback-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )))
-        .unwrap(),
-    );
+    let fixture = TempRoot::new("qcg-fill-fallback");
     let root = &fixture.0;
-    std::fs::create_dir_all(root).unwrap();
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
     std::fs::write(
@@ -504,28 +423,7 @@ stream = true
     let mut registry = StepRegistry::new();
     registry.register(crate::generate::LlmFillStep { runtime });
     let provider = Arc::new(FallbackStreamProvider(AtomicUsize::new(0)));
-    let options = RunOptions {
-        elapsed_budget_mode: Default::default(),
-        output_dir: root.join("workspace"),
-        json_events: false,
-        event_sender: None,
-        interactive: false,
-        answers: BTreeMap::new(),
-        confirmations: BTreeMap::new(),
-        max_total_steps: 100,
-        max_parallel_steps: 1,
-        parallel_compatibility: Default::default(),
-        llm_provider: Some(provider.clone()),
-        llm_seed_override: None,
-        run_refs: BTreeMap::new(),
-        reuse: None,
-        cancellation: Default::default(),
-        shutdown: None,
-        operation_completion_record_failed: std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ),
-        scheduler_yield: Default::default(),
-    };
+    let options = run_options(root.join("workspace"), provider.clone(), None);
     let progress = Engine::new(registry)
         .advance_with_id(
             "fill-test".into(),
@@ -571,19 +469,8 @@ stream = true
 /// the 10-token fallback success.
 #[tokio::test]
 async fn fill_memo_replay_preserves_failed_usage_exhaustion() {
-    let fixture = Fixture(
-        Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-fill-memo-replay-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )))
-        .unwrap(),
-    );
+    let fixture = TempRoot::new("qcg-fill-memo-replay");
     let root = &fixture.0;
-    std::fs::create_dir_all(root).unwrap();
     std::fs::create_dir_all(root.join("workspace")).unwrap();
     std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
     std::fs::write(
@@ -634,28 +521,7 @@ stream = true
                 registry.register(crate::generate::LlmFillStep { runtime });
                 registry
             };
-            let options = RunOptions {
-                elapsed_budget_mode: Default::default(),
-                output_dir,
-                json_events: false,
-                event_sender: None,
-                interactive: false,
-                answers: BTreeMap::new(),
-                confirmations: BTreeMap::new(),
-                max_total_steps: 100,
-                max_parallel_steps: 1,
-                parallel_compatibility: Default::default(),
-                llm_provider: Some(provider.clone()),
-                llm_seed_override: None,
-                run_refs: BTreeMap::new(),
-                reuse,
-                cancellation: Default::default(),
-                shutdown: None,
-                operation_completion_record_failed: std::sync::Arc::new(
-                    std::sync::atomic::AtomicBool::new(false),
-                ),
-                scheduler_yield: Default::default(),
-            };
+            let options = run_options(output_dir, provider.clone(), reuse);
             Engine::new(registry)
                 .advance_with_id(
                     "fill-test".into(),

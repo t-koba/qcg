@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use engine::{Engine, NodeOutcome, Progress, RunOptions, RunState};
+use engine::{Engine, NodeOutcome, Progress, RunState};
 use llm::{
     Capabilities, ChatContent, ChatRequest, ChatResponse, LlmError, LlmProvider, TokenUsage,
 };
@@ -40,13 +40,6 @@ impl LlmProvider for ChoiceProvider {
     }
 }
 
-struct Fixture(Utf8PathBuf);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn choose_local_resource_exhaustion_retains_exact_terminal_facts() {
     // First response costs 5 and is invalid. At cap=5 equality permits the
@@ -59,15 +52,8 @@ async fn choose_local_resource_exhaustion_retains_exact_terminal_facts() {
         (10, 1, 2, 3),
         (100, 1, 1, 1),
     ] {
-        let fixture = Fixture(
-            Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-choose-exhaustion-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        )))
-            .unwrap(),
-        );
+        let fixture = TempRoot::new("qcg-choose-exhaustion");
         let root = &fixture.0;
-        std::fs::create_dir_all(root).unwrap();
         std::fs::write(root.join("prompt.txt"), "Choose yes").unwrap();
         std::fs::write(
             root.join(contract::MANIFEST_FILE),
@@ -113,28 +99,7 @@ output_file = "out.txt"
         let mut registry = StepRegistry::new();
         registry.register(crate::choose::LlmChooseStep { runtime });
         let provider = Arc::new(ChoiceProvider(AtomicUsize::new(0)));
-        let options = RunOptions {
-            elapsed_budget_mode: Default::default(),
-            output_dir: root.join("workspace"),
-            json_events: false,
-            event_sender: None,
-            interactive: false,
-            answers: BTreeMap::new(),
-            confirmations: BTreeMap::new(),
-            max_total_steps: 100,
-            max_parallel_steps: 1,
-            parallel_compatibility: Default::default(),
-            llm_provider: Some(provider.clone()),
-            llm_seed_override: None,
-            run_refs: BTreeMap::new(),
-            reuse: None,
-            cancellation: Default::default(),
-            shutdown: None,
-            operation_completion_record_failed: std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            ),
-            scheduler_yield: Default::default(),
-        };
+        let options = run_options(root.join("workspace"), provider.clone(), None);
         let progress = Engine::new(registry)
             .advance_with_id(
                 "choose-test".into(),
