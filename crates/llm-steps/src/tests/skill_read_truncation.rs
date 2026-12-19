@@ -1,5 +1,16 @@
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The truncation marker `manage_context_limits` splices into a compacted
+/// prompt; its length participates in the kept-window computation.
+const TRUNCATION_MARKER: &str = "\n[CONTEXT_TRUNCATED]\n";
+
+/// Opening tag of the declared skill segment in the rendered prompt.
+const SKILL_SEGMENT_ANCHOR: &str = "<context ref=\"resources.demo\"";
+
+/// Closing tag of one declared context segment.
+const CONTEXT_SEGMENT_END: &str = "</context>\n";
 
 /// The skill fixture every test in this module shares: a `llm.generate` node
 /// reading `demo` skill instructions, with `llm_toml` appended to `[llm]`.
@@ -81,6 +92,92 @@ fn run_and_journal(
     (run, journal_path, journal)
 }
 
+/// `max_context_bytes` with tail truncation, the policy the overlap tests use
+/// to cut into a declared skill segment.
+fn tail_limit(limit: usize) -> String {
+    format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\"")
+}
+
+/// `max_context_bytes` with the error policy: overflow rejects instead of
+/// compacting.
+fn error_limit(limit: usize) -> String {
+    format!("max_context_bytes = {limit}\ncontext_overflow = \"error\"")
+}
+
+/// The single skill-instructions select most tests in this module read.
+fn single_instructions_context() -> Value {
+    json!([{ "resource": "demo", "select": "instructions" }])
+}
+
+fn duplicate_instructions_context() -> Value {
+    json!([
+        { "resource": "demo", "select": "instructions" },
+        { "resource": "demo", "select": "instructions" }
+    ])
+}
+
+/// The step context every test in this module drives: empty inputs, the
+/// run's journal, and the optional gateway.
+fn step_ctx<'a>(
+    run: &'a engine::RunContext,
+    journal: &'a engine::JournalWriter,
+    vars: &'a mut contract::ValueBag,
+    llm: Option<engine::LlmGateway<'a>>,
+) -> engine::StepContext<'a> {
+    engine::StepContext {
+        run,
+        journal,
+        vars,
+        llm,
+    }
+}
+
+/// Renders the fixture prompt and asserts the single pending skill read the
+/// occurrence tests rely on.
+fn render_one_pending(
+    ctx: &engine::StepContext<'_>,
+    node: &NodeDef,
+) -> crate::prompting::RenderedPrompt {
+    let rendered = crate::prompting::render_prompt(ctx, node).expect("prompt should render");
+    assert_eq!(
+        rendered.pending.len(),
+        1,
+        "the fixture must produce one pending skill read"
+    );
+    rendered
+}
+
+fn read_skill_read_events(journal_path: &camino::Utf8PathBuf) -> Vec<Value> {
+    std::fs::read_to_string(journal_path)
+        .expect("journal should be readable")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
+        .collect()
+}
+
+/// Asserts the tight fixture limit actually compacted the prompt: the
+/// marker is present, so a passing disposition assertion is not vacuous.
+fn assert_compacted(prompt: &str) {
+    assert!(
+        prompt.contains(TRUNCATION_MARKER),
+        "the fixture limit must actually compact the prompt"
+    );
+}
+
+/// Asserts exactly one skill read with the expected exposure and the demo
+/// identity every fixture in this module reads.
+fn assert_single_skill_read(events: &[Value], exposure: &str) {
+    assert_eq!(
+        events.len(),
+        1,
+        "one skill read should be traced: {events:?}"
+    );
+    assert_eq!(events[0]["exposure"], exposure, "{events:?}");
+    assert_eq!(events[0]["resource"], "demo");
+    assert_eq!(events[0]["skill"], "demo-skill");
+}
+
 /// Renders the skill fixture under the given context policy and returns the
 /// final prompt plus every journaled `skill_read` event. `prompt_text`
 /// becomes `prompt.j2` and `context` becomes the node's `context` param.
@@ -100,12 +197,7 @@ fn render_skill_prompt_generic(
     let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-truncation");
     let prompt = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = step_ctx(&run, &journal, &mut vars, None);
         let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
         // Production emits only after the request-level context check inside
         // `complete_llm` succeeds; the disposition tests simulate that success
@@ -126,15 +218,23 @@ fn render_skill_prompt_with_limit(limit_toml: &str) -> (String, Vec<Value>) {
     render_skill_prompt_generic(
         limit_toml,
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     )
 }
 
-fn duplicate_instructions_context() -> Value {
-    json!([
-        { "resource": "demo", "select": "instructions" },
-        { "resource": "demo", "select": "instructions" }
-    ])
+/// Renders the unconstrained control prompt and locates the declared skill
+/// segment in it: the shared setup of the occurrence-overlap tests.
+fn control_skill_segment(context: Value) -> (String, std::ops::Range<usize>) {
+    let (prompt, _) = render_skill_prompt_generic("", "Use the demo skill.", context);
+    let start = prompt
+        .find(SKILL_SEGMENT_ANCHOR)
+        .expect("control prompt should contain the formatted segment");
+    let end = start
+        + prompt[start..]
+            .find(CONTEXT_SEGMENT_END)
+            .expect("control prompt should close the formatted segment")
+        + CONTEXT_SEGMENT_END.len();
+    (prompt, start..end)
 }
 
 #[test]
@@ -143,93 +243,50 @@ fn skill_context_read_marks_a_removed_segment_dropped() {
     // skill occurrence starts after the base prompt plus the declared-context
     // header (~40 bytes), so a 48-byte limit keeps only the base head and
     // leaves zero overlap with the occurrence.
-    let (prompt, events) = render_skill_prompt_with_limit(
-        "max_context_bytes = 48\ncontext_overflow = \"truncate_tail\"",
-    );
-    assert_eq!(
-        events.len(),
-        1,
-        "one skill read should be traced: {events:?}"
-    );
-    let event = &events[0];
-    assert_eq!(event["resource"], "demo");
-    assert_eq!(event["skill"], "demo-skill");
-    assert_eq!(event["selector"], "instructions");
-    assert!(
-        prompt.contains("[CONTEXT_TRUNCATED]"),
-        "the fixture limit must actually compact the prompt"
-    );
+    let (prompt, events) = render_skill_prompt_with_limit(&tail_limit(48));
+    assert_single_skill_read(&events, "dropped");
+    assert_eq!(events[0]["selector"], "instructions");
+    assert_compacted(&prompt);
     assert!(
         !prompt.contains("Follow the demo skill instructions"),
         "the skill segment must be cut from the prompt the model receives"
-    );
-    assert_eq!(
-        event["exposure"], "dropped",
-        "a segment compacted fully out of the final prompt must report dropped"
     );
 }
 
 #[test]
 fn skill_context_read_marks_an_intact_segment_complete() {
     let (prompt, events) = render_skill_prompt_with_limit("");
-    assert_eq!(
-        events.len(),
-        1,
-        "one skill read should be traced: {events:?}"
-    );
+    assert_single_skill_read(&events, "complete");
+    assert_eq!(events[0]["already_active"], false);
     assert!(
         prompt.contains("Follow the demo skill instructions"),
         "the control prompt must keep the skill segment"
     );
-    assert_eq!(
-        events[0]["exposure"], "complete",
-        "an intact segment must report complete"
-    );
-    assert_eq!(events[0]["already_active"], false);
 }
 
 #[test]
 fn skill_context_read_marks_a_partially_retained_segment_partial() {
-    let single = json!([{ "resource": "demo", "select": "instructions" }]);
-    let (control_prompt, _) =
-        render_skill_prompt_generic("", "Use the demo skill.", single.clone());
-    let anchor = "<context ref=\"resources.demo\"";
-    let start = control_prompt
-        .find(anchor)
-        .expect("control prompt should contain the formatted segment");
+    let (_, segment) = control_skill_segment(single_instructions_context());
     // Cut 100 bytes into the occurrence so the head survives and the tail
     // is removed: the overlap is non-empty but not complete.
-    let marker_len = "\n[CONTEXT_TRUNCATED]\n".len();
-    let limit = start + 100 + marker_len;
+    let limit = segment.start + 100 + TRUNCATION_MARKER.len();
     let (prompt, events) = render_skill_prompt_generic(
-        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        &tail_limit(limit),
         "Use the demo skill.",
-        single,
+        single_instructions_context(),
     );
-    assert_eq!(
-        events.len(),
-        1,
-        "one skill read should be traced: {events:?}"
-    );
-    assert!(
-        prompt.contains("[CONTEXT_TRUNCATED]"),
-        "the fixture limit must actually compact the prompt"
-    );
+    assert_single_skill_read(&events, "partial");
+    assert_compacted(&prompt);
     assert!(
         prompt.contains("Follow the demo skill instructions"),
         "the surviving head must keep skill text so content presence alone would mislead"
-    );
-    assert_eq!(
-        events[0]["exposure"], "partial",
-        "a segment cut partway must report partial: {events:?}"
     );
 }
 
 #[test]
 fn duplicate_select_of_same_skill_reports_disposition_per_occurrence() {
-    let context = duplicate_instructions_context();
     let (control_prompt, control_events) =
-        render_skill_prompt_generic("", "Use the demo skill.", context.clone());
+        render_skill_prompt_generic("", "Use the demo skill.", duplicate_instructions_context());
     assert_eq!(
         control_events.len(),
         2,
@@ -247,15 +304,12 @@ fn duplicate_select_of_same_skill_reports_disposition_per_occurrence() {
         "the control prompt must dwarf the truncation slack: {limit}"
     );
     let (prompt, events) = render_skill_prompt_generic(
-        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        &tail_limit(limit),
         "Use the demo skill.",
-        context,
+        duplicate_instructions_context(),
     );
     assert_eq!(events.len(), 2, "both selects should be traced: {events:?}");
-    assert!(
-        prompt.contains("[CONTEXT_TRUNCATED]"),
-        "the fixture limit must actually compact the prompt"
-    );
+    assert_compacted(&prompt);
     assert!(
         prompt.contains("Follow the demo skill instructions"),
         "the surviving first occurrence must keep the skill text in the prompt"
@@ -273,59 +327,34 @@ fn duplicate_select_of_same_skill_reports_disposition_per_occurrence() {
 
 #[test]
 fn preexisting_copy_does_not_mask_a_dropped_append() {
-    let single = json!([{ "resource": "demo", "select": "instructions" }]);
-    let (control_prompt, _) =
-        render_skill_prompt_generic("", "Use the demo skill.", single.clone());
-    let anchor = "<context ref=\"resources.demo\"";
-    let start = control_prompt
-        .find(anchor)
-        .expect("control prompt should contain the formatted segment");
-    let end_marker = "</context>\n";
-    let end_rel = control_prompt[start..]
-        .find(end_marker)
-        .expect("control prompt should close the formatted segment")
-        + end_marker.len();
-    let segment = control_prompt[start..start + end_rel].to_string();
+    let (control_prompt, segment_range) = control_skill_segment(single_instructions_context());
+    let segment = control_prompt[segment_range].to_string();
     assert!(
         segment.contains("Follow the demo skill instructions"),
         "the extracted segment must carry the skill body"
     );
-    let (prefixed_control, _) = render_skill_prompt_generic("", &segment, single.clone());
+    let (prefixed_control, _) =
+        render_skill_prompt_generic("", &segment, single_instructions_context());
     // Fully remove the appended occurrence: tail truncation keeps `[0, hi)`
     // with `hi = limit - marker_len`, so choose `limit` with `hi` at or
     // before the appended occurrence start. The base copy survives, proving
     // the disposition tracks the occurrence range, not content presence.
     let appended_start = prefixed_control
-        .rfind(anchor)
+        .rfind(SKILL_SEGMENT_ANCHOR)
         .expect("prefixed control should contain the appended segment");
-    let marker_len = "\n[CONTEXT_TRUNCATED]\n".len();
     let limit = appended_start;
     assert!(
-        limit > marker_len + 10 && limit < prefixed_control.len(),
+        limit > TRUNCATION_MARKER.len() + 10 && limit < prefixed_control.len(),
         "the appended occurrence must be removable: start={appended_start} len={} limit={limit}",
         prefixed_control.len()
     );
-    let (prompt, events) = render_skill_prompt_generic(
-        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
-        &segment,
-        single,
-    );
-    assert_eq!(
-        events.len(),
-        1,
-        "one skill read should be traced: {events:?}"
-    );
-    assert!(
-        prompt.contains("[CONTEXT_TRUNCATED]"),
-        "the fixture limit must actually compact the prompt"
-    );
+    let (prompt, events) =
+        render_skill_prompt_generic(&tail_limit(limit), &segment, single_instructions_context());
+    assert_single_skill_read(&events, "dropped");
+    assert_compacted(&prompt);
     assert!(
         prompt.contains(&segment),
         "the pre-existing base copy must survive so content presence alone would mislead"
-    );
-    assert_eq!(
-        events[0]["exposure"], "dropped",
-        "the appended occurrence range decides, not the surviving pre-existing copy: {events:?}"
     );
 }
 
@@ -340,7 +369,7 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
         &root,
         "max_media_bytes = 1048576",
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     );
     node.params.insert(
         "media".into(),
@@ -353,12 +382,7 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
     let runtime = llm::LlmRuntime::builtins();
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = step_ctx(&run, &journal, &mut vars, None);
         let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
         assert!(
             !rendered.pending.is_empty(),
@@ -386,41 +410,18 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
     // one `complete` read, proving the refusal (not the fixture) suppressed
     // the event. Compare the captured request against the journal: the
     // request carries the skill text while the journal carries only identity.
-    let control_node: NodeDef = serde_json::from_value(json!({
-        "id": "gen",
-        "type": "llm.generate",
-        "params": {
-            "prompt": "prompt.j2",
-            "context": [{ "resource": "demo", "select": "instructions" }]
-        }
-    }))
-    .expect("control node should deserialize");
-    let control_run_id = format!(
-        "skill-read-control-{}-{}",
-        std::process::id(),
-        uuid_suffix()
+    let control_root = TempRoot::new("llm-skill-read-control");
+    let (control_contract, control_node) = skill_fixture(
+        &control_root,
+        "max_media_bytes = 1048576",
+        "Use the demo skill.",
+        single_instructions_context(),
     );
-    let control_journal_path = root.join("meta/control-journal.jsonl");
-    let control_run = engine::RunContext::for_tests(
-        control_run_id.clone(),
-        root.join("workspace"),
-        root.join("meta"),
-        Contract::load(root.to_path_buf()).expect("contract should reload"),
-        BTreeMap::new(),
-        BTreeMap::new(),
-    )
-    .expect("control context should build");
-    let control_journal =
-        engine::JournalWriter::create(&control_journal_path, &control_run_id, false, None)
-            .expect("control journal should open");
-    let (request, control_events) = {
+    let (control_run, control_journal_path, control_journal) =
+        run_and_journal(&control_root, control_contract, "skill-read-control");
+    let request = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &control_run,
-            journal: &control_journal,
-            vars: &mut vars,
-            llm: None,
-        };
+        let ctx = step_ctx(&control_run, &control_journal, &mut vars, None);
         let rendered =
             crate::prompting::render_prompt(&ctx, &control_node).expect("control should render");
         let request =
@@ -428,17 +429,10 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
                 .expect("control request should build");
         crate::prompting::emit_pending_skill_reads(&ctx, &control_node, rendered.pending)
             .expect("control emission should succeed");
-        let events: Vec<Value> = std::fs::read_to_string(&control_journal_path)
-            .map(|text| {
-                text.lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (request, events)
+        request
     };
     drop(control_journal);
+    let control_events = read_skill_read_events(&control_journal_path);
     assert_eq!(
         control_events.len(),
         1,
@@ -463,14 +457,14 @@ fn locally_refused_request_emits_no_prompt_skill_read() {
 /// and counts dispatches, so the tests can prove no request was sent or
 /// compare the journal against the final message content.
 struct CaptureProvider {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
     captured: std::sync::Mutex<Option<llm::ChatRequest>>,
 }
 
 impl CaptureProvider {
     fn new() -> Self {
         Self {
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
             captured: std::sync::Mutex::new(None),
         }
     }
@@ -488,7 +482,6 @@ impl llm::LlmProvider for CaptureProvider {
         &self,
         request: llm::ChatRequest,
     ) -> Result<llm::ChatResponse, llm::LlmError> {
-        use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.captured.lock().unwrap() = Some(request);
         Ok(llm::ChatResponse {
@@ -503,7 +496,7 @@ impl llm::LlmProvider for CaptureProvider {
 
 /// Builds the skill fixture under the given context policy, renders the
 /// prompt, and measures the prompt bytes, the single pending occurrence
-/// range, and the serialized request bytes — without dispatching. The
+/// range, and the serialized request bytes - without dispatching. The
 /// request-level tests use these sizes to pick a byte limit that the
 /// render-time check passes but the serialized request exceeds.
 fn probe_skill_sizes(limit_toml: &str) -> (usize, usize, usize, usize) {
@@ -512,24 +505,14 @@ fn probe_skill_sizes(limit_toml: &str) -> (usize, usize, usize, usize) {
         &root,
         limit_toml,
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     );
     let (run, _journal_path, journal) = run_and_journal(&root, contract, "skill-read-probe");
     let runtime = llm::LlmRuntime::builtins();
     let sizes = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending skill read"
-        );
+        let ctx = step_ctx(&run, &journal, &mut vars, None);
+        let rendered = render_one_pending(&ctx, &node);
         let occurrence = (rendered.pending[0].start, rendered.pending[0].end);
         let prompt_len = rendered.text.len();
         let request = crate::request::build_request(&ctx, &node, &runtime, rendered.text, None)
@@ -543,19 +526,10 @@ fn probe_skill_sizes(limit_toml: &str) -> (usize, usize, usize, usize) {
     sizes
 }
 
-fn read_skill_read_events(journal_path: &camino::Utf8PathBuf) -> Vec<Value> {
-    std::fs::read_to_string(journal_path)
-        .expect("journal should be readable")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("skill_read"))
-        .collect()
-}
-
 /// A prompt that fits the render-time text limit can still exceed the
 /// request-level limit once envelope, framing, and option bytes are added.
 /// With the overflow policy at `error` that request must be rejected before
-/// dispatch — and the rejection must journal no `skill_read`, exactly like
+/// dispatch - and the rejection must journal no `skill_read`, exactly like
 /// a `build_request` refusal.
 #[tokio::test]
 async fn request_overflow_rejection_emits_no_skill_read() {
@@ -573,9 +547,9 @@ async fn request_overflow_rejection_emits_no_skill_read() {
     let root = TempRoot::new("llm-skill-read-request-refused");
     let (contract, node) = skill_fixture(
         &root,
-        &format!("max_context_bytes = {limit}\ncontext_overflow = \"error\""),
+        &error_limit(limit),
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     );
     let (run, journal_path, journal) =
         run_and_journal(&root, contract, "skill-read-request-refused");
@@ -584,17 +558,8 @@ async fn request_overflow_rejection_emits_no_skill_read() {
     let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert!(
-            !rendered.pending.is_empty(),
-            "the fixture must produce a pending skill read"
-        );
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
+        let rendered = render_one_pending(&ctx, &node);
         // The render-time text check passes at this limit; only the
         // request-level check (envelope bytes included) overflows.
         assert!(
@@ -612,10 +577,17 @@ async fn request_overflow_rejection_emits_no_skill_read() {
             0,
         )
         .await;
-        let error = match result {
-            Ok(_) => panic!("request-level overflow must reject the dispatch"),
-            Err(error) => error,
-        };
+        let error = result
+            .err()
+            .expect("request-level overflow must reject the dispatch");
+        assert!(
+            matches!(
+                &error,
+                engine::StepError::LocalResourceExhausted { resource, .. }
+                    if *resource == "context_bytes"
+            ),
+            "the rejection must be a local context limit: {error:?}"
+        );
         assert!(
             error
                 .to_string()
@@ -625,7 +597,7 @@ async fn request_overflow_rejection_emits_no_skill_read() {
     }
     drop(journal);
     assert_eq!(
-        provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        provider.calls.load(Ordering::SeqCst),
         0,
         "the rejected request must never reach the provider"
     );
@@ -647,14 +619,13 @@ fn expected_tail_exposure(
     end: usize,
     final_content: &str,
 ) -> &'static str {
-    const MARKER: &str = "\n[CONTEXT_TRUNCATED]\n";
     if final_content == prompt {
         return "complete";
     }
-    if final_content == MARKER {
+    if final_content == TRUNCATION_MARKER {
         return "dropped";
     }
-    let Some(prefix) = final_content.strip_suffix(MARKER) else {
+    let Some(prefix) = final_content.strip_suffix(TRUNCATION_MARKER) else {
         panic!("the tail-compacted message must end with the marker: {final_content:?}");
     };
     assert_eq!(
@@ -673,10 +644,9 @@ fn expected_tail_exposure(
 
 /// When the request-level check compacts (rather than rejects) the prompt
 /// message, the journaled `skill_read` disposition must match the final
-/// dispatched message content — not the render-time prompt.
+/// dispatched message content - not the render-time prompt.
 #[tokio::test]
 async fn request_compaction_remaps_exposure_against_final_message() {
-    const MARKER_LEN: usize = "\n[CONTEXT_TRUNCATED]\n".len();
     let (prompt_len, start, end, request_len) = probe_skill_sizes("");
     assert!(
         end - start > 300,
@@ -685,7 +655,7 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     // Aim the request-level tail truncation just inside the occurrence end
     // so the surviving head keeps most of the segment but not all of it.
     let target = end - 50;
-    let limit = request_len - (prompt_len - target) - MARKER_LEN;
+    let limit = request_len - (prompt_len - target) - TRUNCATION_MARKER.len();
     assert!(
         limit > prompt_len,
         "the render-time check must pass so only the request level compacts: prompt={prompt_len} limit={limit} request={request_len}"
@@ -694,9 +664,9 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     let root = TempRoot::new("llm-skill-read-request-compacted");
     let (contract, node) = skill_fixture(
         &root,
-        &format!("max_context_bytes = {limit}\ncontext_overflow = \"truncate_tail\""),
+        &tail_limit(limit),
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     );
     let (run, journal_path, journal) =
         run_and_journal(&root, contract, "skill-read-request-compacted");
@@ -705,19 +675,13 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     let gateway = test_gateway(&run, &journal, provider.clone(), None);
     let prompt_text = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
+        let rendered = render_one_pending(&ctx, &node);
         assert_eq!(
             rendered.text.len(),
             prompt_len,
             "the render-time check must pass uncompacted"
         );
-        assert_eq!(rendered.pending.len(), 1);
         assert_eq!(
             (rendered.pending[0].start, rendered.pending[0].end),
             (start, end)
@@ -739,7 +703,7 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     };
     drop(journal);
     assert_eq!(
-        provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        provider.calls.load(Ordering::SeqCst),
         1,
         "the compacted request must dispatch exactly once"
     );
@@ -759,7 +723,7 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     assert!(
         matches!(expected, "partial" | "dropped"),
         "the targeted cut must land inside the occurrence: kept={} occurrence=[{start}, {end})",
-        final_content.len() - MARKER_LEN
+        final_content.len() - TRUNCATION_MARKER.len()
     );
     let events = read_skill_read_events(&journal_path);
     assert_eq!(
@@ -773,45 +737,55 @@ async fn request_compaction_remaps_exposure_against_final_message() {
     );
 }
 
-/// Builds the identical skill fixture the three gateway-boundary tests
-/// share: prompt `Use the demo skill.` plus one skill-instructions select,
-/// with no context bound so only the gateway outcome differs between them.
-fn skill_boundary_fixture(tag: &str) -> (TempRoot, Contract, NodeDef) {
+/// The identical skill fixture every gateway-boundary test shares - prompt
+/// `Use the demo skill.` plus one skill-instructions select, no context
+/// bound - together with its run and journal.
+fn boundary_run(
+    tag: &str,
+) -> (
+    TempRoot,
+    NodeDef,
+    engine::RunContext,
+    Utf8PathBuf,
+    engine::JournalWriter,
+) {
     let root = TempRoot::new(&format!("llm-skill-read-gateway-{tag}"));
     let (contract, node) = skill_fixture(
         &root,
         "",
         "Use the demo skill.",
-        json!([{ "resource": "demo", "select": "instructions" }]),
+        single_instructions_context(),
     );
-    (root, contract, node)
+    let (run, journal_path, journal) =
+        run_and_journal(&root, contract, &format!("skill-read-gateway-{tag}"));
+    (root, node, run, journal_path, journal)
 }
 
-/// A fresh provider success journals exactly one `complete` skill_read:
-/// the identical prompt all three boundary tests share, admitted normally.
-#[tokio::test]
-async fn gateway_fresh_success_emits_one_complete_skill_read() {
-    use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("fresh");
-    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-gateway-fresh");
+/// Runs one completion over the shared gateway fixture with a substituted
+/// provider. Returns the outcome, the journaled `skill_read` events, and the
+/// provider handle so callers can assert its dispatch count.
+async fn gateway_completion<P>(
+    tag: &str,
+    provider: Arc<P>,
+    max_tokens: Option<u64>,
+    configure: impl FnOnce(&mut NodeDef),
+) -> (
+    Result<crate::completion::TextCompletion, engine::StepError>,
+    Vec<Value>,
+    Arc<P>,
+)
+where
+    P: llm::LlmProvider + 'static,
+{
+    let (_root, mut node, run, journal_path, journal) = boundary_run(tag);
+    configure(&mut node);
     let runtime = llm::LlmRuntime::builtins();
-    let provider = Arc::new(CaptureProvider::new());
-    let gateway = test_gateway(&run, &journal, provider.clone(), None);
-    {
+    let gateway = test_gateway(&run, &journal, provider.clone(), max_tokens);
+    let result = {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending read"
-        );
-        let text = crate::completion::complete_text_with_prompt(
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
+        let rendered = render_one_pending(&ctx, &node);
+        crate::completion::complete_text_with_prompt(
             &mut ctx,
             &node,
             &runtime,
@@ -821,93 +795,50 @@ async fn gateway_fresh_success_emits_one_complete_skill_read() {
             0,
         )
         .await
-        .expect("the admitted request should dispatch");
-        assert_eq!(text.text, "done");
-    }
+    };
     drop(journal);
+    (result, read_skill_read_events(&journal_path), provider)
+}
+
+#[tokio::test]
+async fn gateway_fresh_success_emits_one_complete_skill_read() {
+    let provider = Arc::new(CaptureProvider::new());
+    let (result, events, provider) = gateway_completion("fresh", provider, None, |_| {}).await;
+    let text = result.expect("the admitted request should dispatch");
+    assert_eq!(text.text, "done");
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
         "the admitted request must reach the provider exactly once"
     );
-    let events = read_skill_read_events(&journal_path);
-    assert_eq!(
-        events.len(),
-        1,
-        "one skill read should be traced: {events:?}"
-    );
-    assert_eq!(events[0]["exposure"], "complete");
-    assert_eq!(events[0]["resource"], "demo");
-    assert_eq!(events[0]["skill"], "demo-skill");
+    assert_single_skill_read(&events, "complete");
 }
 
-/// A gateway admission refusal happens after the request-level context
-/// check but before any provider attempt (token budget `max_tokens: 1`
-/// cannot cover the estimated reservation), so it journals no skill_read
-/// and never reaches the provider.
 #[tokio::test]
 async fn gateway_admission_refusal_emits_no_skill_read() {
-    use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("refused");
-    let (run, journal_path, journal) =
-        run_and_journal(&root, contract, "skill-read-gateway-refused");
-    let runtime = llm::LlmRuntime::builtins();
     let provider = Arc::new(CaptureProvider::new());
-    let gateway = test_gateway(&run, &journal, provider.clone(), Some(1));
-    {
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending read"
-        );
-        let result = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("the admission refusal must fail the completion"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, engine::StepError::BudgetExceeded { .. }),
-            "the refusal must come from gateway admission, not the request check: {error:?}"
-        );
-    }
-    drop(journal);
+    let (result, events, provider) = gateway_completion("refused", provider, Some(1), |_| {}).await;
+    let error = result
+        .err()
+        .expect("the admission refusal must fail the completion");
+    assert!(
+        matches!(error, engine::StepError::BudgetExceeded { .. }),
+        "the refusal must come from gateway admission, not the request check: {error:?}"
+    );
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         0,
         "the refused request must never reach the provider"
     );
-    let events = read_skill_read_events(&journal_path);
     assert!(
         events.is_empty(),
         "a gateway admission refusal must journal no skill_read: {events:?}"
     );
 }
 
-/// A memo hit replays an already-recorded exposure without dispatching the
-/// provider, so the second identical completion journals no new skill_read
-/// while the provider call count stays at one.
 #[tokio::test]
 async fn gateway_memo_reuse_emits_no_second_skill_read() {
-    use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("memo");
-    let (run, journal_path, journal) = run_and_journal(&root, contract, "skill-read-gateway-memo");
+    let (root, node, run, journal_path, journal) = boundary_run("memo");
     let runtime = llm::LlmRuntime::builtins();
     let provider = Arc::new(CaptureProvider::new());
     // First completion records the memo; the replay gateway below serves
@@ -919,13 +850,8 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
     );
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(recording),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(recording));
+        let rendered = render_one_pending(&ctx, &node);
         crate::completion::complete_text_with_prompt(
             &mut ctx,
             &node,
@@ -963,7 +889,7 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
         "the first completion must record a memo: {source_events:?}"
     );
     source_events.push(json!({"t": "step_finished", "node": "gen", "status": "success"}));
-    let source = std::sync::Arc::new(engine::ReuseSource::from_events(
+    let source = Arc::new(engine::ReuseSource::from_events(
         &run.run_id,
         &root.join("meta"),
         &source_events,
@@ -975,19 +901,8 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
     );
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(replay),
-        };
-        let rendered =
-            crate::prompting::render_prompt(&ctx, &node).expect("replay prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the replay must carry the same pending read"
-        );
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(replay));
+        let rendered = render_one_pending(&ctx, &node);
         let text = crate::completion::complete_text_with_prompt(
             &mut ctx,
             &node,
@@ -1021,7 +936,7 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
 /// never arrives. The gateway must report the confirmed first segment
 /// while never claiming anything about the failed attempt.
 struct PauseThenFailProvider {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1042,7 +957,6 @@ impl llm::LlmProvider for PauseThenFailProvider {
         &self,
         request: llm::ChatRequest,
     ) -> Result<llm::ChatResponse, llm::LlmError> {
-        use std::sync::atomic::Ordering;
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call > 0 {
             return Err(llm::LlmError::new("continuation failed"));
@@ -1075,66 +989,32 @@ impl llm::LlmProvider for PauseThenFailProvider {
 /// provider definitely received the prompt for the first segment, so
 /// one `complete` skill_read is journaled even though the completion
 /// itself errors. The failed continuation attempt contributes no
-/// exposure claim — only its missing response is absent.
+/// exposure claim - only its missing response is absent.
 #[tokio::test]
 async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
-    use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("pause-fail");
-    let (run, journal_path, journal) =
-        run_and_journal(&root, contract, "skill-read-gateway-pause-fail");
-    let provider = std::sync::Arc::new(PauseThenFailProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+    let (_root, node, run, journal_path, journal) = boundary_run("pause-fail");
+    let runtime = llm::LlmRuntime::builtins();
+    let provider = Arc::new(PauseThenFailProvider {
+        calls: AtomicUsize::new(0),
     });
     let gateway = test_gateway(&run, &journal, provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending read"
-        );
-        // The production request carries the provider's own hosted search;
-        // the paused first segment then resumes on a pinned continuation.
-        let request = llm::ChatRequest {
-            provider: "fake".into(),
-            model: "fake".into(),
-            system: None,
-            messages: vec![llm::ChatMessage::text("user", rendered.text.clone())],
-            tools: Vec::new(),
-            response_schema: None,
-            structured_output: model::StructuredOutputMode::Auto,
-            temperature: None,
-            top_p: None,
-            max_tokens: 2048,
-            stop_sequences: Vec::new(),
-            seed: None,
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_calls: None,
-            verbosity: None,
-            stream: false,
-            prompt_cache: llm::PromptCache::Off,
-            cache_write: llm::CacheWritePolicy::Allow,
-            cache_retention: None,
-            provider_web_search: Some(model::ProviderWebSearch::default()),
-        };
+        let ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
+        let rendered = render_one_pending(&ctx, &node);
+        // The request carries the provider's own hosted search; the paused
+        // first segment then resumes on a pinned continuation.
+        let mut request =
+            crate::request::build_request(&ctx, &node, &runtime, rendered.text.clone(), None)
+                .expect("request should build");
+        request.provider_web_search = Some(model::ProviderWebSearch::default());
         let pending = crate::completion::PendingPromptReads {
             reads: rendered.pending,
             prompt: &rendered.text,
         };
         let result =
             crate::completion::complete_llm(&ctx, &node, request, pending, |_| json!(null)).await;
-        let error = match result {
-            Ok(_) => panic!("the failed continuation must fail the completion"),
-            Err(error) => error,
-        };
+        let error = result.expect_err("the failed continuation must fail the completion");
         assert!(
             error.to_string().contains("continuation failed"),
             "the failure must come from the continuation attempt: {error:?}"
@@ -1146,21 +1026,13 @@ async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
         2,
         "both the paused segment and its continuation must dispatch"
     );
-    let events = read_skill_read_events(&journal_path);
-    assert_eq!(
-        events.len(),
-        1,
-        "the confirmed first segment must journal its exposure: {events:?}"
-    );
-    assert_eq!(events[0]["exposure"], "complete");
-    assert_eq!(events[0]["resource"], "demo");
-    assert_eq!(events[0]["skill"], "demo-skill");
+    assert_single_skill_read(&read_skill_read_events(&journal_path), "complete");
 }
 
 /// A provider that reports billable usage far above the run token budget:
 /// the fresh response is received, then post-usage enforcement rejects it.
 struct OverBudgetProvider {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1175,7 +1047,6 @@ impl llm::LlmProvider for OverBudgetProvider {
         &self,
         _request: llm::ChatRequest,
     ) -> Result<llm::ChatResponse, llm::LlmError> {
-        use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(llm::ChatResponse {
             content: vec![llm::ChatContent::Text("done".into())],
@@ -1197,70 +1068,31 @@ impl llm::LlmProvider for OverBudgetProvider {
 /// `complete` skill_read is journaled even though the completion errors.
 #[tokio::test]
 async fn gateway_single_segment_settlement_failure_still_emits_skill_read() {
-    use std::sync::atomic::Ordering;
-    let (root, contract, node) = skill_boundary_fixture("settle-fail");
-    let (run, journal_path, journal) =
-        run_and_journal(&root, contract, "skill-read-gateway-settle-fail");
-    let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(OverBudgetProvider {
-        calls: std::sync::atomic::AtomicUsize::new(0),
+    let provider = Arc::new(OverBudgetProvider {
+        calls: AtomicUsize::new(0),
     });
     // Admission estimate (~serialized request/4 + 2048) stays well below
     // 10_000, while the reported 1M input fails post-usage enforcement.
-    let gateway = test_gateway(&run, &journal, provider.clone(), Some(10_000));
-    {
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending read"
-        );
-        let result = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
-        )
-        .await;
-        let error = match result {
-            Ok(_) => panic!("post-usage enforcement must fail the completion"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, engine::StepError::BudgetExceeded { .. }),
-            "the failure must come from post-usage budget enforcement: {error:?}"
-        );
-    }
-    drop(journal);
+    let (result, events, provider) =
+        gateway_completion("settle-fail", provider, Some(10_000), |_| {}).await;
+    let error = result
+        .err()
+        .expect("post-usage enforcement must fail the completion");
+    assert!(
+        matches!(error, engine::StepError::BudgetExceeded { .. }),
+        "the failure must come from post-usage budget enforcement: {error:?}"
+    );
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
         "the admitted request must reach the provider exactly once"
     );
-    let events = read_skill_read_events(&journal_path);
-    assert_eq!(
-        events.len(),
-        1,
-        "the received-but-settlement-failed segment must journal its exposure: {events:?}"
-    );
-    assert_eq!(events[0]["exposure"], "complete");
-    assert_eq!(events[0]["resource"], "demo");
-    assert_eq!(events[0]["skill"], "demo-skill");
+    assert_single_skill_read(&events, "complete");
 }
 
 struct TransportFailProvider {
     send_delta: bool,
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1293,7 +1125,6 @@ impl llm::LlmProvider for TransportFailProvider {
         &self,
         _request: llm::ChatRequest,
     ) -> Result<llm::ChatResponse, llm::LlmError> {
-        use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(llm::LlmError::new("transport failed"))
     }
@@ -1320,54 +1151,25 @@ async fn gateway_stream_delta_then_disconnect_emits_one_skill_read() {
 }
 
 async fn failed_transport_reads(stream: bool, send_delta: bool) -> Vec<Value> {
-    use std::sync::atomic::Ordering;
-    let (root, contract, mut node) = skill_boundary_fixture("undelivered");
-    node.params.insert(
-        "request".into(),
-        serde_json::from_value(json!({"stream": stream})).unwrap(),
-    );
-    let (run, journal_path, journal) =
-        run_and_journal(&root, contract, "skill-read-gateway-undelivered");
-    let runtime = llm::LlmRuntime::builtins();
-    let provider = std::sync::Arc::new(TransportFailProvider {
+    let provider = Arc::new(TransportFailProvider {
         send_delta,
-        calls: std::sync::atomic::AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
     });
-    let gateway = test_gateway(&run, &journal, provider.clone(), None);
-    {
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending read"
+    let (result, events, provider) = gateway_completion("undelivered", provider, None, |node| {
+        node.params.insert(
+            "request".into(),
+            serde_json::from_value(json!({ "stream": stream })).unwrap(),
         );
-        let result = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
-        )
-        .await;
-        let error = result.err().expect("transport failure");
-        assert!(error.to_string().contains("transport failed"), "{error}");
-    }
-    drop(journal);
+    })
+    .await;
+    let error = result.err().expect("transport failure");
+    assert!(error.to_string().contains("transport failed"), "{error}");
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
         "the attempt must reach the provider exactly once"
     );
-    read_skill_read_events(&journal_path)
+    events
 }
 
 /// HTTP decoder regression for the gateway usage-exposure rule: a streaming
@@ -1412,7 +1214,7 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
     ))
     .expect("loopback registry should parse")
     .into_runtime();
-    let (root, contract, mut node) = skill_boundary_fixture("http-usage-disconnect");
+    let (_root, mut node, run, journal_path, journal) = boundary_run("http-usage-disconnect");
     node.params.insert(
         "request".into(),
         serde_json::from_value(json!({"stream": true})).unwrap(),
@@ -1421,23 +1223,11 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
         "model".into(),
         serde_json::from_value(json!({"provider": "loopback", "model": "loopback-model"})).unwrap(),
     );
-    let (run, journal_path, journal) =
-        run_and_journal(&root, contract, "skill-read-http-usage-disconnect");
     let gateway = test_gateway(&run, &journal, runtime.provider.clone(), None);
     {
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
-        let rendered = crate::prompting::render_prompt(&ctx, &node).expect("prompt should render");
-        assert_eq!(
-            rendered.pending.len(),
-            1,
-            "the fixture must produce one pending skill read"
-        );
+        let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
+        let rendered = render_one_pending(&ctx, &node);
         let result = crate::completion::complete_text_with_prompt(
             &mut ctx,
             &node,
@@ -1458,13 +1248,5 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
     }
     drop(journal);
     server.join().expect("usage-only SSE server should finish");
-    let events = read_skill_read_events(&journal_path);
-    assert_eq!(
-        events.len(),
-        1,
-        "the usage-evidenced disconnect must journal one skill_read: {events:?}"
-    );
-    assert_eq!(events[0]["exposure"], "complete");
-    assert_eq!(events[0]["resource"], "demo");
-    assert_eq!(events[0]["skill"], "demo-skill");
+    assert_single_skill_read(&read_skill_read_events(&journal_path), "complete");
 }
