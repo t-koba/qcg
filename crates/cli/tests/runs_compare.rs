@@ -24,7 +24,11 @@ impl Runs {
         Self(Utf8PathBuf::from_path_buf(root).unwrap())
     }
 
-    fn seed(&self, id: &str, mut identity: Value, events: &[Event], terminal: Option<&str>) {
+    fn seed(&self, id: &str, events: &[Event], terminal: Option<&str>) {
+        self.seed_with(id, identity(), events, terminal);
+    }
+
+    fn seed_with(&self, id: &str, mut identity: Value, events: &[Event], terminal: Option<&str>) {
         let meta = self.0.join(id).join("meta");
         std::fs::create_dir_all(&meta).unwrap();
         if identity["package_sha256"].is_string() {
@@ -52,23 +56,24 @@ impl Runs {
         }
     }
 
-    fn seed_recovery_error(&self, id: &str, identity: Value) {
-        self.seed(id, identity, &[], None);
-        engine::JournalWriter::append_single_event(
-            &self.0.join(id).join("meta/journal.jsonl"),
-            id,
-            "run_error",
-            json!({"error": "recovery stopped"}),
-            engine::JournalLimits::default(),
-            None,
-        )
-        .unwrap();
-    }
-
     fn append(&self, id: &str, kind: &str, data: Value) {
         let path = self.0.join(id).join("meta/journal.jsonl");
         let journal = JournalWriter::create(&path, id, false, None).unwrap();
         journal.event(kind, data).unwrap();
+    }
+
+    /// Appends one event exactly as recorded. A writer finalizes terminal metrics
+    /// from folded state; this path must preserve a terminal event without them.
+    fn append_recorded(&self, id: &str, kind: &str, data: Value) {
+        JournalWriter::append_single_event(
+            &self.0.join(id).join("meta/journal.jsonl"),
+            id,
+            kind,
+            data,
+            engine::JournalLimits::default(),
+            None,
+        )
+        .unwrap();
     }
 
     fn compare(&self, candidate: &str, json_output: bool) -> Output {
@@ -189,7 +194,6 @@ fn reports_accounting_separately_from_identical_behavior() {
     for (id, duration, input_tokens, cost) in [(REFERENCE, 1, 10, 50), (CANDIDATE, 20, 50, 10)] {
         runs.seed(
             id,
-            identity(),
             &[
                 started("z-first", 1),
                 tool(duration, id, RESULT),
@@ -237,27 +241,15 @@ fn reports_accounting_separately_from_identical_behavior() {
 #[test]
 fn absent_terminal_metrics_stay_unavailable_in_pairwise_and_cohort_reports() {
     let runs = Runs::new();
-    runs.seed(REFERENCE, identity(), &[], Some("success"));
-    runs.seed(CANDIDATE, identity(), &[], None);
-    let journal = runs.0.join(CANDIDATE).join("meta/journal.jsonl");
-    JournalWriter::append_single_event(
-        &journal,
-        CANDIDATE,
-        "run_finished",
-        json!({"status": "success"}),
-        engine::JournalLimits::default(),
-        None,
-    )
-    .unwrap();
-    let terminal = std::fs::read_to_string(&journal)
-        .unwrap()
-        .lines()
-        .last()
-        .unwrap()
-        .to_owned();
-    assert!(terminal.contains("\"t\":\"run_finished\""));
-    assert!(!terminal.contains("\"metrics\""));
-    runs.seed_recovery_error("recovery-error", identity());
+    runs.seed(REFERENCE, &[], Some("success"));
+    runs.seed(CANDIDATE, &[], None);
+    runs.append_recorded(CANDIDATE, "run_finished", json!({"status": "success"}));
+    runs.seed("recovery-error", &[], None);
+    runs.append_recorded(
+        "recovery-error",
+        "run_error",
+        json!({"error": "recovery stopped"}),
+    );
 
     let pairwise = runs.report(CANDIDATE);
     assert_eq!(pairwise["comparable"], true);
@@ -286,7 +278,6 @@ fn reports_earliest_observation_and_payload_change_without_values() {
     ] {
         runs.seed(
             id,
-            identity(),
             &[
                 started("z-first", 1),
                 tool(1, id, result),
@@ -339,7 +330,7 @@ fn compares_variants_only_with_opt_in_and_redacts_the_report() {
         ("exact", identity(), pins[1]),
         ("other-task", other_task, pins[1]),
     ] {
-        runs.seed(
+        runs.seed_with(
             id,
             start,
             &[
@@ -422,74 +413,67 @@ fn compares_variants_only_with_opt_in_and_redacts_the_report() {
 }
 
 #[test]
-fn lifecycle_kind_divergence_does_not_claim_payload_change() {
-    let runs = Runs::new();
-    runs.seed(
-        REFERENCE,
-        identity(),
-        &[started("write", 1)],
-        Some("success"),
-    );
-    runs.seed(
-        CANDIDATE,
-        identity(),
-        &[finished("write", OUTPUT)],
-        Some("success"),
-    );
-
-    for (output, cohort) in [
-        (runs.compare(CANDIDATE, true), false),
-        (runs.compare_set(&[CANDIDATE], true), true),
-    ] {
-        let stdout = safe_report(output);
-        let report: Value = serde_json::from_str(&stdout).unwrap();
-        let row = if cohort {
-            &report["candidates"][0]
-        } else {
-            &report
-        };
-        let first = &row["first_divergence"];
-        assert_eq!(row["comparable"], true);
-        assert_eq!(first["node"], "write");
-        assert_eq!(first["observation"], 1);
-        assert_eq!(first["payload_changed"], false);
-        assert_eq!(first["reference"]["kind"], "step_started");
-        assert_eq!(first["candidate"]["kind"], "step_finished");
-    }
-    for output in [
-        runs.compare(CANDIDATE, false),
-        runs.compare_set(&[CANDIDATE], false),
-    ] {
-        assert!(!safe_report(output).contains("Payload changed"));
-    }
-}
-
-#[test]
-fn reports_no_payload_change_when_payloads_match_or_one_is_absent() {
-    let runs = Runs::new();
-    runs.seed(
-        REFERENCE,
-        identity(),
-        &[finished("write", OUTPUT)],
-        Some("success"),
-    );
+fn reports_payload_change_only_when_compared_payloads_differ() {
     let mut same_payload = finished("write", OUTPUT);
     same_payload.1["status"] = json!("failed");
     let no_payload = (
         "step_replayed",
         json!({"node": "write", "status": "success"}),
     );
-    for (id, events) in [
-        ("same-payload", [same_payload].as_slice()),
-        ("no-payload", [no_payload].as_slice()),
-        ("no-observation", &[]),
+    for (id, reference, candidate, reference_kind, candidate_kind) in [
+        (
+            "lifecycle-kind",
+            &[started("write", 1)][..],
+            &[finished("write", OUTPUT)][..],
+            "step_started",
+            Some("step_finished"),
+        ),
+        (
+            "same-payload",
+            &[finished("write", OUTPUT)][..],
+            &[same_payload][..],
+            "step_finished",
+            Some("step_finished"),
+        ),
+        (
+            "no-payload",
+            &[finished("write", OUTPUT)][..],
+            &[no_payload][..],
+            "step_finished",
+            Some("step_replayed"),
+        ),
+        (
+            "no-observation",
+            &[finished("write", OUTPUT)][..],
+            &[][..],
+            "step_finished",
+            None,
+        ),
     ] {
-        runs.seed(id, identity(), events, Some("success"));
-        assert_eq!(
-            runs.report(id)["first_divergence"]["payload_changed"],
-            false
-        );
-        assert!(!safe_report(runs.compare(id, false)).contains("Payload changed"));
+        let runs = Runs::new();
+        runs.seed(REFERENCE, reference, Some("success"));
+        runs.seed(id, candidate, Some("success"));
+        for (output, cohort) in [
+            (runs.compare(id, true), false),
+            (runs.compare_set(&[id], true), true),
+        ] {
+            let report: Value = serde_json::from_str(&safe_report(output)).unwrap();
+            let row = if cohort {
+                &report["candidates"][0]
+            } else {
+                &report
+            };
+            let first = &row["first_divergence"];
+            assert_eq!(row["comparable"], true, "{id}");
+            assert_eq!(first["node"], "write", "{id}");
+            assert_eq!(first["observation"], 1, "{id}");
+            assert_eq!(first["payload_changed"], false, "{id}");
+            assert_eq!(first["reference"]["kind"], reference_kind, "{id}");
+            assert_eq!(first["candidate"]["kind"], json!(candidate_kind), "{id}");
+        }
+        for output in [runs.compare(id, false), runs.compare_set(&[id], false)] {
+            assert!(!safe_report(output).contains("Payload changed"), "{id}");
+        }
     }
 }
 
@@ -501,13 +485,8 @@ fn detects_question_changes_without_printing_question_text() {
         event.1["question"] = json!({"id": "question", "title": title, "fields": []});
         event
     };
-    runs.seed(REFERENCE, identity(), &[question(QUESTION)], Some("failed"));
-    runs.seed(
-        CANDIDATE,
-        identity(),
-        &[question("a different prompt")],
-        Some("failed"),
-    );
+    runs.seed(REFERENCE, &[question(QUESTION)], Some("failed"));
+    runs.seed(CANDIDATE, &[question("a different prompt")], Some("failed"));
     let report = runs.report(CANDIDATE);
     assert_eq!(report["first_divergence"]["node"], "ask");
     assert_eq!(
@@ -532,7 +511,6 @@ fn aligns_retries_within_each_foreach_iteration_despite_parallel_interleaving() 
     let right = "each[10]/write";
     runs.seed(
         REFERENCE,
-        identity(),
         &[
             marker(2),
             started(left, 1),
@@ -548,7 +526,6 @@ fn aligns_retries_within_each_foreach_iteration_despite_parallel_interleaving() 
     for (id, error) in [(CANDIDATE, ERROR), ("different-retry", "different")] {
         runs.seed(
             id,
-            identity(),
             &[
                 marker(10),
                 started(right, 1),
@@ -595,34 +572,30 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
         )
     };
     let responses = [resource("matching"), answer(ANSWER), confirmation(true)];
-    runs.seed(REFERENCE, identity(), &responses, Some("success"));
+    runs.seed(REFERENCE, &responses, Some("success"));
     let variant_report = |id: &str| {
         serde_json::from_str::<Value>(&safe_report(runs.run_compare("compare", &[id], true, true)))
             .unwrap()
     };
-    for (index, (key, value, strict_reason, variant_reason)) in [
+    for (index, (key, value, reason)) in [
         (
             "package_sha256",
             Value::Null,
-            "Package identity is unknown (missing SHA-256).",
             "Package identity is unknown (missing SHA-256).",
         ),
         (
             "inputs",
             json!({"source": "other"}),
             "Recorded inputs differ.",
-            "Recorded inputs differ.",
         ),
         (
             "answers",
             json!({"preset": "other"}),
             "Initial answers differ.",
-            "Initial answers differ.",
         ),
         (
             "confirmations",
             json!({"preset": false}),
-            "Initial confirmations differ.",
             "Initial confirmations differ.",
         ),
     ]
@@ -636,9 +609,10 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
         } else {
             start[key] = value;
         }
-        runs.seed(&id, start, &responses, Some("failed"));
-        assert_incomparable(&runs.report(&id), strict_reason);
-        assert_incomparable(&variant_report(&id), variant_reason);
+        runs.seed_with(&id, start, &responses, Some("failed"));
+        // A variant identity never bypasses a differing task context.
+        assert_incomparable(&runs.report(&id), reason);
+        assert_incomparable(&variant_report(&id), reason);
     }
     for (index, event, reason) in [
         (0, resource("different"), "Recorded resource pins differ."),
@@ -652,13 +626,13 @@ fn refuses_to_compare_different_or_unknown_task_contexts() {
         let id = format!("response-{index}");
         let mut events = responses.clone();
         events[index] = event;
-        runs.seed(&id, identity(), &events, Some("failed"));
+        runs.seed(&id, &events, Some("failed"));
         assert_incomparable(&runs.report(&id), reason);
         assert_incomparable(&variant_report(&id), reason);
     }
     let mut patched = responses.to_vec();
     patched.push(("state_patched", json!({"inputs": {"source": PRIVATE}})));
-    runs.seed("patched", identity(), &patched, Some("success"));
+    runs.seed("patched", &patched, Some("success"));
     assert_incomparable(
         &variant_report("patched"),
         "Patched task state cannot be compared.",
@@ -681,7 +655,7 @@ fn refuses_equal_invalid_package_identities() {
         let mut invalid = identity();
         invalid["package_sha256"] = json!(digest);
         for id in [REFERENCE, CANDIDATE] {
-            runs.seed(id, invalid.clone(), &[], Some("failed"));
+            runs.seed_with(id, invalid.clone(), &[], Some("failed"));
         }
         // The pinned package must verify before either comparison can read the journal.
         for command in ["compare", "compare-set"] {
@@ -712,7 +686,6 @@ fn preserves_unresolved_external_effect_warning_in_the_comparison_report() {
     for id in [REFERENCE, CANDIDATE] {
         runs.seed(
             id,
-            identity(),
             &[(
                 "effect_intent",
                 json!({"effect": "external", "backend": {"unknown": true}}),
@@ -732,8 +705,8 @@ fn preserves_unresolved_external_effect_warning_in_the_comparison_report() {
 #[test]
 fn falls_back_to_run_status_and_rejects_an_unsettled_direct_run_without_writing() {
     let runs = Runs::new();
-    runs.seed(REFERENCE, identity(), &[], Some("success"));
-    runs.seed(CANDIDATE, identity(), &[], Some("failed"));
+    runs.seed(REFERENCE, &[], Some("success"));
+    runs.seed(CANDIDATE, &[], Some("failed"));
     let report = runs.report(CANDIDATE);
     assert_eq!(
         report["first_divergence"],
@@ -743,7 +716,7 @@ fn falls_back_to_run_status_and_rejects_an_unsettled_direct_run_without_writing(
     let direct_id = format!("direct-{}", "d".repeat(64));
     let mut direct = identity();
     direct["package_sha256"] = Value::Null;
-    runs.seed(&direct_id, direct, &[], None);
+    runs.seed_with(&direct_id, direct, &[], None);
     let lock = runs.0.join(&direct_id).join("meta/execution.lock");
     assert!(!lock.exists());
     let output = runs.compare(&direct_id, true);
@@ -758,12 +731,7 @@ fn cohort_counts_only_first_divergences_in_stable_order() {
     let runs = Runs::new();
     // Journal order is z-first then a-last, even though pattern order is alphabetical.
     let events = |result, output| [tool(1, "call", result), finished("a-last", output)];
-    runs.seed(
-        REFERENCE,
-        identity(),
-        &events(RESULT, OUTPUT),
-        Some("success"),
-    );
+    runs.seed(REFERENCE, &events(RESULT, OUTPUT), Some("success"));
     let mut different = identity();
     different["inputs"]["source"] = json!(PRIVATE);
     for (id, start, result, output, status) in [
@@ -792,13 +760,13 @@ fn cohort_counts_only_first_divergences_in_stable_order() {
             "failed",
         ),
     ] {
-        runs.seed(id, start, &events(result, output), Some(status));
+        runs.seed_with(id, start, &events(result, output), Some(status));
     }
     // A different observation status at the same node is a separate group.
     let mut changed = events(RESULT, OUTPUT);
     changed[0].1["status"] = json!("succeeded");
-    runs.seed("g-tool-status", identity(), &changed, Some("success"));
-    runs.seed("h-missing", identity(), &[], Some("success"));
+    runs.seed("g-tool-status", &changed, Some("success"));
+    runs.seed("h-missing", &[], Some("success"));
 
     let ids = [
         "e-repeat",
@@ -856,7 +824,7 @@ fn cohort_counts_only_first_divergences_in_stable_order() {
 fn cohort_rejects_invalid_members_without_partial_output_or_writes() {
     let runs = Runs::new();
     for id in [REFERENCE, CANDIDATE, "unreadable"] {
-        runs.seed(id, identity(), &[], Some("success"));
+        runs.seed(id, &[], Some("success"));
     }
     let meta = |id| runs.0.join(id).join("meta");
     std::fs::write(
@@ -867,7 +835,7 @@ fn cohort_rejects_invalid_members_without_partial_output_or_writes() {
     let direct = format!("direct-{}", "d".repeat(64));
     let mut admission = identity();
     admission["package_sha256"] = Value::Null;
-    runs.seed(&direct, admission, &[], None);
+    runs.seed_with(&direct, admission, &[], None);
     // Even when the merged audit view shows settlement, durable nonterminal state
     // must not trigger an execution-lock probe.
     let path = meta(CANDIDATE).join("journal.jsonl");
