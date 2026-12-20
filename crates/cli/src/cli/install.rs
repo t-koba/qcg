@@ -401,6 +401,13 @@ mod tests {
         .expect("temporary path must be UTF-8")
     }
 
+    /// A temp root plus the guard that removes it on drop.
+    fn test_dir(name: &str) -> (Utf8PathBuf, TempGuard) {
+        let root = test_root(name);
+        let guard = TempGuard(root.clone());
+        (root, guard)
+    }
+
     fn test_runtime() -> &'static std::sync::Arc<service::LlmRuntime> {
         static RUNTIME: std::sync::LazyLock<std::sync::Arc<service::LlmRuntime>> =
             std::sync::LazyLock::new(|| std::sync::Arc::new(service::LlmRuntime::builtins()));
@@ -510,6 +517,15 @@ version = "{version}"
         }
     }
 
+    /// Sweep backup siblings with an explicit "now" cutoff.
+    fn reap_backups_now(root: &Utf8Path) -> Result<()> {
+        reap_install_backup_siblings(
+            root,
+            std::time::SystemTime::now(),
+            &policy::OperationalLimits::default(),
+        )
+    }
+
     fn recover_test_target(root: &Utf8Path, id: &str) -> Result<()> {
         let _global = install_commit::global_commit_rwlock()
             .read()
@@ -580,139 +596,92 @@ version = "{version}"
         .expect("source provenance should be written");
     }
 
+    /// Re-running an installed parent revalidates its whole dependency
+    /// closure: a complete closure needs no registry, while a missing,
+    /// tampered or registry-unresolvable dependency fails closed with its
+    /// own cause instead of returning success.
     #[tokio::test]
-    async fn installed_parent_repairs_a_missing_dependency_closure() {
+    async fn installed_parent_revalidates_closure_and_fails_closed() {
         if env_process::isolated() {
             return;
         }
-        // E14: re-running an installed parent must verify (and attempt to
-        // repair) its dependency closure instead of returning success.
-        let root = test_root("closure");
+        let (root, _temp_guard) = test_dir("installed-parent");
         let home = root.join("home");
         let generators = root.join("generators");
         std::fs::create_dir_all(&home).expect("home dir");
+        let _env = set_registry_home(&home).await;
         // An empty DATA_HOME keeps the repair attempt deterministic: with a
         // complete closure no registry is consulted, and a missing closure
         // fails on registry resolution instead of touching the network.
-        let _env = set_registry_home(&home).await;
         write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
         write_installed(&generators.join("b"), "b", "");
         let requirement = semver::VersionReq::parse("^1").expect("requirement");
         let limits = service::PackageLimits::default();
-        let config = test_config(&limits, &generators);
-        install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect("a complete closure must re-validate without a registry");
+        let install_a = || async {
+            install_registry_package(
+                test_config(&limits, &generators),
+                "a",
+                &requirement,
+                &mut BTreeSet::new(),
+                &mut Selected::new(),
+            )
+            .await
+        };
+        install_a()
+            .await
+            .expect("a complete closure must re-validate without a registry");
+
+        // A missing dependency must reach dependency resolution, not be
+        // silently accepted.
         std::fs::remove_dir_all(generators.join("b")).expect("remove dependency");
-        let config = test_config(&limits, &generators);
-        let error = install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect_err("a missing dependency must not be silently accepted");
+        let error = install_a()
+            .await
+            .expect_err("a missing dependency must not be silently accepted");
         assert!(
             error.to_string().contains("registr"),
             "the repair must reach dependency resolution, got: {error}"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[tokio::test]
-    async fn installed_package_tamper_fails_inventory_verification() {
-        if env_process::isolated() {
-            return;
-        }
-        // E14: a modified installed package must fail inventory
-        // verification instead of being silently reused.
-        let root = test_root("tamper");
-        let home = root.join("home");
-        let generators = root.join("generators");
-        std::fs::create_dir_all(&home).expect("home dir");
-        let _env = set_registry_home(&home).await;
-        write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
+        // A modified installed package must fail inventory verification
+        // instead of being silently reused.
         write_installed(&generators.join("b"), "b", "");
-        let tampered =
-            std::fs::read_to_string(generators.join("b/qcg.toml")).expect("manifest readable");
-        std::fs::write(
-            generators.join("b/qcg.toml"),
-            format!("{tampered}# tampered\n"),
-        )
-        .expect("tamper should write");
-        let requirement = semver::VersionReq::parse("^1").expect("requirement");
-        let limits = service::PackageLimits::default();
-        let config = test_config(&limits, &generators);
-        let error = install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect_err("a tampered dependency must fail closed");
+        let manifest = generators.join("b/qcg.toml");
+        let tampered = std::fs::read_to_string(&manifest).expect("manifest readable");
+        std::fs::write(&manifest, format!("{tampered}# tampered\n")).expect("tamper should write");
+        let error = install_a()
+            .await
+            .expect_err("a tampered dependency must fail closed");
         assert!(
             error.to_string().contains("inventory verification"),
             "the tamper must be reported, got: {error}"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[tokio::test]
-    async fn installed_parent_fails_closed_when_registry_fetch_fails() {
-        if env_process::isolated() {
-            return;
-        }
-        // E14: a configured but unreachable registry must fail the repair
-        // instead of being skipped as if the closure were complete.
-        let root = test_root("fetch");
-        let home = root.join("home");
-        let generators = root.join("generators");
-        std::fs::create_dir_all(&home).expect("home dir");
-        let _env = set_registry_home(&home).await;
-        let mut config = crate::registry::RegistryConfig::default();
-        config.registries.insert(
+        // A configured but unreachable registry must fail the repair instead
+        // of being skipped as if the closure were complete.
+        std::fs::remove_dir_all(generators.join("b")).expect("remove dependency");
+        let mut registry = crate::registry::RegistryConfig::default();
+        registry.registries.insert(
             "broken".into(),
             format!("file://{}/missing-index.toml", root.join("registry")),
         );
-        crate::registry::save_registries(&home, &config).expect("registries should save");
-        write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
-        let requirement = semver::VersionReq::parse("^1").expect("requirement");
-        let limits = service::PackageLimits::default();
-        let config = test_config(&limits, &generators);
-        let error = install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect_err("an unreachable registry must fail the repair");
+        crate::registry::save_registries(&home, &registry).expect("registries should save");
+        let error = install_a()
+            .await
+            .expect_err("an unreachable registry must fail the repair");
         assert!(
             error.to_string().contains("registry index"),
             "the failure must name the registry fetch, got: {error}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A dependency cycle fails closed instead of recursing forever, and a
+    /// retry fails the same way without wedging on residue.
     #[tokio::test]
-    async fn installed_cycle_is_rejected() {
+    async fn installed_cycle_fails_closed_and_retry_leaves_no_residue() {
         if env_process::isolated() {
             return;
         }
-        // E14: a true A -> B -> A dependency cycle fails closed instead of
-        // recursing forever or being silently accepted.
-        let root = test_root("cycle");
+        let (root, _temp_guard) = test_dir("cycle");
         let home = root.join("home");
         let generators = root.join("generators");
         std::fs::create_dir_all(&home).expect("home dir");
@@ -721,32 +690,45 @@ version = "{version}"
         write_installed(&generators.join("b"), "b", "\n[dependencies]\na = \"^1\"\n");
         let requirement = semver::VersionReq::parse("^1").expect("requirement");
         let limits = service::PackageLimits::default();
-        let config = test_config(&limits, &generators);
-        let error = install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect_err("a dependency cycle must fail closed");
+        for attempt in 0..2 {
+            let config = test_config(&limits, &generators);
+            let error = install_registry_package(
+                config,
+                "a",
+                &requirement,
+                &mut BTreeSet::new(),
+                &mut Selected::new(),
+            )
+            .await
+            .expect_err("a dependency cycle must fail closed");
+            assert!(
+                error.to_string().contains("dependency cycle"),
+                "the cycle must be named on attempt {attempt}: {error}"
+            );
+        }
+        let leftovers = std::fs::read_dir(&generators)
+            .expect("generators should be readable")
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| {
+                name.starts_with(".install-backup-") || name.starts_with(".install-temp-")
+            })
+            .collect::<Vec<_>>();
         assert!(
-            error.to_string().contains("dependency cycle"),
-            "the cycle must be named: {error}"
+            leftovers.is_empty(),
+            "cycle retries must leave no residue: {leftovers:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A diamond resolves without false cycle detection once its closure is
+    /// installed, but two branches requiring different exact versions of the
+    /// shared dependency cannot converge and fail closed.
     #[tokio::test]
-    async fn installed_closure_accepts_a_diamond_without_a_registry() {
+    async fn installed_diamond_resolves_shared_dependency_and_refuses_version_conflict() {
         if env_process::isolated() {
             return;
         }
-        // E14: a diamond (A -> {B, C} -> D) must resolve without false
-        // cycle detection and without consulting a registry once every
-        // package in the closure is installed.
-        let root = test_root("diamond");
+        let (root, _temp_guard) = test_dir("diamond");
         let home = root.join("home");
         let generators = root.join("generators");
         std::fs::create_dir_all(&home).expect("home dir");
@@ -773,7 +755,36 @@ version = "{version}"
             .await
             .unwrap_or_else(|error| panic!("diamond closure `{id}` must resolve: {error}"));
         }
-        let _ = std::fs::remove_dir_all(&root);
+
+        // Two branches requiring different exact versions of D cannot
+        // converge on one install dir; the second branch fails closed instead
+        // of silently last-winning.
+        write_installed(
+            &generators.join("b"),
+            "b",
+            "\n[dependencies]\nd = \"=1.0.0\"\n",
+        );
+        write_installed(
+            &generators.join("c"),
+            "c",
+            "\n[dependencies]\nd = \"=2.0.0\"\n",
+        );
+        let config = test_config(&limits, &generators);
+        let error = install_registry_package(
+            config,
+            "a",
+            &requirement,
+            &mut BTreeSet::new(),
+            &mut Selected::new(),
+        )
+        .await
+        .expect_err("a version-mismatch diamond must fail closed");
+        assert!(
+            error.to_string().contains("does not satisfy")
+                || error.to_string().contains("conflicting requirements")
+                || error.to_string().contains("registry"),
+            "the mismatch must be reported, got: {error}"
+        );
     }
 
     #[test]
@@ -784,8 +795,7 @@ version = "{version}"
         // to a sibling's sweep. A cutoff of `UNIX_EPOCH` reaps nothing,
         // proving the age gate direction without touching mtimes.
         use std::time::SystemTime;
-        let root = test_root("reap");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("reap");
         std::fs::create_dir_all(&root).expect("root should be created");
         let own_pid = std::process::id();
         let foreign_pid = own_pid.wrapping_add(1);
@@ -844,42 +854,11 @@ version = "{version}"
     }
 
     #[test]
-    fn backup_with_missing_target_recovers_before_sweep() {
-        if env_process::isolated() {
-            return;
-        }
-        // F14-02: a backup whose target is missing restores instead of
-        // being swept, even when the backup directory mtime looks old
-        // (rename preserves it).
-        let root = test_root("recover");
-        let _temp_guard = TempGuard(root.clone());
-        std::fs::create_dir_all(&root).expect("root should be created");
-        let backup = root.join(format!(
-            ".install-backup-{}-{}",
-            std::process::id().wrapping_add(777),
-            uuid::Uuid::now_v7()
-        ));
-        write_installed(&backup, "mygen", "");
-        install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
-        // Target "mygen" is missing: recovery must restore it.
-        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
-            .expect("sweep should succeed");
-        assert!(
-            root.join("mygen").exists(),
-            "the missing target must be restored from backup"
-        );
-        assert!(!backup.exists(), "recovery consumes backup");
-        assert!(!install_commit::backup_sidecar_path(&backup).exists());
-        assert_verified_package(&root.join("mygen"), "mygen", "1.0.0");
-    }
-
-    #[test]
     fn backup_maintenance_excludes_live_commits_and_retains_unknown_ownership() {
         if env_process::isolated() {
             return;
         }
-        let root = test_root("backup-maintenance");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("backup-maintenance");
         std::fs::create_dir_all(&root).expect("root");
         let target = root.join("mygen");
         write_installed(&target, "mygen", "");
@@ -889,12 +868,7 @@ version = "{version}"
         let lock_path = root.join(install_commit::per_id_lock_name("mygen"));
         let commit_guard =
             install_commit::acquire_file_lock(&lock_path, &target).expect("commit lock");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect("contended sweep");
+        reap_backups_now(&root).expect("contended sweep");
         assert!(backup.exists(), "a live commit's backup must survive");
         std::fs::remove_dir_all(&target).expect("simulate commit rename window");
         recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
@@ -904,12 +878,17 @@ version = "{version}"
         );
         assert!(backup.exists());
         drop(commit_guard);
-        recover_generators_backups(&root, &policy::OperationalLimits::default()).expect("recovery");
+        // The sweep path recovers before deleting by age, so the backup is
+        // restored rather than swept even though its directory mtime is old.
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("recovery before sweep");
         assert!(
             target.exists(),
             "an abandoned commit must recover after the lock is released"
         );
         assert!(!backup.exists());
+        assert!(!install_commit::backup_sidecar_path(&backup).exists());
+        assert_verified_package(&target, "mygen", "1.0.0");
 
         std::fs::create_dir_all(&backup).expect("obsolete backup");
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
@@ -935,6 +914,20 @@ version = "{version}"
             !backup.exists(),
             "an owned obsolete backup should be removed"
         );
+
+        // A just-made backup keeps its old directory mtime after rename; the
+        // fresh marker mtime protects it from a foreign sweep while its
+        // target exists.
+        let fresh = root.join(".install-backup-fresh");
+        write_installed(&fresh, "mygen", "");
+        install_commit::write_owned_backup_marker(&fresh, "mygen").expect("marker");
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("fresh sweep should succeed");
+        assert!(
+            fresh.exists(),
+            "a fresh marked backup must survive a foreign sweep"
+        );
+        assert!(target.exists(), "the target must remain");
         for (name, marker) in [
             ("unmarked", None),
             ("corrupt", Some("{".to_string())),
@@ -953,20 +946,31 @@ version = "{version}"
                 std::fs::write(install_commit::backup_sidecar_path(&path), marker)
                     .expect("unknown marker");
             }
-            reap_install_backup_siblings(
-                &root,
-                std::time::SystemTime::now(),
-                &policy::OperationalLimits::default(),
-            )
-            .expect("unknown sweep");
+            reap_backups_now(&root).expect("unknown sweep");
             assert!(path.exists(), "{name} backup must be retained");
         }
+
+        // A marker that is not even valid UTF-8 may still guard the sole copy
+        // of an interrupted commit: the sweep keeps it (fail closed) instead
+        // of treating it as age-gated scratch.
+        let corrupt = root.join(".install-backup-corrupt-bytes");
+        std::fs::create_dir_all(&corrupt).expect("corrupt backup dir");
+        std::fs::write(
+            install_commit::backup_sidecar_path(&corrupt),
+            b"\x00not-json",
+        )
+        .expect("corrupt marker");
+        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
+            .expect("corrupt sweep should succeed");
+        assert!(
+            corrupt.exists(),
+            "a corrupt-marked backup must survive the sweep"
+        );
     }
 
     #[test]
     fn uninstall_removes_owned_backups_without_resurrecting_the_generator() {
-        let root = test_root("uninstall-backup");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("uninstall-backup");
         write_installed(&root.join("mygen"), "mygen", "");
         let backup = root.join(".install-backup-owned");
         write_installed(&backup, "mygen", "");
@@ -984,60 +988,12 @@ version = "{version}"
     }
 
     #[test]
-    fn backup_sweep_refuses_unavailable_lock() {
-        if env_process::isolated() {
-            return;
-        }
-        let root = test_root("backup-lock-error");
-        let _guard = TempGuard(root.clone());
-        write_installed(&root.join("mygen"), "mygen", "");
-        let backup = root.join(".install-backup-owned");
-        write_installed(&backup, "mygen", "");
-        install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
-        std::fs::create_dir_all(root.join(install_commit::per_id_lock_name("mygen")))
-            .expect("unopenable lock");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("lock failure must refuse deletion");
-        assert!(backup.exists());
-    }
-
-    #[test]
-    fn fresh_marked_backup_survives_foreign_sweep() {
-        // F14-01: a just-made backup keeps its old directory mtime after
-        // rename; the fresh marker mtime protects it from a concurrent
-        // foreign sweep while its target exists.
-        let root = test_root("fresh");
-        let _temp_guard = TempGuard(root.clone());
-        std::fs::create_dir_all(&root).expect("root should be created");
-        std::fs::create_dir_all(root.join("mygen")).expect("target exists");
-        let backup = root.join(format!(
-            ".install-backup-{}-{}",
-            std::process::id().wrapping_add(778),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&backup).expect("backup dir");
-        install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
-        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
-            .expect("sweep should succeed");
-        assert!(
-            backup.exists(),
-            "a fresh marked backup must survive a foreign sweep"
-        );
-        assert!(root.join("mygen").exists(), "the target must remain");
-    }
-
-    #[test]
     fn failed_commit_restores_old_version_and_converges_on_rerun() {
         // F14-04 (commit-failure half): with an installed target, a commit
         // whose staging vanished fails; the old version is rolled back
         // intact, no orphan backup is left behind, and a rerun with fresh
         // staging converges. Fault probes below also exercise restore failures.
-        let root = test_root("commitfail");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("commitfail");
         let target = root.join("mygen");
         write_installed(&target, "mygen", "");
         // Staging that will never exist: the commit must fail.
@@ -1070,34 +1026,6 @@ version = "{version}"
         assert_verified_package(&target, "mygen", "2.0.0");
     }
 
-    #[test]
-    fn corrupt_marked_backup_is_never_swept() {
-        // A marker that cannot be parsed may still guard the sole copy of
-        // an interrupted commit: the sweep must keep it (fail closed)
-        // instead of treating it as age-gated scratch.
-        let root = test_root("corrupt");
-        let _temp_guard = TempGuard(root.clone());
-        std::fs::create_dir_all(&root).expect("root should be created");
-        let backup = root.join(format!(
-            ".install-backup-{}-{}",
-            std::process::id().wrapping_add(779),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&backup).expect("backup dir");
-        std::fs::write(
-            install_commit::backup_sidecar_path(&backup),
-            b"\x00not-json",
-        )
-        .expect("corrupt marker");
-        // No target exists and no id parses: the sweep must still keep it.
-        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
-            .expect("sweep should succeed");
-        assert!(
-            backup.exists(),
-            "a corrupt-marked backup must survive the sweep"
-        );
-    }
-
     fn assert_no_backup_artifacts(root: &Utf8Path) {
         let artifacts = std::fs::read_dir(root)
             .expect("scan install parent")
@@ -1113,76 +1041,63 @@ version = "{version}"
         );
     }
 
+    /// Replacement refuses every target that is not a replaceable directory
+    /// before creating any backup: a regular file, a symbolic link (whose
+    /// external target must stay untouched) and a target that disappeared
+    /// between the existence check and the commit.
     #[test]
-    fn force_commit_refuses_regular_file_target_before_backup_creation() {
-        let root = test_root("force-file-target");
-        let _guard = TempGuard(root.clone());
+    fn force_commit_refuses_invalid_targets_before_backup_creation() {
+        let (root, _guard) = test_dir("force-invalid-target");
         std::fs::create_dir_all(&root).expect("root");
-        let target = root.join("mygen");
-        std::fs::write(&target, b"existing file").expect("target file");
         let staging = root.join("staging");
         std::fs::create_dir_all(&staging).expect("staging");
 
+        // A regular file is never a replaceable generator.
+        let target = root.join("file-target");
+        std::fs::write(&target, b"existing file").expect("target file");
         let error = install_commit::commit_install(&staging, &target, true)
             .expect_err("--force must refuse to replace a regular file");
-
         assert!(error.to_string().contains("non-directory"), "{error:#}");
         assert_eq!(
             std::fs::read(&target).expect("target remains"),
             b"existing file"
         );
         assert_no_backup_artifacts(&root);
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn force_commit_refuses_symlink_target_without_touching_external_target() {
-        use std::os::unix::fs::symlink;
+        // A symlink is refused and its external target is never followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
 
-        let root = test_root("force-symlink-target");
-        let _guard = TempGuard(root.clone());
-        let external = test_root("force-symlink-external");
-        let _external_guard = TempGuard(external.clone());
-        std::fs::create_dir_all(&root).expect("root");
-        std::fs::create_dir_all(&external).expect("external parent");
-        let external_target = external.join("outside");
-        std::fs::write(&external_target, b"external data").expect("external target");
-        let target = root.join("mygen");
-        symlink(&external_target, &target).expect("target symlink");
-        let staging = root.join("staging");
-        std::fs::create_dir_all(&staging).expect("staging");
+            let external = test_root("force-symlink-external");
+            let _external_guard = TempGuard(external.clone());
+            std::fs::create_dir_all(&external).expect("external parent");
+            let external_target = external.join("outside");
+            std::fs::write(&external_target, b"external data").expect("external target");
+            let target = root.join("symlink-target");
+            symlink(&external_target, &target).expect("target symlink");
+            let error = install_commit::commit_install(&staging, &target, true)
+                .expect_err("--force must refuse to replace a symbolic link");
+            assert!(error.to_string().contains("symbolic-link"), "{error:#}");
+            assert!(
+                std::fs::symlink_metadata(&target)
+                    .expect("target link remains")
+                    .file_type()
+                    .is_symlink(),
+                "the installed symlink itself must remain untouched"
+            );
+            assert_eq!(
+                std::fs::read(&external_target).expect("external target remains"),
+                b"external data",
+                "the symlink target must remain untouched"
+            );
+            assert_no_backup_artifacts(&root);
+        }
 
-        let error = install_commit::commit_install(&staging, &target, true)
-            .expect_err("--force must refuse to replace a symbolic link");
-
-        assert!(error.to_string().contains("symbolic-link"), "{error:#}");
-        assert!(
-            std::fs::symlink_metadata(&target)
-                .expect("target link remains")
-                .file_type()
-                .is_symlink(),
-            "the installed symlink itself must remain untouched"
-        );
-        assert_eq!(
-            std::fs::read(&external_target).expect("external target remains"),
-            b"external data",
-            "the symlink target must remain untouched"
-        );
-        assert_no_backup_artifacts(&root);
-    }
-
-    #[test]
-    fn force_commit_refuses_disappeared_target_before_backup_creation() {
-        let root = test_root("force-missing-target");
-        let _guard = TempGuard(root.clone());
-        std::fs::create_dir_all(&root).expect("root");
-        let target = root.join("mygen");
-        let staging = root.join("staging");
-        std::fs::create_dir_all(&staging).expect("staging");
-
+        // A target that disappeared after being observed fails closed.
+        let target = root.join("missing-target");
         let error = install_commit::commit_install(&staging, &target, true)
             .expect_err("replacement must fail when its existing target disappeared");
-
         assert!(error.to_string().contains("disappeared"), "{error:#}");
         assert_no_backup_artifacts(&root);
     }
@@ -1191,8 +1106,7 @@ version = "{version}"
     fn no_replace_probe_refuses_an_existing_target() {
         // E14: the non-Linux fallback must fail closed when the target is
         // observed, never silently replace it. Runs on every platform.
-        let root = test_root("noreplace");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("noreplace");
         std::fs::create_dir_all(&root).expect("root should be created");
         let target = root.join("a");
         std::fs::create_dir_all(&target).expect("target should be created");
@@ -1204,23 +1118,68 @@ version = "{version}"
             .expect("a missing target must pass the probe");
     }
 
+    /// A direct directory source is staged as a private copy that never
+    /// observes later live mutations, and an unsatisfiable dependency refuses
+    /// before any commit, leaving no parent behind.
     #[tokio::test]
-    async fn direct_install_verifies_inventory_and_reports_partial_closure() {
+    async fn direct_dir_source_stages_privately_and_fails_before_commit() {
         if env_process::isolated() {
             return;
         }
-        // E14: a direct (local directory) install resolves and stages the
-        // FULL closure before any commit. With an unsatisfiable dependency
-        // the install refuses pre-commit and never leaves a committed
-        // parent behind (no rerun repair demand).
-        let root = test_root("direct");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("direct");
         let home = root.join("home");
         let generators = root.join("generators");
-        let source = root.join("source");
         std::fs::create_dir_all(&home).expect("home dir");
-        std::fs::create_dir_all(source.join("sub")).expect("source dir");
         let _env = set_registry_home(&home).await;
+        let limits = service::PackageLimits::default();
+
+        // Gap 9: a directory source is copied into private staging; the
+        // staged path is never the live path, so later live mutations cannot
+        // redirect the commit.
+        let live = root.join("live");
+        write_source_with_sbom(
+            &live,
+            "[generator]\nid = \"live-a\"\nname = \"Live A\"\nversion = \"1.0.0\"\n",
+        );
+        let staged = stage_install_source(
+            live.as_str(),
+            None,
+            None,
+            &limits,
+            &policy::OperationalLimits::default(),
+        )
+        .await
+        .expect("dir source should stage");
+        assert_ne!(
+            staged.path.as_str(),
+            live.as_str(),
+            "staged path must not be the live path"
+        );
+        assert!(
+            staged.path.as_str().contains(".install-private-")
+                || staged.path.as_str().contains(".install-stage-"),
+            "staged path must live in private staging, got {}",
+            staged.path
+        );
+        assert_eq!(
+            staged.contract.manifest.generator.id, "live-a",
+            "staged contract must match the live manifest"
+        );
+        // Mutating the live source after staging must not affect the copy.
+        // NOTE: `evil.txt` is written to the LIVE source only; the staged
+        // copy was already verified (SBOM inventory) before this mutation,
+        // so the staged contract stays valid.
+        std::fs::write(live.join("evil.txt"), b"evil").expect("live mutation should write");
+        assert!(
+            !staged.path.join("evil.txt").exists(),
+            "the staged copy must not observe later live mutations"
+        );
+
+        // E14: a direct install resolves and stages the FULL closure before
+        // any commit. With an unsatisfiable dependency the install refuses
+        // pre-commit and never leaves a committed parent behind.
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("sub")).expect("source dir");
         // Direct sources must carry an SBOM (fail-closed E14): write one so
         // the failure under test is the missing dependency, not missing
         // supply-chain metadata.
@@ -1228,10 +1187,6 @@ version = "{version}"
             &source.join("sub"),
             "[generator]\nid = \"direct-a\"\nname = \"Direct A\"\nversion = \"1.0.0\"\n\n[dependencies]\nmissing-dep = \"^1\"\n",
         );
-        let limits = service::PackageLimits::default();
-        let verification = test_verification();
-        // The live source must never become the staged path: staging copies
-        // into private staging.
         let live_source = source.join("sub");
         let error = install(
             test_runtime(),
@@ -1239,7 +1194,7 @@ version = "{version}"
             &generators,
             true,
             false,
-            verification,
+            test_verification(),
             &limits,
         )
         .await
@@ -1294,8 +1249,7 @@ version = "{version}"
     }
 
     async fn reused_dependency_race(race: ClosureRace) {
-        let root = test_root("closure-race");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("closure-race");
         let generators = root.join("generators");
         let parent = root.join("parent");
         let limits = service::PackageLimits::default();
@@ -1417,19 +1371,18 @@ version = "{version}"
         );
     }
 
+    /// Reused dependencies are revalidated under locks before publication:
+    /// an uninstall, a replaced version and a changed dependency set all make
+    /// the prepared closure stale, so the parent is never published.
     #[tokio::test]
-    async fn closure_commit_refuses_uninstalled_reused_dependency() {
-        reused_dependency_race(ClosureRace::Uninstall).await;
-    }
-
-    #[tokio::test]
-    async fn closure_commit_refuses_replaced_reused_version() {
-        reused_dependency_race(ClosureRace::ReplaceVersion).await;
-    }
-
-    #[tokio::test]
-    async fn closure_commit_refuses_changed_reused_dependencies() {
-        reused_dependency_race(ClosureRace::ReplaceDependencies).await;
+    async fn closure_commit_refuses_stale_reused_dependencies() {
+        for race in [
+            ClosureRace::Uninstall,
+            ClosureRace::ReplaceVersion,
+            ClosureRace::ReplaceDependencies,
+        ] {
+            reused_dependency_race(race).await;
+        }
     }
 
     const LOCK_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1460,8 +1413,7 @@ version = "{version}"
         if env_process::isolated() {
             return;
         }
-        let root = test_root("parallel-closures");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("parallel-closures");
         let generators = root.join("generators");
         let limits = service::PackageLimits::default();
         let config = InstallConfig {
@@ -1536,8 +1488,7 @@ version = "{version}"
         // Exercise both mutators against both kinds of reused selections.
         for target in ["middle", "dep"] {
             for replace in [false, true] {
-                let root = test_root("protected-closure");
-                let _temp_guard = TempGuard(root.clone());
+                let (root, _temp_guard) = test_dir("protected-closure");
                 let generators = root.join("generators");
                 let limits = service::PackageLimits::default();
                 let config = InstallConfig {
@@ -1728,52 +1679,11 @@ version = "{version}"
     }
 
     #[test]
-    fn closure_lock_order_is_sorted_and_deduplicated() {
-        if env_process::isolated() {
-            return;
-        }
-        // Input order, duplicate IDs and shard collisions must not alter
-        // either acquisition order. ID order differs from shard order here.
-        let order = install_commit::closure_lock_order(["q", "b", "a", "b"]);
-        assert_eq!(order.0.iter().copied().collect::<Vec<_>>(), [5, 12]);
-        assert_eq!(order.1.iter().copied().collect::<Vec<_>>(), ["a", "b", "q"]);
-        assert_eq!(order, install_commit::closure_lock_order(["a", "b", "q"]));
-
-        // Exercise that very order through real closure publication too:
-        // a/q collide and the prepared sequence is opposite to file-ID order.
-        let root = test_root("closure-lock-order");
-        let _temp_guard = TempGuard(root.clone());
-        let generators = root.join("generators");
-        let limits = service::PackageLimits::default();
-        let config = InstallConfig {
-            yes: true,
-            ..test_config(&limits, &generators)
-        };
-        let stages = ["q", "b", "a"]
-            .into_iter()
-            .map(|id| {
-                write_installed(&root.join(id), id, "");
-                fixture_stage(&root.join(id), &limits)
-            })
-            .collect();
-        finish_closure(config, stages, &Selected::new()).expect("no recursive or inverted locking");
-        for id in ["a", "b", "q"] {
-            load_verified_contract(
-                &generators.join(id),
-                &limits,
-                &policy::OperationalLimits::default(),
-            )
-            .expect("published inventory");
-        }
-    }
-
-    #[test]
     fn closure_commit_publishes_fresh_transitive_closure() {
         if env_process::isolated() {
             return;
         }
-        let root = test_root("fresh-closure");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("fresh-closure");
         let generators = root.join("generators");
         let limits = service::PackageLimits::default();
         let config = InstallConfig {
@@ -1806,6 +1716,13 @@ version = "{version}"
             .into_iter()
             .map(|id| fixture_stage(&root.join(id), &limits))
             .collect();
+        // Input order, duplicate IDs and shard collisions must not alter
+        // either acquisition order. ID order differs from shard order here.
+        let order = install_commit::closure_lock_order(["q", "b", "a", "b"]);
+        assert_eq!(order.0.iter().copied().collect::<Vec<_>>(), [5, 12]);
+        assert_eq!(order.1.iter().copied().collect::<Vec<_>>(), ["a", "b", "q"]);
+        assert_eq!(order, install_commit::closure_lock_order(["a", "b", "q"]));
+
         let selected = stages
             .iter()
             .take(2)
@@ -1846,8 +1763,7 @@ version = "{version}"
     fn finish_install_force_replaces_existing_generator() {
         // E14: --force must replace an existing install; without it the
         // second install fails closed instead of silently merging.
-        let root = test_root("force");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("force");
         let generators = root.join("generators");
         let staged = root.join("staged");
         std::fs::create_dir_all(&staged).expect("staged dir");
@@ -1914,64 +1830,13 @@ version = "{version}"
     }
 
     #[tokio::test]
-    async fn version_mismatch_diamond_fails_closed() {
-        if env_process::isolated() {
-            return;
-        }
-        // E14-3: a diamond requiring two different versions of D cannot
-        // converge on one install dir; the second branch fails closed
-        // instead of silently last-winning.
-        let root = test_root("vdiamond");
-        let _temp_guard = TempGuard(root.clone());
-        let home = root.join("home");
-        let generators = root.join("generators");
-        std::fs::create_dir_all(&home).expect("home dir");
-        let _env = set_registry_home(&home).await;
-        write_installed(
-            &generators.join("a"),
-            "a",
-            "\n[dependencies]\nb = \"^1\"\nc = \"^1\"\n",
-        );
-        write_installed(
-            &generators.join("b"),
-            "b",
-            "\n[dependencies]\nd = \"=1.0.0\"\n",
-        );
-        write_installed(
-            &generators.join("c"),
-            "c",
-            "\n[dependencies]\nd = \"=2.0.0\"\n",
-        );
-        write_installed(&generators.join("d"), "d", "");
-        let requirement = semver::VersionReq::parse("^1").expect("requirement");
-        let limits = service::PackageLimits::default();
-        let config = test_config(&limits, &generators);
-        let error = install_registry_package(
-            config,
-            "a",
-            &requirement,
-            &mut BTreeSet::new(),
-            &mut Selected::new(),
-        )
-        .await
-        .expect_err("a version-mismatch diamond must fail closed");
-        assert!(
-            error.to_string().contains("does not satisfy")
-                || error.to_string().contains("conflicting requirements")
-                || error.to_string().contains("registry"),
-            "the mismatch must be reported, got: {error}"
-        );
-    }
-
-    #[tokio::test]
     async fn direct_self_dependency_fails_closed() {
         if env_process::isolated() {
             return;
         }
         // E14-3: a generator depending on itself is a cycle and fails
         // closed, never recursing forever.
-        let root = test_root("selfdep");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("selfdep");
         let home = root.join("home");
         let generators = root.join("generators");
         std::fs::create_dir_all(&home).expect("home dir");
@@ -2011,8 +1876,7 @@ version = "{version}"
         // staging + commit), and rerunning the parent converges. No
         // `write_installed` manual fill is used for the dependency — both
         // installs go through `install` (stage + commit).
-        let root = test_root("e2e");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("e2e");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2093,59 +1957,11 @@ version = "{version}"
         );
     }
 
-    #[tokio::test]
-    async fn post_cycle_state_converges_without_residue() {
-        if env_process::isolated() {
-            return;
-        }
-        // E14-10: after a cycle failure, retrying fails the same way without
-        // wedging on residue; no backup or temp dirs linger.
-        let root = test_root("postcycle");
-        let _temp_guard = TempGuard(root.clone());
-        let home = root.join("home");
-        let generators = root.join("generators");
-        std::fs::create_dir_all(&home).expect("home dir");
-        let _env = set_registry_home(&home).await;
-        write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
-        write_installed(&generators.join("b"), "b", "\n[dependencies]\na = \"^1\"\n");
-        let requirement = semver::VersionReq::parse("^1").expect("requirement");
-        let limits = service::PackageLimits::default();
-        for _ in 0..2 {
-            let config = test_config(&limits, &generators);
-            let error = install_registry_package(
-                config,
-                "a",
-                &requirement,
-                &mut BTreeSet::new(),
-                &mut Selected::new(),
-            )
-            .await
-            .expect_err("a cycle must keep failing closed");
-            assert!(
-                error.to_string().contains("dependency cycle"),
-                "the cycle must be named: {error}"
-            );
-        }
-        let leftovers = std::fs::read_dir(&generators)
-            .expect("generators should be readable")
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| {
-                name.starts_with(".install-backup-") || name.starts_with(".install-temp-")
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            leftovers.is_empty(),
-            "cycle retries must leave no residue: {leftovers:?}"
-        );
-    }
-
     #[test]
     fn parallel_replace_installs_serialize_without_residue() {
         // E14-10 (non-Linux-parallel-equivalent): concurrent --force commits
         // of the same id serialize in-process and leave no backup residue.
-        let root = test_root("parallel");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("parallel");
         let generators = root.join("generators");
         std::fs::create_dir_all(&generators).expect("generators dir");
         let target = generators.join("a");
@@ -2187,22 +2003,19 @@ version = "{version}"
         );
     }
 
+    /// Uninstall refuses while a dependent exists, and the dependents scan
+    /// uses verified loads so a tampered dependent fails closed too.
     #[test]
-    fn uninstall_refuses_when_dependents_exist() {
+    fn uninstall_refuses_dependents_and_tampered_dependents() {
         // E14-9: uninstall fails closed when another installed generator
         // depends on the target; there is no force flag.
-        let root = test_root("uninstall");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("uninstall");
         let generators = root.join("generators");
         write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
         write_installed(&generators.join("b"), "b", "");
-        let error = uninstall(
-            "b",
-            &generators,
-            true,
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("dependent uninstall must be refused");
+        let limits = policy::OperationalLimits::default();
+        let error = uninstall("b", &generators, true, &limits)
+            .expect_err("dependent uninstall must be refused");
         assert!(
             error.to_string().contains("required by"),
             "the refusal must name dependents: {error}"
@@ -2211,27 +2024,39 @@ version = "{version}"
             generators.join("b/qcg.toml").exists(),
             "the dependency must stay installed"
         );
-        uninstall(
-            "a",
-            &generators,
-            true,
-            &policy::OperationalLimits::default(),
-        )
-        .expect("leaf uninstall should succeed");
-        uninstall(
-            "b",
-            &generators,
-            true,
-            &policy::OperationalLimits::default(),
-        )
-        .expect("uninstall after dependent removal should succeed");
+
+        // Gap 12: a tampered dependent must not silently permit removal.
+        let manifest = generators.join("a/qcg.toml");
+        let tampered = format!(
+            "{}# tampered\n",
+            std::fs::read_to_string(&manifest).expect("manifest readable")
+        );
+        std::fs::write(&manifest, tampered).expect("tamper should write");
+        let error = uninstall("b", &generators, true, &limits)
+            .expect_err("tampered dependent must fail closed");
+        assert!(
+            error.to_string().contains("inventory")
+                || error.to_string().contains("verification")
+                || error.to_string().contains("failed to inspect"),
+            "the tamper must be reported, got: {error}"
+        );
+        assert!(
+            generators.join("b/qcg.toml").exists(),
+            "the dependency must stay installed after a failed closed refusal"
+        );
+
+        // Repairing the dependent restores the normal refusal, and removing it
+        // first lets the dependency uninstall.
+        write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
+        uninstall("a", &generators, true, &limits).expect("leaf uninstall should succeed");
+        uninstall("b", &generators, true, &limits)
+            .expect("uninstall after dependent removal should succeed");
         assert!(!generators.join("b").exists(), "the target must be removed");
     }
 
     #[test]
     fn uninstall_uses_raised_limits_for_unrelated_installed_packages() {
-        let root = test_root("uninstall-limits");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("uninstall-limits");
         let generators = root.join("generators");
         write_installed(&generators.join("target"), "target", "");
         let flow = format!(
@@ -2269,8 +2094,7 @@ on_indeterminate = "fail"
     fn uninstall_refuses_through_symlinks() {
         // E14: removing through a planted symlink would delete outside the
         // generators dir. The outside tree must survive untouched.
-        let root = test_root("unlink");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("unlink");
         let generators = root.join("generators");
         let outside = root.join("outside");
         std::fs::create_dir_all(&generators).expect("generators dir");
@@ -2296,60 +2120,6 @@ on_indeterminate = "fail"
     }
 
     #[tokio::test]
-    async fn staged_dir_source_is_a_private_copy_never_live() {
-        if env_process::isolated() {
-            return;
-        }
-        // Gap 9: a directory source must be copied into private staging;
-        // the staged path is never the live path, so later live mutations
-        // cannot redirect the commit.
-        let root = test_root("stage-copy");
-        let _temp_guard = TempGuard(root.clone());
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).expect("home dir should be created");
-        let _env = set_registry_home(&home).await;
-        let live = root.join("live");
-        write_source_with_sbom(
-            &live,
-            "[generator]\nid = \"live-a\"\nname = \"Live A\"\nversion = \"1.0.0\"\n",
-        );
-        let limits = service::PackageLimits::default();
-        let staged = stage_install_source(
-            live.as_str(),
-            None,
-            None,
-            &limits,
-            &policy::OperationalLimits::default(),
-        )
-        .await
-        .expect("dir source should stage");
-        assert_ne!(
-            staged.path.as_str(),
-            live.as_str(),
-            "staged path must not be the live path"
-        );
-        assert!(
-            staged.path.as_str().contains(".install-private-")
-                || staged.path.as_str().contains(".install-stage-"),
-            "staged path must live in private staging, got {}",
-            staged.path
-        );
-        assert_eq!(
-            staged.contract.manifest.generator.id, "live-a",
-            "staged contract must match the live manifest"
-        );
-        // Mutating the live source after staging must not affect the copy.
-        // NOTE: `evil.txt` is written to the LIVE source only; the staged
-        // copy was already verified (SBOM inventory) before this mutation,
-        // so the staged contract stays valid.
-        std::fs::write(live.join("evil.txt"), b"evil").expect("live mutation should write");
-        assert!(
-            !staged.path.join("evil.txt").exists(),
-            "the staged copy must not observe later live mutations"
-        );
-    }
-
-    #[tokio::test]
     async fn registry_fetch_failure_then_rerun_repairs_via_registry() {
         if env_process::isolated() {
             return;
@@ -2358,8 +2128,7 @@ on_indeterminate = "fail"
         // behind; once the recording file:// registry serves the archive, a
         // rerun repairs the closure through the real registry path (no manual
         // fill). Both attempts go through `install`.
-        let root = test_root("regretry");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("regretry");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2454,8 +2223,7 @@ on_indeterminate = "fail"
         // All destination copies and confirmations finish before publication.
         // A preparation failure commits nothing; removing the blocker and
         // rerunning converges the full closure.
-        let root = test_root("commitseq");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("commitseq");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2620,8 +2388,7 @@ on_indeterminate = "fail"
         // Closure-wide single selection: a satisfiable diamond (parent ->
         // {a, b} -> shared) stages and commits shared exactly once without
         // --force, selecting the highest satisfying version.
-        let root = test_root("diamond-once");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("diamond-once");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2689,8 +2456,7 @@ on_indeterminate = "fail"
         // Incompatible sibling requirements (a -> shared=1.0.0,
         // b -> shared=2.0.0) refuse pre-commit: no stage may commit, so
         // --force cannot paper over the conflict with a last-wins replace.
-        let root = test_root("diamond-conflict");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("diamond-conflict");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2756,8 +2522,7 @@ on_indeterminate = "fail"
         // invalidated by a later forced replacement: shared@1.0.0 satisfies
         // a's ^1, so b's ^2 conflicts pre-commit and the installed 1.0.0
         // stays put.
-        let root = test_root("reuse-conflict");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("reuse-conflict");
         let home = root.join("home");
         let generators = root.join("generators");
         let parent_src = root.join("parent-src");
@@ -2823,8 +2588,7 @@ on_indeterminate = "fail"
         // Gap 11: the dependents re-check plus removal holds the install
         // locks, so concurrent uninstalls of the same id serialize instead
         // of racing; exactly one succeeds and no residue remains.
-        let root = test_root("uninstall-race");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("uninstall-race");
         let generators = root.join("generators");
         write_installed(&generators.join("x"), "x", "");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
@@ -2854,46 +2618,10 @@ on_indeterminate = "fail"
     }
 
     #[test]
-    fn uninstall_refuses_when_dependent_is_tampered() {
-        // Gap 12: the dependents scan uses verified loads, so a tampered
-        // dependent fails closed instead of silently permitting removal.
-        let root = test_root("tamper-dep");
-        let _temp_guard = TempGuard(root.clone());
-        let generators = root.join("generators");
-        write_installed(&generators.join("a"), "a", "\n[dependencies]\nb = \"^1\"\n");
-        write_installed(&generators.join("b"), "b", "");
-        let tampered =
-            std::fs::read_to_string(generators.join("a/qcg.toml")).expect("manifest readable");
-        std::fs::write(
-            generators.join("a/qcg.toml"),
-            format!("{tampered}# tampered\n"),
-        )
-        .expect("tamper should write");
-        let error = uninstall(
-            "b",
-            &generators,
-            true,
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("tampered dependent must fail closed");
-        assert!(
-            error.to_string().contains("inventory")
-                || error.to_string().contains("verification")
-                || error.to_string().contains("failed to inspect"),
-            "the tamper must be reported, got: {error}"
-        );
-        assert!(
-            generators.join("b/qcg.toml").exists(),
-            "the dependency must stay installed after a failed closed refusal"
-        );
-    }
-
-    #[test]
     fn parallel_installs_of_different_ids_proceed_together() {
         // Gap 13: per-id locks let unrelated ids commit in parallel; all
         // must succeed with no backup residue.
-        let root = test_root("shard");
-        let _temp_guard = TempGuard(root.clone());
+        let (root, _temp_guard) = test_dir("shard");
         let generators = root.join("generators");
         std::fs::create_dir_all(&generators).expect("generators dir should be created");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
@@ -2959,8 +2687,7 @@ on_indeterminate = "fail"
         if env_process::isolated() {
             return;
         }
-        let root = test_root("backup-prepared-collision");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("backup-prepared-collision");
         let target = root.join("mygen");
         let staging = root.join("staging");
         write_installed(&target, "mygen", "");
@@ -2986,12 +2713,8 @@ on_indeterminate = "fail"
         let record = &records[0];
         let metadata = std::fs::read(&record.sidecar).expect("prepared metadata");
         install_commit::commit_install(&staging, &target, true).expect_err("ambiguous retry");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("age and verified target cannot authorize deleting preparation");
+        reap_backups_now(&root)
+            .expect_err("age and verified target cannot authorize deleting preparation");
         uninstall("mygen", &root, true, &policy::OperationalLimits::default())
             .expect_err("ambiguous uninstall");
         assert_verified_package(&target, "mygen", "1.0.0");
@@ -3027,8 +2750,7 @@ on_indeterminate = "fail"
             "ownership-write",
             "backup-owned",
         ] {
-            let root = test_root(crash);
-            let _guard = TempGuard(root.clone());
+            let (root, _guard) = test_dir(crash);
             let target = root.join("mygen");
             let staging = root.join("staging");
             write_installed(&target, "mygen", "");
@@ -3101,8 +2823,7 @@ on_indeterminate = "fail"
     #[test]
     fn backup_marker_sync_errors_never_rename_the_target() {
         for failure in ["marker-file-synced", "marker-parent-synced"] {
-            let root = test_root(failure);
-            let _guard = TempGuard(root.clone());
+            let (root, _guard) = test_dir(failure);
             let target = root.join("mygen");
             let staging = root.join("staging");
             write_installed(&target, "mygen", "");
@@ -3127,8 +2848,7 @@ on_indeterminate = "fail"
     #[test]
     fn backup_publish_failure_restores_verified_old_package() {
         let failure = "publish-rename";
-        let root = test_root(failure);
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir(failure);
         let target = root.join("mygen");
         let staging = root.join("staging");
         write_installed(&target, "mygen", "");
@@ -3152,8 +2872,7 @@ on_indeterminate = "fail"
 
     #[test]
     fn backup_publish_sync_failure_preserves_published_target_and_recovery_pair() {
-        let root = test_root("publish-sync");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("publish-sync");
         let target = root.join("mygen");
         let staging = root.join("staging");
         write_installed(&target, "mygen", "");
@@ -3201,8 +2920,7 @@ on_indeterminate = "fail"
     #[test]
     fn backup_restore_phase_write_and_sync_failures_retain_recovery_metadata() {
         for failure in ["restoring-write", "restore-sync"] {
-            let root = test_root(failure);
-            let _guard = TempGuard(root.clone());
+            let (root, _guard) = test_dir(failure);
             let target = root.join("mygen");
             write_installed(&target, "mygen", "");
             let missing = root.join("missing-staging");
@@ -3234,175 +2952,260 @@ on_indeterminate = "fail"
         }
     }
 
+    /// A collision replanted at the backup basename after an interrupted
+    /// restore or cleanup is never adopted by retry, sweep, uninstall or
+    /// maintenance, and the durable sidecar metadata is retained until an
+    /// operator resolves it.
     #[test]
-    fn backup_restoring_collision_survives_retry_maintenance_and_uninstall() {
+    fn backup_collision_survives_retry_maintenance_and_uninstall_across_restoring_and_cleaning() {
         if env_process::isolated() {
             return;
         }
-        for interruption in ["restore-sync", "cleanup-sidecar"] {
-            let root = test_root(interruption);
-            let _guard = TempGuard(root.clone());
+        for (phase, collision, target_version, staging_version) in [
+            ("restoring", "restore-sync", "1.0.0", "2.0.0"),
+            ("restoring", "cleanup-sidecar", "1.0.0", "2.0.0"),
+            ("cleaning", "directory", "2.0.0", "3.0.0"),
+            ("cleaning", "file", "2.0.0", "3.0.0"),
+            #[cfg(unix)]
+            ("cleaning", "symlink", "2.0.0", "3.0.0"),
+        ] {
+            let (root, _guard) = test_dir(&format!("{phase}-{collision}"));
             let target = root.join("mygen");
-            let backup = root.join(".install-backup-restored");
-            write_installed(&backup, "mygen", "");
-            let record = install_commit::write_owned_backup_marker(&backup, "mygen")
-                .expect("owned backup record");
-            install_commit::with_backup_probe(
-                move |point| {
-                    anyhow::ensure!(point != interruption, "interrupted at {interruption}");
-                    Ok(())
-                },
-                || recover_test_target(&root, "mygen"),
-            )
-            .expect_err("interruption after successful restore rename");
-            assert_verified_package(&target, "mygen", "1.0.0");
-            assert!(!backup.exists());
-            let metadata = std::fs::read(&record.sidecar).expect("restoring metadata");
-            let data: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
-            assert_eq!(data["phase"], "restoring");
-
-            // A different package with the same ID still does not belong to
-            // this record. Neither verification nor age can adopt it.
-            write_installed_version(&backup, "mygen", "9.0.0", "");
+            let record = if phase == "restoring" {
+                let backup = root.join(".install-backup-restored");
+                write_installed(&backup, "mygen", "");
+                let record = install_commit::write_owned_backup_marker(&backup, "mygen")
+                    .expect("owned backup record");
+                install_commit::with_backup_probe(
+                    move |point| {
+                        anyhow::ensure!(point != collision, "interrupted at {collision}");
+                        Ok(())
+                    },
+                    || recover_test_target(&root, "mygen"),
+                )
+                .expect_err("interruption after successful restore rename");
+                assert_verified_package(&target, "mygen", target_version);
+                assert!(!backup.exists());
+                let data: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&record.sidecar).unwrap()).unwrap();
+                assert_eq!(data["phase"], "restoring");
+                record
+            } else {
+                let record = interrupt_backup_cleanup(&root, "cleanup-sidecar");
+                assert!(!record.backup.exists());
+                record
+            };
+            let metadata = std::fs::read(&record.sidecar).unwrap();
             let sentinel = b"unrelated directory\0must survive\xff";
-            std::fs::write(backup.join("sentinel"), sentinel).expect("sentinel");
-            let staging = root.join("staging");
-            write_installed_version(&staging, "mygen", "2.0.0", "");
+            let sentinel_dir = if phase == "restoring" || collision == "directory" {
+                record.backup.clone()
+            } else {
+                root.join("unrelated")
+            };
+            if phase == "restoring" {
+                // A different package with the same ID still does not belong
+                // to this record. Neither verification nor age can adopt it.
+                write_installed_version(&record.backup, "mygen", "9.0.0", "");
+            } else {
+                std::fs::create_dir_all(&sentinel_dir).unwrap();
+            }
+            std::fs::write(sentinel_dir.join("sentinel"), sentinel).unwrap();
+            if collision == "file" {
+                std::fs::write(&record.backup, sentinel).unwrap();
+            }
+            #[cfg(unix)]
+            if collision == "symlink" {
+                std::os::unix::fs::symlink(&sentinel_dir, &record.backup).unwrap();
+            }
+            let staging = root.join(if phase == "restoring" {
+                "staging"
+            } else {
+                "next"
+            });
+            write_installed_version(&staging, "mygen", staging_version, "");
             install_commit::commit_install(&staging, &target, true)
-                .expect_err("retry must not delete a restoring collision");
-            reap_install_backup_siblings(
-                &root,
-                std::time::SystemTime::now(),
-                &policy::OperationalLimits::default(),
-            )
-            .expect_err("sweep must retain restoring collision");
+                .expect_err("retry must not delete a replanted collision");
+            reap_backups_now(&root).expect_err("sweep must retain the collision");
             uninstall("mygen", &root, true, &policy::OperationalLimits::default())
                 .expect_err("uninstall must retain collision and target");
-            assert_verified_package(&target, "mygen", "1.0.0");
-            assert_verified_package(&staging, "mygen", "2.0.0");
-            assert_eq!(std::fs::read(backup.join("sentinel")).unwrap(), sentinel);
+            assert_verified_package(&target, "mygen", target_version);
+            assert_verified_package(&staging, "mygen", staging_version);
             assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
+            assert_eq!(
+                std::fs::read(sentinel_dir.join("sentinel")).unwrap(),
+                sentinel
+            );
+            let meta = std::fs::symlink_metadata(&record.backup).expect("collision retained");
+            match collision {
+                "restore-sync" | "cleanup-sidecar" | "directory" => assert!(meta.is_dir()),
+                "file" => assert_eq!(std::fs::read(&record.backup).unwrap(), sentinel),
+                #[cfg(unix)]
+                "symlink" => assert_eq!(std::fs::read_link(&record.backup).unwrap(), sentinel_dir),
+                _ => unreachable!(),
+            }
 
-            std::fs::remove_dir_all(&target).expect("simulate lost target");
+            std::fs::remove_dir_all(&target).unwrap();
             recover_test_target(&root, "mygen").expect_err("never restore a collision");
             recover_generators_backups(&root, &policy::OperationalLimits::default())
                 .expect_err("maintenance must not adopt collision");
             assert!(!target.exists());
-            assert_eq!(std::fs::read(backup.join("sentinel")).unwrap(), sentinel);
-            std::fs::remove_dir_all(&backup).expect("remove collision fixture");
-            recover_test_target(&root, "mygen")
-                .expect_err("missing target and backup are still ambiguous");
-            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-        }
-    }
-
-    #[test]
-    fn backup_restoring_interruption_before_rename_retains_original_package() {
-        if env_process::isolated() {
-            return;
-        }
-        let root = test_root("restoring-before-rename");
-        let _guard = TempGuard(root.clone());
-        let target = root.join("mygen");
-        let backup = root.join(".install-backup-original");
-        write_installed(&backup, "mygen", "");
-        let record = install_commit::write_owned_backup_marker(&backup, "mygen")
-            .expect("owned backup record");
-        install_commit::with_backup_probe(
-            |point| {
-                anyhow::ensure!(point != "restore-rename", "crash before rename syscall");
-                Ok(())
-            },
-            || recover_test_target(&root, "mygen"),
-        )
-        .expect_err("interrupted after durable restoring phase, before rename");
-        let metadata = std::fs::read(&record.sidecar).expect("restoring metadata");
-        let data: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
-        assert_eq!(data["phase"], "restoring");
-        assert!(!target.exists());
-        let staging = root.join("staging");
-        write_installed_version(&staging, "mygen", "2.0.0", "");
-        recover_test_target(&root, "mygen").expect_err("ambiguous recovery");
-        recover_generators_backups(&root, &policy::OperationalLimits::default())
-            .expect_err("ambiguous maintenance");
-        install_commit::commit_install(&staging, &target, false).expect_err("ambiguous retry");
-        assert!(!target.exists());
-        assert_verified_package(&backup, "mygen", "1.0.0");
-        // Even a verified target arriving later does not authorize deletion
-        // of the original directory still at the restoring basename.
-        write_installed_version(&target, "mygen", "3.0.0", "");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("retain original package");
-        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
-            .expect_err("retain original and current packages");
-        assert_verified_package(&backup, "mygen", "1.0.0");
-        assert_verified_package(&target, "mygen", "3.0.0");
-        assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-    }
-
-    #[test]
-    fn backup_restoring_orphan_retirement_requires_verified_target() {
-        if env_process::isolated() {
-            return;
-        }
-        for action in ["retry", "sweep", "uninstall"] {
-            let root = test_root(action);
-            let _guard = TempGuard(root.clone());
-            let target = root.join("mygen");
-            let backup = root.join(".install-backup-restored");
-            write_installed(&backup, "mygen", "");
-            let record = install_commit::write_owned_backup_marker(&backup, "mygen")
-                .expect("owned backup record");
-            install_commit::with_backup_probe(
-                |point| {
-                    anyhow::ensure!(point != "restore-sync", "interrupted after rename");
-                    Ok(())
-                },
-                || recover_test_target(&root, "mygen"),
-            )
-            .expect_err("restore interrupted");
-            let metadata = std::fs::read(&record.sidecar).unwrap();
-            let staging = root.join("staging");
-            write_installed_version(&staging, "mygen", "2.0.0", "");
-            let manifest = target.join(contract::MANIFEST_FILE);
-            let original = std::fs::read(&manifest).unwrap();
-            std::fs::write(&manifest, b"invalid manifest").unwrap();
-            let run = || match action {
-                "retry" => install_commit::commit_install(&staging, &target, true),
-                "sweep" => reap_install_backup_siblings(
-                    &root,
-                    std::time::SystemTime::now(),
-                    &policy::OperationalLimits::default(),
-                ),
-                "uninstall" => {
-                    uninstall("mygen", &root, true, &policy::OperationalLimits::default())
-                }
-                _ => unreachable!(),
-            };
-            run().expect_err("unverified target cannot retire restoring sidecar");
-            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-            assert!(!backup.exists());
-            std::fs::write(&manifest, original).unwrap();
-            run().expect("verified target permits sidecar-only cleanup");
-            assert!(!record.sidecar.exists());
-            assert!(!backup.exists());
-            if action == "uninstall" {
-                assert!(!target.exists());
+            assert_eq!(
+                std::fs::read(sentinel_dir.join("sentinel")).unwrap(),
+                sentinel
+            );
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&record.backup).unwrap();
             } else {
-                let version = if action == "retry" { "2.0.0" } else { "1.0.0" };
-                assert_verified_package(&target, "mygen", version);
+                std::fs::remove_file(&record.backup).unwrap();
+            }
+            recover_test_target(&root, "mygen")
+                .expect_err("missing target and backup remain ambiguous");
+            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
+        }
+    }
+
+    /// Interruption before the backup is renamed (restore) or removed
+    /// (cleanup) leaves the original package ambiguous: retry, sweep and
+    /// uninstall all retain it, even when a verified current target exists.
+    #[test]
+    fn backup_interruption_before_rename_or_removal_retains_original_package() {
+        if env_process::isolated() {
+            return;
+        }
+        for (phase, current_version, staging_version, force) in [
+            ("restoring", "3.0.0", "2.0.0", false),
+            ("cleaning", "2.0.0", "3.0.0", true),
+        ] {
+            let name = if phase == "restoring" {
+                "restoring-before-rename"
+            } else {
+                "cleaning-before-removal"
+            };
+            let (root, _guard) = test_dir(name);
+            let target = root.join("mygen");
+            let record = if phase == "restoring" {
+                let backup = root.join(".install-backup-original");
+                write_installed(&backup, "mygen", "");
+                let record = install_commit::write_owned_backup_marker(&backup, "mygen")
+                    .expect("owned backup record");
+                install_commit::with_backup_probe(
+                    |point| {
+                        anyhow::ensure!(point != "restore-rename", "crash before rename syscall");
+                        Ok(())
+                    },
+                    || recover_test_target(&root, "mygen"),
+                )
+                .expect_err("interrupted after durable restoring phase, before rename");
+                let metadata = std::fs::read(&record.sidecar).expect("restoring metadata");
+                let data: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+                assert_eq!(data["phase"], "restoring");
+                assert!(!target.exists());
+                record
+            } else {
+                interrupt_backup_cleanup(&root, "cleaning-durable")
+            };
+            let metadata = std::fs::read(&record.sidecar).unwrap();
+            if phase == "restoring" {
+                recover_test_target(&root, "mygen").expect_err("ambiguous recovery");
+                recover_generators_backups(&root, &policy::OperationalLimits::default())
+                    .expect_err("ambiguous maintenance");
+            }
+            let staging = root.join("staging");
+            write_installed_version(&staging, "mygen", staging_version, "");
+            install_commit::commit_install(&staging, &target, force).expect_err("ambiguous retry");
+            if phase == "restoring" {
+                assert!(!target.exists());
+                assert_verified_package(&record.backup, "mygen", "1.0.0");
+                // Even a verified target arriving later does not authorize
+                // deletion of the original directory still at the restoring
+                // basename.
+                write_installed_version(&target, "mygen", current_version, "");
+            }
+            reap_backups_now(&root).expect_err("retain original backup");
+            uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+                .expect_err("retain original and current packages");
+            assert_verified_package(&record.backup, "mygen", "1.0.0");
+            assert_verified_package(&target, "mygen", current_version);
+            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
+        }
+    }
+
+    /// A sidecar left by an interrupted restore or cleanup is retired only
+    /// when the current target verifies and the backup path is absent; a
+    /// tampered target keeps the metadata through retry, sweep and uninstall.
+    #[test]
+    fn backup_orphan_retirement_requires_verified_target_across_restoring_and_cleaning() {
+        if env_process::isolated() {
+            return;
+        }
+        for (phase, staging_version, current_version) in [
+            ("restoring", "2.0.0", "1.0.0"),
+            ("cleaning", "3.0.0", "2.0.0"),
+        ] {
+            for action in ["retry", "sweep", "uninstall"] {
+                let (root, _guard) = test_dir(&format!("{phase}-{action}"));
+                let target = root.join("mygen");
+                let record = if phase == "restoring" {
+                    let backup = root.join(".install-backup-restored");
+                    write_installed(&backup, "mygen", "");
+                    let record = install_commit::write_owned_backup_marker(&backup, "mygen")
+                        .expect("owned backup record");
+                    install_commit::with_backup_probe(
+                        |point| {
+                            anyhow::ensure!(point != "restore-sync", "interrupted after rename");
+                            Ok(())
+                        },
+                        || recover_test_target(&root, "mygen"),
+                    )
+                    .expect_err("restore interrupted");
+                    record
+                } else {
+                    let record = interrupt_backup_cleanup(&root, "cleanup-sidecar");
+                    assert!(!record.backup.exists());
+                    record
+                };
+                let metadata = std::fs::read(&record.sidecar).unwrap();
+                let staging = root.join("staging");
+                write_installed_version(&staging, "mygen", staging_version, "");
+                let manifest = target.join(contract::MANIFEST_FILE);
+                let original = std::fs::read(&manifest).unwrap();
+                std::fs::write(&manifest, b"invalid manifest").unwrap();
+                let run = || match action {
+                    "retry" => install_commit::commit_install(&staging, &target, true),
+                    "sweep" => reap_install_backup_siblings(
+                        &root,
+                        std::time::SystemTime::now(),
+                        &policy::OperationalLimits::default(),
+                    ),
+                    "uninstall" => {
+                        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
+                    }
+                    _ => unreachable!(),
+                };
+                run().expect_err(&format!("unverified target cannot retire {phase} sidecar"));
+                assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
+                assert!(!record.backup.exists());
+                std::fs::write(&manifest, original).unwrap();
+                run().expect("verified target permits sidecar-only cleanup");
+                assert!(!record.sidecar.exists());
+                assert!(!record.backup.exists());
+                if action == "uninstall" {
+                    assert!(!target.exists());
+                } else {
+                    let version = if action == "retry" {
+                        staging_version
+                    } else {
+                        current_version
+                    };
+                    assert_verified_package(&target, "mygen", version);
+                }
             }
         }
     }
 
     #[test]
     fn backup_restore_preserves_replanted_vacant_backup_path() {
-        let root = test_root("restore-replanted-backup");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("restore-replanted-backup");
         let target = root.join("mygen");
         let backup = root.join(".install-backup-restored");
         write_installed(&backup, "mygen", "");
@@ -3463,158 +3266,6 @@ on_indeterminate = "fail"
     }
 
     #[test]
-    fn backup_cleaning_collision_survives_retry_maintenance_and_uninstall() {
-        if env_process::isolated() {
-            return;
-        }
-        for collision in [
-            "directory",
-            "file",
-            #[cfg(unix)]
-            "symlink",
-        ] {
-            let root = test_root(collision);
-            let _guard = TempGuard(root.clone());
-            let target = root.join("mygen");
-            let record = interrupt_backup_cleanup(&root, "cleanup-sidecar");
-            assert!(!record.backup.exists());
-            let metadata = std::fs::read(&record.sidecar).unwrap();
-            let sentinel = b"unrelated directory\0must survive\xff";
-            let sentinel_dir = if collision == "directory" {
-                record.backup.clone()
-            } else {
-                root.join("unrelated")
-            };
-            std::fs::create_dir(&sentinel_dir).unwrap();
-            std::fs::write(sentinel_dir.join("sentinel"), sentinel).unwrap();
-            if collision == "file" {
-                std::fs::write(&record.backup, sentinel).unwrap();
-            }
-            #[cfg(unix)]
-            if collision == "symlink" {
-                std::os::unix::fs::symlink(&sentinel_dir, &record.backup).unwrap();
-            }
-            let staging = root.join("next");
-            write_installed_version(&staging, "mygen", "3.0.0", "");
-            install_commit::commit_install(&staging, &target, true)
-                .expect_err("retry must retain cleaning collision");
-            reap_install_backup_siblings(
-                &root,
-                std::time::SystemTime::now(),
-                &policy::OperationalLimits::default(),
-            )
-            .expect_err("sweep must retain cleaning collision");
-            uninstall("mygen", &root, true, &policy::OperationalLimits::default())
-                .expect_err("uninstall must retain cleaning collision and target");
-            assert_verified_package(&target, "mygen", "2.0.0");
-            assert_verified_package(&staging, "mygen", "3.0.0");
-            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-            assert_eq!(
-                std::fs::read(sentinel_dir.join("sentinel")).unwrap(),
-                sentinel
-            );
-            let meta = std::fs::symlink_metadata(&record.backup).expect("collision retained");
-            match collision {
-                "directory" => assert!(meta.is_dir()),
-                "file" => assert_eq!(std::fs::read(&record.backup).unwrap(), sentinel),
-                #[cfg(unix)]
-                "symlink" => assert_eq!(std::fs::read_link(&record.backup).unwrap(), sentinel_dir),
-                _ => unreachable!(),
-            }
-
-            std::fs::remove_dir_all(&target).unwrap();
-            recover_test_target(&root, "mygen").expect_err("never restore a cleaning collision");
-            recover_generators_backups(&root, &policy::OperationalLimits::default())
-                .expect_err("maintenance must not adopt collision");
-            assert!(!target.exists());
-            assert_eq!(
-                std::fs::read(sentinel_dir.join("sentinel")).unwrap(),
-                sentinel
-            );
-            if meta.is_dir() {
-                std::fs::remove_dir_all(&record.backup).unwrap();
-            } else {
-                std::fs::remove_file(&record.backup).unwrap();
-            }
-            recover_test_target(&root, "mygen")
-                .expect_err("missing target and backup remain ambiguous");
-            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-        }
-    }
-
-    #[test]
-    fn backup_cleaning_orphan_retirement_requires_verified_target() {
-        if env_process::isolated() {
-            return;
-        }
-        for action in ["retry", "sweep", "uninstall"] {
-            let root = test_root(action);
-            let _guard = TempGuard(root.clone());
-            let target = root.join("mygen");
-            let record = interrupt_backup_cleanup(&root, "cleanup-sidecar");
-            assert!(!record.backup.exists());
-            let metadata = std::fs::read(&record.sidecar).unwrap();
-            let staging = root.join("next");
-            write_installed_version(&staging, "mygen", "3.0.0", "");
-            let manifest = target.join(contract::MANIFEST_FILE);
-            let original = std::fs::read(&manifest).unwrap();
-            std::fs::write(&manifest, b"invalid manifest").unwrap();
-            let run = || match action {
-                "retry" => install_commit::commit_install(&staging, &target, true),
-                "sweep" => reap_install_backup_siblings(
-                    &root,
-                    std::time::SystemTime::now(),
-                    &policy::OperationalLimits::default(),
-                ),
-                "uninstall" => {
-                    uninstall("mygen", &root, true, &policy::OperationalLimits::default())
-                }
-                _ => unreachable!(),
-            };
-            run().expect_err("unverified target cannot retire cleaning sidecar");
-            assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-            assert!(!record.backup.exists());
-            std::fs::write(&manifest, original).unwrap();
-            run().expect("verified target permits sidecar-only cleanup");
-            assert!(!record.sidecar.exists());
-            assert!(!record.backup.exists());
-            if action == "uninstall" {
-                assert!(!target.exists());
-            } else {
-                let version = if action == "retry" { "3.0.0" } else { "2.0.0" };
-                assert_verified_package(&target, "mygen", version);
-            }
-        }
-    }
-
-    #[test]
-    fn backup_cleaning_interruption_before_removal_retains_original_package() {
-        if env_process::isolated() {
-            return;
-        }
-        let root = test_root("cleaning-before-removal");
-        let _guard = TempGuard(root.clone());
-        let record = interrupt_backup_cleanup(&root, "cleaning-durable");
-        let metadata = std::fs::read(&record.sidecar).unwrap();
-        let target = root.join("mygen");
-        let staging = root.join("next");
-        write_installed_version(&staging, "mygen", "3.0.0", "");
-        install_commit::commit_install(&staging, &target, true)
-            .expect_err("ambiguous cleanup before removal");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("retain original backup");
-        uninstall("mygen", &root, true, &policy::OperationalLimits::default())
-            .expect_err("retain original and current packages");
-        assert_verified_package(&record.backup, "mygen", "1.0.0");
-        assert_verified_package(&target, "mygen", "2.0.0");
-        assert_eq!(std::fs::read(&record.sidecar).unwrap(), metadata);
-    }
-
-    #[test]
     fn backup_cleanup_errors_converge_without_ambiguous_generations() {
         for failure in [
             "cleanup-backup",
@@ -3623,8 +3274,7 @@ on_indeterminate = "fail"
             "cleanup-sidecar",
             "cleanup-sidecar-sync",
         ] {
-            let root = test_root(failure);
-            let _guard = TempGuard(root.clone());
+            let (root, _guard) = test_dir(failure);
             let target = root.join("mygen");
             let staging = root.join("staging");
             write_installed(&target, "mygen", "");
@@ -3689,8 +3339,7 @@ on_indeterminate = "fail"
 
     #[test]
     fn backup_recovery_refuses_multiple_candidates_and_invalid_identity_or_inventory() {
-        let root = test_root("ambiguous-backups");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("ambiguous-backups");
         for nonce in ["first", "second"] {
             let backup = root.join(format!(".install-backup-{nonce}"));
             write_installed(&backup, "mygen", "");
@@ -3728,8 +3377,7 @@ on_indeterminate = "fail"
 
     #[test]
     fn backup_metadata_is_bounded_typed_exact_and_legacy_is_unknown() {
-        let root = test_root("invalid-sidecars");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("invalid-sidecars");
         std::fs::create_dir_all(&root).expect("root");
         let valid =
             |name: &str| serde_json::json!({"schema":2,"id":"mygen","backup":name,"phase":"owned"});
@@ -3790,12 +3438,7 @@ on_indeterminate = "fail"
         recover_test_target(&root, "mygen").expect("unknown retained, never restored");
         assert!(!root.join("mygen").exists());
         write_installed(&root.join("mygen"), "mygen", "");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect("unknown sweep");
+        reap_backups_now(&root).expect("unknown sweep");
         uninstall("mygen", &root, true, &policy::OperationalLimits::default())
             .expect("uninstall retains unknown");
         for case in cases {
@@ -3813,8 +3456,7 @@ on_indeterminate = "fail"
     #[test]
     fn backup_symlinked_sidecars_and_backups_are_never_adopted_or_deleted() {
         use std::os::unix::fs::symlink;
-        let root = test_root("symlink-sidecars");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("symlink-sidecars");
         write_installed(&root.join("mygen"), "mygen", "");
         let backup = root.join(".install-backup-symlink-marker");
         write_installed(&backup, "mygen", "");
@@ -3835,12 +3477,7 @@ on_indeterminate = "fail"
                 .expect("records")
                 .is_empty()
         );
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect("sweep");
+        reap_backups_now(&root).expect("sweep");
         uninstall("mygen", &root, true, &policy::OperationalLimits::default()).expect("uninstall");
         recover_test_target(&root, "mygen").expect("never adopt linked backup");
         assert!(!root.join("mygen").exists());
@@ -3868,8 +3505,7 @@ on_indeterminate = "fail"
             "cleanup-sidecar",
             "cleanup-sidecar-sync",
         ] {
-            let root = test_root(&format!("uninstall-{failure}"));
-            let _guard = TempGuard(root.clone());
+            let (root, _guard) = test_dir(&format!("uninstall-{failure}"));
             write_installed(&root.join("mygen"), "mygen", "");
             let backup = root.join(".install-backup-owned");
             write_installed(&backup, "mygen", "");
@@ -3894,8 +3530,7 @@ on_indeterminate = "fail"
 
     #[test]
     fn backup_restore_never_replaces_an_unexpected_target() {
-        let root = test_root("restore-no-replace");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("restore-no-replace");
         let backup = root.join(".install-backup-owned");
         write_installed(&backup, "mygen", "");
         install_commit::write_owned_backup_marker(&backup, "mygen").expect("record");
@@ -3922,12 +3557,11 @@ on_indeterminate = "fail"
     }
 
     #[test]
-    fn backup_maintenance_skips_each_contended_lock_in_global_first_order() {
+    fn backup_maintenance_skips_contended_locks_and_refuses_unavailable_ones() {
         if env_process::isolated() {
             return;
         }
-        let root = test_root("maintenance-lock-order");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("maintenance-lock-order");
         write_installed(&root.join("mygen"), "mygen", "");
         let must_skip = || {
             install_commit::with_backup_maintenance_lock(&root, "mygen", || {
@@ -3968,6 +3602,18 @@ on_indeterminate = "fail"
         })
         .expect("uncontended");
         assert!(entered.get());
+
+        // An unopenable lock is an error, not contention: deleting an owned
+        // backup is refused and the backup is retained.
+        let backup = root.join(".install-backup-owned");
+        write_installed(&backup, "mygen", "");
+        install_commit::write_owned_backup_marker(&backup, "mygen").expect("marker");
+        let lock_path = root.join(install_commit::per_id_lock_name("mygen"));
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_dir_all(&lock_path);
+        std::fs::create_dir_all(&lock_path).expect("unopenable lock");
+        reap_backups_now(&root).expect_err("lock failure must refuse deletion");
+        assert!(backup.exists());
     }
 
     #[test]
@@ -3975,20 +3621,14 @@ on_indeterminate = "fail"
         if env_process::isolated() {
             return;
         }
-        let root = test_root("sweep-cleanup");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("sweep-cleanup");
         let target = root.join("mygen");
         write_installed(&target, "mygen", "");
         let backup = root.join(".install-backup-owned");
         write_installed(&backup, "mygen", "");
         let record = install_commit::write_owned_backup_marker(&backup, "mygen").expect("record");
         std::fs::write(target.join("extra.txt"), "tampered").expect("tamper");
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect_err("unverified target cannot authorize deletion");
+        reap_backups_now(&root).expect_err("unverified target cannot authorize deletion");
         assert!(backup.exists());
         assert!(record.sidecar.exists());
         std::fs::remove_file(target.join("extra.txt")).expect("repair");
@@ -4000,13 +3640,7 @@ on_indeterminate = "fail"
                 );
                 Ok(())
             },
-            || {
-                reap_install_backup_siblings(
-                    &root,
-                    std::time::SystemTime::now(),
-                    &policy::OperationalLimits::default(),
-                )
-            },
+            || reap_backups_now(&root),
         )
         .expect_err("sweep reports cleanup error");
         assert!(!backup.exists());
@@ -4014,20 +3648,14 @@ on_indeterminate = "fail"
             record.sidecar.exists(),
             "metadata retained until deletion flushed"
         );
-        reap_install_backup_siblings(
-            &root,
-            std::time::SystemTime::now(),
-            &policy::OperationalLimits::default(),
-        )
-        .expect("sweep orphan sidecar");
+        reap_backups_now(&root).expect("sweep orphan sidecar");
         assert!(!record.sidecar.exists());
         assert_verified_package(&target, "mygen", "1.0.0");
     }
 
     #[test]
     fn backup_publish_conflict_never_overwrites_target_during_rollback() {
-        let root = test_root("publish-conflict");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = test_dir("publish-conflict");
         let target = root.join("mygen");
         let staging = root.join("staging");
         write_installed(&target, "mygen", "");

@@ -29,21 +29,21 @@ test exists under that path — not the substance of its assertions.
 | F13a | Budget charges match attempts live and after fold | `engine::tests::retry_attempts_match_journal_and_folded_budget` |
 | F13b | Foreach single charge matches live and fold | `engine::tests::foreach_single_charge_matches_live_and_fold` |
 | F13c | Budget boundary exact succeeds and over fails | `engine::tests::budget_boundary_exact_succeeds_and_over_fails` |
-| F14a | Backup with missing target recovers before sweep | `cli::install::tests::backup_with_missing_target_recovers_before_sweep` |
-| F14b | Fresh marked backup survives foreign sweep | `cli::install::tests::fresh_marked_backup_survives_foreign_sweep` |
-| F14c | Corrupt marked backup is never swept | `cli::install::tests::corrupt_marked_backup_is_never_swept` |
+| F14a | Backup with missing target recovers before sweep | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
+| F14b | Fresh marked backup survives foreign sweep | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
+| F14c | Corrupt marked backup is never swept | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
 | F14d | Failed commit restores old version and converges on rerun | `cli::install::tests::failed_commit_restores_old_version_and_converges_on_rerun` |
 | F14e | Backup recovery and sweeping exclude live commits; unknown ownership is retained | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
-| F14f | Lock-open failure refuses backup deletion | `cli::install::tests::backup_sweep_refuses_unavailable_lock` |
+| F14f | Lock-open failure refuses backup deletion | `cli::install::tests::backup_maintenance_skips_contended_locks_and_refuses_unavailable_ones` |
 | F14g | Uninstall cannot be undone by backup recovery | `cli::install::tests::uninstall_removes_owned_backups_without_resurrecting_the_generator` |
 | F14h | Prepared backup collisions survive retry, sweep and uninstall; preparation never restores a directory | `cli::install::tests::backup_prepared_collision_survives_retry_maintenance_and_uninstall` |
 | F14i | Pre-ownership crash windows retain ambiguity; durable ownership permits recovery | `cli::install::tests::backup_crash_probes_cover_durable_sidecar_before_and_after_rename` |
-| F14j | Post-restore interruptions never adopt a replanted backup basename on retry, sweep or uninstall | `cli::install::tests::backup_restoring_collision_survives_retry_maintenance_and_uninstall` |
-| F14k | Pre-restore-rename interruption retains the original package without inferring ownership | `cli::install::tests::backup_restoring_interruption_before_rename_retains_original_package` |
-| F14l | Restoring sidecars retire only with an absent backup path and verified current target | `cli::install::tests::backup_restoring_orphan_retirement_requires_verified_target` |
-| F14m | Post-cleanup interruptions never adopt a replanted directory, file or symlink on retry, sweep or uninstall | `cli::install::tests::backup_cleaning_collision_survives_retry_maintenance_and_uninstall` |
-| F14n | Cleaning sidecars retire only with an absent backup path and verified current target; no-collision retries converge | `cli::install::tests::backup_cleaning_orphan_retirement_requires_verified_target` |
-| F14o | Durable cleaning precedes backup removal; interruption before removal retains the original package | `cli::install::tests::backup_cleaning_interruption_before_removal_retains_original_package` |
+| F14j | Post-restore interruptions never adopt a replanted backup basename on retry, sweep or uninstall | `cli::install::tests::backup_collision_survives_retry_maintenance_and_uninstall_across_restoring_and_cleaning` |
+| F14k | Pre-restore-rename interruption retains the original package without inferring ownership | `cli::install::tests::backup_interruption_before_rename_or_removal_retains_original_package` |
+| F14l | Restoring sidecars retire only with an absent backup path and verified current target | `cli::install::tests::backup_orphan_retirement_requires_verified_target_across_restoring_and_cleaning` |
+| F14m | Post-cleanup interruptions never adopt a replanted directory, file or symlink on retry, sweep or uninstall | `cli::install::tests::backup_collision_survives_retry_maintenance_and_uninstall_across_restoring_and_cleaning` |
+| F14n | Cleaning sidecars retire only with an absent backup path and verified current target; no-collision retries converge | `cli::install::tests::backup_orphan_retirement_requires_verified_target_across_restoring_and_cleaning` |
+| F14o | Durable cleaning precedes backup removal; interruption before removal retains the original package | `cli::install::tests::backup_interruption_before_rename_or_removal_retains_original_package` |
 | F15 | No-follow reads reject FIFOs without waiting for a writer (Unix) | `tests::nofollow_read_refuses_fifo_without_waiting_for_a_writer` |
 | F16 | Local catalog and cache reads reject oversized files with visible errors | `catalog::tests::oversized_local_catalog_and_cache_fail_with_visible_errors` |
 | F17 | Fork execution uses its admission snapshot; ordinary start/resume read once | `tests::fork_adoption::fork_snapshot_derivations_work_after_journal_removal` |
