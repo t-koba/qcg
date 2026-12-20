@@ -74,9 +74,9 @@ test exists under that path — not the substance of its assertions.
 | G02-02 | Repair-style verify plus preserving write serializes vs ordinary write | `gateway::fs::unix_staging_tests::g02_repair_style_verify_then_preserving_write_serializes` |
 | G02-03 | Delete/recreate keeps presence expectations through commit | `gateway::fs::unix_staging_tests::g02_delete_recreate_keeps_presence_expectation` |
 | G02-04 | Guarded writer does not self-deadlock; parallelism kept | `gateway::fs::unix_staging_tests::g02_guarded_writer_does_not_self_deadlock_and_keeps_parallelism` |
-| G03-01 | Accumulated admissions do not exhaust the scan budget | `tests::admission::g03_accumulated_admissions_do_not_exhaust_scan_budget` |
+| G03-01 | Accumulated admissions do not exhaust the scan budget | `tests::admission::g03_store_scans_skip_coordination_entries` |
 | G03-01b | Real admit plus GC plus reboot recovers under a tiny budget | `tests::admission::g03_gc_then_restart_recovers_under_small_budget` |
-| G03-02 | Store scans skip coordination in lists and GC | `tests::admission::g03_store_scans_skip_coordination_in_lists_and_gc` |
+| G03-02 | Store scans skip coordination in lists and GC | `tests::admission::g03_store_scans_skip_coordination_entries` |
 | G03-02b | Shared peer init and refresh recover despite legacy locks | `tests::admission::g03_shared_refresh_recovers_despite_legacy_locks` |
 | G03-03 | Concurrent same-run admission stays exclusive | `tests::admission::g03_concurrent_same_run_admission_stays_exclusive` |
 | F18a | Provider-hosted web search is off unless the contract opts in | `tests::web_search::hosted_search_is_off_by_default` |

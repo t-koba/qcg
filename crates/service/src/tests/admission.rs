@@ -72,8 +72,36 @@ fn write_sleep_generator(
     name: &str,
     sleep_secs: u64,
     purpose: &str,
+    ask: Option<&str>,
+    input: Option<&str>,
 ) {
     std::fs::create_dir_all(generator).expect("generator directory should be created");
+    let input_stage = input.map_or_else(String::new, |field| {
+        format!(
+            r#"
+[[inputs.stages]]
+id = "basic"
+
+[[inputs.stages.fields]]
+id = "{field}"
+required = true
+type = "string"
+"#
+        )
+    });
+    let ask_flow = ask.map_or_else(String::new, |content| {
+        format!(
+            r#"
+[[flow]]
+id = "ask"
+type = "ask_user"
+
+[flow.params]
+content = "{content}"
+options = ["yes"]
+"#
+        )
+    });
     std::fs::write(
         generator.join(contract::MANIFEST_FILE),
         format!(
@@ -82,7 +110,8 @@ fn write_sleep_generator(
 id = "{id}"
 name = "{name}"
 version = "0.1.0"
-
+{input_stage}
+{ask_flow}
 [permissions]
 fs_read = []
 fs_write = []
@@ -117,10 +146,36 @@ fn write_legacy_admission_locks(runs: &Utf8PathBuf) {
     }
 }
 
+/// Service over the fixture generators with the given store mode and
+/// deployment policy: the shared shape of the store-level admission tests.
+fn store_service(
+    generators: &Utf8PathBuf,
+    runs: &Utf8PathBuf,
+    mode: RunStoreMode,
+    policy: ServiceDeploymentPolicy,
+) -> LocalService {
+    LocalService::with_generator_roots_policy_and_store_mode(
+        vec![generators.clone()],
+        runs.clone(),
+        None,
+        policy::DEFAULT_MAX_ACTIVE_RUNS,
+        DEFAULT_MAX_TRACKED_RUNS,
+        mode,
+        policy,
+    )
+    .expect("service should initialize")
+}
+
+/// Empty temp root: most admission tests start from a clean store.
+fn fresh_run_dir(name: &str) -> Utf8PathBuf {
+    let root = temp_run_dir(name);
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
 #[tokio::test]
 async fn queued_snapshots_expose_admission_order() {
-    let root = temp_run_dir("queue-visibility");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("queue-visibility");
     write_generator_package(&root.join("generators"), "queue-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
     let contract = service
@@ -207,8 +262,7 @@ async fn queue_position_read_tracks_peer_moves_without_target_events() {
     // Freshness regression: a peer leaving the queue must move the target's
     // lightweight position without any event on the target run itself, so
     // the SPA can poll this read instead of refetching full snapshots.
-    let root = temp_run_dir("queue-position-freshness");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("queue-position-freshness");
     write_generator_package(&root.join("generators"), "queue-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
     let contract = service
@@ -308,8 +362,7 @@ async fn queue_position_read_tracks_peer_moves_without_target_events() {
 
 #[tokio::test]
 async fn concurrent_start_runs_have_unique_ids_and_independent_outputs() {
-    let root = temp_run_dir("concurrent-start");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("concurrent-start");
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -484,8 +537,7 @@ content = "{{ inputs.marker }}"
 #[cfg(unix)]
 #[tokio::test]
 async fn run_limits_bound_active_and_tracked_runs() {
-    let root = temp_run_dir("max-active-runs");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("max-active-runs");
     let generator = root.join("generator");
     let runs = root.join("runs");
     write_sleep_generator(
@@ -494,6 +546,8 @@ async fn run_limits_bound_active_and_tracked_runs() {
         "Max Active",
         1,
         "active run limit test",
+        None,
+        None,
     );
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![root.clone()],
@@ -505,14 +559,13 @@ async fn run_limits_bound_active_and_tracked_runs() {
         ServiceDeploymentPolicy::default(),
     )
     .expect("service should initialize");
-    let fork_source_id = service
-        .start_run(StartRun {
+    let start = || {
+        service.start_run(StartRun {
             generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
             ..Default::default()
         })
-        .await
-        .expect("fork source should start");
+    };
+    let fork_source_id = start().await.expect("fork source should start");
     assert_eq!(
         wait_for_terminal_snapshot(&service, &fork_source_id)
             .await
@@ -529,28 +582,11 @@ async fn run_limits_bound_active_and_tracked_runs() {
         .find(|event| event.get("t").and_then(Value::as_str) == Some("step_finished"))
         .and_then(|event| event.get("seq").and_then(Value::as_u64))
         .expect("fork source should contain a stable step checkpoint");
-    let first_id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("first run should start");
-    let second_id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+    let first_id = start().await.expect("first run should start");
+    let second_id = start()
         .await
         .expect("second run should enter the durable queue");
-    let capacity_error = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+    let capacity_error = start()
         .await
         .expect_err("tracked run capacity should reject another queued run");
     assert!(
@@ -590,12 +626,7 @@ async fn run_limits_bound_active_and_tracked_runs() {
         wait_for_terminal_snapshot(&service, &second_id).await.state,
         RunStatus::Succeeded
     );
-    let replacement_id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+    let replacement_id = start()
         .await
         .expect("terminal runs should be evicted when capacity is reused");
     assert_eq!(
@@ -605,26 +636,6 @@ async fn run_limits_bound_active_and_tracked_runs() {
         RunStatus::Succeeded
     );
     drop(service);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn runs_directory_is_exclusive_between_services() {
-    let root = temp_run_dir("runs-directory-lock");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    let first = test_service(vec![generators.clone()], runs.clone());
-    let error = try_service(vec![generators.clone()], runs.clone())
-        .expect_err("a second service must not share the runs directory");
-    assert!(
-        error.to_string().contains("already owned"),
-        "lock failure should explain ownership conflict, got {error}"
-    );
-    drop(first);
-    wait_for_runs_store_release(&runs).await;
-    let second = test_service(vec![generators], runs);
-    drop(second);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -759,8 +770,7 @@ async fn direct_run_membership_wait_does_not_block_runtime_timers() {
 #[cfg(unix)]
 #[tokio::test]
 async fn direct_runs_reject_the_same_active_output_directory() {
-    let root = temp_run_dir("direct-output-lock");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("direct-output-lock");
     let generator = root.join("generator");
     let output = root.join("output");
     let run_dir = direct_run_meta_dir(&output).parent().unwrap().to_owned();
@@ -770,6 +780,8 @@ async fn direct_runs_reject_the_same_active_output_directory() {
         "Direct Output Lock",
         2,
         "direct output lock test",
+        None,
+        None,
     );
     let service = test_service(vec![root.clone()], root.join("runs"));
     let direct_run = || DirectRun {
@@ -855,94 +867,12 @@ async fn direct_runs_reject_the_same_active_output_directory() {
 }
 
 #[tokio::test]
-async fn retrying_admission_onto_a_live_run_keeps_its_record() {
-    // E03: a retry bound to the same run id must reuse the live record
-    // (task handle, token, channel) instead of replacing it.
-    let root = temp_run_dir("adopt-live-run");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    write_sleep_generator(&generator, "adopt-live", "Adopt Live", 30, "adoption test");
-    let service = test_service(vec![root], runs);
-    let request = || StartRun {
-        generator_id: "generator".into(),
-        inputs: BTreeMap::new(),
-        answers: BTreeMap::from([("q".to_string(), serde_json::json!("a"))]),
-        confirmations: BTreeMap::from([("c".to_string(), true)]),
-        ..Default::default()
-    };
-    let reserved = "generator-retry-1".to_string();
-    let id = service
-        .start_run_with_id(request(), Some(reserved.clone()))
-        .await
-        .expect("first start should win");
-    assert_eq!(id, reserved);
-    wait_for_snapshot(&service, &id, RunStatus::Running).await;
-    let (task_before, events_before) = {
-        let runs = service.inner.runs.read().await;
-        let record = runs.get(&id).expect("live record should exist");
-        (record.task.clone(), record.events.clone())
-    };
-    let retried = service
-        .start_run_with_id(request(), Some(reserved))
-        .await
-        .expect("retry admission should converge");
-    assert_eq!(retried, id);
-    let after_record = service
-        .inner
-        .runs
-        .read()
-        .await
-        .get(&id)
-        .expect("live record should still exist")
-        .clone();
-    assert!(
-        std::sync::Arc::ptr_eq(&task_before, &after_record.task),
-        "the live task handle must survive a retry admission"
-    );
-    assert!(
-        events_before.same_channel(&after_record.events),
-        "the live broadcast channel must survive a retry admission"
-    );
-    // The admitted answer and approval sets must survive as well: a
-    // retry reuses the record instead of re-initializing it from the
-    // (possibly empty) retry request state (E03).
-    assert_eq!(
-        after_record.answers.get("q"),
-        Some(&serde_json::json!("a")),
-        "the admitted answers must survive a retry admission"
-    );
-    assert_eq!(
-        after_record.confirmations.get("c"),
-        Some(&true),
-        "the admitted confirmations must survive a retry admission"
-    );
-    // The cancellation token has no identity accessor; its survival is
-    // proven functionally below when cancel through the preserved
-    // record still settles the run (E03).
-    service
-        .cancel(id.clone())
-        .await
-        .expect("cancel should succeed");
-    assert_eq!(
-        service
-            .snapshot(id)
-            .await
-            .expect("snapshot should exist")
-            .state,
-        RunStatus::Canceled,
-        "the preserved record must still control the run"
-    );
-}
-
-#[tokio::test]
 async fn concurrent_admission_of_one_run_id_waits_then_converges() {
     // E03/H01: while one admission holds this run's shard, rival callers
     // for the SAME run id wait cancellably instead of wiping the live
     // prepare. They converge after the holder releases: no second journal
     // init, no Conflict for the same semantic admission.
-    let runs = temp_run_dir("admission-lock");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_run_dir("admission-lock");
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let service = test_service(vec![generators], runs.clone());
@@ -1005,11 +935,10 @@ async fn h01_distinct_ids_sharing_a_shard_both_admit() {
     // H01-01: two independent run ids that hash to the same admission
     // shard must both admit as distinct runs, serializing on the shard
     // instead of rejecting one as "already in progress".
-    let root = temp_run_dir("h01-distinct-shard");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("h01-distinct-shard");
     write_generator_package(&root.join("generators"), "h01-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
-    let (first_id, second_id) = colliding_reserved_ids();
+    let (first_id, second_id) = colliding_reserved_ids(&root.join("runs"));
     assert_ne!(first_id, second_id);
     let request = || StartRun {
         generator_id: "h01-gen".into(),
@@ -1067,8 +996,7 @@ async fn h01_distinct_ids_sharing_a_shard_both_admit() {
 async fn h01_shard_wait_aborts_on_shutdown_without_starting() {
     // H01-03: a shard wait cancelled by shutdown refuses without starting
     // the refused work afterwards.
-    let root = temp_run_dir("h01-shutdown-wait");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("h01-shutdown-wait");
     write_generator_package(&root.join("generators"), "h01-shut-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
     let run_id = "h01-shut-run-1".to_string();
@@ -1120,28 +1048,24 @@ async fn h01_shard_wait_aborts_on_shutdown_without_starting() {
     drop(service);
 }
 
-fn colliding_reserved_ids() -> (String, String) {
-    // Find two distinct safe ids mapping to one admission shard by
-    // reusing the service's shard function through contended locking:
-    // probe candidate ids until two share a shard file.
-    fn shard_of(id: &str) -> usize {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in id.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        (hash as usize) & (crate::run_dirs::RUN_COORDINATION_SHARD_COUNT - 1)
-    }
-    let mut seen: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
-    for index in 0..4096u32 {
-        let id = format!("h01-{index:08x}");
-        let shard = shard_of(&id);
-        if let Some(first) = seen.get(&shard) {
-            return (first.clone(), id);
-        }
-        seen.insert(shard, id);
-    }
-    panic!("no colliding ids found");
+/// Finds two distinct ids mapping to one admission shard by holding the
+/// anchor id's shard and probing candidates until one contends for it, so
+/// the pairing follows the store's real sharding instead of a copied hash.
+fn colliding_reserved_ids(runs: &Utf8PathBuf) -> (String, String) {
+    let anchor = "h01-00000000".to_string();
+    let held = crate::run_dirs::try_lock_run_admission(&runs.join(&anchor))
+        .expect("anchor shard should open")
+        .expect("anchor shard should be free");
+    let colliding = (1..4096u32)
+        .map(|index| format!("h01-{index:08x}"))
+        .find(|id| {
+            crate::run_dirs::try_lock_run_admission(&runs.join(id.as_str()))
+                .expect("candidate shard should open")
+                .is_none()
+        })
+        .expect("a candidate should share the anchor shard");
+    drop(held);
+    (anchor, colliding)
 }
 
 #[tokio::test]
@@ -1149,8 +1073,7 @@ async fn a_lease_loser_keeps_the_live_task_handle() {
     // E03: spawn_engine_run must not clear a task handle stored by a
     // concurrent winner when its own lease attempt loses, or the winner
     // becomes an orphan and a second execution can start.
-    let root = temp_run_dir("lease-loser");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("lease-loser");
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let service = test_service(vec![generators], root.join("runs"));
@@ -1194,10 +1117,10 @@ async fn a_lease_loser_keeps_the_live_task_handle() {
 async fn store_modes_are_mutually_exclusive_and_shared_runs_serialize() {
     // E12c: shared peers coexist under a shared lock, an exclusive
     // owner is refused while any shared peer remains, shared peers are
-    // refused while the exclusive owner holds the store, and a run in a
+    // refused while the exclusive owner holds the store, exclusive
+    // ownership also excludes a second exclusive owner, and a run in a
     // shared store still has exactly one execution owner.
-    let runs = temp_run_dir("store-lock-modes");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_run_dir("store-lock-modes");
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let shared = || {
@@ -1244,6 +1167,12 @@ async fn store_modes_are_mutually_exclusive_and_shared_runs_serialize() {
     drop(first);
     wait_for_runs_store_release(&runs).await;
     let exclusive = test_service(vec![generators.clone()], runs.clone());
+    let same_mode_error = try_service(vec![generators.clone()], runs.clone())
+        .expect_err("exclusive ownership must also exclude a second exclusive service");
+    assert!(
+        same_mode_error.to_string().contains("already owned"),
+        "refusal must name ownership conflict: {same_mode_error}"
+    );
     let shared_error =
         shared().expect_err("shared must be refused while exclusive holds the store");
     assert!(
@@ -1251,63 +1180,39 @@ async fn store_modes_are_mutually_exclusive_and_shared_runs_serialize() {
         "refusal must name exclusive ownership: {shared_error}"
     );
     drop(exclusive);
+    wait_for_runs_store_release(&runs).await;
+    // The released store is usable again by the next exclusive owner.
+    drop(test_service(vec![generators], runs.clone()));
     let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
-async fn duplicate_start_preserves_the_live_task_channel_and_token() {
-    // E03: a duplicate admission for a live run converges onto the
-    // registered record after proving identity: the engine task, the
-    // broadcast channel, and the cancellation token stay the originals,
-    // and the live executor (not a replacement) still serves answers.
-    // A mismatched identity is refused instead of reusing the record.
-    let root = temp_run_dir("live-reuse-identity");
-    let _ = std::fs::remove_dir_all(&root);
+async fn retrying_admission_onto_a_live_run_keeps_its_record() {
+    // E03: a retry bound to the same run id must converge onto the live
+    // record instead of replacing it. The engine task, the broadcast
+    // channel, the admitted answers/confirmations and the cancellation
+    // token stay the originals while the run is suspended (Waiting) and
+    // while it executes (Running). A mismatched identity is refused.
+    let root = fresh_run_dir("live-reuse-identity");
     let _temp_guard = TempGuard(root.clone());
     let generator = root.join("generator");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Live Reuse"
-version = "1.0.0"
-
-[[inputs.stages]]
-id = "basic"
-
-[[inputs.stages.fields]]
-id = "topic"
-type = "string"
-required = true
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-    )
-    .expect("generator manifest should be written");
-    let service = test_service(vec![root.clone()], runs.clone());
+    write_sleep_generator(
+        &generator,
+        "generator",
+        "Live Reuse",
+        30,
+        "live retry test",
+        Some("Continue?"),
+        Some("topic"),
+    );
+    let service = test_service(vec![root], runs);
     let run_id = format!("generator-{}", uuid::Uuid::now_v7());
     let request = || StartRun {
         generator_id: "generator".into(),
         inputs: BTreeMap::from([("topic".into(), json!("gardening"))]),
+        answers: BTreeMap::from([("q".to_string(), json!("a"))]),
+        confirmations: BTreeMap::from([("c".to_string(), true)]),
         ..Default::default()
     };
     let first = service
@@ -1317,19 +1222,31 @@ enabled = false"#,
     assert_eq!(first, run_id);
     let waiting = wait_for_snapshot(&service, &run_id, RunStatus::Waiting).await;
     let question_id = waiting.question.expect("run should ask").id;
-    let (task_before, events_before, answers_before) = {
+    let (task_before, events_before, answers_before, confirmations_before) = {
         let runs = service.inner.runs.read().await;
-        let record = runs.get(&run_id).expect("record should exist");
+        let record = runs.get(&run_id).expect("live record should exist");
         (
             Arc::clone(&record.task),
             record.events.clone(),
             record.answers.clone(),
+            record.confirmations.clone(),
         )
     };
     assert!(
         task_before.lock().expect("task slot should lock").is_some(),
         "the live run must hold its engine task"
     );
+    assert_eq!(
+        answers_before.get("q"),
+        Some(&json!("a")),
+        "the admitted answers must be the request values"
+    );
+    assert_eq!(
+        confirmations_before.get("c"),
+        Some(&true),
+        "the admitted confirmations must be the request values"
+    );
+    // Waiting retry: convergence preserves the record and its live state.
     let second = service
         .start_run_with_id(request(), Some(run_id.clone()))
         .await
@@ -1350,6 +1267,10 @@ enabled = false"#,
             record.answers, answers_before,
             "accepted answers must survive a duplicate start"
         );
+        assert_eq!(
+            record.confirmations, confirmations_before,
+            "accepted confirmations must survive a duplicate start"
+        );
         assert!(
             record.task.lock().expect("task slot should lock").is_some(),
             "the engine task must still run after a duplicate start"
@@ -1363,58 +1284,35 @@ enabled = false"#,
         );
     }
     // Journal convergence (E03): the retry reuses the adopted fold and
-    // never appends a second `run_queued`; answers are not
-    // re-initialized on disk either. One admission event total.
-    {
-        let run_dir = service
-            .run_dir_for(&run_id)
-            .await
-            .expect("run directory should resolve");
-        let values = crate::summaries::read_journal_events(&run_dir).expect("journal should read");
-        let queued = values
-            .iter()
-            .filter(|event| event.get("t").and_then(Value::as_str) == Some("run_queued"))
-            .count();
-        assert_eq!(
-            queued, 1,
-            "a duplicate retry must not journal a second admission"
-        );
-        let folded = engine::RunState::fold_values(&values).expect("journal should fold");
-        assert!(
-            folded.pending.is_some(),
-            "the journal fold must preserve the pending question across retry"
-        );
-    }
+    // never appends a second `run_queued`; answers are not re-initialized
+    // on disk either. One admission event total.
+    let run_dir = service
+        .run_dir_for(&run_id)
+        .await
+        .expect("run directory should resolve");
+    let values = crate::summaries::read_journal_events(&run_dir).expect("journal should read");
+    let queued = values
+        .iter()
+        .filter(|event| event.get("t").and_then(Value::as_str) == Some("run_queued"))
+        .count();
+    assert_eq!(
+        queued, 1,
+        "a duplicate retry must not journal a second admission"
+    );
+    let folded = engine::RunState::fold_values(&values).expect("journal should fold");
+    assert!(
+        folded.pending.is_some(),
+        "the journal fold must preserve the pending question across retry"
+    );
     // Lease convergence (E03): a Waiting run holds no live execution
     // lease (its engine finished after issuing the question), so the
-    // retry must not start a second execution that grabs it. A free
-    // lease here proves no second engine was spawned on retry.
-    {
-        let run_dir = service
-            .run_dir_for(&run_id)
-            .await
-            .expect("run directory should resolve");
-        let lease =
-            crate::run_dirs::try_lock_run_execution(&run_dir).expect("lease probe should not fail");
-        assert!(
-            lease.is_some(),
-            "a duplicate retry must not start a second execution that steals the lease"
-        );
-    }
-    // The live executor still serves the original question: answering
-    // completes the run instead of wedging on a replaced record.
-    service
-        .answer(
-            run_id.clone(),
-            question_id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
-        .await
-        .expect("the live run should accept its answer");
-    let terminal = wait_for_terminal_snapshot(&service, &run_id).await;
-    assert_eq!(terminal.state, RunStatus::Succeeded);
+    // retry must not start a second execution that grabs it.
+    assert!(
+        crate::run_dirs::try_lock_run_execution(&run_dir)
+            .expect("lease probe should not fail")
+            .is_some(),
+        "a duplicate retry must not start a second execution that steals the lease"
+    );
     // A mismatched identity must not reuse the live record.
     let mut other = request();
     other.inputs = BTreeMap::from([("topic".into(), json!("weaving"))]);
@@ -1426,14 +1324,74 @@ enabled = false"#,
         error.to_string().contains("different inputs"),
         "the refusal must name the mismatch: {error}"
     );
+    // The live executor still serves the original question: answering
+    // continues the run instead of wedging on a replaced record.
+    service
+        .answer(
+            run_id.clone(),
+            question_id,
+            AnswerPayload {
+                values: BTreeMap::from([("answer".into(), json!("yes"))]),
+            },
+        )
+        .await
+        .expect("the live run should accept its answer");
+    wait_for_snapshot(&service, &run_id, RunStatus::Running).await;
+    // Running retry: the executing record is reused as well.
+    let (task_running, events_running) = {
+        let runs = service.inner.runs.read().await;
+        let record = runs.get(&run_id).expect("running record should exist");
+        (Arc::clone(&record.task), record.events.clone())
+    };
+    let third = service
+        .start_run_with_id(request(), Some(run_id.clone()))
+        .await
+        .expect("retry while running must converge");
+    assert_eq!(third, run_id);
+    {
+        let runs = service.inner.runs.read().await;
+        let record = runs.get(&run_id).expect("running record should exist");
+        assert!(
+            Arc::ptr_eq(&task_running, &record.task),
+            "the running engine task must survive a retry admission"
+        );
+        assert!(
+            events_running.same_channel(&record.events),
+            "the running broadcast channel must survive a retry admission"
+        );
+        assert_eq!(
+            record.state,
+            RunStatus::Running,
+            "a duplicate retry must preserve live Running state"
+        );
+    }
+    assert!(
+        crate::run_dirs::try_lock_run_execution(&run_dir)
+            .expect("running lease should be probeable")
+            .is_none(),
+        "the running engine must retain its execution lease"
+    );
+    // The cancellation token has no identity accessor; its survival is
+    // proven functionally: cancel through the preserved record settles
+    // the run instead of leaving the original engine running.
+    service
+        .cancel(run_id.clone())
+        .await
+        .expect("cancel should succeed");
+    assert_eq!(
+        wait_for_snapshot(&service, &run_id, RunStatus::Canceled)
+            .await
+            .state,
+        RunStatus::Canceled,
+        "the preserved record must still control the run"
+    );
 }
 
 #[tokio::test]
 async fn start_run_persists_canonical_default_inputs() {
     // A10: admission resolves defaults once and persists the canonical
     // inputs to the journal, the memory record, and the engine.
-    let root = temp_run_dir("canonical-inputs");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("canonical-inputs");
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -1517,16 +1475,7 @@ async fn g03_gc_then_restart_recovers_under_small_budget() {
         max_directory_scan_entries: 8,
         ..ServiceDeploymentPolicy::default()
     };
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        policy,
-    )
-    .expect("service should initialize");
+    let service = store_service(&generators, &runs, RunStoreMode::Exclusive, policy);
     for _ in 0..2 {
         let id = service
             .start_run(StartRun {
@@ -1557,16 +1506,7 @@ async fn g03_gc_then_restart_recovers_under_small_budget() {
     );
     drop(service);
     wait_for_runs_store_release(&runs).await;
-    let rebooted = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        policy,
-    )
-    .expect("reboot must succeed despite legacy locks and shard files");
+    let rebooted = store_service(&generators, &runs, RunStoreMode::Exclusive, policy);
     let snapshot = rebooted
         .snapshot(waiting.clone())
         .await
@@ -1593,16 +1533,7 @@ async fn g03_shared_refresh_recovers_despite_legacy_locks() {
         max_directory_scan_entries: 8,
         ..ServiceDeploymentPolicy::default()
     };
-    let owner = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators.clone()],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        policy,
-    )
-    .expect("shared owner should initialize");
+    let owner = store_service(&generators, &runs, RunStoreMode::SharedFilesystem, policy);
     let id = owner
         .start_run(StartRun {
             generator_id: "ask-user".into(),
@@ -1613,16 +1544,7 @@ async fn g03_shared_refresh_recovers_despite_legacy_locks() {
         .expect("run should start");
     wait_for_snapshot(&owner, &id, RunStatus::Waiting).await;
     write_legacy_admission_locks(&runs);
-    let peer = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
-        policy,
-    )
-    .expect("shared peer must initialize despite legacy locks");
+    let peer = store_service(&generators, &runs, RunStoreMode::SharedFilesystem, policy);
     peer.refresh_shared_runs()
         .await
         .expect("periodic shared recovery must not stall on admission metadata");
@@ -1641,12 +1563,13 @@ async fn g03_shared_refresh_recovers_despite_legacy_locks() {
 }
 
 #[test]
-fn g03_accumulated_admissions_do_not_exhaust_scan_budget() {
-    // G03-01: lifetime admissions plus GC must not break recovery. Legacy
+fn g03_store_scans_skip_coordination_entries() {
+    // G03: lifetime admissions plus GC must not break recovery. Legacy
     // per-run `.admission-<digest>.lock` files accumulate without bound in
-    // old stores; the scan skips coordination entries without consuming
-    // `max_scan_entries`, so a handful of live runs still rehydrate under
-    // a tiny injected budget. New admissions use fixed shards (no growth).
+    // old stores; every store scan (rehydrate, list, gc) skips coordination
+    // entries without consuming `max_scan_entries`, so healthy runs remain
+    // observable under a tiny injected budget. New admissions use fixed
+    // shards (no growth).
     let root = temp_run_dir("g03-scan-budget");
     let _guard = TempGuard(root.clone());
     let runs = root.join("runs");
@@ -1656,7 +1579,8 @@ fn g03_accumulated_admissions_do_not_exhaust_scan_budget() {
     std::fs::write(runs.join(".service.lock"), b"lock").expect("service lock");
     std::fs::write(runs.join(".maintenance.lock"), b"lock").expect("maintenance lock");
     // Zero live runs must rehydrate under a budget smaller than the
-    // coordination count (8 would fail if locks were counted).
+    // coordination count (8 would fail if locks were counted); listing and
+    // GC share the same skip.
     let recovered = crate::summaries::rehydrate_runs(
         &runs,
         16,
@@ -1670,12 +1594,21 @@ fn g03_accumulated_admissions_do_not_exhaust_scan_budget() {
         "no live runs should be tracked, got: {}",
         recovered.len()
     );
+    assert!(
+        crate::summaries::list_run_summaries(&runs, 8)
+            .expect("coordination-only listing must succeed")
+            .is_empty()
+    );
+    assert!(
+        crate::summaries::gc_run_directories(&runs, 1, 1, false, 8)
+            .expect("gc must succeed")
+            .is_empty()
+    );
     // One live run plus the same coordination pile still fits the budget.
     // The live run is built through the real admission writer so its
     // journal carries a loadable generator path.
     let live_id = "live-run-1";
-    let live_record = synthetic_hitl_record(&root, live_id);
-    drop(live_record);
+    drop(synthetic_hitl_record(&root, live_id));
     let recovered = crate::summaries::rehydrate_runs(
         &runs,
         16,
@@ -1693,25 +1626,7 @@ fn g03_accumulated_admissions_do_not_exhaust_scan_budget() {
 }
 
 #[test]
-fn g03_store_scans_skip_coordination_in_lists_and_gc() {
-    // G03-02: the SharedFilesystem periodic recovery paths (`list` and
-    // `gc`) share the same coordination skip, so past admission metadata
-    // never stops observation or collection of healthy runs.
-    let root = temp_run_dir("g03-lists-gc");
-    let _guard = TempGuard(root.clone());
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&runs).expect("runs dir should be created");
-    write_legacy_admission_locks(&runs);
-    let summaries = crate::summaries::list_run_summaries(&runs, 8)
-        .expect("coordination-only listing must succeed");
-    assert!(summaries.is_empty());
-    let deleted =
-        crate::summaries::gc_run_directories(&runs, 1, 1, false, 8).expect("gc must succeed");
-    assert!(deleted.is_empty());
-}
-
-#[tokio::test]
-async fn g03_concurrent_same_run_admission_stays_exclusive() {
+fn g03_concurrent_same_run_admission_stays_exclusive() {
     // G03-03: two peers admitting the same run id concurrently must not
     // split the inode or admit twice. Sharded locks map the same id to
     // the same shard file, so exactly one holder wins; the loser sees
@@ -1772,51 +1687,47 @@ async fn g03_concurrent_same_run_admission_stays_exclusive() {
     );
 }
 
-#[tokio::test]
-async fn h02_effective_audit_resolution_matrix() {
+#[test]
+fn h02_effective_audit_resolution_matrix() {
     // H02 unit matrix: raise + floor can only tighten, never loosen.
     use policy::{AuditConfig, AuditFloor, AuditLevel, resolve_effective_audit};
-    let mut minimal = AuditConfig {
-        level: AuditLevel::Minimal,
-        ..Default::default()
+    let resolve = |start: AuditLevel, raise: Option<AuditLevel>, floor: AuditFloor| {
+        let mut config = AuditConfig {
+            level: start,
+            ..Default::default()
+        };
+        resolve_effective_audit(&mut config, raise, floor);
+        config.level
     };
-    resolve_effective_audit(&mut minimal, None, AuditFloor::Minimal);
     assert_eq!(
-        minimal.level,
+        resolve(AuditLevel::Minimal, None, AuditFloor::Minimal),
         AuditLevel::Minimal,
         "H02-04: bare minimal stays minimal"
     );
-    let mut raised = AuditConfig {
-        level: AuditLevel::Minimal,
-        ..Default::default()
-    };
-    resolve_effective_audit(&mut raised, Some(AuditLevel::Standard), AuditFloor::Minimal);
     assert_eq!(
-        raised.level,
+        resolve(
+            AuditLevel::Minimal,
+            Some(AuditLevel::Standard),
+            AuditFloor::Minimal
+        ),
         AuditLevel::Standard,
         "H02-02: run raise survives"
     );
-    let mut floored = AuditConfig {
-        level: AuditLevel::Minimal,
-        ..Default::default()
-    };
-    resolve_effective_audit(&mut floored, None, AuditFloor::Standard);
     assert_eq!(
-        floored.level,
+        resolve(AuditLevel::Minimal, None, AuditFloor::Standard),
         AuditLevel::Standard,
         "H02-01: deployment floor applies"
     );
-    let mut standard = AuditConfig {
-        level: AuditLevel::Standard,
-        ..Default::default()
-    };
-    resolve_effective_audit(&mut standard, None, AuditFloor::Minimal);
     assert_eq!(
-        standard.level,
+        resolve(AuditLevel::Standard, None, AuditFloor::Minimal),
         AuditLevel::Standard,
         "standard without overrides stays standard"
     );
     // Durable records are never filtered: policy resolution keeps them.
+    let raised = AuditConfig {
+        level: AuditLevel::Standard,
+        ..Default::default()
+    };
     let policy = policy::AuditPolicy::from_config(&raised).expect("policy resolves");
     assert!(
         policy.is_full(),
@@ -1828,8 +1739,7 @@ async fn h02_effective_audit_resolution_matrix() {
 async fn h02_raise_survives_rehydrate_and_spawn_resolution() {
     // H02-02/H02-04: a journaled Standard raise is preserved by rehydrate;
     // Minimal without a raise stays Minimal until a floor is applied at spawn.
-    let root = temp_run_dir("h02-raise");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("h02-raise");
     write_generator_package(&root.join("generators"), "h02-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
     let id = service
@@ -1884,8 +1794,7 @@ async fn h02_raise_survives_rehydrate_and_spawn_resolution() {
 async fn h02_floor_applies_at_spawn_and_peer_takeover() {
     // H02-01/H02-03: a Minimal contract executed under a Standard floor
     // runs Full, including when a second peer takes over the same journal.
-    let root = temp_run_dir("h02-floor");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("h02-floor");
     // Minimal-audit generator.
     let gen_dir = root.join("generators").join("h02-min-gen");
     std::fs::create_dir_all(&gen_dir).expect("gen dir");
